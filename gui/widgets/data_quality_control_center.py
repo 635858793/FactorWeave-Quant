@@ -1563,7 +1563,7 @@ class DataQualityControlCenter(QWidget):
             return metrics
         except Exception as e:
             logger.error(f"转换质量报告到指标失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def _map_issue_level_to_severity(self, issue_level) -> QualitySeverity:
         """映射问题级别到严重程度"""

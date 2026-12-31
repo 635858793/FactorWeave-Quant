@@ -116,7 +116,7 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             self.current_period = 'D'
             self._update_lock = QMutex()
             self._render_lock = QMutex()
-            self._update_queue = deque()
+            self._update_queue = deque(maxlen=100)  # 上限防主线程卡住无界积压大对象
             self.crosshair_enabled = True
             self.active_indicators = None  # 初始化为None，用于区分"未设置"vs"用户设置"
             logger.info(f"ChartWidget __init__: crosshair_enabled 设置为 {self.crosshair_enabled}")

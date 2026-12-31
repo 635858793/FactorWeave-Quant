@@ -852,10 +852,10 @@ class MarketStateMonitor(QWidget):
         """返回市场数据不可用状态"""
         return {
             'timestamp': timestamp,
-            'volatility': 0.0,
-            'trend_strength': 0.0,
+            'volatility': None,
+            'trend_strength': None,
             'trend_direction': 'unknown',
-            'liquidity': 0.0,
+            'liquidity': None,
             'volume': 0,
             'regime': '市场数据不可用',
             'regime_sample_coverage': 0.0,
@@ -1036,9 +1036,16 @@ class MarketStateMonitor(QWidget):
     def _update_status_description(self, market_data: Dict[str, Any]):
         """更新状态描述"""
         regime = market_data.get('regime', '未知')
-        volatility = market_data.get('volatility', 0)
-        trend_strength = market_data.get('trend_strength', 0)
-        liquidity = market_data.get('liquidity', 0)
+        volatility = market_data.get('volatility')
+        trend_strength = market_data.get('trend_strength')
+        liquidity = market_data.get('liquidity')
+        import math as _m
+        if not all(isinstance(_v,(int,float)) and not isinstance(_v,bool) and _m.isfinite(_v)
+                   for _v in (volatility, trend_strength, liquidity)):
+            self.status_description.setPlainText(
+                f"市场状态分析报告 ({datetime.now().strftime('%H:%M:%S')})\n\n"
+                f"当前市场阶段: {regime}\n数据不可用/未评估,不给出仓位建议。")
+            return
         
         description = f"市场状态分析报告 ({datetime.now().strftime('%H:%M:%S')})\n\n"
         description += f"当前市场阶段: {regime}\n"

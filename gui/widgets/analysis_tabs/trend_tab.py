@@ -1283,12 +1283,14 @@ class TrendAnalysisTab(BaseAnalysisTab):
         alerts = []
 
         # 获取用户设置的阈值
-        confidence_threshold = self.alert_settings.get('confidence_threshold', 0.8) * 100  # 转换为百分比
-        strength_threshold = self.alert_settings.get('strength_threshold', 60)
-
-        # 检查预警开关
-        enable_high_confidence = self.alert_settings.get('high_confidence', True)
-        enable_trend_reversal = self.alert_settings.get('trend_reversal', True)
+        def _thr(k,d):
+            v=self.alert_settings.get(k,d)
+            return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and __import__('math').isfinite(v) else d
+        confidence_threshold = _thr('confidence_threshold',0.8) * 100
+        strength_threshold = _thr('strength_threshold',60)
+        from core.bool_parsing import strict_bool as _sb
+        enable_high_confidence = _sb(self.alert_settings.get('high_confidence', True),default=True)
+        enable_trend_reversal = _sb(self.alert_settings.get('trend_reversal', True),default=True)
 
         for trend in trend_results:
             confidence_val = trend.get('confidence', 0)
@@ -1349,15 +1351,15 @@ class TrendAnalysisTab(BaseAnalysisTab):
             alert_layout = QVBoxLayout(alert_group)
 
             trend_reversal_cb = QCheckBox("趋势反转预警")
-            trend_reversal_cb.setChecked(self.alert_settings.get('trend_reversal', True))
+            trend_reversal_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('trend_reversal', True), default=True))
             alert_layout.addWidget(trend_reversal_cb)
 
             high_confidence_cb = QCheckBox("高评分趋势预警")
-            high_confidence_cb.setChecked(self.alert_settings.get('high_confidence', True))
+            high_confidence_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('high_confidence', True), default=True))
             alert_layout.addWidget(high_confidence_cb)
 
             breakout_cb = QCheckBox("突破预警")
-            breakout_cb.setChecked(self.alert_settings.get('breakout', False))
+            breakout_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('breakout', False), default=False))
             alert_layout.addWidget(breakout_cb)
 
             layout.addWidget(alert_group)
@@ -1697,25 +1699,25 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
             # 安全格式化其他数值字段
             try:
-                consistency_val = float(result.get('consistency', 0))
-                consistency_str = f"{consistency_val:.2f}"
+                consistency_val = float(result.get('consistency'))
+                consistency_str = f'{consistency_val:.2f}' if __import__('math').isfinite(consistency_val) else '--'
             except (ValueError, TypeError) as e:
                 logger.debug(f"一致性格式化失败: {result.get('consistency')}, {e}")
-                consistency_str = str(result.get('consistency', '0'))
+                consistency_str = '--'
 
             try:
-                weight_val = float(result.get('weight', 0))
-                weight_str = f"{weight_val:.2f}"
+                weight_val = float(result.get('weight'))
+                weight_str = f'{weight_val:.2f}' if __import__('math').isfinite(weight_val) else '--'
             except (ValueError, TypeError) as e:
                 logger.debug(f"权重格式化失败: {result.get('weight')}, {e}")
-                weight_str = str(result.get('weight', '0'))
+                weight_str = '--'
 
             try:
-                score_val = float(result.get('score', 0))
-                score_str = f"{score_val:.2f}"
+                score_val = float(result.get('score'))
+                score_str = f'{score_val:.2f}' if __import__('math').isfinite(score_val) else '--'
             except (ValueError, TypeError) as e:
                 logger.debug(f"分数格式化失败: {result.get('score')}, {e}")
-                score_str = str(result.get('score', '0'))
+                score_str = '--'
 
             processed_results.append({
                 'timeframe': result.get('timeframe', 'N/A'),
@@ -1772,19 +1774,19 @@ class TrendAnalysisTab(BaseAnalysisTab):
         for level in sr_levels:
             # 安全格式化price
             try:
-                price_val = float(level.get('price', 0))
-                price_str = f"{price_val:.2f}"
+                price_val = float(level.get('price'))
+                price_str = f'{price_val:.2f}' if __import__('math').isfinite(price_val) else '--'
             except (ValueError, TypeError) as e:
                 logger.debug(f"价格格式化失败: {level.get('price')}, {e}")
-                price_str = str(level.get('price', '0'))
+                price_str = '--'
 
             # 安全格式化strength
             try:
-                strength_val = float(level.get('strength', 0))
-                strength_str = f"{strength_val:.2f}"
+                strength_val = float(level.get('strength'))
+                strength_str = f'{strength_val:.2f}' if __import__('math').isfinite(strength_val) else '--'
             except (ValueError, TypeError) as e:
                 logger.debug(f"强度格式化失败: {level.get('strength')}, {e}")
-                strength_str = str(level.get('strength', '0'))
+                strength_str = '--'
 
             processed_levels.append({
                 'type': level.get('type', 'N/A'),

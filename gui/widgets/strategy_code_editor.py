@@ -45,7 +45,7 @@ class AsyncCompletionWorker(QThread):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._request_queue = queue.Queue()
+        self._request_queue = queue.Queue(maxsize=1)  # 只保留最新补全请求
         self._running = True
         self._current_request_id = 0
         self._mutex = QMutex()
@@ -179,13 +179,28 @@ class AsyncCompletionWorker(QThread):
         request_id = self._current_request_id
         self._mutex.unlock()
         
-        self._request_queue.put((request_id, code, line, column, prefix, trigger_type))
+        # 单槽覆盖:丢弃陈旧请求,不积压全量代码
+        try:
+            self._request_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self._request_queue.put_nowait((request_id, code, line, column, prefix, trigger_type))
+        except queue.Full:
+            pass
         return request_id
         
     def stop(self):
         """停止工作线程"""
         self._running = False
-        self._request_queue.put((None, None, None, None, None, None))
+        try:
+            self._request_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self._request_queue.put_nowait((None, None, None, None, None, None))
+        except queue.Full:
+            pass
         
     def run(self):
         """工作线程主循环"""

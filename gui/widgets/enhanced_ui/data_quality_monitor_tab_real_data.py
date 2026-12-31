@@ -42,8 +42,10 @@ class RealDataQualityProvider:
         """确保服务已初始化（延迟初始化）"""
         if self._services_initialized:
             return
-        self._services_initialized = True
         self._init_services()
+        # 全部就绪才置位,部分失败可重试不永久降级
+        self._services_initialized = bool(
+            self.plugin_manager and self.quality_monitor and self.data_manager)
 
     def _init_services(self):
         """初始化服务"""
@@ -134,6 +136,7 @@ class RealDataQualityProvider:
                 'uniqueness': self._calculate_uniqueness(stats)
             }
 
+            self.last_quality_error = None
             return metrics
 
         except Exception as e:
@@ -282,6 +285,7 @@ class RealDataQualityProvider:
 
     def get_data_sources_quality(self) -> List[Dict[str, Any]]:
         """获取数据源质量信息（带缓存）"""
+        self._ensure_services_initialized()
         try:
             from datetime import datetime, timedelta
             from core.plugin_manager import PluginStatus
@@ -294,6 +298,7 @@ class RealDataQualityProvider:
             # 使用已初始化的插件管理器（避免重复加载）
             if not self.plugin_manager:
                 logger.warning("插件管理器未初始化，跳过数据源质量获取")
+                self.last_sources_error = 'plugin_manager_unavailable'
                 return self._get_default_sources()
 
             plugins = self.plugin_manager.get_all_plugins()
@@ -323,11 +328,11 @@ class RealDataQualityProvider:
                 }
                 sources_data.append(source_data)
 
-            # 如果没有插件，返回系统默认源
             if not sources_data:
-                sources_data = self._get_default_sources()
-
-            # 更新缓存
+                self.last_sources_error = 'no_plugins'
+                return self._get_default_sources()
+            self.last_sources_error = None
+            # 更新缓存(空结果不入正缓存)
             self._sources_cache = sources_data
             self._cache_time = datetime.now()
             return __import__('copy').deepcopy(sources_data)
@@ -343,8 +348,10 @@ class RealDataQualityProvider:
 
     def get_datatypes_quality(self) -> List[Dict[str, Any]]:
         """获取数据类型质量统计"""
+        self._ensure_services_initialized()
         try:
             if not self.data_manager:
+                self.last_datatypes_error = 'data_manager_unavailable'
                 return self._get_default_datatypes()
 
             # 从数据库获取实际统计
@@ -373,11 +380,12 @@ class RealDataQualityProvider:
                     logger.debug("使用缓存的股票列表数据")
                 else:
                     stock_list = self.data_manager.get_asset_list('stock_a')
-                    # 更新缓存
-                    self._stock_list_cache = stock_list
-                    self._stock_list_timestamp = current_time
+                    if stock_list is not None and hasattr(stock_list, 'empty') and not stock_list.empty:
+                        self._stock_list_cache = stock_list
+                        self._stock_list_timestamp = current_time
                     logger.debug("更新股票列表缓存")
-
+                if stock_list is None or not hasattr(stock_list, 'empty'):
+                    raise TypeError('stock_list非DataFrame')
                 stock_count = len(stock_list) if not stock_list.empty else 0
                 stock_quality = self._assess_datatype_quality('stock', stock_count)
                 datatypes_data.append({
@@ -388,14 +396,15 @@ class RealDataQualityProvider:
             except Exception as e:
                 logger.warning(f"股票列表统计失败: {e}")
 
-            # 如果没有数据，返回默认
             if not datatypes_data:
-                datatypes_data = self._get_default_datatypes()
-
+                self.last_datatypes_error = 'no_datatype_stats'
+                return self._get_default_datatypes()
+            self.last_datatypes_error = None
             return datatypes_data
 
         except Exception as e:
             logger.error(f"获取数据类型质量失败: {e}")
+            self.last_datatypes_error = str(e)
             return self._get_default_datatypes()
 
     def _count_records(self, datatype: str):
@@ -413,24 +422,29 @@ class RealDataQualityProvider:
 
     def get_anomaly_stats(self) -> Dict[str, int]:
         """获取异常统计"""
+        self._ensure_services_initialized()
         try:
             if not self.quality_monitor:
+                self.last_anomaly_error = 'quality_monitor_unavailable'
                 return self._get_default_anomaly_stats()
 
             # 从质量监控器获取统计
             stats = self.quality_monitor.quality_stats
 
+            _c = stats.get('critical_count'); _p = stats.get('poor_count'); _f = stats.get('fair_count')
+            self.last_anomaly_error = None
             return {
-                'today_anomalies': stats.get('critical_count', 0) + stats.get('poor_count', 0),
-                'week_anomalies': None,   # no time-windowed stats wired
+                'today_anomalies': None,  # 累计计数无时间窗,不冒充今日
+                'week_anomalies': None,
                 'month_anomalies': None,
-                'critical_anomalies': stats.get('critical_count', 0),
-                'warning_anomalies': stats.get('poor_count', 0),
-                'normal_anomalies': stats.get('fair_count', 0)
+                'critical_anomalies': _c,
+                'warning_anomalies': _p,
+                'normal_anomalies': _f
             }
 
         except Exception as e:
             logger.error(f"获取异常统计失败: {e}")
+            self.last_anomaly_error = str(e)
             return self._get_default_anomaly_stats()
 
     def _get_default_anomaly_stats(self) -> Dict[str, int]:
@@ -439,9 +453,10 @@ class RealDataQualityProvider:
 
     def get_anomaly_records(self) -> List[Dict[str, Any]]:
         """获取异常记录"""
+        self._ensure_services_initialized()
         try:
-            # 从质量监控器获取历史记录
             if not self.quality_monitor or not hasattr(self.quality_monitor, 'quality_history'):
+                self.last_anomaly_error = 'quality_monitor_unavailable'
                 return []
 
             anomalies = []

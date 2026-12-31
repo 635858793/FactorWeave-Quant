@@ -733,7 +733,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
                         self.jit_cards["AutoJIT使用率"].update_value(f"{usage_rate:.1f}", trend)
 
                     if "AutoJIT状态" in self.jit_cards:
-                        enabled = autojit_summary.get('jit_enabled', False)
+                        enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(autojit_summary.get('jit_enabled', False), default=False)
                         status = "启用" if enabled else "禁用"
                         self.jit_cards["AutoJIT状态"].update_value(status, "up" if enabled else "down")
             else:

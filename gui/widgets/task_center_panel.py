@@ -40,8 +40,11 @@ class TaskCenterPanel(QWidget):
         self.empty_label.setAccessibleName("任务中心空状态")
         lay.addWidget(self.empty_label)
 
+    MAX_ITEMS = 500
     def register_handler(self, tid, pause=None, cancel=None):
         self._handlers[str(tid)]=(pause,cancel)
+        while len(self._handlers) > self.MAX_ITEMS:
+            self._handlers.pop(next(iter(self._handlers)))
     TERMINAL = ("完成", "失败", "已取消")
     def _emit_selected(self, signal):
         it = self.tree.currentItem()
@@ -79,20 +82,31 @@ class TaskCenterPanel(QWidget):
 
     def upsert(self, tid, title, progress=0, status="运行", eta="", detail=""):
         # 进度钳位 0-100 并取整 (此前 150% / 33.333% 原样显示)
-        try: progress = int(round(float(progress)))
-        except (TypeError, ValueError, OverflowError): progress = 0
-        progress = max(0, min(100, progress))
+        try:
+            _pf = float(progress)
+            progress = int(round(_pf)) if _pf == _pf and abs(_pf) != float('inf') else None
+        except (TypeError, ValueError, OverflowError): progress = None
+        _prog_txt = f"{max(0, min(100, progress))}%" if progress is not None else "—"
+        progress = max(0, min(100, progress)) if progress is not None else 0
         it = self._items.get(tid)
+        if it is None and len(self._items) >= self.MAX_ITEMS and not any(i.text(1) in self.TERMINAL for i in self._items.values()):
+            return  # 全运行态达上限拒绝新任务,防无界
         if it is None:
-            it = QTreeWidgetItem([title, status, f"{progress}%", eta])
+            it = QTreeWidgetItem([title, status, _prog_txt, eta])
             it.setData(0, Qt.UserRole, tid); self.tree.addTopLevelItem(it)
             child = QTreeWidgetItem([detail or "—", "", "", ""])
             it.addChild(child); self._items[tid] = it
+            # 终态任务保留上限,防长会话item/handler无界累积
+            _term=[t for t,i in self._items.items() if i.text(1) in self.TERMINAL]
+            while len(self._items) > self.MAX_ITEMS and _term:
+                _old=_term.pop(0); _it=self._items.pop(_old)
+                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(_it))
+                self._handlers.pop(str(_old), None)
         elif it.text(1) in self.TERMINAL and status not in self.TERMINAL:
             return  # 终态不复活
         else:
             it.setText(0, title); it.setText(1, status)
-            it.setText(2, f"{progress}%"); it.setText(3, eta)
+            it.setText(2, _prog_txt); it.setText(3, eta)
             if detail and it.childCount(): it.child(0).setText(0, detail)
         self._refresh_summary()
 

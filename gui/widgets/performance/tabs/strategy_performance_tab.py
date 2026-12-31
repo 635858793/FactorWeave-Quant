@@ -467,7 +467,7 @@ class ModernStrategyPerformanceTab(QWidget):
             return valid_codes
         except Exception as e:
             logger.error(f"过滤股票代码失败: {e}")
-            return all_codes  # 发生错误时返回原始列表
+            return []  # 过滤失败fail-closed,不返含指数/无效代码全表
 
     def _is_valid_stock_code(self, code):
         """检查股票代码是否有效"""

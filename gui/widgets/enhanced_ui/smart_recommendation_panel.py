@@ -3331,44 +3331,36 @@ class SmartRecommendationPanel(QWidget):
                 logger.error(f"定时更新推荐失败: {e}")
 
     def _train_recommendation_model(self):
-        """
-        训练推荐模型
-        
-        此方法用于训练推荐模型，提高推荐的准确性。
-        训练数据来源于用户的实际行为数据，包括：
-        - 用户点击的推荐
-        - 用户查看的推荐详情
-        - 用户提交的反馈
-        
-        训练流程：
-        1. 获取当前用户 ID
-        2. 获取用户的实际行为数据
-        3. 调用模型训练器进行训练
-        
-        注意：此方法只在模型训练器可用时才会执行
-        """
-        if self.model_trainer:
-            logger.info("开始训练推荐模型")
-            try:
-                # 步骤 1: 获取训练数据
-                # 获取当前用户 ID
-                user_id = self._get_current_user_id()
-                # 获取用户的实际行为数据
-                behavior_data = self._get_real_behavior_data()
-                
-                # 步骤 2: 检查训练数据是否可用
-                if behavior_data:
-                    # 步骤 3: 训练模型
-                    # 调用模型训练器进行训练
-                    _job = self.model_trainer.train(user_id, behavior_data)
-                    if not _job:
-                        logger.error("推荐模型训练未启动(无job)")
-                    else:
-                        logger.info(f"推荐模型训练完成 job={_job}")
-                else:
-                    logger.warning("没有可用的训练数据")
-            except Exception as e:
-                logger.error(f"训练推荐模型失败: {e}")
+        """训练推荐模型(迭代128: 后台QThread,主线程不阻塞)"""
+        if not self.model_trainer:
+            return
+        _w = getattr(self, '_train_worker', None)
+        if _w is not None and _w.isRunning():
+            logger.warning("推荐模型训练已在进行,不重复启动"); return
+        from PyQt5.QtCore import QThread, pyqtSignal
+        panel = self
+        class _TrainWorker(QThread):
+            done = pyqtSignal(object)
+            failed = pyqtSignal(str)
+            def run(self):
+                try:
+                    user_id = panel._get_current_user_id()
+                    behavior_data = panel._get_real_behavior_data()
+                    if not behavior_data:
+                        self.failed.emit('没有可用的训练数据'); return
+                    job = panel.model_trainer.train(user_id, behavior_data)
+                    if not job:
+                        self.failed.emit('推荐模型训练未启动(无job)'); return
+                    self.done.emit(job)
+                except Exception as e:
+                    self.failed.emit(str(e))
+        self._train_worker = _TrainWorker(self)
+        self.train_model_btn.setEnabled(False)
+        def _finish(*_a):
+            self.train_model_btn.setEnabled(True)
+        self._train_worker.done.connect(lambda job: (logger.info(f"推荐模型训练完成 job={job}"), _finish()))
+        self._train_worker.failed.connect(lambda msg: (logger.error(f"训练推荐模型失败: {msg}"), _finish()))
+        self._train_worker.start()
 
     def _load_persistent_data(self):
         """

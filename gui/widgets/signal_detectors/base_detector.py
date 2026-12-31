@@ -61,7 +61,7 @@ class BaseSignalDetector(ISignalDetector):
             "enabled": self.enabled,
             "last_detection": self.last_detection_time.isoformat() if self.last_detection_time else None,
             "signal_count": len(self.signal_history),
-            "parameters": self.detection_params
+            "parameters": __import__('copy').deepcopy(self.detection_params)
         }
 
     def update_parameters(self, params: Dict[str, Any]):
@@ -78,7 +78,7 @@ class BaseSignalDetector(ISignalDetector):
 
     def detect_signals(self, data: Dict[str, Any]) -> List[TradingSignal]:
         """检测交易信号"""
-        if not self.enabled:
+        if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.enabled) is not True:
             return []
 
         try:

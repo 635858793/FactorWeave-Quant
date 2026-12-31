@@ -307,6 +307,7 @@ class DataQualityMonitorTab(QWidget):
     def __init__(self, parent=None, quality_monitor: EnhancedDataQualityMonitor = None,
                  report_generator: QualityReportGenerator = None):
         super().__init__(parent)
+        self.anomaly_history_cache = {}  # 本地视图缓存,清除只清显示
 
         self.quality_monitor = quality_monitor
         self.report_generator = report_generator
@@ -2155,11 +2156,20 @@ class DataQualityMonitorTab(QWidget):
                 
                 if cache_service:
                     unified_stats = cache_service.get_unified_stats()
-                    
+                    # 迭代121: stats 空/含 error 不得报 available+全零
+                    _stats_ok = bool(unified_stats) and not (
+                        isinstance(unified_stats, dict)
+                        and unified_stats.get('error'))
                     data['unified_cache'] = {
-                        'available': True,
+                        'available': _stats_ok,
                         'stats': unified_stats
                     }
+                    if not _stats_ok:
+                        data['cache_available'] = False
+                        data['cache_error'] = (unified_stats or {}).get(
+                            'error', 'empty_stats') if isinstance(
+                            unified_stats, dict) else 'empty_stats'
+                        return data
                     
                     # 获取命名空间统计
                     namespaces = cache_service.list_namespaces()
@@ -2179,11 +2189,12 @@ class DataQualityMonitorTab(QWidget):
                         'total_hits': l1_stats.get('hits', 0) + l2_stats.get('hits', 0),
                         'total_misses': l1_stats.get('misses', 0) + l2_stats.get('misses', 0),
                         'cache_size': l1_stats.get('entry_count', 0) + l2_stats.get('entry_count', 0),
-                        'max_cache_size': 55000,
+                        'max_cache_size': unified_stats.get('max_cache_size'),
                         'io_operations': l1_stats.get('sets', 0) + l2_stats.get('sets', 0),
                         'avg_response_time': l1_stats.get('avg_access_time', 0) * 1000,
                         'memory_usage_mb': l1_stats.get('total_size', 0) / (1024 * 1024),
-                        'memory_usage_percent': 0,
+                        'memory_usage_percent': unified_stats.get(
+                            'memory_usage_percent'),
                         'namespace_count': len(namespaces),
                         'priority_distribution': unified_stats.get('priority_distribution', {})
                     }
@@ -2308,16 +2319,16 @@ class DataQualityMonitorTab(QWidget):
 
                 # 计算缓存命中率
                 total_requests = self.cache_hits + self.cache_misses
-                hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else 0
+                hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else None
 
                 # 计算缓存效率（实际反映命中率）
-                cache_efficiency = hit_rate if hit_rate > 0 else 0
+                cache_efficiency = hit_rate
 
                 # 获取实际配置的最大缓存大小
-                max_cache_size = cache_stats.get('max_cache_size', 1000)
+                max_cache_size = cache_stats.get('max_cache_size')
 
                 # 计算容量使用率（基于缓存项数量）
-                capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size > 0 else 0
+                capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size else None
 
                 # 获取真实的响应时间统计（基于实际测量）
                 avg_response_time = cache_stats.get('avg_response_time', 0)
@@ -2333,11 +2344,10 @@ class DataQualityMonitorTab(QWidget):
                 self._cached_async_ops = async_operations
 
                 # 预热状态：基于命中次数（使用动态阈值）
-                warmup_threshold = max(10, self.cache_hits * 0.1)
-                warmup_status = "已预热" if self.cache_hits > warmup_threshold else "预热中" if self.cache_hits > warmup_threshold * 0.1 else "未预热"
+                warmup_status = "--"  # 无真实预热状态源,不自引用派生
 
                 # 淘汰策略：显示实际配置（AsyncIOManager使用LRU）
-                eviction_policy = "LRU"
+                eviction_policy = cache_stats.get('eviction_policy') or "--"
 
                 # 获取SmartDataCache的内存使用信息（如果可用）
                 smart_cache_memory = cache_stats.get('memory_usage_mb', 0)
@@ -2345,8 +2355,8 @@ class DataQualityMonitorTab(QWidget):
 
                 # 更新缓存指标卡片（第一行：核心指标）
                 if "缓存命中率" in self.cache_cards:
-                    trend = "up" if hit_rate > 80 else "down" if hit_rate < 50 else "neutral"
-                    self._update_cache_card_value("缓存命中率", f"{hit_rate:.1f}", trend)
+                    trend = "up" if (hit_rate or 0) > 80 else "down" if hit_rate is not None and hit_rate < 50 else "neutral"
+                    self._update_cache_card_value("缓存命中率", f"{hit_rate:.1f}" if hit_rate is not None else "--", trend)
 
                 if "缓存大小" in self.cache_cards:
                     trend = "up" if self.cache_size > 256 else "neutral"
@@ -2357,8 +2367,8 @@ class DataQualityMonitorTab(QWidget):
                     self._update_cache_card_value("I/O操作数", str(self.io_operations), trend)
 
                 if "缓存效率" in self.cache_cards:
-                    trend = "up" if cache_efficiency > 85 else "neutral"
-                    self._update_cache_card_value("缓存效率", f"{cache_efficiency:.1f}", trend)
+                    trend = "up" if (cache_efficiency or 0) > 85 else "neutral"
+                    self._update_cache_card_value("缓存效率", f"{cache_efficiency:.1f}" if cache_efficiency is not None else "--", trend)
 
                 if "命中次数" in self.cache_cards:
                     trend = "up" if self.cache_hits > 100 else "neutral"
@@ -2369,8 +2379,8 @@ class DataQualityMonitorTab(QWidget):
                     self._update_cache_card_value("未命中次数", str(self.cache_misses), trend)
 
                 if "缓存清理" in self.cache_cards:
-                    cleanup_count = self.cache_hits // 100 if self.cache_hits > 0 else 0
-                    self._update_cache_card_value("缓存清理", str(cleanup_count), "neutral")
+                    _cc = cache_stats.get('cleanup_count', cache_stats.get('evictions'))
+                    self._update_cache_card_value("缓存清理", str(_cc) if _cc is not None else "--", "neutral")
 
                 if "响应时间" in self.cache_cards:
                     trend = "down" if avg_response_time > 50 else "up"
@@ -2378,8 +2388,8 @@ class DataQualityMonitorTab(QWidget):
 
                 # 更新缓存指标卡片（第二行：扩展指标）
                 if "容量使用率" in self.cache_cards:
-                    trend = "down" if capacity_usage > 80 else "neutral"
-                    self._update_cache_card_value("容量使用率", f"{capacity_usage:.1f}", trend)
+                    trend = "down" if (capacity_usage or 0) > 80 else "neutral"
+                    self._update_cache_card_value("容量使用率", f"{capacity_usage:.1f}" if capacity_usage is not None else "--", trend)
 
                 if "预热状态" in self.cache_cards:
                     trend = "up" if warmup_status == "已预热" else "neutral"
@@ -2409,20 +2419,20 @@ class DataQualityMonitorTab(QWidget):
                     self._update_cache_card_value("数据样本数", str(response_time_samples), trend)
 
                 if "缓存项上限" in self.cache_cards:
-                    self._update_cache_card_value("缓存项上限", str(max_cache_size), "neutral")
+                    self._update_cache_card_value("缓存项上限", str(max_cache_size) if max_cache_size else "--", "neutral")
 
                 # 更新缓存性能图表
                 if hasattr(self, 'cache_chart'):
                     if ModernPerformanceChart:
                         # 使用ModernPerformanceChart更新图表
-                        self.cache_chart.add_data_point("缓存命中率", hit_rate)
+                        if hit_rate is not None: self.cache_chart.add_data_point("缓存命中率", hit_rate)
                         self.cache_chart.add_data_point("缓存大小", self.cache_size)
                         self.cache_chart.add_data_point("响应时间", avg_response_time)
-                        self.cache_chart.add_data_point("容量使用率", capacity_usage)
+                        if capacity_usage is not None: self.cache_chart.add_data_point("容量使用率", capacity_usage)
                         self.cache_chart.update_chart()
                     else:
                         # 使用原有图表更新
-                        self.cache_chart.add_data_point("命中率", hit_rate)
+                        if hit_rate is not None: self.cache_chart.add_data_point("命中率", hit_rate)
                         self.cache_chart.add_data_point("缓存大小", self.cache_size)
                         self.cache_chart.add_data_point("响应时间", avg_response_time)
 
@@ -2441,9 +2451,9 @@ class DataQualityMonitorTab(QWidget):
         if not cache_stats:
             return False
 
-        cache_size = cache_stats.get('cache_size', 0)
-        max_cache_size = cache_stats.get('max_cache_size', 0)
-        hit_rate = cache_stats.get('hit_rate', 0)
+        cache_size = cache_stats.get('cache_size') or 0
+        max_cache_size = cache_stats.get('max_cache_size')  # None=容量未知,不判超限
+        hit_rate = cache_stats.get('hit_rate') or 0
         total_hits = cache_stats.get('total_hits', 0)
         total_misses = cache_stats.get('total_misses', 0)
 
@@ -2451,7 +2461,7 @@ class DataQualityMonitorTab(QWidget):
             _get_logger().warning(f"缓存大小为负数: {cache_size}")
             return False
 
-        if cache_size > max_cache_size:
+        if max_cache_size is not None and cache_size > max_cache_size:
             _get_logger().warning(f"缓存大小超过最大值: {cache_size} > {max_cache_size}")
             return False
 
@@ -2595,7 +2605,8 @@ class DataQualityMonitorTab(QWidget):
                 cache_service = service_container.resolve(CacheService)
                 
                 if cache_service:
-                    cache_service.clear()
+                    if cache_service.clear() is False:
+                        raise RuntimeError('统一缓存清空失败(L2未清)')
                     _get_logger().info("统一缓存已清理")
             except Exception as e:
                 _get_logger().warning(f"清理统一缓存失败: {e}，尝试清理遗留缓存")
@@ -2630,27 +2641,18 @@ class DataQualityMonitorTab(QWidget):
         """显示缓存统计 - 支持所有16个指标"""
         try:
             total_requests = self.cache_hits + self.cache_misses
-            hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else 0
-
-            # 获取实际配置的最大缓存大小（使用本地存储的值）
-            max_cache_size = getattr(self, '_cached_max_size', 1000)
-
-            # 计算容量使用率（基于缓存项数量）
-            capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size > 0 else 0
-
-            # 预热状态：基于命中次数（使用动态阈值）
-            warmup_threshold = max(10, self.cache_hits * 0.1)
-            warmup_status = "已预热" if self.cache_hits > warmup_threshold else "预热中" if self.cache_hits > warmup_threshold * 0.1 else "未预热"
-
-            # 淘汰策略：显示实际配置（AsyncIOManager使用LRU）
-            eviction_policy = "LRU"
+            hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else None
+            max_cache_size = getattr(self, '_cached_max_size', None)
+            capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size else None
+            warmup_status = "--"
+            eviction_policy = "--"
 
             # 获取存储的响应时间数据
             avg_response_time = getattr(self, '_cached_avg_response', 0)
             max_response_time = getattr(self, '_cached_max_response', 0)
 
             # 计算缓存效率（实际反映命中率）
-            cache_efficiency = hit_rate if hit_rate > 0 else 0
+            cache_efficiency = hit_rate
 
             stats_msg = f"""
 缓存统计信息:
@@ -2658,15 +2660,15 @@ class DataQualityMonitorTab(QWidget):
 - 总请求数: {total_requests}
 - 命中次数: {self.cache_hits}
 - 未命中次数: {self.cache_misses}
-- 命中率: {hit_rate:.1f}%
+- 命中率: {f'{hit_rate:.1f}%' if hit_rate is not None else '--'}
 - 缓存大小: {self.cache_size}
 - I/O操作数: {self.io_operations}
-- 缓存效率: {cache_efficiency:.1f}%
+- 缓存效率: {f'{cache_efficiency:.1f}%' if cache_efficiency is not None else '--'}
 - 平均响应时间: {avg_response_time:.2f} ms
 - 最大响应时间: {max_response_time:.2f} ms
 
 【扩展指标】
-- 容量使用率: {capacity_usage:.1f}%
+- 容量使用率: {f'{capacity_usage:.1f}%' if capacity_usage is not None else '--'}
 - 预热状态: {warmup_status}
 - 淘汰策略: {eviction_policy}
 - 内存占用: 详见UI
