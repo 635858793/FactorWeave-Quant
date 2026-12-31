@@ -150,7 +150,9 @@ class UltraPerformanceOptimizer:
         self.config = self._initialize_performance_config()
 
         # 缓存系统
-        self.cache = {}
+        from collections import OrderedDict as _OD
+        self.cache = _OD()
+        self._cache_bytes = 0
         self.cache_stats = {"hits": 0, "misses": 0}
         self._cache_lock = threading.Lock()
 
@@ -158,6 +160,7 @@ class UltraPerformanceOptimizer:
         self.dask_client = None
         self.ray_initialized = False
         self._compute_env_initialized = False
+        self._disposed = False
 
         # 延迟初始化计算环境（避免Windows多进程问题）
         # self._initialize_compute_environment()  # 改为按需初始化
@@ -184,6 +187,7 @@ class UltraPerformanceOptimizer:
             "max_workers": self.cpu_count,
             "memory_limit": self.memory_total * 0.8,
             "cache_size": 1000,
+            "cache_max_bytes": int(min(self.memory_total * 0.2, 512 * 1024 * 1024)),
             "gpu_memory_fraction": 0.8,
             "prefetch_factor": 2
         }
@@ -612,6 +616,8 @@ class UltraPerformanceOptimizer:
         Returns:
             Tuple: (回测结果, 性能指标)
         """
+        if getattr(self, '_disposed', False):
+            raise RuntimeError('ultra optimizer已cleanup终态,拒绝复用复活')
         from core.quant_rules import validate_backtest_params
         validate_backtest_params(kwargs.get('initial_capital', 100000.0),
                                  kwargs.get('position_size', 1.0), len(data))
@@ -710,6 +716,7 @@ class UltraPerformanceOptimizer:
             with self._cache_lock:
                 if data_hash in self.cache:
                     self.cache_stats["hits"] += 1
+                    self.cache.move_to_end(data_hash)
                     return self.cache[data_hash].copy()
                 self.cache_stats["misses"] += 1
 
@@ -755,10 +762,29 @@ class UltraPerformanceOptimizer:
                 if _c in processed.columns and processed[_c].isna().all():
                     raise ValueError('ultra backtest: symbol全NaN不得证明单标的')
 
-            # 缓存结果
+            # 缓存结果:条数上限之外加字节预算(单帧可达GB级,条数上限
+            # 挡不住OOM),超限LRU驱逐,单条超预算不缓存
             with self._cache_lock:
-                if len(self.cache) < self.config["cache_size"]:
+                try:
+                    _nbytes = int(processed.memory_usage(deep=True).sum())
+                except Exception:
+                    _nbytes = 0
+                _budget = int(self.config.get("cache_max_bytes", 512 * 1024 * 1024))
+                if 0 < _nbytes <= _budget:
+                    if data_hash in self.cache:
+                        self._cache_bytes -= int(self.cache[data_hash].memory_usage(deep=True).sum())
                     self.cache[data_hash] = processed.copy()
+                    self.cache.move_to_end(data_hash)
+                    self._cache_bytes += _nbytes
+                    while self.cache and (len(self.cache) > self.config["cache_size"]
+                                           or self._cache_bytes > _budget):
+                        _k, _v = self.cache.popitem(last=False)
+                        try:
+                            self._cache_bytes -= int(_v.memory_usage(deep=True).sum())
+                        except Exception:
+                            pass
+                    if self._cache_bytes < 0:
+                        self._cache_bytes = 0
 
             return processed
 
@@ -772,38 +798,26 @@ class UltraPerformanceOptimizer:
 
 
 
-    def _calculate_parallel_efficiency(self, execution_time: float, data_size: int) -> float:
-        """计算并行效率"""
-        try:
-            # 估算单线程执行时间
-            estimated_single_thread_time = data_size / 10000  # 假设单线程处理10000点/秒
-
-            # 理论最优时间
-            theoretical_optimal_time = estimated_single_thread_time / \
-                self.config["max_workers"]
-
-            # 并行效率
-            efficiency = theoretical_optimal_time / \
-                execution_time if execution_time > 0 else 0
-
-            return min(efficiency, 1.0)  # 效率不能超过100%
-
-        except Exception as e:
-            self.last_efficiency_error = str(e)
-            return None  # 故障与效率0区分
+    def _calculate_parallel_efficiency(self, execution_time: float, data_size: int):
+        """无实测单线程基线:未评估返None,不以假设10000点/秒编造效率。"""
+        return None
 
     def benchmark_performance(self, data_sizes: List[int] = None) -> Dict[str, Any]:
         """性能基准测试"""
         try:
+            if getattr(self,'_disposed',False):
+                return {'error':'optimizer_disposed','assessed':False}
             if data_sizes is None:
                 data_sizes = [1000, 10000, 100000, 1000000]
+            if any(isinstance(s,bool) or not isinstance(s,int) or s<=0 or s>2000000 for s in data_sizes):
+                return {'error':'invalid_data_sizes_cap_2000000','assessed':False}
 
             benchmark_results = {}
 
             for size in data_sizes:
                 # 生成测试数据
                 test_data = pd.DataFrame({
-                    'close': np.random.randn(size).cumsum() + 100,
+                    'close': np.exp(np.random.randn(size).cumsum() * 0.01) * 100,  # 正价,随机游走可变负触发校验
                     'signal': np.random.choice([-1, 0, 1], size)
                 })
 
@@ -843,7 +857,10 @@ class UltraPerformanceOptimizer:
             return {'error': str(e), 'assessed': False}
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源(终态:cleanup后拒绝复用)"""
+        if getattr(self, '_disposed', False):
+            return
+        self._disposed = True
         try:
             # 清理Dask客户端（防御式访问：__init__ 中途失败时属性可能未赋值）
             dask_client = getattr(self, 'dask_client', None)
@@ -862,6 +879,7 @@ class UltraPerformanceOptimizer:
             if cache_lock is not None and cache is not None:
                 with cache_lock:
                     cache.clear()
+                    self._cache_bytes = 0
 
             # 强制垃圾回收
             gc.collect()
@@ -879,7 +897,8 @@ class UltraPerformanceOptimizer:
             logger.error(f"析构函数清理失败: {e}")
 
     def __enter__(self):
-        """上下文管理器入口"""
+        if getattr(self,'_disposed',False):
+            raise RuntimeError('optimizer已cleanup拒绝复活')
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):

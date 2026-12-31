@@ -123,8 +123,16 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     can_sell = np.zeros((t_bars, n), dtype=bool)
     limit_up = np.full((t_bars, n), np.nan)
     limit_down = np.full((t_bars, n), np.nan)
-    nl = (np.zeros((1, 1), dtype=bool) if no_limit is None
-          else np.asarray(no_limit, dtype=bool))
+    if no_limit is not None:
+        _nl_arr = np.asarray(no_limit)
+        if _nl_arr.dtype != bool:
+            # 字符串"false"数组astype bool恒True绕涨跌停门,只认bool/0/1
+            if not np.isin(_nl_arr, [0, 1]).all():
+                raise ValueError('no_limit须bool或0/1,拒绝字符串等真值转换')
+            _nl_arr = _nl_arr.astype(bool)
+    else:
+        _nl_arr = np.zeros((1, 1), dtype=bool)
+    nl = _nl_arr
     _masks_njit(np.ascontiguousarray(price), np.ascontiguousarray(prev),
                 np.ascontiguousarray(vol), np.ascontiguousarray(ts),
                 np.ascontiguousarray(st), pct, pct_st, known, has_vol,
@@ -421,11 +429,13 @@ class PanelResult:
             raise ValueError(f"initial_capital须有限为正: {initial_capital!r}")
         eq = self.equity
         if eq.size == 0:
-            return {"final_equity": np.zeros(len(self.codes)),
-                    "liquidation_equity": np.zeros(len(self.codes)),
-                    "total_return": np.zeros(len(self.codes)),
-                    "mark_total_return": np.zeros(len(self.codes)),
-                    "max_drawdown": np.zeros(len(self.codes)),
+            _nan = np.full(len(self.codes), np.nan)
+            return {"final_equity": _nan.copy(),
+                    "liquidation_equity": _nan.copy(),
+                    "total_return": _nan.copy(),
+                    "mark_total_return": _nan.copy(),
+                    "max_drawdown": _nan.copy(),
+                    "assessed": False, "warnings": list(self.warnings), "degraded": bool(self.warnings),
                     "trade_count": self.trade_count}
         max_dd = np.zeros(eq.shape[1])
         _max_drawdown_njit(np.ascontiguousarray(eq), max_dd,
@@ -448,6 +458,7 @@ class PanelResult:
                              else self.div_tax_paid.copy()),
             "last_mark_age_bars": (None if self.last_mark_age_bars is None else self.last_mark_age_bars.copy()),
             "position_semantics": "all_in_all_out",  # 无部分平仓/加仓,分批策略勿用此引擎冒充
+            "warnings": list(self.warnings), "degraded": bool(self.warnings), "assessed": True,
         }
 
 
@@ -477,6 +488,13 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     unless dividend_tax_pct overrides it; pass dividend_tax_pct=0
     only for pre-tax reconciliation (e.g. adjusted-price cross-check).
     """
+    # 字节预算在拷贝前:多张float64矩阵+masks同时驻留,按格数放行2亿格可达十余GB
+    _shape = np.shape(open_price)
+    if len(_shape) == 2:
+        _cells = int(_shape[0]) * int(_shape[1])
+        _est_bytes = _cells * 8 * 14  # 输入3+可选矩阵+masks+equity/positions/zeros等
+        if _est_bytes > 2 * 1024 ** 3:
+            raise ValueError(f"panel T*N={_cells}预估{_est_bytes//1024**2}MiB超2GiB字节预算,分块codes再跑")
     open_price = np.ascontiguousarray(open_price, dtype=np.float64)
     close_price = np.ascontiguousarray(close_price, dtype=np.float64)
     signals = np.ascontiguousarray(signals, dtype=np.float64)
@@ -516,8 +534,6 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
             if _name == "cash_div" and (_a < 0).any():
                 raise ValueError("cash_div must be >= 0")
     t_bars, n = open_price.shape
-    if t_bars * n > 200_000_000:
-        raise ValueError(f"panel T*N={t_bars*n}超2亿格字节预算,分块codes再跑")
     shifted = prev_close is None
     masks = build_gate_masks(codes, open_price,
                              prev_close=close_price if shifted else prev_close,
@@ -570,6 +586,7 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     if dates is not None and len(_date_ord)>1 and (np.diff(_date_ord) <= 0).any():
         raise ValueError('panel dates must be strictly increasing (duplicate dates double-count)')
     _warnings = []
+    if dates is not None and len(_date_ord) and int(_date_ord.max())>__import__('datetime').date.today().toordinal(): _warnings.append('future_dates_in_panel: 未来bar不得冒充历史回测')
     _unknown = [c for c in codes if infer_market(c) is None]
     if _unknown:
         _warnings.append(f"unknown_market_codes_no_trade: {_unknown[:20]}")

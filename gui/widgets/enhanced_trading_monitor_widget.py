@@ -497,8 +497,8 @@ class PositionMonitorWidget(QWidget):
 
             # 盈亏用颜色区分
             pnl_item = QTableWidgetItem(f"{position.unrealized_pnl:.2f}")
-            pnl_pct = (position.unrealized_pnl / (position.quantity * position.avg_price)) * 100 if position.quantity > 0 else 0
-            pnl_pct_item = QTableWidgetItem(f"{pnl_pct:.2f}%")
+            pnl_pct = (position.unrealized_pnl / (position.quantity * position.avg_price)) * 100 if position.quantity > 0 and position.avg_price else float('nan')
+            pnl_pct_item = QTableWidgetItem(f"{pnl_pct:.2f}%" if pnl_pct==pnl_pct else "--")
 
             if position.unrealized_pnl > 0:
                 pnl_item.setBackground(QColor(144, 238, 144))  # 浅绿色
@@ -964,11 +964,25 @@ class EnhancedTradingMonitorWidget(QWidget):
         # 由于当前服务没有直接的PyQt信号，我们使用定时器轮询
         pass
 
+    def _mark_all_stale(self):
+        # 迭代125: 刷新失败子面板一并置未评估,不保留旧持仓/风险/绩效冒充当前
+        for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
+            _l.setText("--")
+        try:
+            self.position_monitor.position_table.setRowCount(0)
+            for _n in ('total_positions_label','total_market_value_label','total_pnl_label','total_pnl_pct_label'):
+                _w = getattr(self.position_monitor, _n, None)
+                if _w is not None: _w.setText("--")
+        except Exception: pass
+        for _panel in (getattr(self,'risk_monitor',None), getattr(self,'performance_analysis',None)):
+            if _panel is None: continue
+            for _w in _panel.findChildren(QLabel):
+                if _w.text() and _w.text()[-1:].isdigit(): _w.setText("--")
+
     def _update_all_data(self):
         """更新所有数据"""
         if not self.trading_service:
-            for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
-                _l.setText("--")
+            self._mark_all_stale()
             return
 
         try:
@@ -976,8 +990,7 @@ class EnhancedTradingMonitorWidget(QWidget):
             portfolio = self.trading_service.get_portfolio()
 
             if portfolio is None:
-                for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
-                    _l.setText("--")
+                self._mark_all_stale()
                 return
 
             # 更新总览信息
@@ -985,8 +998,11 @@ class EnhancedTradingMonitorWidget(QWidget):
             self.available_cash_label.setText(f"{portfolio.available_cash:,.2f}")
             self.market_value_label.setText(f"{portfolio.market_value:,.2f}")
 
-            # 设置盈亏颜色
-            if portfolio.total_profit_loss > 0:
+            # 设置盈亏颜色(NaN未评估不显假零)
+            if portfolio.total_profit_loss != portfolio.total_profit_loss:
+                self.total_pnl_label.setStyleSheet("color: gray;")
+                self.total_pnl_label.setText("--")
+            elif portfolio.total_profit_loss > 0:
                 self.total_pnl_label.setStyleSheet("color: green; font-weight: bold;")
                 self.total_pnl_label.setText(f"+{portfolio.total_profit_loss:,.2f}")
             elif portfolio.total_profit_loss < 0:
@@ -1014,8 +1030,7 @@ class EnhancedTradingMonitorWidget(QWidget):
 
         except Exception as e:
             logger.error(f"更新数据失败: {e}")
-            for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
-                _l.setText("--")  # 刷新失败不保留陈旧数值冒充当前
+            self._mark_all_stale()  # 刷新失败不保留陈旧数值冒充当前
             import traceback
             logger.error(f"详细错误信息: {traceback.format_exc()}")
 
@@ -1106,7 +1121,7 @@ class EnhancedTradingMonitorWidget(QWidget):
 
         except Exception as e:
             logger.error(f"获取性能摘要失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def closeEvent(self, event):
         """关闭事件"""

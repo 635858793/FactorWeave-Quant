@@ -266,6 +266,7 @@ class UserBehaviorStorage:
     def get_user_actions(self, user_id: str, limit: int = 1000,
                          start_date: Optional[datetime] = None,
                          end_date: Optional[datetime] = None) -> List[UserAction]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """获取用户行为记录"""
         try:
             db = self._get_db()
@@ -298,7 +299,7 @@ class UserBehaviorStorage:
                         timestamp=datetime.fromisoformat(row[4]),
                         context=json.loads(row[5]) if row[5] else {},
                         duration=row[6],
-                        success=bool(row[7]),
+                        success=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[7]),
                         error_message=row[8],
                         metadata=json.loads(row[9]) if row[9] else {}
                     )

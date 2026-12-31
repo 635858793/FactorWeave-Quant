@@ -802,8 +802,11 @@ class DataQualityMonitor:
                 current_time = pd.Timestamp.now()
 
                 # 计算数据延迟（分钟）
+                if pd.isna(latest_time):
+                    return None
                 delay_minutes = (current_time - latest_time).total_seconds() / 60
-
+                if delay_minutes < -1:
+                    return None  # 未来时间戳未知不给满分
                 # 根据延迟时间计算及时性评分
                 if delay_minutes <= 5:
                     return 1.0

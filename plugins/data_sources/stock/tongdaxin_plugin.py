@@ -199,8 +199,14 @@ class ConnectionPool:
         """初始化连接池"""
         try:
             with self.lock:
-                # 选择最优服务器建立连接池
-                best_servers = self._select_best_servers(server_list)
+                # 重复初始化先关旧连接清表,防旧死连接累积同key共享stats
+                for _ci in list(getattr(self,'connections_list',[]) or []):
+                    try: _ci['client'].disconnect()
+                    except Exception: pass
+                self.connections_list=[]; self.active_servers=[]
+                self.ip_usage_stats={}; self.failed_ips={}; self.ip_rate_limit={}
+                self._pool_healthy_count=0; self._pool_health_verified=False
+                best_servers = list(dict.fromkeys(self._select_best_servers(server_list)))
                 logger.info(f"为连接池选择了 {len(best_servers)} 个最优服务器")
 
                 for server in best_servers:
@@ -434,6 +440,8 @@ class ConnectionPool:
                         if stats['response_times']:
                             stats['avg_response_time'] = sum(stats['response_times']) / len(stats['response_times'])
                         stats['success_count'] += 1
+                        stats['failure_count'] = 0
+                        if stats.get('status') in ('failed','limited'): stats['status']='healthy'
 
                         # 检查IP限流
                         self._check_ip_rate_limit(server_key)
@@ -492,10 +500,12 @@ class ConnectionPool:
                             del self.failed_ips[server_key]
                         logger.info(f"IP {server_key} 故障期已过，尝试恢复使用（历史失败次数: {stats.get('failure_count', 0)}）")
 
-                # 跳过限流IP
                 if status == 'limited':
-                    continue
-
+                    _ri=self.ip_rate_limit.get(server_key) or {}
+                    if current_time - (_ri.get('window_start') or 0) > self.rate_limit_window:
+                        stats['status']='healthy'; _ri['is_limited']=False; _ri['request_count']=0; _ri['window_start']=current_time
+                    else:
+                        continue
                 available_connections.append(conn)
 
             # 如果有可用连接，使用轮询选择
@@ -654,10 +664,12 @@ class ConnectionPool:
                 if current_time < recovery_time:
                     continue
 
-            # 跳过限流IP
             if status == 'limited':
-                continue
-
+                _ri=self.ip_rate_limit.get(server_key) or {}
+                if current_time - (_ri.get('window_start') or 0) > self.rate_limit_window:
+                    stats['status']='healthy'; _ri['is_limited']=False; _ri['request_count']=0; _ri['window_start']=current_time
+                else:
+                    continue
             available_servers.append(server)
 
         # 如果没有健康服务器，使用所有服务器
@@ -690,15 +702,21 @@ class ConnectionPool:
         for _ci in _conns:
             try:
                 _client = _ci.get('client') if isinstance(_ci, dict) else None
-                if _client is not None and _client.get_security_count(0):
-                    _healthy += 1
-                    if isinstance(_ci, dict):
-                        _ci['healthy'] = True
-                elif isinstance(_ci, dict):
-                    _ci['healthy'] = False
+                _ok = bool(_client is not None and _client.get_security_count(0))
+                if _ok: _healthy += 1
+                if isinstance(_ci, dict):
+                    _ci['healthy'] = _ok
+                    _sk=_ci.get('server_key')
+                    if _sk in self.ip_usage_stats:
+                        self.ip_usage_stats[_sk]['status']='healthy' if _ok else 'failed'
+                        self.ip_usage_stats[_sk]['last_health_check']=current_time
             except Exception:
                 if isinstance(_ci, dict):
                     _ci['healthy'] = False
+                    _sk=_ci.get('server_key')
+                    if _sk in self.ip_usage_stats:
+                        self.ip_usage_stats[_sk]['status']='failed'
+                        self.ip_usage_stats[_sk]['last_health_check']=current_time
         self._pool_healthy_count = _healthy
         self._pool_health_verified = bool(_conns)
 
@@ -713,6 +731,9 @@ class ConnectionPool:
                 except Exception:
                     _failed.append(connection_info)
             self.connections_list = _failed
+            if not _failed:
+                self.active_servers=[]; self.ip_usage_stats={}; self.failed_ips={}
+                self.ip_rate_limit={}; self._pool_healthy_count=0; self._pool_health_verified=False
             if _failed:
                 logger.error(f"连接池关闭部分失败,保留{len(_failed)}个连接待重试")
                 return False
@@ -946,7 +967,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
                 # 尝试连接
                 if self._ensure_connection():
-                    self.last_success_time = datetime.now()
+                    self.last_success_time = datetime.now(); self._last_success_server = getattr(self,'current_server',None)
                     return True
                 else:
                     return False
@@ -980,6 +1001,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     _ok = False
             if _ok:
                 self.pool_ready = False
+                self.last_success_time = None; self._last_success_server = None
+                try: self.plugin_state = PluginLifecycle.DISCONNECTED
+                except Exception: pass
             return _ok
 
     def is_connected(self) -> bool:
@@ -994,7 +1018,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 # 最近 30 秒内验证过连接成功则直接返回 True, 不再重复网络测试。
                 if self.last_success_time:
                     elapsed = (datetime.now() - self.last_success_time).total_seconds()
-                    if -60 <= elapsed < 30:
+                    if 0 <= elapsed < 30 and getattr(self,'_last_success_server',None) in (None,self.current_server):
                         return True
                 # 简单的连接测试
                 return self._test_connection()
@@ -1041,6 +1065,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return asset_list
         except Exception as e:
             self.logger.error(f"获取资产列表失败: {e}")
+            self.last_error = str(e)
             return []
 
     def get_kdata(self, symbol: str, freq: str = "D", start_date: str = None,
@@ -1090,7 +1115,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             )
         except Exception as e:
             self.logger.error(f"获取K线数据失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_real_time_quotes(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """获取实时行情"""
@@ -1117,6 +1143,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return quotes
         except Exception as e:
             self.logger.error(f"获取实时行情失败: {e}")
+            self.last_error = str(e)
             return []
 
     def get_supported_asset_types(self) -> List[AssetType]:
@@ -1225,7 +1252,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 self.pool_ready = True
 
                 # 设置成功状态
-                self.last_success_time = datetime.now()
+                self.last_success_time = datetime.now(); self._last_success_server = getattr(self,'current_server',None)
                 self.plugin_state = PluginLifecycle.CONNECTED
                 logger.info("通达信插件(连接池模式)连接成功")
                 return True
@@ -1251,7 +1278,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 logger.debug(f"开始连接测试，目标服务器: {current_server_snapshot}")
                 if self._test_connection():
                     logger.info(f"通达信插件连接成功，服务器: {current_server_snapshot}")
-                    self.last_success_time = datetime.now()
+                    self.last_success_time = datetime.now(); self._last_success_server = getattr(self,'current_server',None)
                     self.plugin_state = PluginLifecycle.CONNECTED
                     return True
                 else:
@@ -1292,6 +1319,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if not _ok:
                 return False
             self.pool_ready = False
+            self.last_success_time=None; self._last_success_server=None
+            try: self.plugin_state = PluginLifecycle.DISCONNECTED
+            except Exception: pass
             self.initialized = False
             self._stock_list_cache = None
             logger.info("通达信股票数据源插件关闭成功")
@@ -1483,7 +1513,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             if test_result:
                                 logger.debug("连接测试成功")
                                 # R247 修复: 记录成功时间, 供 is_connected() 防抖缓存使用
-                                self.last_success_time = datetime.now()
+                                self.last_success_time = datetime.now(); self._last_success_server = getattr(self,'current_server',None)
                                 return True
                             else:
                                 logger.warning(f"数据访问测试失败 (尝试 {attempt + 1}/{max_retries})")
@@ -1728,8 +1758,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
             # 检查缓存
             cached_quality = self._server_status_cache.get(server_key)
-            if (cached_quality and
-                current_time - cached_quality.get('test_time', 0) < cache_duration and
+            from core.cache_freshness import is_fresh_ts as _ifts2
+            if (cached_quality and _ifts2(cached_quality.get('test_time',0), cache_duration, now=current_time) and
                     cached_quality.get('available', False)):
                 # 使用缓存的结果
                 server_quality.append((server, cached_quality['response_time']))
@@ -1850,7 +1880,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             # 测试连接
             if self._test_connection():
                 response_time = (time.time() - start_time) * 1000
-                self.last_success_time = datetime.now()
+                self.last_success_time = datetime.now(); self._last_success_server = getattr(self,'current_server',None)
                 return HealthCheckResult(
                     is_healthy=True,
                     message="连接正常",
@@ -2585,7 +2615,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         except Exception as e:
             logger.error(f"[并发分批] {symbol} 发生错误: {e}")
             logger.error(traceback.format_exc())
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _fetch_kline_data_in_batches(self, symbol: str, market: int, code: str,
                                      frequency: int, period: str, total_count: int,
@@ -2705,7 +2736,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         except Exception as e:
             logger.error(f"[分批获取] {symbol} 发生错误: {e}")
             logger.error(traceback.format_exc())
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _process_and_validate_kline_data(self, df: pd.DataFrame, symbol: str, period: str) -> pd.DataFrame:
         """
@@ -2761,7 +2793,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         except Exception as e:
             logger.error(f"数据处理失败 {symbol}: {e}")
             logger.error(traceback.format_exc())
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _basic_data_validation(self, df: pd.DataFrame) -> pd.DataFrame:
         """基础数据验证和清洗"""
@@ -2783,7 +2816,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"基础数据验证失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _process_datetime_column(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """处理时间列"""
@@ -2866,7 +2900,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"时间处理失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _process_numeric_columns(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """处理数值列"""
@@ -2934,7 +2969,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"数值列处理失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _validate_data_integrity(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """验证数据完整性"""
@@ -2974,7 +3010,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"数据完整性验证失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _smart_filter_by_date_range(self, df: pd.DataFrame, start_date: str = None, end_date: str = None, symbol: str = "") -> pd.DataFrame:
         """
@@ -3185,7 +3222,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"最终格式化失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     # A股 240 分钟分时点: 上午 09:31-11:30 (120) + 下午 13:01-15:00 (120)
     _INTRADAY_MORNING_MINUTES = 120
@@ -3523,7 +3561,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             self.logger.error(f"获取个股资金流数据失败: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_main_fund_flow_data(self, symbol: str = "index", **kwargs) -> pd.DataFrame:
         """
@@ -3548,7 +3587,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             self.logger.error(f"获取主力资金流数据失败: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_server_status(self) -> List[Dict[str, Any]]:
         """获取所有服务器状态"""
@@ -3556,10 +3596,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             current_time = time.time()
 
             # 检查是否需要重新发现服务器状态
-            if (self._last_discovery_time is None or
-                    current_time - self._last_discovery_time > self._discovery_interval):
-                self._update_server_status()
-                self._last_discovery_time = current_time
+            from core.cache_freshness import is_fresh_ts as _ifts
+            if not _ifts(self._last_discovery_time, self._discovery_interval, now=current_time):
+                if self._update_server_status():
+                    self._last_discovery_time = current_time
 
             # 构造服务器状态列表
             server_status_list = []
@@ -3582,7 +3622,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     'address': server_key,
                     'available': status.get('available', False),
                     'response_time': status.get('response_time', float('inf')),
-                    'response_time_ms': round(status.get('response_time', 0) * 1000, 1),
+                    'response_time_ms': (round(status['response_time']*1000,1) if isinstance(status.get('response_time'),(int,float)) and status['response_time']==status['response_time'] and abs(status['response_time'])!=float('inf') else None),
                     'last_test': status.get('last_test'),
                     'error_message': status.get('error_message', ''),
                     'is_current': server == self.current_server,
@@ -3595,22 +3635,23 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"获取服务器状态失败: {e}")
+            self.last_error = str(e)
+            self.last_server_status_degraded = True
             return []
 
     def _update_server_status(self):
-        """更新服务器状态缓存"""
-        try:
-            for server in self.server_list:
-                host, port = server
-                server_key = f"{host}:{port}"
-
+        """更新服务器状态缓存;逐台成败,全成功才返True推进新鲜戳"""
+        _all_ok=True
+        for server in list(self.server_list)[:512]:
+            host, port = server
+            server_key = f"{host}:{port}"
+            try:
                 status = self._test_server_quality(server)
                 status['last_test'] = datetime.now().isoformat()
-
                 self._server_status_cache[server_key] = status
-
-        except Exception as e:
-            logger.error(f"更新服务器状态失败: {e}")
+            except Exception as e:
+                _all_ok=False; logger.error(f"更新服务器状态失败 {server_key}: {e}")
+        return _all_ok
 
     def _get_status_text(self, status):
         """获取状态文本"""
@@ -3656,6 +3697,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                         for server in self.server_list:
                             if server != server_to_remove:
                                 self.current_server = server
+                                self.last_success_time=None; self._last_success_server=None
                                 break
                     else:
                         logger.error("不能删除最后一个服务器")
@@ -3682,6 +3724,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             target_server = (host, port)
             if target_server in self.server_list:
                 self.current_server = target_server
+                self.last_success_time=None; self._last_success_server=None
                 logger.info(f"切换到服务器: {host}:{port}")
                 return True
             else:
@@ -3695,19 +3738,20 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """测试指定服务器"""
         try:
             server = (host, port)
+            if server not in self.server_list:
+                return {'host':host,'port':port,'available':False,'response_time':None,'response_time_ms':None,'error_message':'服务器不在列表,拒绝任意地址探活','status_text':'未验证'}
             status = self._test_server_quality(server)
             status['last_test'] = datetime.now().isoformat()
-
-            # 更新缓存
             server_key = f"{host}:{port}"
-            self._server_status_cache[server_key] = status
+            if len(self._server_status_cache) < 512 or server_key in self._server_status_cache:
+                self._server_status_cache[server_key] = status
 
             return {
                 'host': host,
                 'port': port,
                 'available': status.get('available', False),
                 'response_time': status.get('response_time', float('inf')),
-                'response_time_ms': round(status.get('response_time', 0) * 1000, 1),
+                'response_time_ms': (round(status['response_time']*1000,1) if isinstance(status.get('response_time'),(int,float)) and status['response_time']==status['response_time'] and abs(status['response_time'])!=float('inf') else None),
                 'error_message': status.get('error_message', ''),
                 'status_text': self._get_status_text(status)
             }
@@ -3726,8 +3770,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
     def refresh_server_status(self):
         """刷新所有服务器状态"""
         try:
-            self._update_server_status()
-            self._last_discovery_time = time.time()
+            if self._update_server_status():
+                self._last_discovery_time = time.time()
             logger.info("服务器状态刷新完成")
         except Exception as e:
             logger.error(f"刷新服务器状态失败: {e}")
@@ -4095,6 +4139,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             logger.info(f"从端点共解析到 {len(servers)} 个候选地址，去重并验证后 {len(deduped)} 个（最大返回 {max_results}）")
             return deduped
         except Exception:
+            self.last_error = str(e)
             return []
 
     def _validate_ip_address(self, ip: str) -> bool:

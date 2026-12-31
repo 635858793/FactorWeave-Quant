@@ -32,8 +32,13 @@ class RiskGauge(QWidget):
         self.setMinimumSize(120, 120)
         
     def set_value(self, value):
-        """设置值"""
-        self.value = max(0, min(self.max_value, value))
+        """设置值;非有限/非数显0位待上层标未评估,禁止NaN钳成满格"""
+        import math as _m
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not _m.isfinite(float(value)):
+            self.value = 0.0
+        else:
+            self.value = max(0, min(self.max_value, float(value)))
         self.update()
         
     def paintEvent(self, event):
@@ -427,13 +432,17 @@ class RiskAssessmentPanel(QWidget):
 
     def _update_overall_risk(self):
         """更新总体风险"""
-        if not self._risk_data:
+        import math as _m
+        risk_value = self._risk_data.get("overall_risk") if self._risk_data else None
+        if (not self._risk_data
+                or self._risk_data.get('data_available') is False
+                or isinstance(risk_value, bool)
+                or not isinstance(risk_value, (int, float))
+                or not _m.isfinite(float(risk_value))):
             self.risk_gauge.set_value(0)
-            self.risk_level_label.setText("暂无数据")
+            self.risk_level_label.setText("未评估")
             self.risk_level_label.setStyleSheet("color: gray; font-weight: bold;")
             return
-
-        risk_value = self._risk_data.get("overall_risk", 0)
         self.risk_gauge.set_value(risk_value)
 
         if risk_value <= 0:
@@ -471,8 +480,9 @@ class RiskAssessmentPanel(QWidget):
             self.breakdown_chart.setText("暂无风险数据")
             return
 
+        import math as _m
         def _fmt(k,suf=''):
-            v=self._risk_data.get(k); return f"{v:.2f}{suf}" if isinstance(v,(int,float)) else "未评估"
+            v=self._risk_data.get(k); return f"{v:.2f}{suf}" if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(float(v)) else "未评估"
         self.var_label.setText(_fmt('var_95','%')); self.max_drawdown_label.setText(_fmt('max_drawdown','%'))
         self.sharpe_ratio_label.setText(_fmt('sharpe_ratio')); self.volatility_label.setText(_fmt('volatility','%'))
         self.correlation_label.setText(_fmt('correlation')); self.concentration_label.setText(_fmt('concentration','%'))
@@ -480,6 +490,8 @@ class RiskAssessmentPanel(QWidget):
         risk_types = ["market_risk", "liquidity_risk", "credit_risk", "operational_risk", "concentration_risk"]
         risk_names = ["市场风险", "流动性风险", "信用风险", "操作风险", "集中度风险"]
 
+        for _label in self.status_checks.values():
+            _label.setText("未知"); _label.setStyleSheet("color: gray;")
         for i, risk_type in enumerate(risk_types):
             if risk_type in self._risk_data:
                 risk_level = self._risk_data[risk_type]
@@ -505,15 +517,18 @@ class RiskAssessmentPanel(QWidget):
     def _update_detail_table(self):
         """更新详细指标表格"""
         if self._risk_data and self._risk_data.get('data_available') is not False:
+            import math as _m121
+            def _ok(v):
+                return isinstance(v,(int,float)) and not isinstance(v,bool) and _m121.isfinite(v)
             def _lvl(k,hi,mid):
                 v=self._risk_data.get(k)
-                return "未评估" if not isinstance(v,(int,float)) else ("高" if v>=hi else "中等" if v>=mid else "低")
+                return "未评估" if not _ok(v) else ("高" if v>=hi else "中等" if v>=mid else "低")
             def _val(k,suf=''):
-                v=self._risk_data.get(k); return f"{v:.2f}{suf}" if isinstance(v,(int,float)) else "未评估"
+                v=self._risk_data.get(k); return f"{v:.2f}{suf}" if _ok(v) else "未评估"
             metrics = [
                 ("VaR (95%)", _val('var_95','%'), _lvl('var_95',5,2)),
                 ("最大回撤", _val('max_drawdown','%'), _lvl('max_drawdown',20,10)),
-                ("夏普比率", _val('sharpe_ratio'), "未评估" if not isinstance(self._risk_data.get('sharpe_ratio'),(int,float)) else ("良好" if self._risk_data['sharpe_ratio']>=1 else "中等" if self._risk_data['sharpe_ratio']>=0 else "高")),
+                ("夏普比率", _val('sharpe_ratio'), "未评估" if not _ok(self._risk_data.get('sharpe_ratio')) else ("良好" if self._risk_data['sharpe_ratio']>=1 else "中等" if self._risk_data['sharpe_ratio']>=0 else "高")),
                 ("波动率", _val('volatility','%'), _lvl('volatility',40,20)),
                 ("相关性", _val('correlation'), _lvl('correlation',0.8,0.5)),
                 ("集中度", _val('concentration','%'), _lvl('concentration',50,25)),

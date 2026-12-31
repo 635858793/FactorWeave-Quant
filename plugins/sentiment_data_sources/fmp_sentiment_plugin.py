@@ -197,6 +197,10 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             bullish_threshold = config.get("bullish_threshold", 70.0)
             bearish_threshold = config.get("bearish_threshold", 30.0)
 
+            for _tv in (bullish_threshold, bearish_threshold):
+                _ok, _msg = validate_number_range(_tv, 0.0, 100.0)
+                if not _ok or isinstance(_tv, bool):
+                    return False, f"阈值非法: {_msg}"
             if bullish_threshold <= bearish_threshold:
                 return False, "看多阈值必须大于看空阈值"
 

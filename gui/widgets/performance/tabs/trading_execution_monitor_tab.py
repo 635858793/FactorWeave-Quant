@@ -533,7 +533,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
                 self.execution_score_label.setStyleSheet(
                     "font-size: 16px; font-weight: bold; color: #888;"
                 )
-                self.execution_score_bar.setValue(0)
+                self.execution_score_bar.setValue(0); self.execution_score_bar.setFormat('N/A')
 
         except Exception as e:
             logger.warning(f"加载初始执行数据失败（可能数据库尚未初始化）: {e}")
@@ -541,7 +541,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
             self.execution_score_label.setStyleSheet(
                 "font-size: 16px; font-weight: bold; color: #e74c3c;"
             )
-            self.execution_score_bar.setValue(0)
+            self.execution_score_bar.setValue(0); self.execution_score_bar.setFormat('N/A')
 
     def add_realtime_order(self, order_data: Dict[str, Any]):
         """添加实时订单到监控表格"""
@@ -554,15 +554,19 @@ class ModernTradingExecutionMonitorTab(QWidget):
             vwap_deviation = self._calculate_vwap_deviation(order_data)
 
             # 填充订单数据
+            import math as _m
+            def _fmt(v, spec):
+                return format(v, spec) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else '--'
+            _q = order_data.get('quantity')
             items = [
-                order_data.get('time', ''),
-                order_data.get('symbol', ''),
-                order_data.get('direction', ''),
-                str(order_data.get('quantity', 0)),
-                f"{order_data.get('price', 0):.2f}",
-                order_data.get('status', ''),
-                f"{order_data.get('latency', 0):.0f}",
-                f"{order_data.get('slippage', 0):.2f}"
+                str(order_data.get('time') or '--'),
+                str(order_data.get('symbol') or '--'),
+                str(order_data.get('direction') or '--'),
+                str(_q) if isinstance(_q,(int,float)) and not isinstance(_q,bool) and _m.isfinite(_q) else '--',
+                _fmt(order_data.get('price'), '.2f'),
+                str(order_data.get('status') or '--'),
+                _fmt(order_data.get('latency'), '.0f'),
+                _fmt(order_data.get('slippage'), '.2f')
             ]
 
             for col, item in enumerate(items):

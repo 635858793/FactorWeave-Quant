@@ -1,6 +1,7 @@
 
 # 安全工具函数 - 自动生成
 import hashlib
+import math
 import psutil
 import time
 import random
@@ -620,6 +621,15 @@ class UnifiedBacktestEngine:
                     "已请求向量化引擎但因风控/event语义/参与率改标准引擎: "
                     "向量化核无 RiskManager 状态")
                 selected_engine = "standard"
+            if selected_engine == "vectorized" and signal_col in processed_data.columns:
+                try:
+                    _vals = set(processed_data[signal_col].dropna().unique().tolist())
+                except Exception:
+                    _vals = set()
+                if not _vals.issubset({-1, 0, 1, -1.0, 0.0, 1.0}):
+                    self.logger.warning("分数/部分仓位信号向量化核不支持,改标准引擎")
+                    self._backtest_warnings.append("分数信号改标准引擎: 向量化核只认-1/0/1")
+                    selected_engine = "standard"
             self._engine_used = selected_engine
 
             if selected_engine == "vectorized":
@@ -2231,6 +2241,13 @@ class UnifiedBacktestEngine:
 
             # Omega比率
             omega_ratio = self._calculate_omega_ratio(returns, 0)
+            _ratio_bad = False
+            if sortino_ratio is not None and not np.isfinite(sortino_ratio):
+                sortino_ratio = None; _ratio_bad = True
+            if calmar_ratio is not None and not np.isfinite(calmar_ratio):
+                calmar_ratio = None; _ratio_bad = True
+            if omega_ratio is not None and not np.isfinite(omega_ratio):
+                omega_ratio = None; _ratio_bad = True
 
             # 尾部风险指标
             tail_ratio = self._calculate_tail_ratio(returns)
@@ -2304,7 +2321,7 @@ class UnifiedBacktestEngine:
                 win_rate=trade_stats.get('win_rate'),
                 profit_factor=trade_stats.get('profit_factor'),
                 recovery_factor=trade_stats.get('recovery_factor'),
-                metrics_status=('degraded' if (_dropped_returns or _equity_bad or _bench_bad or _moment_bad or trade_stats.get('nonfinite_profits')) else 'ok'),
+                metrics_status=('degraded' if (_dropped_returns or _equity_bad or _bench_bad or _moment_bad or _ratio_bad or trade_stats.get('nonfinite_profits')) else 'ok'),
                 metrics_error=(f'dropped_nonfinite_returns={_dropped_returns},nonfinite_equity={_equity_bad},benchmark_degraded={_bench_bad},moment_undefined={_moment_bad},nonfinite_profits={trade_stats.get("nonfinite_profits", 0)}'
                                if (_dropped_returns or _equity_bad or _bench_bad or _moment_bad or trade_stats.get('nonfinite_profits')) else None)
             )
@@ -2690,6 +2707,14 @@ class PortfolioBacktestEngine:
             raise ValueError(f"rebalance_frequency must be D/M/Q/BH: {rebalance_frequency!r}")
         if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital)<=0:
             raise ValueError(f"initial_capital must be positive finite: {initial_capital!r}")
+        # 并集对齐物化预算:N x T_union x 列数,防不重叠日期放大OOM
+        _union = None
+        for _df in portfolio_data.values():
+            _union = _df.index if _union is None else _union.union(_df.index)
+        _cells = len(portfolio_data) * (len(_union) if _union is not None else 0) \
+            * max((len(_df.columns) for _df in portfolio_data.values()), default=0)
+        if _cells > 40_000_000:
+            raise ValueError(f"组合对齐物化超预算 cells={_cells}>40000000,请拆分标的/区间")
         cm = resolve_cost_model(
             cost_model, commission_pct=commission_pct,
             slippage_pct=slippage_pct, min_commission=min_commission,
@@ -2975,7 +3000,7 @@ class PortfolioBacktestEngine:
             'stale_bars': stale_bars,
             'unfilled_trades': int(unfilled_trades),
             'cash_shrunk_trades': int(cash_shrunk_trades),
-            'degraded': bool(dropped_symbols or stale_bars or unfilled_trades or ungated),
+            'degraded': bool(dropped_symbols or stale_bars or unfilled_trades or ungated or gated_trades or cash_shrunk_trades or _ronly or any(aligned_data[s].attrs.get('returns_nan_filled_zero') for s in symbols)),
             'warnings': warnings,
         }
 
@@ -3009,7 +3034,7 @@ class PortfolioBacktestEngine:
                     _present = _present & (_cv.notna() & np.isfinite(_cv.astype(float)) & (_cv > 0)).fillna(False).values
                 d = d.reindex(all_dates)
                 d['_present'] = _present  # 真实bar且close有限>0: NaN bar不得按陈旧价成交
-                d.attrs['filled_bars'] = filled
+                d.attrs['filled_bars'] = int((~_present).sum())
                 price_cols = [c for c in ('open', 'high', 'low', 'close')
                               if c in d.columns]
                 if price_cols:
@@ -3133,7 +3158,7 @@ class PortfolioBacktestEngine:
         """计算组合风险指标"""
         try:
             if len(portfolio_returns) == 0:
-                return {}
+                return {'assessed': False, 'metrics_error': 'empty_returns'}
 
             # 基础指标
             _vals = portfolio_returns.values
@@ -3144,7 +3169,7 @@ class PortfolioBacktestEngine:
             sharpe_ratio = _rm.sharpe_ratio(_vals, risk_free_rate)
             max_drawdown = _rm.max_drawdown(_vals)
 
-            return {
+            _m = {
                 'total_return': total_return,
                 'annualized_return': annualized_return,
                 'volatility': volatility,
@@ -3152,6 +3177,8 @@ class PortfolioBacktestEngine:
                 'max_drawdown': max_drawdown,
                 'calmar_ratio': _rm.calmar_ratio(_vals)
             }
+            return {k: (float(v) if v is not None and np.isfinite(v) else None)
+                    for k, v in _m.items()} | {'assessed': len(_vals) >= 2}
 
         except Exception as e:
             self.logger.error(f"计算组合指标失败: {e}")

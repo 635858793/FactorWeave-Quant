@@ -324,6 +324,8 @@ class TradingEngine:
 
             # 添加信号
             self.signals.append(__import__('copy').deepcopy(signal))
+            if len(self.signals) > 10000:
+                del self.signals[:-10000]  # 长驻有界
 
             # 发送信号事件
             from .events import SignalGeneratedEvent
@@ -347,6 +349,8 @@ class TradingEngine:
             是否执行成功
         """
         try:
+            if getattr(self, '_disposed', False):
+                return False
             if signal.signal_type in (SignalType.HOLD,SignalType.NEUTRAL):
                 return True  # 无操作信号 volume=0 合法, 不走交易校验/风控
             if not self._validate_signal(signal):
@@ -551,8 +555,9 @@ class TradingEngine:
             try:
                 from datetime import datetime as _dt
                 _now = _dt.now(_ts.tzinfo) if getattr(_ts,'tzinfo',None) else _dt.now()
-                if (_ts - _now).total_seconds() > 60:
-                    return False
+                _age = (_now - _ts).total_seconds()
+                if _age < -60 or _age > 4 * 86400:
+                    return False  # 未来/陈旧>4天信号拒绝
             except Exception:
                 return False
 
@@ -705,8 +710,9 @@ class TradingEngine:
         return __import__('copy').deepcopy(signals[:limit]) if isinstance(limit,int) and not isinstance(limit,bool) and limit > 0 else []
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源;终态后拒绝复活。"""
         try:
+            self._disposed = True
             self.positions.clear()
             self.signals.clear()
             logger.info("交易引擎资源清理完成")

@@ -2454,8 +2454,8 @@ class ProfessionalBacktestWidget(QWidget):
 
             from backtest.unified_backtest_engine import BacktestLevel
 
-            use_vectorized = params.get('use_vectorized_engine', True)
-            auto_select = params.get('auto_select_engine', True)
+            use_vectorized = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_vectorized_engine', True), default=True)
+            auto_select = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('auto_select_engine', True), default=True)
             execution_model_text = params.get('execution_model', '固定滑点(默认)')
             execution_model_map = {
                 '固定滑点(默认)': 'fixed',
@@ -2507,8 +2507,8 @@ class ProfessionalBacktestWidget(QWidget):
             self.monitor = self._get_monitor()
             self.current_data = stock_data
 
-            engine_type = "向量化引擎" if params.get('use_vectorized_engine', True) else "标准引擎"
-            if params.get('auto_select_engine', True):
+            engine_type = "向量化引擎" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_vectorized_engine', True), default=True) else "标准引擎"
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('auto_select_engine', True), default=True):
                 engine_type += " (自动选择)"
 
             self.start_monitoring(stock_data, params)
@@ -2643,8 +2643,8 @@ class ProfessionalBacktestWidget(QWidget):
         if backtest_level is None:
             backtest_level = BacktestLevel.PROFESSIONAL
         
-        use_vectorized = config.get('use_vectorized_engine', True)
-        auto_select = config.get('auto_select_engine', True)
+        use_vectorized = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('use_vectorized_engine', True), default=True)
+        auto_select = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('auto_select_engine', True), default=True)
         execution_model = config.get('execution_model', 'fixed')
         
         self.backtest_engine = UnifiedBacktestEngine(
@@ -3591,8 +3591,8 @@ class ProfessionalBacktestWidget(QWidget):
                 max_holding_periods = int(max_holding) if max_holding and max_holding > 0 else None
                 
                 # 获取引擎配置
-                use_vectorized = params.get('use_vectorized_engine', True)
-                auto_select = params.get('auto_select_engine', True)
+                use_vectorized = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_vectorized_engine', True), default=True)
+                auto_select = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('auto_select_engine', True), default=True)
                 execution_model_text = params.get('execution_model', '固定滑点(默认)')
                 execution_model_map = {
                     '固定滑点(默认)': 'fixed',
@@ -3941,8 +3941,8 @@ class ProfessionalBacktestWidget(QWidget):
             var_95 = self.risk_metrics.get('var_95')
             if var_95 is not None and var_95 < self.risk_thresholds['var_95']:
                 alert_msg = f"⚠️ VaR(95%)风险预警: {var_95:.2%} < {self.risk_thresholds['var_95']:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('critical', alert_msg)
             
@@ -3950,8 +3950,8 @@ class ProfessionalBacktestWidget(QWidget):
             max_drawdown = self.risk_metrics.get('max_drawdown')
             if max_drawdown is not None and max_drawdown < self.risk_thresholds['max_drawdown']:
                 alert_msg = f"⚠️ 最大回撤风险预警: {max_drawdown:.2%} < {self.risk_thresholds['max_drawdown']:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('critical', alert_msg)
             
@@ -3959,8 +3959,8 @@ class ProfessionalBacktestWidget(QWidget):
             volatility = self.risk_metrics.get('volatility')
             if volatility is not None and volatility > self.risk_thresholds['volatility']:
                 alert_msg = f"⚠️ 波动率风险预警: {volatility:.2%} > {self.risk_thresholds['volatility']:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('warning', alert_msg)
             
@@ -3968,8 +3968,8 @@ class ProfessionalBacktestWidget(QWidget):
             sharpe_ratio = self.risk_metrics.get('sharpe_ratio')
             if sharpe_ratio is not None and sharpe_ratio < self.risk_thresholds['sharpe_ratio']:
                 alert_msg = f"⚠️ 夏普比率风险预警: {sharpe_ratio:.3f} < {self.risk_thresholds['sharpe_ratio']:.3f}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('warning', alert_msg)
                         
@@ -3995,24 +3995,24 @@ class ProfessionalBacktestWidget(QWidget):
             
             if current_drawdown >= max_drawdown_limit:
                 alert_msg = f"🛑 风险控制触发: 最大回撤限制 {current_drawdown:.2%} >= {max_drawdown_limit:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('critical', alert_msg)
                     logger.warning(f"风险控制触发: 最大回撤限制")
             
             if cumulative_return <= -stop_loss:
                 alert_msg = f"🛑 风险控制触发: 止损 {cumulative_return:.2%} <= -{stop_loss:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('critical', alert_msg)
                     logger.warning(f"风险控制触发: 止损")
             
             if cumulative_return >= take_profit:
                 alert_msg = f"✅ 风险控制触发: 止盈 {cumulative_return:.2%} >= {take_profit:.2%}"
-                if alert_msg not in self.risk_alerts:
-                    self.risk_alerts.append(alert_msg)
+                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
                         self.alerts_panel.add_alert('info', alert_msg)
                     logger.info(f"风险控制触发: 止盈")

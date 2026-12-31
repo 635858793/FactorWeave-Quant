@@ -419,7 +419,7 @@ class PredictionFusionEngine:
         """获取融合历史记录"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(self.fusion_history[-limit:]) if self.fusion_history else []
+        return __import__('copy').deepcopy(self.fusion_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []) if self.fusion_history else []
     
     def get_fusion_statistics(self) -> Dict[str, Any]:
         """获取融合统计信息"""

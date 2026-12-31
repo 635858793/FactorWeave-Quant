@@ -18,6 +18,9 @@ from typing import Dict, List, Any, Optional
 
 import pandas as pd
 
+def _empty_marked(reason="empty"):
+    _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
+
 from loguru import logger
 from core.data_source_extensions import (
     IDataSourcePlugin, PluginInfo, ConnectionInfo, HealthCheckResult
@@ -362,7 +365,7 @@ class BaostockPlugin(IDataSourcePlugin):
         """
         if not BAOSTOCK_AVAILABLE:
             self.logger.warning("baostock SDK 不可用，无法获取K线数据")
-            return pd.DataFrame()
+            return _empty_marked()
 
         self._stats["total_requests"] += 1
         start_time = time.time()
@@ -372,7 +375,7 @@ class BaostockPlugin(IDataSourcePlugin):
             bs_freq = self._FREQ_MAP.get(freq)
             if bs_freq is None:
                 self.logger.warning(f"Baostock不支持频率: {freq}（支持 D/W/M/5/15/30/60分钟）")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 复权映射: 未知值拒绝 (旧 .get 默认不复权却按请求值
             # 标 adj_type, 价格与标签名实不符)
@@ -380,14 +383,14 @@ class BaostockPlugin(IDataSourcePlugin):
                           '后复权': 'hfq'}.get(adjustment, adjustment)
             if adjustment not in self._ADJ_MAP:
                 self.logger.warning(f"Baostock未知复权类型: {adjustment!r}")
-                return pd.DataFrame()
+                return _empty_marked()
             bs_adj = self._ADJ_MAP[adjustment]
 
             # 代码格式转换：600000.SH -> sh.600000
             bs_code = self._convert_symbol(symbol)
             if not bs_code:
                 self.logger.warning(f"Baostock无法识别股票代码: {symbol}")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 日期格式转换 -> YYYY-MM-DD
             bs_start = self._format_date(start_date)
@@ -412,7 +415,7 @@ class BaostockPlugin(IDataSourcePlugin):
             rs = self._query_with_relogin(bs_code, fields, bs_start, bs_end, bs_freq, bs_adj)
 
             if rs is None:
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 检查查询结果 error_code（非 0 时可能是业务错误，区别于无数据）
             query_ec = str(getattr(rs, "error_code", "0"))
@@ -434,7 +437,7 @@ class BaostockPlugin(IDataSourcePlugin):
                         f"Baostock未返回{symbol}的K线数据 (freq={freq}, range={bs_start}~{bs_end}, "
                         f"耗时 {time.time()-start_time:.2f}s; 可能是停牌/退市/无交易日数据)"
                     )
-                return pd.DataFrame()
+                return _empty_marked()
 
             df = pd.DataFrame(data_list, columns=rs.fields)
 
@@ -465,12 +468,12 @@ class BaostockPlugin(IDataSourcePlugin):
         except Exception as e:
             self._stats["failed_requests"] += 1
             self.logger.error(f"Baostock获取K线数据失败 {symbol} (freq={freq}): {type(e).__name__}: {e}")
-            return pd.DataFrame()
+            return _empty_marked()
 
     def get_real_time_quotes(self, symbols: List[str]) -> pd.DataFrame:
         """获取实时行情（Baostock不支持，返回空DataFrame）"""
         self.logger.warning("Baostock不提供实时行情数据，请使用其他实时数据源")
-        return pd.DataFrame()
+        return _empty_marked()
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> List[Dict[str, Any]]:
         """获取资产列表（A股股票列表，通过 query_all_stock）"""

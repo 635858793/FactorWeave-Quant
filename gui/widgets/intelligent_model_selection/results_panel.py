@@ -1296,23 +1296,24 @@ class PredictionResultsPanel(QWidget):
         self.confidence_label.setText(f"未校准评分(非概率): {('%.3f' % result['score']) if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else '未评估'}")
         self.models_used_label.setText(f"使用模型: {', '.join(result['models_used'])}")
         
-        # 更新概览指标
-        if result.get('accuracy'):
-            self.overview_metrics['accuracy'].metric_value_label.setText(f"{result['accuracy']*100:.1f}%")
-        
-        if result.get('error'):
-            error_pct = abs(result['error']) / result['predicted_value'] * 100
-            self.overview_metrics['error'].metric_value_label.setText(f"{error_pct:.2f}%")
+        import math as _m
+        _acc = result.get('accuracy')
+        self.overview_metrics['accuracy'].metric_value_label.setText(
+            f"{_acc*100:.1f}%" if isinstance(_acc,(int,float)) and not isinstance(_acc,bool) and _m.isfinite(_acc) else "--")
+        _err, _pv = result.get('error'), result.get('predicted_value')
+        _err_ok = isinstance(_err,(int,float)) and isinstance(_pv,(int,float)) and _m.isfinite(_err) and _m.isfinite(_pv) and _pv != 0
+        self.overview_metrics['error'].metric_value_label.setText(
+            f"{abs(_err)/abs(_pv)*100:.2f}%" if _err_ok else "--")
         
         self.overview_metrics['confidence'].metric_value_label.setText(f"{result['score']:.3f}" if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else "未评估")
         self.overview_metrics['models'].metric_value_label.setText(f"{len(result['models_used'])}")
         
-        # 风险评分 (基于误差和未校准评分, 规则分)
-        if result.get('error') and result.get('score'):
-            base_risk = abs(result['error']) / result['predicted_value'] * 100
-            confidence_risk = (1 - result['score']) * 50
-            risk_score = min(100, base_risk + confidence_risk)
+        _sc = result.get('score')
+        if _err_ok and isinstance(_sc,(int,float)) and not isinstance(_sc,bool) and _m.isfinite(_sc):
+            risk_score = max(0.0, min(100.0, abs(_err)/abs(_pv)*100 + (1-_sc)*50))
             self.overview_metrics['risk'].metric_value_label.setText(f"{risk_score:.0f}")
+        else:
+            self.overview_metrics['risk'].metric_value_label.setText("--")
     
     def _update_weight_label(self, model: str, value: int, label: QLabel):
         """更新权重标签"""

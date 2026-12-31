@@ -53,7 +53,7 @@ class IndexService(CacheableService, ConfigurableService):
         cache_key = f"index_list_{market}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)
         
         try:
             if self._unified_data_manager:
@@ -61,10 +61,12 @@ class IndexService(CacheableService, ConfigurableService):
                 if df is not None and not df.empty:
                     index_list = df.to_dict('records')
                     self.last_list_attrs = dict(df.attrs)
-                    if index_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                    if index_list and __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs):
                         self.set_to_cache(cache_key, index_list)
                     self._index_list = index_list
-                    self.last_error = None; self.last_list_degraded = False
+                    _deg = not __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs)
+                    self.last_error = (df.attrs.get('error') or 'partial_index_list') if _deg else None
+                    self.last_list_degraded = _deg
                     return __import__('copy').deepcopy(index_list)
                 self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_index_list'
             else:
@@ -150,7 +152,7 @@ class IndexService(CacheableService, ConfigurableService):
         cache_key = f"index_info_{index_code}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)
         
         try:
             index_list = self.get_index_list()
@@ -198,7 +200,7 @@ class IndexService(CacheableService, ConfigurableService):
         cache_key = f"index_components_{index_code}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)
         # Constituents/weights change at rebalances. A 3-stock hard-coded
         # sample must not be served as the full component list.
         if self._unified_data_manager and hasattr(self._unified_data_manager, 'get_index_components'):

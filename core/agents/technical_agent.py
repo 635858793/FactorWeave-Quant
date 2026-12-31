@@ -238,12 +238,12 @@ class TechnicalAnalysisAgent(BaseService):
             if df is not None and not df.empty and len(df) >= self.config["min_data_points"]:
                 self.has_real_data = True
                 _at = getattr(df, 'attrs', {}) or {}
-                self.last_data_stale = bool(_at.get('stale', False))
+                self.last_data_stale = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_at.get('stale', False))
                 # partial/降级/错误/不完整派生结果不得洗成非降级入正缓存
                 self.last_data_partial = bool(
                     _at.get('partial') or _at.get('degraded')
                     or _at.get('is_degraded') or _at.get('error')
-                    or _at.get('complete') is False)
+                    or (_at.get('complete') is False or str(_at.get('complete')).strip().lower() in ('false','0')))
                 self.last_data_as_of = getattr(df, 'attrs', {}).get('as_of')
                 self.last_data_age_days = getattr(df, 'attrs', {}).get('age_days')
                 logger.info(f"成功从真实数据源获取{stock_code}价格数据: {len(df)}条")

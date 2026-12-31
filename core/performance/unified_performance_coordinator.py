@@ -973,7 +973,7 @@ class UnifiedPerformanceCoordinator:
         """获取告警历史"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return [alert.to_dict() for alert in self.alert_history[-limit:]]
+        return [alert.to_dict() for alert in (self.alert_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])]
 
     def acknowledge_alert(self, alert_key: str) -> bool:
         """确认告警"""

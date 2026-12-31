@@ -115,10 +115,11 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     payload = response.json()
                 except Exception:
                     payload = None
-                if not payload or not payload.get('data'):
+                if not payload or not isinstance(payload.get('data'),dict) or not payload['data'].get('diff'):
                     self.logger.error("东方财富连接响应无数据 payload")
                     return False
                 self.initialized = True
+                from datetime import datetime as _dt; self._probe_ok_at=_dt.now(); self.last_activity=self._probe_ok_at
                 self.logger.info("东方财富数据源连接成功")
                 return True
             else:
@@ -287,7 +288,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
             if response.status_code == 200:
                 data = response.json()
-                if data and data.get('data'):
+                if data and isinstance(data.get('data'),dict) and data['data'].get('diff'):
                     from datetime import datetime as _dt
                     self._probe_ok_at = _dt.now()
                     self.last_activity = self._probe_ok_at
@@ -378,7 +379,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 '60min': '60min'
             }
 
-            period = freq_map.get(freq, 'daily')
+            if freq not in freq_map:
+                logger.warning(f"东方财富未知周期: {freq!r}")
+                return _empty_marked('unknown_period')
+            period = freq_map[freq]
 
             # 调用内部的get_kline_data方法，传递复权参数
             return self.get_kline_data(
@@ -581,10 +585,18 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 '60min': '60',
                 'daily': '101',
                 'weekly': '102',
-                'monthly': '103'
+                'monthly': '103',
+                'D': '101', 'd': '101', '1d': '101',
+                'W': '102', 'w': '102', '1w': '102',
+                'M': '103', 'm': '103', '1M': '103',
+                '1m': '1', '5m': '5', '15m': '15', '30m': '30', '60m': '60',
+                '1H': '60', '1h': '60'
             }
 
-            klt = period_mapping.get(period, '101')
+            if period not in period_mapping:
+                logger.warning(f"东方财富未知周期: {period!r}")
+                return _empty_marked('unknown_period')
+            klt = period_mapping[period]
 
             # 复权类型映射
             adjustment_map = {'qfq': '1', 'hfq': '2', 'none': '0'}
@@ -724,8 +736,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 if end_date is None:
                     end_date = datetime.now()
 
-                kline_data = self.get_kline_data(symbol, start_date, end_date,
-                                                 kwargs.get('frequency', '1d'))
+                kline_data = self.get_kline_data(
+                    symbol, period=kwargs.get('frequency', '1d'),
+                    start_date=start_date, end_date=end_date)
 
                 # 转换为DataFrame格式
                 if kline_data:
@@ -751,10 +764,13 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
     def get_real_time_data(self, symbols: List[str]) -> Dict[str, Any]:
         """获取实时数据"""
+        result = {}; _failed = []
         try:
-            result = {}
             for symbol in symbols:
-                market_data = self.get_market_data(symbol)
+                try:
+                    market_data = self.get_market_data(symbol)
+                except Exception as _e1:
+                    _failed.append(symbol); continue
                 if market_data:
                     result[symbol] = {
                         'symbol': symbol,
@@ -767,10 +783,14 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         'change_pct': market_data.change_percent,
                         'timestamp': market_data.timestamp.isoformat()
                     }
+            if _failed or len(result) < len(symbols):
+                result['_failed_symbols'] = _failed or [s for s in symbols if s not in result]
+                result['_degraded'] = True
             return result
         except Exception as e:
             self.logger.error(f"实时数据获取失败: {e}")
-            return {}
+            self.last_error = str(e)
+            return {'_error': str(e), '_degraded': True}
 
     def get_fundamental_data(self, symbol: str) -> Dict[str, Any]:
         """获取股票基本面数据（股本、财务指标等）
@@ -831,10 +851,19 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 response.raise_for_status()
                 data = response.json()
 
-                if data.get('success') and data.get('result') and data['result'].get('data'):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(data.get('success'), default=False) and data.get('result') and data['result'].get('data'):
                     items = data['result']['data']
                     if items and len(items) > 0:
+                        # 迭代125: 按报告期排序取最新,记录报告期/公告日PIT
+                        def _rd(_it):
+                            return str(_it.get('REPORT_DATE') or _it.get('REPORTDATE') or '')
+                        items = sorted([i for i in items if isinstance(i, dict)], key=_rd, reverse=True)
                         item = items[0]
+                        if _rd(item):
+                            fundamental_data['report_period'] = _rd(item)[:10]
+                        _nd = item.get('NOTICE_DATE') or item.get('NOTICEDATE')
+                        fundamental_data['announcement_date'] = str(_nd)[:10] if _nd else None
+                        fundamental_data['pit_known'] = bool(_nd)
                         
                         # 提取总股本
                         if 'TOTAL_SHARES' in item:
@@ -895,10 +924,19 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 response.raise_for_status()
                 data = response.json()
 
-                if data.get('success') and data.get('result') and data['result'].get('data'):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(data.get('success'), default=False) and data.get('result') and data['result'].get('data'):
                     items = data['result']['data']
                     if items and len(items) > 0:
+                        # 迭代125: 按报告期排序取最新,记录报告期/公告日PIT
+                        def _rd(_it):
+                            return str(_it.get('REPORT_DATE') or _it.get('REPORTDATE') or '')
+                        items = sorted([i for i in items if isinstance(i, dict)], key=_rd, reverse=True)
                         item = items[0]
+                        if _rd(item):
+                            fundamental_data['report_period'] = _rd(item)[:10]
+                        _nd = item.get('NOTICE_DATE') or item.get('NOTICEDATE')
+                        fundamental_data['announcement_date'] = str(_nd)[:10] if _nd else None
+                        fundamental_data['pit_known'] = bool(_nd)
                         
                         # 提取净资产收益率
                         if 'ROE' in item:
@@ -961,13 +999,29 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             except Exception as e:
                 self.logger.warning(f"获取估值指标数据失败: {e}")
 
+            # 迭代121: NaN 数值字段不得计入核心字段/入缓存(与 akshare 对齐)
+            import math as _m121
+            for _k in list(fundamental_data):
+                _v = fundamental_data[_k]
+                if isinstance(_v, float) and not _m121.isfinite(_v):
+                    fundamental_data[_k] = None
+            def _core_ok(_k):
+                _v = fundamental_data.get(_k)
+                if _v is None:
+                    return False
+                if isinstance(_v, bool):
+                    return False
+                if isinstance(_v, (int, float)):
+                    return _m121.isfinite(_v)
+                return bool(str(_v).strip())
             _core = [k for k in ('total_shares','total_market_cap','industry','roe','pe_ratio')
-                     if fundamental_data.get(k) is not None]
+                     if _core_ok(k)]
             if not _core:
                 self.logger.warning(f"基本面全段失败,不缓存不报成功: {symbol}")
-                return {}
+                self.last_error = 'fundamental_all_failed'
+                return {'error': 'fundamental_all_failed', 'degraded': True}
             fundamental_data['data_source'] = 'eastmoney'
-            fundamental_data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')  # 迭代129: 抓取时刻非数据时点
             if len(_core) < 3:
                 fundamental_data['degraded'] = 'partial_fundamental'
             if not fundamental_data.get('degraded'):
@@ -981,9 +1035,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             self.logger.error(f"从东方财富获取股票 {symbol} 的基本面数据失败: {e}")
-            import traceback
-            self.logger.debug(traceback.format_exc())
-            return {}
+            self.last_error = str(e)
+            return {'error': str(e), 'degraded': True}
 
     @staticmethod
     def _safe_float(v, scale=1.0):

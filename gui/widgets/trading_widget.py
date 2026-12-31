@@ -2235,7 +2235,7 @@ class TradingWidget(QWidget):
                         if realtime_data and target_stock in realtime_data:
                             quote = realtime_data[target_stock]
                             if quote and 'price' in quote:
-                                return float(quote['price'])
+                                _v=float(quote['price']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
                     except Exception:
                         pass  # 实时数据失败，继续尝试历史数据
 
@@ -2247,9 +2247,9 @@ class TradingWidget(QWidget):
                     )
                     if kdata is not None and len(kdata) > 0:
                         if hasattr(kdata, 'iloc'):  # DataFrame
-                            return float(kdata.iloc[-1]['close'])
+                            _v=float(kdata.iloc[-1]['close']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
                         else:  # KData
-                            return float(kdata[-1].close)
+                            _v=float(kdata[-1].close); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
             except Exception as e:
                 logger.warning(f" TET模式获取当前价格失败: {e}")
 
@@ -2274,9 +2274,9 @@ class TradingWidget(QWidget):
                 kdata = data_manager.get_kdata(target_stock, period='D')
                 if kdata is not None and len(kdata) > 0:
                     if hasattr(kdata, 'iloc'):  # DataFrame
-                        return float(kdata.iloc[-1]['close'])
+                        _v=float(kdata.iloc[-1]['close']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
                     else:  # KData
-                        return float(kdata[-1].close)
+                        _v=float(kdata[-1].close); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
             except Exception as e:
                 logger.error(f" 传统模式获取当前价格失败: {e}")
 

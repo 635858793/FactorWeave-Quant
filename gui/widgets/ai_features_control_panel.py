@@ -951,7 +951,7 @@ class UserBehaviorWidget(QWidget):
         stats_layout.addRow("识别模式数:", self.patterns_label)
 
         # 推荐准确率
-        self.recommendation_accuracy_label = QLabel("0%")
+        self.recommendation_accuracy_label = QLabel("--")
         stats_layout.addRow("推荐准确率:", self.recommendation_accuracy_label)
 
         # 最后更新时间
@@ -1037,10 +1037,14 @@ class UserBehaviorWidget(QWidget):
                     patterns_count = len(preferred_patterns) if isinstance(preferred_patterns, list) else (len(preferred_patterns) if isinstance(preferred_patterns, dict) else 0)
                     self.patterns_label.setText(str(patterns_count))
 
-                    recommendation_accuracy = stats.get('recommendation_acceptance_rate', 0.0) or 0.0
-                    if not isinstance(recommendation_accuracy, (int, float)):
-                        recommendation_accuracy = 0.0
-                    self.recommendation_accuracy_label.setText(f"{recommendation_accuracy:.1%}")
+                    recommendation_accuracy = stats.get('recommendation_acceptance_rate')
+                    import math as _m121
+                    if (isinstance(recommendation_accuracy, (int, float))
+                            and not isinstance(recommendation_accuracy, bool)
+                            and _m121.isfinite(recommendation_accuracy)):
+                        self.recommendation_accuracy_label.setText(f"{recommendation_accuracy:.1%}")
+                    else:
+                        self.recommendation_accuracy_label.setText("--")
 
                     last_updated = stats.get('last_updated')
                     if last_updated:
@@ -1482,7 +1486,7 @@ class AIFeaturesControlPanel(QWidget):
         self.ai_cache_hits_label = QLabel("0")
         self.ai_cache_misses_label = QLabel("0")
         self.ai_cache_size_label = QLabel("0")
-        self.ai_cache_hit_rate_label = QLabel("0%")
+        self.ai_cache_hit_rate_label = QLabel("--")
 
         stats_layout.addWidget(QLabel("命中次数:"), 0, 0)
         stats_layout.addWidget(self.ai_cache_hits_label, 0, 1)
@@ -1611,12 +1615,12 @@ class AIFeaturesControlPanel(QWidget):
                 cache_size = len(getattr(self.ai_prediction_service, '_predictions_cache', {}))
 
                 total = cache_hits + cache_misses
-                hit_rate = (cache_hits / total * 100) if total > 0 else 0
-
                 self.ai_cache_hits_label.setText(str(cache_hits))
                 self.ai_cache_misses_label.setText(str(cache_misses))
                 self.ai_cache_size_label.setText(str(cache_size))
-                self.ai_cache_hit_rate_label.setText(f"{hit_rate:.1f}%")
+                # 零样本命中率未知,不得假零
+                self.ai_cache_hit_rate_label.setText(
+                    f"{cache_hits / total * 100:.1f}%" if total > 0 else "--")
 
         except Exception as e:
             logger.warning(f"刷新AI缓存统计失败: {e}")

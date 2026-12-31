@@ -144,7 +144,7 @@ class ParameterGrid:
         elif isinstance(value, range):
             return list(value)
         elif isinstance(value, dict):
-            if 'start' in value and 'end' in value and 'step' in value:
+            if 'start' in value and 'end' in value:
                 return list(range(
                     value['start'],
                     value['end'],
@@ -171,8 +171,23 @@ class StrategyParameterOptimizer:
         import threading as _th
         self._optimize_lock = _th.RLock()
         self._rng = random.Random(42)
+        self._optimize_depth = 0
     
-    def optimize(
+    def optimize(self, objective_function, param_grid, config=None, train_bars=0, n_params=0, walk_forward_result=None):
+        # Serialize: _current_run/_rng are instance state; concurrent
+        # optimize() overwrote each other (lock existed but was never used).
+        with self._optimize_lock:
+            nested = self._optimize_depth > 0
+            prev_run, prev_rng = self._current_run, self._rng
+            self._optimize_depth += 1
+            try:
+                return self._optimize_impl(objective_function, param_grid, config, train_bars, n_params, walk_forward_result)
+            finally:
+                self._optimize_depth -= 1
+                if nested:
+                    self._current_run, self._rng = prev_run, prev_rng
+
+    def _optimize_impl(
         self,
         objective_function: Callable[[Dict[str, Any]], Tuple[TradingPerformanceMetrics, float]],
         param_grid: Dict[str, Any],
@@ -198,7 +213,8 @@ class StrategyParameterOptimizer:
         if config is None:
             config = OptimizationConfig()
         
-        run_id = f"opt_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        import uuid as _uuid
+        run_id = f"opt_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:8]}"
         run = OptimizationRun(
             run_id=run_id,
             config=config,
@@ -265,7 +281,8 @@ class StrategyParameterOptimizer:
             run.error_message = str(e)
             self.logger.error(f"优化失败: {e}")
         
-        return run
+        import copy as _copy
+        return _copy.deepcopy(run)  # 活引用返回可毒化_current_run/历史
     
     def _grid_search(
         self,
@@ -389,7 +406,7 @@ class StrategyParameterOptimizer:
             if len(value)==0: return []
             return list(value) if len(value)<=1000000 else [value[0], value[-1]]
         elif isinstance(value, dict):
-            if 'start' in value and 'end' in value and 'step' in value:
+            if 'start' in value and 'end' in value:
                 _r=range(value['start'], value['end'], value.get('step', 1))
                 if len(_r)==0: return []
                 return list(_r) if len(_r)<=1000000 else [_r[0], _r[-1]]
@@ -482,12 +499,15 @@ class StrategyParameterOptimizer:
     
     def get_best_parameters(self, n_top: int = 5) -> List[Dict[str, Any]]:
         """获取最佳参数组合"""
-        if not self._current_run or not self._current_run.results:
+        if isinstance(n_top, bool) or not isinstance(n_top, int) or n_top <= 0:
             return []
-        if getattr(self._current_run, 'status', None) == 'failed':
+        run = self._current_run
+        if not run or not run.results:
+            return []
+        if getattr(run, 'status', None) == 'failed':
             return []  # failed终态不得交付best参数
         import math as _math
-        _res = [r for r in self._current_run.results
+        _res = [r for r in list(run.results)
                 if r.score is not None and _math.isfinite(r.score)]
         if not _res:
             return []

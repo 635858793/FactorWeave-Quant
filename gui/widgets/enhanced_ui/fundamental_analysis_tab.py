@@ -518,6 +518,7 @@ class FundamentalAnalysisTab(QWidget):
         self.health_score_progress = QProgressBar()
         self.health_score_progress.setRange(0, 100)
         self.health_score_progress.setTextVisible(True)
+        self.health_score_progress.setFormat('未评估')
         score_layout.addWidget(self.health_score_progress)
 
         layout.addWidget(score_group)
@@ -564,6 +565,7 @@ class FundamentalAnalysisTab(QWidget):
         self.growth_score_progress = QProgressBar()
         self.growth_score_progress.setRange(0, 100)
         self.growth_score_progress.setTextVisible(True)
+        self.growth_score_progress.setFormat('未评估')
         growth_score_layout.addWidget(self.growth_score_progress)
 
         layout.addWidget(growth_score_group)
@@ -673,6 +675,7 @@ class FundamentalAnalysisTab(QWidget):
             logger.info(f"基本面分析股票代码已切换到: {symbol}")
 
     def _on_report_type_changed(self, report_type: str):
+        self.financial_table.setRowCount(0)  # 迭代129: 切类型清旧表不冒充新类型
         self._fetch_generation+=1
         import asyncio
         asyncio.create_task(self._fetch_financial_data(self._fetch_generation,self.current_symbol))
@@ -725,8 +728,10 @@ class FundamentalAnalysisTab(QWidget):
                 self._update_financial_chart()
 
                 logger.info(f"获取 {self.current_symbol} 财务数据成功")
-
+            else:
+                self.financial_table.setRowCount(0); self.error_occurred.emit("财务数据获取失败/无数据")
         except Exception as e:
+            self.financial_table.setRowCount(0)
             logger.error(f"获取财务数据失败: {e}")
 
     async def _fetch_announcement_data(self, _gen=None, _sym=None):
@@ -757,8 +762,10 @@ class FundamentalAnalysisTab(QWidget):
                 self._update_announcement_table()
 
                 logger.info(f"获取 {self.current_symbol} 公告数据成功，共 {len(announcements)} 条")
-
+            else:
+                self.announcement_table.setRowCount(0)
         except Exception as e:
+            self.announcement_table.setRowCount(0)
             logger.error(f"获取公告数据失败: {e}")
 
     async def _fetch_rating_data(self, _gen=None, _sym=None):
@@ -788,8 +795,10 @@ class FundamentalAnalysisTab(QWidget):
                 self._update_rating_stats()
 
                 logger.info(f"获取 {self.current_symbol} 评级数据成功")
-
+            else:
+                self.rating_table.setRowCount(0)
         except Exception as e:
+            self.rating_table.setRowCount(0)
             logger.error(f"获取评级数据失败: {e}")
 
 
@@ -1035,8 +1044,8 @@ class FundamentalAnalysisTab(QWidget):
                            self.valuation_indicators, self.risk_indicators):
                 for label in labels.values():
                     label.setText("—")
-            self.health_score_progress.setValue(0)
-            self.growth_score_progress.setValue(0)
+            self.health_score_progress.setValue(0); self.health_score_progress.setFormat('未评估')
+            self.growth_score_progress.setValue(0); self.growth_score_progress.setFormat('未评估')
             return
 
         # 根据评分设置颜色
@@ -1062,7 +1071,7 @@ class FundamentalAnalysisTab(QWidget):
         financial_health = analysis_result.get('financial_health', {})
         for key, value in financial_health.items():
             if key == 'score':
-                self.health_score_progress.setValue(value)
+                self.health_score_progress.setFormat('%p%'); self.health_score_progress.setValue(value)
             elif key in self.health_indicators:
                 if isinstance(value, (int, float)):
                     self.health_indicators[key].setText(f"{value:.2f}")
@@ -1073,7 +1082,7 @@ class FundamentalAnalysisTab(QWidget):
         growth_analysis = analysis_result.get('growth_analysis', {})
         for key, value in growth_analysis.items():
             if key == 'score':
-                self.growth_score_progress.setValue(value)
+                self.growth_score_progress.setFormat('%p%'); self.growth_score_progress.setValue(value)
             elif key in self.growth_indicators:
                 if isinstance(value, (int, float)):
                     self.growth_indicators[key].setText(f"{value:.2f}%")
@@ -1142,8 +1151,8 @@ class FundamentalAnalysisTab(QWidget):
             label.setText("--")
 
         # 重置进度条
-        self.health_score_progress.setValue(0)
-        self.growth_score_progress.setValue(0)
+        self.health_score_progress.setValue(0); self.health_score_progress.setFormat('未评估')
+        self.growth_score_progress.setValue(0); self.growth_score_progress.setFormat('未评估')
 
         # 清空公告详情
         self.announcement_title.setText("选择公告查看详情")

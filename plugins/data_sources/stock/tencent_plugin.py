@@ -37,6 +37,9 @@ import logging
 from datetime import datetime
 
 import pandas as pd
+
+def _empty_marked(reason="empty"):
+    _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
 import requests
 
 from core.data_source_extensions import (
@@ -81,7 +84,7 @@ class TencentIntradayProvider:
         try:
             market, code = cls._normalize_symbol(symbol)
             if market is None:
-                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))  # R3 unknown market fail-closed
+                _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='unknown_market'; return _e
             url = f"{_TENCENT_MINUTE_URL}?code={market}{code}"
             resp = requests.get(url, timeout=_REQUEST_TIMEOUT)
             resp.raise_for_status()
@@ -90,7 +93,7 @@ class TencentIntradayProvider:
             rows, trade_date = cls._parse_payload(payload, market + code)
             if not rows:
                 logger.warning("腾讯分时响应无数据: %s", symbol)
-                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
+                _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='empty_response'; _e.attrs['degraded']=True; return _e
 
             _req = cls._normalize_date(date)
             if date and not _req:
@@ -130,7 +133,7 @@ class TencentIntradayProvider:
                                 'vol': vol, 'amount': amount})
 
             if not records:
-                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
+                _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='no_valid_records'; _e.attrs['degraded']=True; return _e
             df = pd.DataFrame(records)
             df = df.set_index('datetime').sort_index()
             # 去重: 部分响应含 0930/0931 重复时段或集合竞价重复点, 保留后值
@@ -168,7 +171,7 @@ class TencentIntradayProvider:
 
         except Exception as e:
             logger.warning("腾讯分时接口调用失败 %s: %s", symbol, e)
-            return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
+            _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']=str(e); _e.attrs['degraded']=True; return _e
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -369,11 +372,11 @@ class TencentStockPlugin(IDataSourcePlugin):
     def get_kdata(self, symbol: str, freq: str = "D", start_date=None,
                   end_date=None, count=None, **kwargs) -> pd.DataFrame:
         """不声明 HISTORICAL_KLINE 能力, 仅防接口调用兜底"""
-        return pd.DataFrame()
+        return _empty_marked()
 
     def get_real_time_quotes(self, symbols) -> pd.DataFrame:
         """不声明 REAL_TIME_QUOTE 能力, 仅防接口调用兜底"""
-        return pd.DataFrame()
+        return _empty_marked()
 
     def get_minute_time_data(self, symbol: str, date: str = None) -> pd.DataFrame:
         """获取分时数据 (委托 TencentIntradayProvider 纯 HTTP 层)
@@ -390,7 +393,7 @@ class TencentStockPlugin(IDataSourcePlugin):
             return TencentIntradayProvider.fetch_intraday(symbol, date)
         except Exception as e:
             logger.warning("腾讯分时数据获取失败 %s: %s", symbol, e)
-            return pd.DataFrame()
+            return _empty_marked()
 
     def fetch_data(self, symbol: str, data_type: str,
                    start_date=None, end_date=None, **kwargs) -> pd.DataFrame:
@@ -409,7 +412,7 @@ class TencentStockPlugin(IDataSourcePlugin):
         if data_type in ('minute_time', 'intraday', 'intraday_data'):
             return self.get_minute_time_data(symbol, date=kwargs.get('date'))
         logger.debug("腾讯插件不支持数据类型: %s", data_type)
-        return pd.DataFrame()
+        return _empty_marked()
 
     def get_supported_data_types(self) -> list:
         """仅声明分时数据类型"""

@@ -71,6 +71,8 @@ class ConfigurablePlugin(ABC):
             self._config = default_config
 
             is_valid, error_msg = self.validate_config(self._config)
+            if is_valid:
+                self.load_error = None
             if not is_valid:
                 # 迭代101: 已保存禁用配置损坏/校验失败不得换默认启用复活
                 self._safe_log("warning", f"配置验证失败: {error_msg}，保持禁用")
@@ -112,7 +114,7 @@ class ConfigurablePlugin(ABC):
             config_to_save = self._config.copy()
             config_to_save['_last_updated'] = datetime.now().isoformat()
 
-            _tmp = self._config_file + '.tmp'
+            import uuid as _uuid; _tmp = self._config_file + '.' + _uuid.uuid4().hex[:8] + '.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(config_to_save, f, indent=2, ensure_ascii=False, allow_nan=False)
             os.replace(_tmp, self._config_file)

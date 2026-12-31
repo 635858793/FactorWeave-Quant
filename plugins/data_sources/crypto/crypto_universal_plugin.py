@@ -402,7 +402,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_kdata(
         self,
@@ -478,7 +479,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_real_time_price(
         self,
@@ -537,7 +539,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     # ---------- R275 扩展：真实数据获取辅助方法 ----------
 
@@ -639,7 +642,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             partial = True
         if end_date is not None and (df.empty or (pd.Timestamp(end_date) - df.index.max()).days > 2):
             partial = True
-        if limit and len(df) > int(limit):
+        if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+            df = df.iloc[0:0]
+        elif len(df) > int(limit):
             df = df.tail(int(limit))
             if start_date is not None:
                 partial = True  # 区间超限量被截断
@@ -675,7 +680,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         try:
             if exchange == 'binance':
-                params = {'symbol': sym, 'interval': iv, 'limit': min(int(limit or 500), 1000)}
+                params = {'symbol': sym, 'interval': iv, 'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 1000)}
                 if start_date:
                     params['startTime'] = int(start_date.timestamp() * 1000)
                 if end_date:
@@ -694,7 +699,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 return self._finalize_kline(df[['open', 'high', 'low', 'close', 'volume']], start_date, end_date, limit)
 
             elif exchange == 'okx':
-                params = {'instId': sym, 'bar': iv, 'limit': min(int(limit or 500), 300)}
+                params = {'instId': sym, 'bar': iv, 'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 300)}
                 body = self._session_get_json(f"{base_url}{endpoints['okx_candles']}", params)
                 if not body or body.get('code') != '0':
                     self.logger.warning(f"OKX 返回异常: {body}")
@@ -735,7 +740,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"从 {exchange} 获取 {symbol} K线失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _fetch_price_from_exchange(self, exchange: str, symbol: str) -> Optional[float]:
         """从指定交易所获取单个交易对实时价格"""

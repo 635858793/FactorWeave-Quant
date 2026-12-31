@@ -47,14 +47,15 @@ class ExecutionResult:
     simulated: bool = False
 
     def __post_init__(self):
-        if self.details is None:
-            self.details = {}
+        # 迭代121: 深拷贝 details,不得持有/改写调用方 dict 串单
+        self.details = __import__('copy').deepcopy(self.details) \
+            if isinstance(self.details, dict) else {}
         if not is_valid_exchange_order_id(self.exchange_order_id):
             self.exchange_order_id = None
         else:
             self.exchange_order_id = str(self.exchange_order_id).strip()
         self.simulated = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.simulated)
-        if self.simulated or self.details.get("simulated") is True:
+        if self.simulated or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.details.get("simulated")):
             self.simulated = True
             self.details["simulated"] = True
             if self.status == ExecutionStatus.SUCCESS:

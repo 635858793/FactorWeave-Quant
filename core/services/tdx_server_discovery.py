@@ -11,6 +11,8 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 import requests
+import ipaddress
+from core.bool_parsing import strict_bool
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -79,6 +81,7 @@ class TdxServerDiscoveryService:
         Returns:
             服务器列表，每个服务器包含host, port, status, response_time等信息
         """
+        include_online=strict_bool(include_online); test_connectivity=strict_bool(test_connectivity)
         logger.info("开始发现TDX服务器...")
 
         # 1. 收集服务器列表
@@ -137,6 +140,8 @@ class TdxServerDiscoveryService:
                 )
 
                 if response.status_code == 200:
+                    if len(response.content or b'') > 2_000_000:
+                        logger.warning(f"在线源响应过大拒绝 {source_url}"); continue
                     servers = self._parse_online_source(response.text, source_url)
                     online_servers.extend(servers)
                     logger.debug(f"从 {source_url} 获取到 {len(servers)} 个服务器")
@@ -146,6 +151,19 @@ class TdxServerDiscoveryService:
                 continue
 
         return online_servers
+
+    @staticmethod
+    def _valid_public_server(host, port):
+        try:
+            if isinstance(port,bool): return None
+            port=int(port)
+            if not (1<=port<=65535): return None
+            ip=ipaddress.ip_address(str(host).strip())
+            if ip.version!=4 or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                return None
+            return (str(ip), port)
+        except Exception:
+            return None
 
     def _parse_online_source(self, content: str, source_url: str) -> List[Tuple[str, int]]:
         """解析在线源内容"""
@@ -164,8 +182,12 @@ class TdxServerDiscoveryService:
 
         except Exception as e:
             logger.warning(f"解析在线源内容失败 {source_url}: {e}")
-
-        return servers
+        out=[]
+        for h,pt in servers:
+            v=self._valid_public_server(h,pt)
+            if v and v not in out: out.append(v)
+            if len(out)>=512: break
+        return out
 
     def _parse_python_hosts(self, content: str) -> List[Tuple[str, int]]:
         """解析Python格式的hosts文件"""
@@ -228,7 +250,7 @@ class TdxServerDiscoveryService:
     async def _test_servers_async(self, servers: List[Tuple[str, int]]) -> List[Dict]:
         """异步测试服务器连接性"""
         results = []
-
+        servers=[v for v in (self._valid_public_server(h,pt) for h,pt in list(servers)[:512]) if v]
         # 使用线程池进行并发测试
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             # 提交所有测试任务
@@ -484,7 +506,8 @@ def discover_servers() -> List[Dict]:
                 "ip": server[0],
                 "port": server[1],
                 "description": f"TDX服务器 {server[0]}",
-                "response_time": 0,
+                "response_time": None,
+                "status": "unknown", "verified": False, "last_tested": None,
                 "availability": "unknown"
             }
             for server in service.builtin_servers[:10]

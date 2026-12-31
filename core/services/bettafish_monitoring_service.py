@@ -700,6 +700,7 @@ class BettaFishMonitoringService:
             }
         except Exception as e:
             self.logger.error(f"Failed to collect system metrics: {e}")
+            self.last_collect_error = str(e)
             return {}
     
     def _collect_application_metrics(self) -> Dict[str, float]:
@@ -732,6 +733,7 @@ class BettaFishMonitoringService:
             
         except Exception as e:
             self.logger.error(f"Failed to collect application metrics: {e}")
+            self.last_collect_error = str(e)
             return {}
     
     async def _check_performance_thresholds(self):
@@ -1051,6 +1053,8 @@ class BettaFishMonitoringService:
             
         except Exception as e:
             self.logger.error(f"Failed to get performance metrics: {e}")
+            self.last_error = str(e)
+            self.last_metrics_degraded = True
             return []
     
     def generate_performance_report(self) -> Dict[str, Any]:
@@ -1060,12 +1064,26 @@ class BettaFishMonitoringService:
             
             # 组件健康摘要
             component_summary = {}
+            _interval = 30
+            try:
+                _interval = float(self.monitoring_config.get(
+                    "check_interval", 30) or 30)
+            except Exception:
+                _interval = 30
             for component_name, health in self.component_health.items():
+                # 迭代121: last_check 超 2x 检查间隔=陈旧,不得冒充 healthy
+                _age = None
+                try:
+                    _age = (report_time - health.last_check_time).total_seconds()
+                except Exception:
+                    _age = None
+                _stale = _age is None or _age < -60 or _age > 2 * _interval
                 component_summary[component_name] = {
-                    "status": health.status.value,
+                    "status": "unknown" if _stale else health.status.value,
+                    "stale": _stale,
                     "response_time": health.response_time,
-                    "success_rate": (health.success_count / (health.success_count + health.error_count) * 100) 
-                                  if (health.success_count + health.error_count) > 0 else 0,
+                    "success_rate": (health.success_count / (health.success_count + health.error_count) * 100)
+                                  if (health.success_count + health.error_count) > 0 else None,
                     "last_check": health.last_check_time.isoformat()
                 }
             

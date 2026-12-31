@@ -30,8 +30,10 @@ class StrategyDependency:
 
 def _parse_version(v):
     try:
-        parts=str(v).strip().lstrip('v').split('.')
-        return tuple(int(''.join(c for c in p if c.isdigit()) or 0) for p in parts)
+        s=str(v).strip().lstrip('v')
+        if not s or any(not p.isdigit() for p in s.split('.')):
+            return None
+        return tuple(int(p) for p in s.split('.'))
     except Exception:
         return None
 
@@ -63,7 +65,17 @@ class StrategyDependencyGraph:
     
     def add_dependency(self, dependency: StrategyDependency):
         """添加依赖关系"""
+        dependency=__import__('copy').deepcopy(dependency)
+        if isinstance(dependency.dependency_type,str):
+            try: dependency.dependency_type=DependencyType(dependency.dependency_type.lower())
+            except Exception: raise ValueError(f'未知dependency_type: {dependency.dependency_type}')
+        if not isinstance(dependency.strategy_name,str) or not dependency.strategy_name or not isinstance(dependency.dependency_name,str) or not dependency.dependency_name:
+            raise ValueError('依赖名须非空字符串')
         with self._lock:
+            if len(self._dependencies)>=4096 and dependency.strategy_name not in self._dependencies:
+                raise ValueError('依赖图超4096上限')
+            if len(self._dependencies.get(dependency.strategy_name,[]))>=64:
+                raise ValueError('单策略依赖超64上限')
             if dependency.strategy_name not in self._dependencies:
                 self._dependencies[dependency.strategy_name] = []
             # 同三元组去重幂等,防图膨胀
@@ -96,11 +108,13 @@ class StrategyDependencyGraph:
     
     def get_dependencies(self, strategy_name: str) -> List[StrategyDependency]:
         """获取策略的所有依赖"""
-        return __import__('copy').deepcopy(self._dependencies.get(strategy_name, []))
+        with self._lock:
+            return __import__('copy').deepcopy(self._dependencies.get(strategy_name, []))
     
     def get_dependents(self, strategy_name: str) -> List[StrategyDependency]:
         """获取依赖该策略的所有策略"""
-        return __import__('copy').deepcopy(self._reverse_dependencies.get(strategy_name, []))
+        with self._lock:
+            return __import__('copy').deepcopy(self._reverse_dependencies.get(strategy_name, []))
     
     def has_circular_dependency(self) -> Optional[List[str]]:
         """检测循环依赖
@@ -193,6 +207,12 @@ class StrategyDependencyGraph:
         Returns:
             Tuple[bool, List[str]]: (是否成功, 执行顺序列表)
         """
+        for strategy in strategy_names:
+            for dep in self._dependencies.get(strategy, []):
+                if dep.dependency_type==DependencyType.REQUIRED and dep.dependency_name not in strategy_names:
+                    return False, []
+                if dep.dependency_type==DependencyType.CONFLICT and dep.dependency_name in strategy_names:
+                    return False, []
         relevant_graph = StrategyDependencyGraph()
         for strategy in strategy_names:
             relevant_graph._dependencies.setdefault(strategy, [])

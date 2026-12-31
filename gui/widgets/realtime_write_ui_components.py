@@ -300,15 +300,7 @@ class IPMonitorWidget(QWidget):
         try:
             if not ip_stats:
                 logger.debug("IP监控: 接收到的ip_stats为空")
-                ip_stats = {
-                    'total_connections': 0,
-                    'active_servers': 0,
-                    'healthy_ips': 0,
-                    'limited_ips': 0,
-                    'failed_ips': 0,
-                    'ip_stats': [],
-                    'error_message': '数据为空'
-                }
+                ip_stats = {'ip_stats': [], 'error_message': '数据为空'}  # 缺失显--不假零
 
             # 检查是否有错误信息
             error_message = ip_stats.get('error_message', '')
@@ -317,23 +309,23 @@ class IPMonitorWidget(QWidget):
 
             # 更新摘要信息
             if hasattr(self, 'healthy_ips_label'):
-                healthy_ips = ip_stats.get('healthy_ips', 0)
+                healthy_ips = ip_stats.get('healthy_ips', '--')
                 self.healthy_ips_label.setText(str(healthy_ips))
                 # 如果没有健康IP且有错误信息，显示警告颜色
-                if healthy_ips == 0 and error_message:
+                if healthy_ips in (0,'--') and error_message:
                     self.healthy_ips_label.setStyleSheet("color: orange; font-weight: bold;")
 
             if hasattr(self, 'limited_ips_label'):
-                self.limited_ips_label.setText(str(ip_stats.get('limited_ips', 0)))
+                self.limited_ips_label.setText(str(ip_stats.get('limited_ips', '--')))
 
             if hasattr(self, 'failed_ips_label'):
-                self.failed_ips_label.setText(str(ip_stats.get('failed_ips', 0)))
+                self.failed_ips_label.setText(str(ip_stats.get('failed_ips', '--')))
 
             if hasattr(self, 'total_connections_label'):
-                total_connections = ip_stats.get('total_connections', 0)
+                total_connections = ip_stats.get('total_connections', '--')
                 self.total_connections_label.setText(str(total_connections))
                 # 如果没有连接且有错误信息，显示警告颜色
-                if total_connections == 0 and error_message:
+                if total_connections in (0,'--') and error_message:
                     self.total_connections_label.setStyleSheet("color: orange; font-weight: bold;")
 
             # 更新IP详细统计表

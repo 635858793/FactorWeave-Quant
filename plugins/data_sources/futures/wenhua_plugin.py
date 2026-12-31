@@ -42,6 +42,15 @@ from core.cache_freshness import is_fresh_ts
 logger = logger.bind(module=__name__)
 
 
+
+def _empty_error_df(obj=None, msg=None):
+    """空表带错误标记:故障/无数据不冒充正常空结果。"""
+    df = pd.DataFrame()
+    _e = msg or getattr(obj, 'last_error', None) or 'empty_or_unavailable'
+    df.attrs.update({'error': str(_e), 'degraded': True, 'stale': True})
+    return df
+
+
 class WenhuaPlugin(HTTPAPIPluginTemplate):
     """
     文华财经期货数据源插件（生产级）
@@ -190,8 +199,15 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             ping_endpoint = self.config['api_endpoints']['ping']
             ping_response = self._request('GET', ping_endpoint, use_cache=False)
 
-            if ping_response is None:
-                self.logger.warning("文华财经API Ping失败，服务器不可达")
+            _bad = ping_response is None or (isinstance(ping_response, dict) and bool(
+                ping_response.get('error')
+                or ping_response.get('success') is False
+                or (isinstance(ping_response.get('success'), str)
+                    and ping_response['success'].strip().lower() in ('false','0','no'))
+                or (ping_response.get('code') is not None
+                    and str(ping_response.get('code')) not in ('0','200','00000'))))
+            if _bad:
+                self.logger.warning("文华财经API Ping失败，服务器不可达或业务错误")
                 # R248: 原实现"ping失败也返回True"导致连接验证形同虚设，
                 # 与 R247 验证标准不一致（服务器不可达应判连接失败）
                 return False
@@ -295,7 +311,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             instruments_info = self.get_instruments_info()
 
             if not instruments_info or 'data' not in instruments_info:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             symbols_data = []
 
@@ -319,7 +335,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取合约列表失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_kdata(
         self,
@@ -345,7 +361,9 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
-            wenhua_interval = interval_mapping.get(interval, 'D')
+            wenhua_interval = interval_mapping.get(interval)
+            if wenhua_interval is None:
+                raise ValueError(f'unsupported_interval:{interval}')
 
             # 构建请求参数
             endpoint = self.config['api_endpoints']['kline']
@@ -366,11 +384,11 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
             if not response or 'data' not in response:
                 self.logger.warning(f"无法从文华财经API获取K线数据 {symbol}，返回空数据")
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 转换为DataFrame
             df = pd.DataFrame(data)
@@ -381,8 +399,11 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             elif 'date' in df.columns:
                 df['datetime'] = pd.to_datetime(df['date'])
             else:
-                # 如果没有时间字段，生成一个
-                df['datetime'] = pd.date_range(end=datetime.now(), periods=len(df), freq='D')
+                self.logger.warning(f"文华K线无时间字段拒绝编造日期 {symbol}")
+                return _empty_error_df(self)
+            if not {'open','high','low','close'}.issubset(df.columns):
+                self.logger.warning(f"文华K线缺主列拒绝残缺成功 {symbol}: {list(df.columns)}")
+                return _empty_error_df(self)
 
             numeric_cols = ['open', 'high', 'low', 'close', 'volume', 'amount', 'open_interest']
 
@@ -404,7 +425,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_real_time_quotes(self, symbols: Optional[List[str]] = None) -> pd.DataFrame:
         """
@@ -427,11 +448,11 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
             if not response or 'data' not in response:
                 self.logger.warning("无法从文华财经API获取实时行情，返回空数据")
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(data)
 
@@ -466,7 +487,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取实时行情失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, level: int = 5) -> Dict[str, Any]:
         """
@@ -489,16 +510,19 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or 'data' not in response:
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
 
             data = response.get('data', {})
             if not isinstance(data, dict) or not data.get('bids') or not data.get('asks'):
                 self.logger.warning(f"{symbol} 深度盘口为空/缺失,不构造空盘口成功")
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
             _ts = data.get('timestamp')
             if _ts is None:
                 self.logger.warning(f"{symbol} 深度缺源时间戳,不盖now冒充新鲜")
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
             def _levels(rows):
                 out=[]
                 for price, volume in rows:
@@ -521,7 +545,8 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
-            return {}
+            self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+            return {'error': self.last_error, 'degraded': True}
 
     def fetch_data(
         self,

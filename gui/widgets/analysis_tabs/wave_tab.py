@@ -32,7 +32,7 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
         try:
             self.hide_loading()
             if isinstance(results, dict) and results.get('error'):
-                self.status_label.setText("分析失败")
+                self._clear_stale_display(); self.status_label.setText("分析失败")
                 self.error_occurred.emit(results['error'])
                 return
             self.status_label.setText("分析完成")
@@ -47,8 +47,16 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
         except Exception as e:
             logger.error(f"分析完成处理失败: {e}")
 
+    def _clear_stale_display(self):
+        for _n in ('elliott_table','gann_table','fibonacci_table'):
+            _t=getattr(self,_n,None)
+            if _t is not None: _t.setRowCount(0)
+        for _n in ('prediction_text','report_text'):
+            _t=getattr(self,_n,None)
+            if _t is not None: _t.clear()
     def _update_wave_display(self, results):
-        """更新波浪显示"""
+        """更新波浪显示;先清旧。"""
+        self._clear_stale_display()
         # 更新艾略特波浪表格
         if 'elliott_waves' in results:
             self._update_elliott_table(results['elliott_waves'])

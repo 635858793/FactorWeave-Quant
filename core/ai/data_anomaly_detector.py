@@ -82,6 +82,18 @@ class AnomalyDetectionConfig:
     model_update_interval: int = 3600       # 模型更新间隔（秒）
     history_retention_days: int = 30        # 历史记录保留天数
 
+    def __post_init__(self):
+        # 迭代121: auto_repair "false" 不得真值启用自动改数据
+        from core.bool_parsing import strict_bool
+        self.auto_repair_enabled = strict_bool(
+            self.auto_repair_enabled, default=False)
+        for _f in ('enable_outlier_detection',
+                   'enable_missing_data_detection',
+                   'enable_duplicate_detection',
+                   'enable_temporal_detection',
+                   'enable_pattern_detection', 'learning_enabled'):
+            setattr(self, _f, strict_bool(getattr(self, _f), default=True))
+
 @dataclass
 class AnomalyRecord:
     """异常记录"""
@@ -300,6 +312,7 @@ class DataAnomalyDetector:
                     FROM anomaly_records
                     WHERE detection_time >= datetime('now', '-30 days')
                     ORDER BY detection_time DESC
+                    LIMIT 5000
                 """)
                 
                 for row in cursor.fetchall():
@@ -382,6 +395,8 @@ class DataAnomalyDetector:
                 for anomaly in detected_anomalies:
                     self.anomaly_records[anomaly.anomaly_id] = anomaly
                     self._save_anomaly_record(anomaly)
+                while len(self.anomaly_records) > 5000:  # 内存有界,DB仍全量
+                    self.anomaly_records.pop(next(iter(self.anomaly_records)))
                 
                 # 记录检测统计
                 detection_time = (datetime.now() - start_time).total_seconds()
@@ -402,7 +417,7 @@ class DataAnomalyDetector:
                 else:
                     self.last_detection_status = 'ok'
                     self.last_detection_error = None
-                return detected_anomalies
+                return __import__('copy').deepcopy(detected_anomalies)
                 
         except Exception as e:
             logger.error(f"异常检测失败: {e}")
@@ -1364,7 +1379,7 @@ class DataAnomalyDetector:
             # 按检测时间排序
             recent_anomalies.sort(key=lambda x: x.detection_time, reverse=True)
             
-            return __import__('copy').deepcopy(recent_anomalies[:limit])
+            return __import__('copy').deepcopy(recent_anomalies[:limit] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
             
         except Exception as e:
             logger.error(f"获取最近异常记录失败: {e}")

@@ -223,8 +223,9 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
     """
     try:
         from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
-        cache_key = f"fundamental_{getattr(stock, 'market', None) or getattr(stock, 'exchange', None) or 'unknown'}_{stock.code}"
-        if use_cache and data_cache:
+        _mkt = getattr(stock, 'market', None) or getattr(stock, 'exchange', None)
+        cache_key = f"fundamental_{_mkt}_{stock.code}" if _mkt else None  # 市场未知不共享缓存防串号
+        if use_cache and data_cache and cache_key:
             cached_data = data_cache.get(cache_key, namespace="data_loader")
             if cached_data is not None:
                 _v=validate_fundamental_data(cached_data.copy() if hasattr(cached_data,'copy') else cached_data)
@@ -251,7 +252,7 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
 
         df = handle_outliers(df)
 
-        if use_cache and data_cache:
+        if use_cache and data_cache and cache_key:
             from datetime import timedelta
             data_cache.set(cache_key, df.copy(), namespace="data_loader", ttl=timedelta(minutes=30))
 
@@ -293,6 +294,10 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
             errors.append(f"列 {col} 包含负值")
     if 'assets' in df.columns and len(df) and not (df['assets'] > 0).all():
         errors.append('assets须>0,全零行非真实基本面')
+    if 'report_period' in df.columns:
+        _rp = pd.to_datetime(df['report_period'], errors='coerce')
+        if (_rp > pd.Timestamp.now()).any():
+            errors.append('report_period含未来日期')
 
     return DataValidationResult(
         is_valid=len(errors) == 0,
@@ -586,8 +591,12 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
     if not df.index.is_monotonic_increasing: errors.append('索引乱序')
     try:
         _idx=pd.to_datetime(df.index,errors='coerce')
-        if _idx.notna().any() and (_idx>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): errors.append('索引含未来日期')
-    except Exception: pass
+        if _idx.notna().any():
+            _tz = getattr(_idx, 'tz', None)
+            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
+            if (_idx>_now+pd.Timedelta(days=1)).any(): errors.append('索引含未来日期')
+    except Exception as _e:
+        errors.append(f'未来日期检查失败未评估:{_e}')
     if 'close' in df.columns:
         if (df['close'] <= 0).any():
             errors.append("收盘价包含无效值")
@@ -598,11 +607,11 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
 
     # 检查OHLC关系
     if all(col in df.columns for col in ['open', 'high', 'low', 'close']):
-        if (df['high'] < df['low']).any():
+        if (pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['low'],errors='coerce')).any():
             errors.append("最高价小于最低价")
-        if ((df['high'] < df['open']) | (df['high'] < df['close'])).any():
+        if ((pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['open'],errors='coerce')) | (pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['close'],errors='coerce'))).any():
             errors.append("最高价小于开盘价或收盘价")
-        if ((df['low'] > df['open']) | (df['low'] > df['close'])).any():
+        if ((pd.to_numeric(df['low'],errors='coerce') > pd.to_numeric(df['open'],errors='coerce')) | (pd.to_numeric(df['low'],errors='coerce') > pd.to_numeric(df['close'],errors='coerce'))).any():
             errors.append("最低价大于开盘价或收盘价")
 
     return DataValidationResult(
@@ -676,7 +685,12 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                 if _dc0:
                     _dates = pd.to_datetime(df[_dc0], errors='coerce')
                     if _dates.notna().any():
-                        df = df.assign(_rd=_dates).sort_values('_rd')
+                        # 迭代125: 滤NaT/未来报告期再取最新,防无日期行截胡
+                        _df2 = df.assign(_rd=_dates)
+                        _df2 = _df2[_df2['_rd'].notna() & (_df2['_rd'] <= pd.Timestamp.now())]
+                        if _df2.empty:
+                            raise ValueError('基本面报告期全为未来/NaT,无有效历史报告')
+                        df = _df2.sort_values('_rd')
                 row = df.iloc[-1]
                 result = {v: row.get(k) for k, v in mapping.items()}
                 # PIT标记(迭代102): 报告期取日期列,无则明示未知不冒充
@@ -688,7 +702,9 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                         _period = None if pd.isna(_pd) else str(_pd.date())
                         break
                 result['report_period'] = _period
-                result['pit_known'] = _period is not None
+                result['report_period_known'] = _period is not None
+                result['announcement_date'] = None
+                result['pit_known'] = False  # 无公告日口径,报告期末!=可知日
                 _core = ('revenue', 'net_profit', 'assets', 'liabilities', 'equity')
                 import math as _m
                 for c in _core:
@@ -701,15 +717,28 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
         if not _got and hasattr(ak, 'stock_financial_analysis_indicator'):
             df = ak.stock_financial_analysis_indicator(symbol=stock_code)
             if df is not None and not df.empty:
-                # 这里字段名需根据实际接口调整
-                row = df.iloc[0]
-                result = {k: row.get(k) for k in df.columns}
+                _dc1 = next((c for c in ('日期','报告期','REPORT_DATE','date') if c in df.columns), None)
+                if _dc1:
+                    _d1 = pd.to_datetime(df[_dc1], errors='coerce')
+                    _df3 = df.assign(_rd=_d1)
+                    _df3 = _df3[_df3['_rd'].notna() & (_df3['_rd'] <= pd.Timestamp.now())]
+                    if _df3.empty:
+                        raise ValueError('基本面报告期全为未来/NaT,无有效历史报告')
+                    df = _df3.sort_values('_rd')
+                    row = df.iloc[-1]
+                else:
+                    row = df.iloc[0]
+                result = {k: row.get(k) for k in df.columns if k != '_rd'}
+                result['report_period'] = str(row.get('_rd').date()) if _dc1 and pd.notna(row.get('_rd')) else None
+                result['announcement_date'] = None
+                result['pit_known'] = False
+                result['degraded'] = 'fundamental_fallback_no_pit'
                 return pd.DataFrame([result])
         if not _got:
             raise ImportError("当前akshare版本不支持主流A股财报接口或返空，请升级akshare >= 1.11.0")
     except Exception as e:
         logger.info(f"akshare获取财务数据失败: {str(e)}")
-        return pd.DataFrame()
+        _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
 def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> Dict[str, Any]:
     """
@@ -774,34 +803,76 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
                     report['quality_score'] -= 5
     # 价格关系异常
     if all(c in df.columns for c in ['high', 'low']):
-        if (df['high'] < df['low']).any():
+        if (pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['low'],errors='coerce')).any():
             report['price_relation_errors'].append('high < low')
             report['quality_score'] -= 5
     if all(c in df.columns for c in ['high', 'open', 'close']):
-        if ((df['high'] < df['open']) | (df['high'] < df['close'])).any():
+        if ((pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['open'],errors='coerce')) | (pd.to_numeric(df['high'],errors='coerce') < pd.to_numeric(df['close'],errors='coerce'))).any():
             report['price_relation_errors'].append('high < open/close')
             report['quality_score'] -= 5
     if all(c in df.columns for c in ['low', 'open', 'close']):
-        if ((df['low'] > df['open']) | (df['low'] > df['close'])).any():
+        if ((pd.to_numeric(df['low'],errors='coerce') > pd.to_numeric(df['open'],errors='coerce')) | (pd.to_numeric(df['low'],errors='coerce') > pd.to_numeric(df['close'],errors='coerce'))).any():
             report['price_relation_errors'].append('low > open/close')
             report['quality_score'] -= 5
-    # 业务逻辑异常（如财务负值、比率超常）
+    # 负PE/ROE是真实亏损信息非数据错误,只记录不扣分
     for col in ['pe', 'pb', 'roe']:
-        if col in df.columns:
-            if (df[col] < 0).any():
-                report['logic_errors'].append(f'{col} 存在负值')
-                report['quality_score'] -= 2
+        if col in df.columns and (pd.to_numeric(df[col], errors='coerce') < 0).any():
+            report['logic_errors'].append(f'{col} 存在负值(信息项)')
     # 字段分布统计
     for col in ['close', 'volume', 'pe', 'pb']:
         if col in df.columns:
-            desc = df[col].describe().to_dict()
-            report['field_distributions'][col] = desc
+            desc = pd.to_numeric(df[col], errors='coerce').describe().to_dict()
+            report['field_distributions'][col] = {k: (float(v) if v is not None and np.isfinite(v) else None) for k, v in desc.items()}
     for _c in ('open','high','low','close'):
         if _c in df.columns and len(df) and not np.isfinite(pd.to_numeric(df[_c],errors='coerce')).any():
             report['quality_score']=min(report['quality_score'],10); report['errors'].append(f'{_c}_all_nonfinite')
+    if report['missing_fields']:
+        report['quality_score'] = min(report['quality_score'], 10)
+        report['errors'].append('missing_required_columns')
+    for _c in ('open','high','low','close','volume'):
+        if _c in df.columns and len(df):
+            _v = pd.to_numeric(df[_c], errors='coerce')
+            _bad = float((~np.isfinite(_v) | (_v <= 0)).mean())
+            if _bad > 0.3:
+                report['quality_score'] = min(report['quality_score'], 10)
+                report['errors'].append(f'{_c}_bad_ratio_{_bad:.2f}')
+            elif _bad > 0.1:
+                report['quality_score'] = min(report['quality_score'], 59)
+                report['errors'].append(f'{_c}_bad_ratio_{_bad:.2f}')
+            elif _bad > 0:
+                report['quality_score'] = min(report['quality_score'], 59)
+                report['errors'].append(f'{_c}_bad_ratio_{_bad:.4f}')
+    # 价格关系错误按行比例封顶进errors
+    if len(df) and all(c in df.columns for c in ('open','high','low','close')):
+        _o,_h,_l,_cl = (pd.to_numeric(df[c], errors='coerce') for c in ('open','high','low','close'))
+        _rel_bad = float(((_h < _l) | (_h < _o) | (_h < _cl) | (_l > _o) | (_l > _cl)).mean())
+        if _rel_bad > 0.1:
+            report['quality_score'] = min(report['quality_score'], 10)
+            report['errors'].append(f'price_relation_bad_ratio_{_rel_bad:.2f}')
+        elif _rel_bad > 0:
+            report['quality_score'] = min(report['quality_score'], 59)
+            report['errors'].append(f'price_relation_bad_ratio_{_rel_bad:.2f}')
+    # 重复/乱序日期
+    for _dc in ('date','datetime','timestamp'):
+        if _dc in df.columns and len(df):
+            _t = pd.to_datetime(df[_dc], errors='coerce')
+            if _t.isna().any():
+                report['errors'].append(f'{_dc}_unparseable')
+                report['quality_score'] = min(report['quality_score'], 59)
+            if (_t > pd.Timestamp.now() + pd.Timedelta(days=1)).any():
+                report['errors'].append(f'{_dc}_future')
+                report['quality_score'] = min(report['quality_score'], 59)
+            _sym = next((c for c in ('symbol','code','stock_code') if c in df.columns), None)
+            _dup = df.assign(_t=_t).duplicated(subset=[_sym,'_t']).any() if _sym else _t.duplicated().any()
+            if _dup:
+                report['errors'].append(f'{_dc}_duplicated')
+                report['quality_score'] = min(report['quality_score'], 59)
+            break
+    report['is_valid'] = not report['errors'] and report['quality_score'] >= 60
     if len(df) == 0:
         report['quality_score'] = 0
         report['errors'].append('empty_dataframe')
+        report['is_valid'] = False
     report['quality_score'] = max(0, min(100, report['quality_score']))
     # 预处理修正记录（留空，后续补充）
     return report

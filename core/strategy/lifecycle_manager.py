@@ -214,6 +214,9 @@ class StrategyLifecycleManager:
         """
         try:
             with self._lock:
+                if not isinstance(stage, LifecycleStage):
+                    self.logger.warning(f"策略阶段类型非法拒绝: {stage!r}")
+                    return False
                 instance = self._strategy_instances.get(strategy_name)
                 if not instance:
                     self.logger.warning(f"策略实例不存在: {strategy_name}")
@@ -279,17 +282,17 @@ class StrategyLifecycleManager:
                     instance = self._strategy_instances[strategy_name]
                     _was_terminal = instance.current_stage in (
                         LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED)
+                    if (strategy_name not in self._terminal_tombstones
+                            and len(self._terminal_tombstones)>=4096):
+                        self.logger.error('终态墓碑容量耗尽(4096),拒绝移除防复活')
+                        return False
                     instance.add_event(
                         LifecycleStage.TERMINATED,
                         "strategy_removed",
                         success=True
                     )
-                    if (_was_terminal and strategy_name not in self._terminal_tombstones
-                            and len(self._terminal_tombstones)>=4096):
-                        self.logger.error('终态墓碑容量耗尽(4096),拒绝移除防复活')
-                        return False
                     del self._strategy_instances[strategy_name]
-                    if _was_terminal: self._terminal_tombstones[strategy_name]=True
+                    self._terminal_tombstones[strategy_name]=True  # 非终态移除同样留墓碑防同名复活
                     if not _was_terminal:
                         self._lifecycle_stats['active_instances'] = max(
                             0, self._lifecycle_stats['active_instances'] - 1)
@@ -352,7 +355,7 @@ def get_lifecycle_manager() -> StrategyLifecycleManager:
             _lifecycle_manager = StrategyLifecycleManager()
         elif getattr(_lifecycle_manager, '_shutdown', False):
             _old=_lifecycle_manager; _new=StrategyLifecycleManager()
-            from collections import OrderedDict as _OD2; _new._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)])
+            from collections import OrderedDict as _OD2; _new._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)]); _new._strategy_instances={k:v for k,v in _old._strategy_instances.items() if v.current_stage not in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)}; _new._lifecycle_stats=dict(getattr(_old,'_lifecycle_stats',{})) or _new._lifecycle_stats
             _lifecycle_manager=_new
 
         return _lifecycle_manager

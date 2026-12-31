@@ -517,6 +517,7 @@ class IncrementalUpdateRecorder:
         update_type: Optional[str] = None,
         limit: int = 100
     ) -> List[UpdateHistoryItem]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         Get task history with optional filters
 

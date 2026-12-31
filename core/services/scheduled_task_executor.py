@@ -143,6 +143,7 @@ class ScheduledTaskExecutor(QObject):
                     if _due.replace(second=0, microsecond=0) < now.replace(second=0, microsecond=0):
                         self.missed_runs.append({'task_id': task.task_id, 'scheduled_at': _due.isoformat(),
                                                  'detected_at': now.isoformat()})
+                        del self.missed_runs[:-500]  # 有界台账,防长驻无界增长
                         logger.warning(f"定时任务漏跑补执行: {task.task_id} 应于{_due}执行")
                     try:
                         _ok=self._execute_task(task.task_id)

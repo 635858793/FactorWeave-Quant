@@ -231,10 +231,13 @@ class BettaFishDashboard(QWidget):
 
     def _update_dashboard(self):
         """更新仪表板数据"""
+        _panel_err=False
+        for panel in self._panels.values():
+            if hasattr(panel, 'update_data'):
+                try: panel.update_data()
+                except Exception as e:
+                    _panel_err=True; logger.error(f"面板更新失败: {e}")
         try:
-            for panel in self._panels.values():
-                if hasattr(panel, 'update_data'):
-                    panel.update_data()
 
             self.last_update_label.setText(f"刷新尝试：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}（各面板数据时间见其标记）")
 
@@ -242,14 +245,25 @@ class BettaFishDashboard(QWidget):
 
             self.data_updated.emit()
 
+            if _panel_err:
+                self.system_status_label.setText("● 系统状态：刷新部分失败")
+                self.system_status_label.setStyleSheet("color: orange; font-weight: bold;")
         except Exception as e:
             logger.error(f"更新仪表板失败: {e}")
+            try:
+                self.system_status_label.setText("● 系统状态：刷新失败")
+                self.system_status_label.setStyleSheet("color: red; font-weight: bold;")
+                self.data_source_label.setText("● 数据源：未知")
+                self.data_source_label.setStyleSheet("color: gray; font-weight: bold;")
+            except Exception: pass
 
     def _update_status_indicators(self):
         """更新状态指示器"""
         try:
             if self._monitoring_service and hasattr(self._monitoring_service, 'is_connected'):
-                connected = self._monitoring_service.is_connected()
+                from core.bool_parsing import strict_bool as _sb
+                try: connected = _sb(self._monitoring_service.is_connected())
+                except Exception: connected=False
                 if connected:
                     self.system_status_label.setText("● 系统状态：运行中")
                     self.system_status_label.setStyleSheet("color: green; font-weight: bold;")
@@ -261,7 +275,7 @@ class BettaFishDashboard(QWidget):
                     self.data_source_label.setText("● 数据源：未连接")
                     self.data_source_label.setStyleSheet("color: red; font-weight: bold;")
             elif self._bettafish_agent and hasattr(self._bettafish_agent, 'is_ready'):
-                if self._bettafish_agent.is_ready():
+                if (lambda v: v is True)(self._bettafish_agent.is_ready()):
                     self.system_status_label.setText("● 系统状态：运行中")
                     self.system_status_label.setStyleSheet("color: green; font-weight: bold;")
                     self.data_source_label.setText("● 数据源：已连接")
@@ -278,6 +292,10 @@ class BettaFishDashboard(QWidget):
                 self.data_source_label.setStyleSheet("color: gray; font-weight: bold;")
         except Exception as e:
             logger.error(f"更新状态指示器失败: {e}")
+            try:
+                self.system_status_label.setText("● 系统状态：未知")
+                self.data_source_label.setText("● 数据源：未知")
+            except Exception: pass
 
     def _refresh_dashboard(self):
         """刷新仪表板"""

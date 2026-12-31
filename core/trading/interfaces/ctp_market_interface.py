@@ -23,7 +23,7 @@ try:
     from ctpbee import CtpBee, CtpbeeApi
     from ctpbee.constant import TickData, ContractData, BarData
     CTP_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
     CTP_AVAILABLE = False
     logger.warning("ctpbee未安装，请安装: pip install ctpbee")
 
@@ -64,17 +64,25 @@ class MarketDataApi(CtpbeeApi if CTP_AVAILABLE else object):
         if CTP_AVAILABLE:
             super().__init__(name)
         self.parent = parent
+        self._generation = getattr(parent, '_session_generation', 0)  # 迭代129: 捕获会话世代
         self._contracts: Dict[str, ContractData] = {}
+
+    def _stale(self):
+        return (self.parent is None
+                or getattr(self.parent, '_session_generation', 0) != self._generation
+                or (getattr(self.parent, '_api', None) is not None and self.parent._api is not self))
 
     def on_init(self, init: bool) -> None:
         """初始化完成回调"""
         logger.info(f"CTP行情API初始化完成: {init}")
+        if self._stale(): return  # 旧会话迟到init不确认新会话登录
         if self.parent:
             self.parent._on_api_init(init)
 
     def on_tick(self, tick: TickData) -> None:
         """行情数据回调"""
         try:
+            if self._stale(): return
             if self.parent:
                 self.parent._on_tick_data(tick)
         except Exception as e:
@@ -83,7 +91,13 @@ class MarketDataApi(CtpbeeApi if CTP_AVAILABLE else object):
     def on_contract(self, contract: ContractData) -> None:
         """合约信息回调"""
         try:
-            self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
+            if self._stale(): return
+            if (contract.local_symbol in self._contracts
+                    or len(self._contracts) < 20000):
+                self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
+            else:
+                logger.error(f"CTP合约表超上限拒绝新合约: {contract.local_symbol}")
+                return
             if self.parent:
                 self.parent._on_contract_data(contract)
         except Exception as e:
@@ -122,6 +136,7 @@ class CTPMarketInterface:
         self._app: Optional[CtpBee] = None
         self._api: Optional[MarketDataApi] = None
         self._init_complete = False
+        self._session_generation = 0
         self._login_timeout = 10.0  # 等待初始化回调秒数,超时不冒充已登录
 
         logger.info(f"初始化CTP行情接口: {self.config.broker_id}/{self.config.investor_id} (模拟环境: {self.config.use_simulation})")
@@ -228,6 +243,9 @@ class CTPMarketInterface:
                 logger.error("CTP行情前置地址未配置")
                 return False
 
+            if getattr(self,'_app',None) is not None:
+                if not self.disconnect():
+                    return False
             self._create_app()
 
             logger.info(f"连接CTP行情前置: {self.config.quote_front}")
@@ -256,6 +274,8 @@ class CTPMarketInterface:
                 logger.error("ctpbee未安装，无法登录CTP行情账户")
                 return False
 
+            if self._logged_in and getattr(self,'_init_complete',False) is True:
+                return True
             self._init_complete = False
             self._start_app()
             _deadline = time.time() + self._login_timeout
@@ -289,6 +309,9 @@ class CTPMarketInterface:
                 return False
         self._logged_in = False
         self._connected = False
+        self._init_complete = False
+        self._session_generation = getattr(self,'_session_generation',0)+1
+        self._contracts.clear()
         self._subscriptions.clear()
         with self._data_lock:
             self._market_data.clear()
@@ -415,6 +438,8 @@ class CTPMarketInterface:
             Dict[str, CTPMarketData]: 行情数据字典
         """
         try:
+            if not getattr(self,'_logged_in',False):
+                self.last_quotes_error = 'not_logged_in'; return {}
             with self._data_lock:
                 import copy as _copy
                 _now = datetime.now()
@@ -428,7 +453,8 @@ class CTPMarketInterface:
                         _age = (_now - _dt).total_seconds()
                         if _age < -60 or _age > 300:
                             continue
-                        if not (float(_price) == float(_price)) or float(_price) <= 0:
+                        import math as _mm
+                        if not _mm.isfinite(float(_price)) or float(_price) <= 0:
                             continue
                     except Exception:
                         continue
@@ -508,6 +534,8 @@ class CTPMarketInterface:
 
     def _on_tick_data(self, tick: TickData):
         """处理行情数据"""
+        if getattr(self,'_app',None) is None:
+            self.last_error='stale_session_tick'; return
         try:
             ctp_data = CTPMarketData(
                 symbol=tick.local_symbol,
@@ -530,11 +558,28 @@ class CTPMarketInterface:
             )
 
             import math as _m
+            _tdt = getattr(tick, 'datetime', None)
+            if _tdt is None:
+                logger.warning(f"CTP tick无源时间丢弃: {tick.local_symbol}"); return
+            try:
+                _now = datetime.now(_tdt.tzinfo) if getattr(_tdt,'tzinfo',None) else datetime.now()
+                if (_tdt - _now).total_seconds() > 60:
+                    logger.warning(f"CTP tick未来时间丢弃防毒化: {tick.local_symbol} {_tdt}"); return
+            except Exception:
+                logger.warning(f"CTP tick时间异常丢弃: {tick.local_symbol}"); return
             if isinstance(tick.last_price,bool) or not isinstance(tick.last_price,(int,float)) or not _m.isfinite(tick.last_price) or tick.last_price <= 0:
                 logger.warning(f"CTP tick价格非法丢弃: {tick.local_symbol} {tick.last_price!r}")
                 return
             with self._data_lock:
-                self._market_data[tick.local_symbol] = ctp_data
+                _prev = self._market_data.get(tick.local_symbol)
+                if _prev is not None and getattr(_prev,'datetime',None) and tick.datetime and tick.datetime < _prev.datetime:
+                    logger.warning(f"CTP tick乱序旧价丢弃: {tick.local_symbol}"); return
+                if (tick.local_symbol in self._market_data
+                        or len(self._market_data) < 20000):
+                    self._market_data[tick.local_symbol] = ctp_data
+                else:
+                    logger.error(f"CTP行情表超上限拒绝新合约: {tick.local_symbol}")
+                    return
 
             logger.debug(f"CTP行情更新: {tick.local_symbol} 价格={tick.last_price:.2f}")
 
@@ -545,7 +590,7 @@ class CTPMarketInterface:
                         symbol=tick.local_symbol,
                         price=tick.last_price,
                         volume=tick.volume,
-                        timestamp=datetime.now()
+                        timestamp=tick.datetime
                     )
                 except Exception as e:
                     logger.error(f"发布行情更新事件失败: {e}")
@@ -556,6 +601,8 @@ class CTPMarketInterface:
     def _on_contract_data(self, contract: ContractData):
         """处理合约信息"""
         try:
+            if contract.local_symbol not in self._contracts and len(self._contracts) >= 20000:
+                logger.error(f"CTP合约表超上限拒绝: {contract.local_symbol}"); return
             self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
             logger.debug(f"收到合约信息: {contract.local_symbol}")
 

@@ -342,6 +342,10 @@ class SentimentMonitorPanel(QWidget):
             logger.error(f"更新舆情数据失败: {e}")
             self._sentiment_data = {'_data_loaded': False}
             self._data_stale = True; self._last_refresh_error = str(e)
+            try: self._update_gauges()
+            except Exception: pass
+            try: self._update_key_events()
+            except Exception: pass
 
     def _update_gauges(self):
         """更新舆情仪表盘"""
@@ -354,25 +358,25 @@ class SentimentMonitorPanel(QWidget):
             return
 
         _v=self._sentiment_data.get('overall_sentiment')
-        overall_value = int(_v * 100) if _v is not None else 0
+        overall_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         overall_gauge, overall_label = getattr(self, '\u6574\u4f53\u8206\u60c5_gauge')
         overall_gauge.setValue(overall_value)
         overall_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
         _v=self._sentiment_data.get('market_sentiment')
-        market_value = int(_v * 100) if _v is not None else 0
+        market_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         market_gauge, market_label = getattr(self, '\u5e02\u573a\u60c5\u7eea_gauge')
         market_gauge.setValue(market_value)
         market_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
         _v=self._sentiment_data.get('social_sentiment')
-        social_value = int(_v * 100) if _v is not None else 0
+        social_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         social_gauge, social_label = getattr(self, '\u793e\u4ea4\u8206\u60c5_gauge')
         social_gauge.setValue(social_value)
         social_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
         _v=self._sentiment_data.get('news_sentiment')
-        news_value = int(_v * 100) if _v is not None else 0
+        news_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         news_gauge, news_label = getattr(self, '\u65b0\u95fb\u8206\u60c5_gauge')
         news_gauge.setValue(news_value)
         news_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
@@ -386,7 +390,7 @@ class SentimentMonitorPanel(QWidget):
             return
         
         # 提取时间戳和数值
-        timestamps = [item.get('timestamp', datetime.now()) for item in trend_data]
+        timestamps = [item.get('timestamp') for item in trend_data]
         market_values = [item.get('market_sentiment') for item in trend_data]
         social_values = [item.get('social_sentiment') for item in trend_data]
         news_values = [item.get('news_sentiment') for item in trend_data]
@@ -419,7 +423,7 @@ class SentimentMonitorPanel(QWidget):
             item = QListWidgetItem()
             
             # 设置事件文本
-            event_time = event.get('timestamp', datetime.now())
+            event_time = event.get('timestamp')
             event_title = event.get('title', '未知事件')
             event_sentiment = event.get('sentiment_score')
             
@@ -435,7 +439,7 @@ class SentimentMonitorPanel(QWidget):
             
             # 设置文本
             _es=f"{event_sentiment:.2f}" if event_sentiment is not None else "N/A"
-            item.setText(f"{event_time.strftime('%H:%M:%S')} - {event_title} (情绪: {_es})")
+            item.setText(f"{event_time.strftime('%H:%M:%S') if hasattr(event_time,'strftime') else '--'} - {event_title} (情绪: {_es})")
             
             # 存储事件数据
             item.setData(Qt.UserRole, event)
@@ -470,13 +474,13 @@ class SentimentMonitorPanel(QWidget):
             event_data = current_item.data(Qt.UserRole)
             
             # 更新事件详情
-            event_time = event_data.get('timestamp', datetime.now())
+            event_time = event_data.get('timestamp')
             event_title = event_data.get('title', '未知事件')
             event_description = event_data.get('description', '无描述')
             event_sentiment = event_data.get('sentiment_score')
             
             # 更新详情标签
-            detail_text = f"时间: {event_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            detail_text = f"时间: {event_time.strftime('%Y-%m-%d %H:%M:%S') if hasattr(event_time,'strftime') else '--'}\n"
             detail_text += f"事件: {event_title}\n"
             detail_text += f"情绪值: {event_sentiment:.2f}\n" if event_sentiment is not None else "情绪值: 未接入\n"
             detail_text += f"描述: {event_description}"

@@ -607,7 +607,8 @@ class IntelligentDataRouter:
 
         except Exception as e:
             logger.error(f"获取插件性能指标失败: {e}")
-            return {} if not plugin_id else None
+            self.last_error = str(e)
+            return {'error': str(e), 'degraded': True} if not plugin_id else None
 
     def get_routing_stats(self) -> Dict[str, Any]:
         """获取路由统计"""
@@ -620,14 +621,15 @@ class IntelligentDataRouter:
                 stats['success_rate'] = stats['successful_routes'] / total_routes
                 stats['failure_rate'] = stats['failed_routes'] / total_routes
             else:
-                stats['success_rate'] = 0.0
-                stats['failure_rate'] = 0.0
+                # 无路由样本成功率未知,不得假零
+                stats['success_rate'] = None
+                stats['failure_rate'] = None
 
             return stats
 
         except Exception as e:
             logger.error(f"获取路由统计失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def generate_routing_report(self) -> Dict[str, Any]:
         """生成路由报告"""

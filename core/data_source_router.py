@@ -313,8 +313,11 @@ class CircuitBreaker:
         self._enhanced.half_open_calls = value
 
     def can_execute(self) -> bool:
-        """检查是否可以执行请求"""
+        """检查是否可以执行请求(预留半开名额)"""
         return self._enhanced.can_execute()
+
+    def peek_can_execute(self) -> bool:
+        return self._enhanced.peek_can_execute()
 
     def record_success(self, response_time_ms: float = 0):
         """记录成功请求"""
@@ -547,7 +550,7 @@ class DataSourceRouter:
                 if not circuit_breaker:
                     return False
 
-                return circuit_breaker.can_execute()
+                return circuit_breaker.peek_can_execute() if hasattr(circuit_breaker,'peek_can_execute') else circuit_breaker.can_execute()
         except Exception as e:
             logger.error(f"检查数据源 {source_id} 可用性失败: {str(e)}")
             return False
@@ -597,7 +600,7 @@ class DataSourceRouter:
                     return None
                 healthy_sources = [
                     source_id for source_id in available_sources
-                    if self.circuit_breakers[source_id].can_execute()
+                    if self.circuit_breakers[source_id].peek_can_execute()
                 ]
                 adapters = {sid: self.data_sources.get(sid)
                             for sid in healthy_sources}
@@ -628,11 +631,20 @@ class DataSourceRouter:
                     return None
 
                 if not strategy_impl:
-                    return ready_sources[0]
+                    for _sid in ready_sources:
+                        if self.circuit_breakers[_sid].can_execute():
+                            return _sid
+                    return None
                 selected_source = strategy_impl.select_data_source(
                     ready_sources, request, metrics_snapshot
                 )
-
+                # 选中即原子预留半开名额(此前只peek,半开并发全放行);
+                # 预留失败改选其余就绪源,全失败返回None
+                if selected_source:
+                    _cb=self.circuit_breakers.get(selected_source)
+                    if _cb is not None and not _cb.can_execute():
+                        _alt=[s2 for s2 in ready_sources if s2!=selected_source and self.circuit_breakers[s2].can_execute()]
+                        selected_source=_alt[0] if _alt else None
                 if selected_source:
                     logger.debug(f"路由策略 {routing_strategy.value} 选择数据源: {selected_source}")
 
@@ -795,7 +807,7 @@ class DataSourceRouter:
             healthy_sources = [
                 sid for sid in sources
                 if self.circuit_breakers.get(sid) is not None
-                and self.circuit_breakers[sid].can_execute()
+                and self.circuit_breakers[sid].peek_can_execute()
             ]
             if healthy_sources:
                 return healthy_sources
@@ -829,7 +841,7 @@ class DataSourceRouter:
             healthy_sources = [
                 sid for sid in sources
                 if self.circuit_breakers.get(sid) is not None
-                and self.circuit_breakers[sid].can_execute()
+                and self.circuit_breakers[sid].peek_can_execute()
             ]
             if not healthy_sources:
                 if sources:

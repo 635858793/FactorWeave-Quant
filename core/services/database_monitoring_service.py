@@ -376,7 +376,7 @@ class DatabaseMonitoringService(BaseService):
             
         except Exception as e:
             logger.error(f"获取连接池状态失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
     
     def _get_pool_status(self, data: PoolMonitoringData) -> str:
         """获取连接池状态"""

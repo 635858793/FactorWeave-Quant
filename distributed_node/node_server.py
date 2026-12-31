@@ -62,6 +62,13 @@ def register_with_master(config: NodeConfig) -> bool:
         )
 
         if response.status_code in (200, 201):
+            try: _body = response.json()
+            except Exception: _body = {}
+            _node = _body.get('node', _body) if isinstance(_body, dict) else {}
+            _nid = _node.get('node_id') or _body.get('node_id') if isinstance(_body, dict) else None
+            _ok = _body.get('success', _body.get('status')) if isinstance(_body,dict) else None
+            if _nid is None or str(_nid) != str(config.node_id) or _ok is False or str(_ok).lower() in ('false','error','failed','rejected'):
+                logger.warning("注册回执无node_id/失败标记,拒绝报成功"); return False
             logger.info(f"向主控节点注册成功: {config.node_name} ({config.node_id})")
             return True
         elif response.status_code == 409:
@@ -97,6 +104,7 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
     headers = {"X-API-Key": config.api_key} if config.api_key else {}
     registered = False
     backoff = 2.0
+    _hb_failures = 0
     while not stop_event.is_set():
         try:
             if not registered:
@@ -117,8 +125,14 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                     except Exception: _b = {}
                     _n = _b.get('node', _b) if isinstance(_b,dict) else {}
                     registered = _n.get('node_id')==config.node_id and int(_n.get('port',-1))==int(config.port)
+                elif resp.status_code in (200, 201):
+                    try: _b = resp.json()
+                    except Exception: _b = {}
+                    _n = _b.get('node', _b) if isinstance(_b, dict) else {}
+                    _nid = _n.get('node_id') or (_b.get('node_id') if isinstance(_b, dict) else None)
+                    registered = _nid is not None and str(_nid) == str(config.node_id) and _b.get('success') is not False and str(_b.get('status','')).lower() not in ('false','error','failed','rejected')
                 else:
-                    registered = resp.status_code in (200, 201)
+                    registered = False
                 if registered:
                     logger.info("向主控注册成功 (心跳线程)")
                     backoff = 2.0
@@ -146,7 +160,19 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                     registered=False; logger.error(f"心跳鉴权失败 HTTP {resp.status_code},长退避")
                     stop_event.wait(300); continue
                 if resp.status_code != 200:
-                    logger.warning(f"心跳失败 HTTP {resp.status_code}")
+                    _hb_failures += 1
+                    logger.warning(f"心跳失败 HTTP {resp.status_code} ({_hb_failures}/3)")
+                    if _hb_failures >= 3:
+                        registered = False; _hb_failures = 0
+                else:
+                    try: _hb=_b2=resp.json()
+                    except Exception: _hb={}
+                    if isinstance(_hb,dict) and (_hb.get('success') is False or str(_hb.get('status','')).lower() in ('false','error','failed','rejected')):
+                        _hb_failures += 1
+                        if _hb_failures >= 3:
+                            registered=False; _hb_failures=0
+                    else:
+                        _hb_failures = 0
         except Exception as e:
             logger.warning(f"注册/心跳异常: {type(e).__name__}")
             registered = False

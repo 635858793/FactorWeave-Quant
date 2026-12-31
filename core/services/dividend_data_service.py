@@ -117,15 +117,17 @@ class DividendDataService(BaseService):
 
         events = self._fetch_dividend_data(symbol)
 
-        max_cache = getattr(self, '_max_cache_size', 2000)
-        if len(self._memory_cache) >= max_cache:
-            oldest = min(self._memory_cache_time, key=self._memory_cache_time.get)
-            del self._memory_cache[oldest]
-            del self._memory_cache_time[oldest]
-
         if events and symbol not in self._incomplete and symbol not in self._errors:
+            max_cache = getattr(self, '_max_cache_size', 2000)
+            if symbol not in self._memory_cache and len(self._memory_cache) >= max_cache and self._memory_cache_time:
+                oldest = min(self._memory_cache_time, key=self._memory_cache_time.get)
+                del self._memory_cache[oldest]
+                del self._memory_cache_time[oldest]
             self._memory_cache[symbol] = list(events)
             self._memory_cache_time[symbol] = time.time()
+        for _tbl in (self._errors, self._incomplete):
+            while len(_tbl) > 2000:
+                _tbl.pop(next(iter(_tbl)))
         return list(events)
     
     def _fetch_dividend_data(self, symbol: str) -> List[DividendEvent]:
@@ -178,7 +180,14 @@ class DividendDataService(BaseService):
                         t = str(v).strip() if v is not None else ''
                         return '' if t.lower() in ('none', 'nat', 'nan', '<na>') else t[:10]
                     _ann, _div = _d(row_dict.get('公告日期')), _d(row_dict.get('分红送转日期'))
-                    _key = (_ann, _div, row_dict.get('每股现金分红'), row_dict.get('送转股比例'))
+                    def _f(k):
+                        v=row_dict.get(k)
+                        if v is None: return 0.0
+                        v=float(v)
+                        if not __import__('math').isfinite(v): raise ValueError(f'{k}非有限')
+                        return v
+                    _vals={k:_f(k) for k in ('每股现金分红','每股送股比例','每股转增比例','拆股比例','送转股比例')}
+                    _key = (_ann, _div, _vals['每股现金分红'], _vals['送转股比例'])
                     if _key in seen:
                         continue
                     seen.add(_key)
@@ -186,11 +195,11 @@ class DividendDataService(BaseService):
                         symbol=symbol,
                         announcement_date=_ann,
                         dividend_date=_div,
-                        cash_dividend=float(row_dict.get('每股现金分红', 0) or 0),
-                        stock_dividend=float(row_dict.get('每股送股比例', 0) or 0),
-                        stock_split=float(row_dict.get('每股转增比例', 0) or 0),
-                        split_ratio=float(row_dict.get('拆股比例', 0) or 0),
-                        bonus_shares=float(row_dict.get('送转股比例', 0) or 0),
+                        cash_dividend=_vals['每股现金分红'],
+                        stock_dividend=_vals['每股送股比例'],
+                        stock_split=_vals['每股转增比例'],
+                        split_ratio=_vals['拆股比例'],
+                        bonus_shares=_vals['送转股比例'],
                         rights_issue_price=None
                     )
                     events.append(event)

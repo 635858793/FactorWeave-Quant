@@ -176,14 +176,18 @@ class CircuitBreaker:
                         time.time() - self.last_failure_time > self.config.recovery_timeout):
                     self.state = CircuitState.HALF_OPEN
                     self.success_count = 0
+                    self._half_open_inflight = 1
                     return True
                 return False
-            else:  # HALF_OPEN
+            else:
+                if getattr(self,'_half_open_inflight',0) >= 1:
+                    return False
+                self._half_open_inflight = getattr(self,'_half_open_inflight',0)+1
                 return True
 
     def record_success(self):
-        """记录成功"""
         with self.lock:
+            self._half_open_inflight = max(0,getattr(self,'_half_open_inflight',0)-1)
             if self.state == CircuitState.HALF_OPEN:
                 self.success_count += 1
                 if self.success_count >= self.config.success_threshold:
@@ -193,8 +197,8 @@ class CircuitBreaker:
                 self.failure_count = max(0, self.failure_count - 1)
 
     def record_failure(self):
-        """记录失败"""
         with self.lock:
+            self._half_open_inflight = max(0,getattr(self,'_half_open_inflight',0)-1)
             self.failure_count += 1
             self.last_failure_time = time.time()
 
@@ -305,6 +309,11 @@ class NetworkService(BaseService):
 
         # 缓存系统 - 强制使用统一缓存服务
         self._cache_ttl = timedelta(minutes=5)
+        # 遗留本地缓存字段(清理/健康/dispose引用):此前未初始化必抛AttributeError
+        self._response_cache = {}
+        self._cache_lock = threading.RLock()
+        self._bg_stop = threading.Event()
+        self._bg_thread = None
         self._unified_cache = None
         self._cache_namespace = 'network_service'
         self._init_unified_cache()
@@ -452,16 +461,18 @@ class NetworkService(BaseService):
             logger.error(f"Failed to initialize circuit breakers: {e}")
 
     def _start_background_tasks(self) -> None:
-        """启动后台任务"""
-        try:
-            # 启动后台任务（简化版，不依赖executor）
-            # 在真实环境中可以启动后台线程
-            logger.info("Background tasks would be started here in production")
-
-            logger.info("✓ Background tasks started")
-
-        except Exception as e:
-            logger.error(f"Failed to start background tasks: {e}")
+        """启动后台清理/健康线程(此前只打日志假启动,历史无界增长)"""
+        if getattr(self, '_bg_thread', None) is not None and self._bg_thread.is_alive():
+            return
+        self._bg_stop.clear()
+        def _loop():
+            while not self._bg_stop.wait(60):
+                self._cleanup_loop()
+                self._health_check_loop()
+        self._bg_thread = threading.Thread(
+            target=_loop, name='network-service-bg', daemon=True)
+        self._bg_thread.start()
+        logger.info("✓ Background tasks started")
 
     def _validate_network_connectivity(self) -> None:
         """验证网络连接"""
@@ -509,7 +520,7 @@ class NetworkService(BaseService):
             网络响应
         """
         import uuid
-
+        from core.bool_parsing import strict_bool as _sb; _bypass_cache = _sb(kwargs.pop('bypass_cache', False), default=False)
         request_id = str(uuid.uuid4())
         start_time = time.time()
 
@@ -526,11 +537,14 @@ class NetworkService(BaseService):
                 self._network_metrics.total_requests += 1
                 self._active_requests[request_id] = request
 
-            # 检查缓存
-            if self._config["enable_cache"] and method == RequestMethod.GET:
+            _has_cookie = any(str(k).lower()=='cookie' for k in (kwargs.get('headers') or {})) or bool(getattr(getattr(self,'_session',None),'cookies',None) and len(self._session.cookies))
+            if _has_cookie: _bypass_cache=True
+            if self._config["enable_cache"] and method == RequestMethod.GET and not _bypass_cache:
                 cached_response = self._get_from_cache(self._cache_key(request))
                 if cached_response:
                     self._network_metrics.cached_requests += 1
+                    with self._request_lock:
+                        self._active_requests.pop(request_id, None)
                     return cached_response
 
             # 获取主机名用于熔断器和速率限制
@@ -546,6 +560,8 @@ class NetworkService(BaseService):
                         response_time=time.time() - start_time
                     )
                     self._network_metrics.circuit_breaker_trips += 1
+                    with self._request_lock:
+                        self._active_requests.pop(request_id, None)
                     return error_response
 
             # 检查速率限制
@@ -557,11 +573,24 @@ class NetworkService(BaseService):
                         response_time=time.time() - start_time
                     )
                     self._network_metrics.rate_limit_hits += 1
+                    try:
+                        _cb=locals().get('circuit_breaker')
+                        if _cb is not None and hasattr(_cb,'release_reservation'): _cb.release_reservation()
+                    except Exception: pass
+                    with self._request_lock:
+                        self._active_requests.pop(request_id, None)
                     return error_response
                 self._global_rate_limiter.record_request()
 
-            # 执行请求
             response = self._execute_request(request)
+            _rc = getattr(request,'retry_count',0)
+            if isinstance(_rc,bool) or not isinstance(_rc,int): _rc=0
+            _rc=max(0,min(_rc,10))
+            from core.bool_parsing import strict_bool as _sb2
+            if _sb2(self._config.get("enable_retry",True),default=True):
+                for _ in range(_rc):
+                    if not response.error: break
+                    response = self._execute_request(request)
 
             # 更新熔断器状态
             if self._config["enable_circuit_breaker"]:
@@ -572,8 +601,10 @@ class NetworkService(BaseService):
                     circuit_breaker.record_success()
 
             # 更新缓存
-            if (self._config["enable_cache"] and method == RequestMethod.GET and
-                    response and not response.error):
+            if (self._config["enable_cache"] and method == RequestMethod.GET and not _bypass_cache and
+                    response and not response.error and getattr(response,'status_code',200) == 200
+                    and not any(t in str((response.headers or {}).get('Cache-Control','')).lower() for t in ('no-store','private'))
+                    and not (response.headers or {}).get('Set-Cookie')):
                 self._update_cache(self._cache_key(request), response)
 
             # 更新统计
@@ -598,6 +629,8 @@ class NetworkService(BaseService):
                 if request_id in self._active_requests:
                     del self._active_requests[request_id]
                 self._request_history[request_id] = response
+                while len(self._request_history) > 1000:
+                    self._request_history.pop(next(iter(self._request_history)))
 
             return response
 
@@ -614,6 +647,8 @@ class NetworkService(BaseService):
                 if request_id in self._active_requests:
                     del self._active_requests[request_id]
                 self._request_history[request_id] = error_response
+                while len(self._request_history) > 1000:
+                    self._request_history.pop(next(iter(self._request_history)))
 
             logger.error(f"Request failed: {e}")
             return error_response
@@ -682,6 +717,13 @@ class NetworkService(BaseService):
     def _get_circuit_breaker(self, host: str) -> CircuitBreaker:
         """获取主机的熔断器"""
         if host not in self._circuit_breakers:
+            if len(self._circuit_breakers) >= 1000:
+                # 优先淘汰CLOSED,无可淘汰拒绝新建用临时熔断器不入表
+                for _h,_cb in list(self._circuit_breakers.items()):
+                    if str(getattr(getattr(_cb,'state',None),'value',getattr(_cb,'state',''))).lower() in ('closed','close'):
+                        self._circuit_breakers.pop(_h,None); break
+                else:
+                    return CircuitBreaker(self._circuit_breaker_config)
             self._circuit_breakers[host] = CircuitBreaker(self._circuit_breaker_config)
         return self._circuit_breakers[host]
 
@@ -718,7 +760,7 @@ class NetworkService(BaseService):
             if self._unified_cache is None:
                 return
 
-            cache_entry = (response, datetime.now())
+            import copy as _cp; cache_entry = (_cp.deepcopy(response), datetime.now())
             self._unified_cache.set(url, cache_entry, ttl=self._cache_ttl, namespace=self._cache_namespace)
 
         except Exception as e:
@@ -850,10 +892,16 @@ class NetworkService(BaseService):
         return {host: cb.state.value for host, cb in self._circuit_breakers.items()}
 
     def clear_cache(self) -> int:
-        """清理缓存"""
+        """清理缓存(统一缓存命名空间,非死字典)"""
         with self._cache_lock:
             cleared_count = len(self._response_cache)
             self._response_cache.clear()
+            if getattr(self,'_unified_cache',None) is not None:
+                try:
+                    _n = self._unified_cache.clear_namespace(self._cache_namespace)
+                    if isinstance(_n,int): cleared_count += _n
+                except Exception as e:
+                    logger.warning(f"统一缓存清理失败: {e}")
             logger.info(f"Cleared {cleared_count} cache entries")
             return cleared_count
 
@@ -863,7 +911,7 @@ class NetworkService(BaseService):
             # 测试网络连接
             connectivity_test = False
             try:
-                response = self.get("https://httpbin.org/status/200", timeout=5.0)
+                response = self.get("https://httpbin.org/status/200", timeout=5.0, bypass_cache=True)
                 connectivity_test = (response and not response.error)
             except Exception:
                 pass
@@ -893,6 +941,14 @@ class NetworkService(BaseService):
         """清理资源"""
         try:
             logger.info("Disposing NetworkService resources...")
+            _stop = getattr(self, '_bg_stop', None)
+            if _stop is not None:
+                _stop.set()
+            _t = getattr(self, '_bg_thread', None)
+            if _t is not None and _t.is_alive():
+                _t.join(timeout=5)
+                if _t.is_alive():
+                    raise RuntimeError('网络后台线程未确认停止')
 
             # 关闭会话
             if self._session:

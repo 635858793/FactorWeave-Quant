@@ -282,7 +282,7 @@ class StrategyDatabaseManager:
                     # 获取参数信息
                     cursor.execute('''
                         SELECT param_name, param_value, param_type, description, min_value, max_value
-                        FROM strategy_parameters WHERE strategy_id = ?
+                        FROM strategy_parameters WHERE strategy_id = ? LIMIT 10001
                     ''', (strategy_info['id'],))
 
                     parameters = {}
@@ -308,7 +308,7 @@ class StrategyDatabaseManager:
             self.last_get_strategy_error = str(e)
             return None
 
-    def list_strategies(self, category: Optional[str] = None, strategy_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_strategies(self, category: Optional[str] = None, strategy_type: Optional[str] = None, limit: int = 5000) -> List[Dict[str, Any]]:
         """
         列出策略
 
@@ -336,12 +336,15 @@ class StrategyDatabaseManager:
                     query += ' AND strategy_type = ?'
                     params.append(strategy_type)
 
-                query += ' ORDER BY name'
+                _lim = (_ for _ in ()).throw(ValueError('limit非法')) if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 else min(limit, 5000)
+                query += f' ORDER BY name LIMIT {_lim + 1}'
 
                 cursor.execute(query, params)
                 strategies = []
 
-                for row in cursor.fetchall():
+                _rows = cursor.fetchall()
+                self.last_list_truncated = len(_rows) > _lim
+                for row in _rows[:_lim]:
                     strategy_info = dict(row)
                     strategy_info['metadata'] = json.loads(
                         strategy_info['metadata'])
@@ -567,7 +570,7 @@ class StrategyDatabaseManager:
                         sid=row['id'] if hasattr(row,'keys') else row[0]
                         cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",vals+(sid,))  # 导入不复活已禁用
                     else:
-                        cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path,is_active) VALUES (?,?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals+(1 if strict_bool(strategy_data.get('is_active', True)) else 0,))
+                        cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path,is_active) VALUES (?,?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals+(1 if strict_bool(strategy_data.get('is_active', False)) else 0,))
                         sid=cur.lastrowid
                     params=strategy_data.get('parameters')
                     if params is not None and (params or strategy_data.get('clear_parameters') is True):
@@ -602,22 +605,33 @@ class StrategyDatabaseManager:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
 
+                if strategy_names is not None and (isinstance(strategy_names,(str,bytes)) or not isinstance(strategy_names,(list,tuple))):
+                    self.last_export_error='strategy_names须列表'; return None
                 if strategy_names:
-                    # 导出指定策略
-                    placeholders = ','.join(['?' for _ in strategy_names])
-                    cursor.execute(f'''
-                        SELECT id, name, strategy_type, version, author, description,
-                              category, created_at, updated_at, is_active, metadata, class_path
-                        FROM strategies WHERE name IN ({placeholders})
-                    ''', strategy_names)
+                    strategy_names=list(dict.fromkeys(strategy_names))
+                    if len(strategy_names) > 5000:
+                        self.last_export_error = 'strategy_names超5000上限'
+                        return None
+                    # 分块查询防SQLite变量上限
+                    strategies = []
+                    for _i in range(0, len(strategy_names), 500):
+                        _chunk = list(strategy_names[_i:_i + 500])
+                        placeholders = ','.join(['?' for _ in _chunk])
+                        cursor.execute(f'''
+                            SELECT id, name, strategy_type, version, author, description,
+                                  category, created_at, updated_at, is_active, metadata, class_path
+                            FROM strategies WHERE name IN ({placeholders})
+                        ''', _chunk)
+                        strategies.extend(cursor.fetchall())
                 else:
-                    # 导出所有策略
                     cursor.execute(
                         '''SELECT id, name, strategy_type, version, author, description,
                               category, created_at, updated_at, is_active, metadata, class_path
-                           FROM strategies''')  # 导出含禁用:备份恢复不得丢禁用策略
-
-                strategies = cursor.fetchall()
+                           FROM strategies LIMIT 5001''')  # 导出含禁用:备份恢复不得丢禁用策略
+                    strategies = cursor.fetchall()
+                    if len(strategies) > 5000:
+                        self.last_export_error = '策略数超5000导出上限,请分批指定strategy_names'
+                        return None
                 exported_data = []
 
                 for strategy in strategies:
@@ -744,7 +758,7 @@ class StrategyDatabaseManager:
         Args:
             days: 保留天数
         """
-        if isinstance(days,bool) or not isinstance(days,int) or days<0: raise ValueError('days须非负整数')
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650): raise ValueError('days须1..3650整数,拒绝清全部')
         with self._get_connection() as conn:
             cursor = conn.cursor()
             # 新行本地naive带T,存量行DB默认CURRENT_TIMESTAMP为UTC空格

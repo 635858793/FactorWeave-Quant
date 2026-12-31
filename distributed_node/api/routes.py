@@ -263,11 +263,9 @@ async def get_statistics(api_key: str = Depends(verify_api_key), executor: TaskE
         )
     except Exception as e:
         logger.error(f"获取统计信息失败: {e}")
-        return APIResponse(
-            success=False,
-            message="获取统计信息失败",
-            data={}
-        )
+        # 迭代121: 统计失败不得 HTTP 200 冒充成功
+        raise HTTPException(status_code=503,
+                            detail=f"获取统计信息失败: {e}") from e
 
 
 @app.get("/api/v1/task/{task_id}/status", response_model=TaskResult)
@@ -313,7 +311,7 @@ async def cancel_task(task_id: str, api_key: str = Depends(verify_api_key), exec
     result = executor.cancel_task(task_id)
     if result.get("status") == "not_found":
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
-    return APIResponse(success=bool(result.get("cancelled")),
+    return APIResponse(success=bool(result.get("cancelled")) and result.get("status") != "cancelling",
         message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if result.get("cancelled") else "任务已终态,未取消"),
         data=result)
 

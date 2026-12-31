@@ -424,13 +424,12 @@ class IndicatorDependencyManager:
             # 检查全局缓存
             if cache_key in self.compute_cache:
                 cached_result = self.compute_cache[cache_key]
-                # 简单的时间检查（实际中可能需要更复杂的失效策略）
                 if hasattr(cached_result, 'calculation_time'):
                     cache_age = datetime.now() - cached_result.calculation_time
                     if -__import__('datetime').timedelta(seconds=60) <= cache_age < self.cache_ttl:
                         import copy as _copy
-                        return _copy.deepcopy(cached_result)  # 活引用隔离
-
+                        return _copy.deepcopy(cached_result)
+                self.compute_cache.pop(cache_key, None)  # 过期/无时间戳即删不永驻
             return None
 
         except Exception as e:
@@ -444,6 +443,8 @@ class IndicatorDependencyManager:
             cache_key = self._cache_key(indicator_id, symbol, data_point)
             import copy as _copy
             self.compute_cache[cache_key] = _copy.deepcopy(result)
+            while len(self.compute_cache) > 5000:
+                self.compute_cache.pop(next(iter(self.compute_cache)))
 
         except Exception as e:
             logger.error(f"缓存结果失败: {e}")

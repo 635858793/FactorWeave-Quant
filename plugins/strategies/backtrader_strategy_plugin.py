@@ -311,6 +311,8 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
 
             # 设置初始资金
             initial_cash = parameters.get('initial_cash', context.initial_capital)
+            self._initial_cash = initial_cash
+            self._commission_rate = context.commission_rate
             self.cerebro.broker.setcash(initial_cash)
 
             # 设置手续费
@@ -377,7 +379,15 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
 
             symbol = getattr(self, '_current_symbol', 'UNKNOWN')
 
-            # 创建数据源
+            # 每次重建Cerebro:旧feed累积会让datas[0]恒为首个标的串号出信号
+            self.cerebro = bt.Cerebro()
+            self.cerebro.broker.setcash(getattr(self, '_initial_cash', 100000.0))
+            self.cerebro.broker.setcommission(commission=getattr(self, '_commission_rate', 0.0))
+            self.cerebro.addstrategy(self.strategy_class, **self.strategy_params)
+            self.cerebro.addanalyzer(bt.analyzers.SharpeRatio, _name='sharpe')
+            self.cerebro.addanalyzer(bt.analyzers.DrawDown, _name='drawdown')
+            self.cerebro.addanalyzer(bt.analyzers.TradeAnalyzer, _name='trades')
+            self.cerebro.addanalyzer(bt.analyzers.Returns, _name='returns')
             data_feed = BacktraderDataFeed(dataname=data)
             self.cerebro.adddata(data_feed)
 
@@ -471,6 +481,8 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
 
             # 记录交易历史
             self.trade_history.append(trade_result)
+            if len(self.trade_history) > 10000:
+                del self.trade_history[:-10000]
 
             logger.info(f"Backtrader交易执行: {action.value} {signal.symbol} {quantity}@{signal.price}")
             return trade_result

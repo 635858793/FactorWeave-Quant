@@ -492,7 +492,7 @@ class AssetService:
 
                 all_healthy = True
                 for service_name, state in service_states.items():
-                    _ok = state.get('status') in ('healthy', 'ok') if isinstance(state, dict) else bool(state)
+                    _ok = state.get('status') in ('healthy', 'ok') if isinstance(state, dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(state)
                     if not _ok:
                         logger.warning(f"服务 {service_name} 状态异常: {state}")
                         all_healthy = False

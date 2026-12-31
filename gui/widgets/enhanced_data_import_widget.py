@@ -4038,8 +4038,9 @@ class EnhancedDataImportWidget(QWidget):
                 QMessageBox.warning(self, "警告", "开始日期不能晚于结束日期")
                 return
             # 基本面开关与 K 线约束（与 create_new_task_from_config 一致）
+            from core.bool_parsing import strict_bool as _sb121
             cfg['enable_fundamental_download'] = bool(
-                cfg.get('enable_fundamental_download')
+                _sb121(cfg.get('enable_fundamental_download'), default=False)
                 and str(cfg.get('data_type', '')).replace(' ', '') == 'K线数据')
             from core.importdata.import_config_manager import DUCKDB_FREQUENCY_TO_DATA_FREQUENCY
             frequency = DUCKDB_FREQUENCY_TO_DATA_FREQUENCY.get(cfg.get('frequency', '1d'), DataFrequency.DAILY)
@@ -4072,7 +4073,10 @@ class EnhancedDataImportWidget(QWidget):
                               ('enable_intelligent_caching', 'caching'),
                               ('enable_data_quality_monitoring', 'quality_monitoring')):
                 if key in cfg:
-                    setattr(self.import_engine, attr, cfg[key])
+                    from core.bool_parsing import strict_bool as _sb121b
+                    setattr(self.import_engine, attr,
+                            _sb121b(cfg[key], default=key in (
+                                'caching', 'quality_monitoring')))
             if not self.config_manager:
                 QMessageBox.warning(self, "错误", "配置管理器未初始化，未启动任务")
                 return
@@ -4290,20 +4294,20 @@ class EnhancedDataImportWidget(QWidget):
 
             # 更新AI状态
             ai_stats = self.import_engine.get_ai_optimization_stats()
-            if self._update_label_safe('predictions_count_label', str(ai_stats.get('predictions_made', 0))):
+            if self._update_label_safe('predictions_count_label', str(ai_stats.get('predictions_made', '--'))):
                 pass
-            if self._update_label_safe('time_saved_label', f"{ai_stats.get('execution_time_saved', 0):.1f}"):
+            if self._update_label_safe('time_saved_label', (f"{ai_stats['execution_time_saved']:.1f}" if isinstance(ai_stats.get('execution_time_saved'),(int,float)) else '--')):
                 pass
-            if self._update_label_safe('accuracy_label', f"{ai_stats.get('accuracy_improved', 0):.1f}"):
+            if self._update_label_safe('accuracy_label', (f"{ai_stats['accuracy_improved']:.1f}" if isinstance(ai_stats.get('accuracy_improved'),(int,float)) else '--')):
                 pass
 
             # 更新AutoTuner状态
             tuner_stats = self.import_engine.get_auto_tuning_status()
-            if self._update_label_safe('active_tuning_label', str(tuner_stats.get('active_tasks', 0))):
+            if self._update_label_safe('active_tuning_label', str(tuner_stats.get('active_tasks', '--'))):
                 pass
-            if self._update_label_safe('completed_tuning_label', str(tuner_stats.get('completed_tasks', 0))):
+            if self._update_label_safe('completed_tuning_label', str(tuner_stats.get('completed_tasks', '--'))):
                 pass
-            if self._update_label_safe('total_improvement_label', f"{tuner_stats.get('total_improvement', 0):.1f}"):
+            if self._update_label_safe('total_improvement_label', (f"{tuner_stats['total_improvement']:.1f}" if isinstance(tuner_stats.get('total_improvement'),(int,float)) else '--')):
                 pass
 
             # 更新缓存状态
@@ -4312,9 +4316,9 @@ class EnhancedDataImportWidget(QWidget):
 
             # 更新分布式状态
             distributed_stats = self.import_engine.get_distributed_status()
-            if self._update_label_safe('discovered_nodes_label', str(distributed_stats.get('discovered_nodes', 0))):
+            if self._update_label_safe('discovered_nodes_label', str(distributed_stats.get('discovered_nodes', '--'))):
                 pass
-            if self._update_label_safe('available_nodes_label', str(distributed_stats.get('available_nodes', 0))):
+            if self._update_label_safe('available_nodes_label', str(distributed_stats.get('available_nodes', '--'))):
                 pass
 
             # 更新节点表格

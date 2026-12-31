@@ -349,6 +349,14 @@ class AsyncIOManager:
         try:
             _p=Path(file_path); st=_p.stat()
             _h=hashlib.sha256()
+            if _p.is_dir():
+                # Zarr store是目录:清单相对路径+size+mtime汇总,内容变化键必变
+                _entries = sorted(
+                    (str(_f.relative_to(_p)), _f.stat().st_size, _f.stat().st_mtime_ns)
+                    for _f in _p.rglob('*') if _f.is_file())
+                for _e in _entries[:10000]:
+                    _h.update(repr(_e).encode())
+                return f"{file_path}:dir:{len(_entries)}:{_h.hexdigest()}"
             with open(_p,'rb') as _f:
                 for _chunk in iter(lambda:_f.read(1024*1024),b''):
                     _h.update(_chunk)
@@ -747,8 +755,8 @@ def migrate_to_unified_cache():
         cache_service.create_namespace("backtest", description="回测模块缓存")
         cache_service.create_namespace("async_io", description="异步I/O缓存")
         
-        logger.info("成功迁移到统一缓存服务")
-        return True
+        logger.warning("仅创建命名空间,未迁移缓存数据,不报迁移成功")
+        return False
         
     except Exception as e:
         logger.warning(f"迁移到统一缓存服务失败: {e}")

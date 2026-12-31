@@ -111,7 +111,7 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
 
         # 验证限流配置
         self._rate_limit = self.config.get('rate_limit_per_minute', 1200)
-        if self._rate_limit <= 0:
+        if isinstance(self._rate_limit, bool) or not isinstance(self._rate_limit, int) or self._rate_limit <= 0:
             self.logger.error("rate_limit_per_minute 必须大于0")
             return False
 
@@ -273,8 +273,10 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             # 解析响应
             result = response.json()
 
+            _succ = result.get('success') if isinstance(result, dict) else None
+            _succ_bad = _succ is False or (isinstance(_succ, str) and _succ.strip().lower() in ('false','0','no'))
             _is_err = isinstance(result, dict) and bool(
-                result.get('error') or result.get('success') is False
+                result.get('error') or _succ_bad
                 or (result.get('code') is not None and str(result.get('code')) not in ('0','200','00000'))
                 or (result.get('status') is not None and str(result.get('status')).lower() not in ('ok','success','200'))
                 or (result.get('retCode') is not None and str(result.get('retCode')) != '0'))

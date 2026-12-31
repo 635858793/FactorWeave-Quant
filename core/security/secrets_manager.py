@@ -321,7 +321,7 @@ class SecretsManager:
         with self._audit_lock:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 return []
-            return [r.to_dict() for r in self._audit_log[-limit:]]
+            return [r.to_dict() for r in (self._audit_log[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])]
 
     # ===== 热加载 (R237-A 任务要求) =====
 

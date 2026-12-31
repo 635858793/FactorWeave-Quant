@@ -24,6 +24,9 @@ from datetime import datetime
 from typing import Dict, List, Optional, Any
 import pandas as pd
 
+def _empty_marked(reason="empty"):
+    _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
+
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult
 from core.plugin_types import PluginType, AssetType, DataType
 from plugins.plugin_interface import PluginLifecycle
@@ -319,17 +322,17 @@ class AKSharePlugin(IDataSourcePlugin):
             if not AKSHARE_AVAILABLE:
                 self.last_error='akshare_unavailable'
                 self.logger.error("akshare库不可用")
-                return pd.DataFrame()
+                return _empty_marked()
 
             limit = params.get('limit', 50)
             if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
-                self.last_error='limit须正整数'; return pd.DataFrame()
+                self.last_error='limit须正整数'; return _empty_marked()
             use_cache = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_cache', True), default=True)
             indicator = params.get('indicator') or (data_type if data_type not in (None, 'sector_fund_flow') else '今日')
             if indicator not in ('今日', '5日', '10日'):
                 self.last_error = f'不支持的板块资金流周期: {indicator}'
                 self.logger.error(self.last_error)
-                return pd.DataFrame()
+                return _empty_marked()
             _cached = self._sector_cache.get(indicator)
             if use_cache and _cached and is_fresh_dt(_cached[1], 300):
                 return _cached[0].head(limit).copy()
@@ -373,7 +376,7 @@ class AKSharePlugin(IDataSourcePlugin):
 
             if not standardized_data:
                 self.logger.warning("没有有效的板块数据")
-                return pd.DataFrame()
+                return _empty_marked()
 
             df = pd.DataFrame(standardized_data)
 
@@ -394,7 +397,8 @@ class AKSharePlugin(IDataSourcePlugin):
             # 传播后 pipeline 依据"数据源连接失败"关键字即时 mark_unavailable。
             if isinstance(e, (ConnectionError, TimeoutError, OSError)):
                 raise PluginConnectionError(f"数据源连接失败: {e}") from e
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def _safe_float(self, value):
         """安全转换为浮点数;缺失/不可解析=NaN不编造0中性资金流"""
@@ -473,9 +477,11 @@ class AKSharePlugin(IDataSourcePlugin):
                     )[['symbol', 'name', 'market', 'asset_type', 'code', 'category']].to_dict('records')
                     self.logger.info(f"AKShare获取股票列表成功: {len(assets)} 只股票")
                     return assets
+            self.last_error = 'empty_asset_list'
             return []
         except Exception as e:
             self.logger.error(f"AKShare获取资产列表失败: {e}")
+            self.last_error = str(e)
             return []
 
     def get_kdata(self, symbol: str, freq: str = "D", start_date: str = None,
@@ -496,7 +502,7 @@ class AKSharePlugin(IDataSourcePlugin):
         try:
             if not AKSHARE_AVAILABLE:
                 self.logger.warning("AKShare库未可用，无法获取K线数据")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 移除后缀（如'.SZ'、'.SH'）
             symbol_clean = symbol.split('.')[0] if '.' in symbol else symbol
@@ -533,7 +539,10 @@ class AKSharePlugin(IDataSourcePlugin):
                 '1h': '60',
                 'hourly': '60'
             }
-            period = period_map.get(freq, 'daily')
+            if freq not in period_map:  # 迭代129: 未知周期拒绝,不拿日线冒充
+                self.last_error = f'unknown_period:{freq}'
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
+            period = period_map[freq]
 
             # 转换日期格式（AKShare需要YYYYMMDD格式）
             def format_date(date_input):
@@ -624,7 +633,8 @@ class AKSharePlugin(IDataSourcePlugin):
             if df.empty:
                 self.logger.warning(f"AKShare未返回{symbol}的K线数据。依然无法获取数据 (symbol={symbol_clean}, period={period}, dates={ak_start_date}~{ak_end_date})")
                 self.logger.info(f"建议使用其他数据源获取{symbol}的K线数据（如：新浪财经、东方财富等）")
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs['error'] = 'empty_kdata'; _e.attrs['degraded'] = True
+                return _e
 
             # 标准化列名（AKShare返回的是中文列名）
             # 日线/周线/月线预期列名：日期, 开盘, 收盘, 最高, 最低, 成交量, 成交额, 振幅, 涨跌幅, 涨跌额, 换手率
@@ -678,11 +688,13 @@ class AKSharePlugin(IDataSourcePlugin):
             self.logger.error(f"从AKShare获取K线数据失败 {symbol}: {e}")
             import traceback
             traceback.print_exc()
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_real_time_quotes(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """获取实时行情"""
         # AKShare插件主要用于板块资金流，暂不实现实时行情
+        self.last_error = 'not_implemented:get_real_time_quotes'
         return []
 
     def get_fundamental_data(self, symbol: str) -> Dict[str, Any]:
@@ -876,11 +888,11 @@ class AKSharePlugin(IDataSourcePlugin):
                      if _core_ok(fundamental_data.get(k))]
             if not _core:
                 self.logger.warning(f"基本面全段失败,不缓存不报成功: {symbol}")
-                return {}
+                self.last_error = 'fundamental_all_failed'
+                return {'error': 'fundamental_all_failed', 'degraded': True}
             fundamental_data['data_source'] = 'akshare'
             # 抓取时刻不是财务报告期: 改名 fetched_at 防冒充数据日期
             fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            fundamental_data['timestamp'] = fundamental_data['fetched_at']
             if len(_core) < 3:
                 fundamental_data['degraded'] = 'partial_fundamental'
             if not fundamental_data.get('degraded'):
@@ -896,7 +908,8 @@ class AKSharePlugin(IDataSourcePlugin):
             self.logger.error(f"从AKShare获取股票 {symbol} 的基本面数据失败: {e}")
             import traceback
             self.logger.debug(traceback.format_exc())
-            return {}
+            self.last_error = str(e)
+            return {'error': str(e), 'degraded': True}
 
     def perform_health_check(self) -> HealthCheckResult:
         """执行健康检查"""

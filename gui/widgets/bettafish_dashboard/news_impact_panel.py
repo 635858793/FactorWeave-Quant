@@ -360,20 +360,22 @@ class NewsImpactPanel(QWidget):
             item = QListWidgetItem()
             
             # 设置新闻文本
-            news_time = news.get('timestamp', datetime.now())
+            news_time = news.get('timestamp')
+            _ts = news_time.strftime('%H:%M:%S') if hasattr(news_time,'strftime') else '--'
             news_title = news.get('title', '未知新闻')
-            news_impact = news.get('impact_score', 0.0)
+            news_impact = news.get('impact_score')
+            _imp_ok = isinstance(news_impact,(int,float)) and not isinstance(news_impact,bool) and news_impact==news_impact
             
             # 根据影响值设置颜色
-            if news_impact > 0.7:
+            if _imp_ok and news_impact > 0.7:
                 item.setBackground(QColor(46, 204, 113, 100))  # 绿色
-            elif news_impact < 0.3:
+            elif _imp_ok and news_impact < 0.3:
                 item.setBackground(QColor(231, 76, 60, 100))  # 红色
             else:
                 item.setBackground(QColor(241, 196, 15, 100))  # 黄色
             
             # 设置文本
-            item.setText(f"{news_time.strftime('%H:%M:%S')} - {news_title} (影响: {news_impact:.2f})")
+            item.setText(f"{_ts} - {news_title} (影响: {news_impact:.2f})" if _imp_ok else f"{_ts} - {news_title} (影响: --)")
             
             # 存储新闻数据
             item.setData(Qt.UserRole, news)
@@ -392,7 +394,7 @@ class NewsImpactPanel(QWidget):
         # 添加数据
         for row, news in enumerate(high_impact_news):
             # 时间
-            time_item = QTableWidgetItem(news.get('timestamp', datetime.now()).strftime('%H:%M:%S'))
+            _nt = news.get('timestamp'); time_item = QTableWidgetItem(_nt.strftime('%H:%M:%S') if hasattr(_nt,'strftime') else '--')
             self.high_impact_table.setItem(row, 0, time_item)
             
             # 新闻标题
@@ -404,11 +406,11 @@ class NewsImpactPanel(QWidget):
             self.high_impact_table.setItem(row, 2, stock_item)
             
             # 影响程度
-            impact_item = QTableWidgetItem(f"{news.get('impact_score', 0.0):.2f}")
+            _iv = news.get('impact_score'); impact_item = QTableWidgetItem(f"{_iv:.2f}" if isinstance(_iv,(int,float)) and not isinstance(_iv,bool) and _iv==_iv else "--")
             self.high_impact_table.setItem(row, 3, impact_item)
             
             # 价格变化
-            price_change_item = QTableWidgetItem(f"{news.get('price_change', 0.0):.2f}%")
+            _pv = news.get('price_change'); price_change_item = QTableWidgetItem(f"{_pv:.2f}%" if isinstance(_pv,(int,float)) and not isinstance(_pv,bool) and _pv==_pv else "--")
             self.high_impact_table.setItem(row, 4, price_change_item)
             
             # 设置行高
@@ -491,8 +493,8 @@ class NewsImpactPanel(QWidget):
         
         # 检查是否有高影响新闻
         for news in high_impact_news:
-            impact_score = news.get('impact_score', 0.0)
-            if impact_score > 0.8:
+            impact_score = news.get('impact_score')
+            if isinstance(impact_score,(int,float)) and not isinstance(impact_score,bool) and impact_score > 0.8:
                 # 高影响新闻告警
                 self.news_alert.emit(
                     "warning", 
@@ -509,18 +511,18 @@ class NewsImpactPanel(QWidget):
             news_data = current_item.data(Qt.UserRole)
             
             # 更新新闻详情
-            news_time = news_data.get('timestamp', datetime.now())
+            news_time = news_data.get('timestamp')
             news_title = news_data.get('title', '未知新闻')
             news_content = news_data.get('content', '无内容')
-            news_impact = news_data.get('impact_score', 0.0)
+            news_impact = news_data.get('impact_score')
             news_source = news_data.get('source', '未知来源')
             related_stocks = news_data.get('related_stocks', '未知')
             
             # 更新详情标签
-            detail_text = f"时间: {news_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            detail_text = f"时间: {news_time.strftime('%Y-%m-%d %H:%M:%S') if hasattr(news_time,'strftime') else '--'}\n"
             detail_text += f"标题: {news_title}\n"
             detail_text += f"来源: {news_source}\n"
-            detail_text += f"影响程度: {news_impact:.2f}\n"
+            detail_text += f"影响程度: {news_impact:.2f}\n" if isinstance(news_impact,(int,float)) and not isinstance(news_impact,bool) and news_impact==news_impact else "影响程度: --\n"
             detail_text += f"相关股票: {related_stocks}\n"
             detail_text += f"内容: {news_content}"
             

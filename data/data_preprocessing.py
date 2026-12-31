@@ -91,14 +91,16 @@ def optimize_data_quality(df):
     # 价格列不填:停牌NaN close变陈旧价会冒充真实价格进回测。
     _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
                    if c in df_clean.columns]
-    _fill_cols = [c for c in df_clean.columns if c not in _price_cols]
-    _filled = int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0
+    _never_fill = set(_price_cols) | {'target','future_return','date','datetime','symbol','code','stock_code','ts_code','is_latest'}
+    _fill_cols = [c for c in df_clean.columns if c not in _never_fill]
+    _nan_before = int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0
     _sc = _sym_col_of(df_clean)
     if _fill_cols:
         if _sc:
-            df_clean[_fill_cols] = df_clean.groupby(_sc,sort=False)[_fill_cols].ffill()
+            df_clean[_fill_cols] = df_clean.groupby(_sc,sort=False)[_fill_cols].ffill(limit=20)
         else:
-            df_clean[_fill_cols] = df_clean[_fill_cols].ffill()
+            df_clean[_fill_cols] = df_clean[_fill_cols].ffill(limit=20)
+    _filled = _nan_before - (int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0)
     df_clean.attrs = dict(getattr(df_clean, 'attrs', {}) or {})
     df_clean.attrs['filled_cells'] = _filled
     if _filled:
@@ -106,14 +108,16 @@ def optimize_data_quality(df):
 
     # 处理异常值:因果滚动钳位(全样本均值±3σ含未来泄漏),计数披露
     _clipped = 0
+    _never_clamp = {'open','high','low','close','volume','target','future_return',
+                    'label','y','next_return','signal','is_latest','code','stock_code','ts_code'}
     for col in df_clean.select_dtypes(include=[np.number]).columns:
-        if col not in ['open', 'high', 'low', 'close', 'volume']:
+        if col not in _never_clamp:
             _before = df_clean[col].copy()
             if _sc:
                 df_clean[col] = df_clean.groupby(_sc,sort=False)[col].transform(detect_and_handle_outliers)
             else:
                 df_clean[col] = detect_and_handle_outliers(df_clean[col])
-            _clipped += int((_before != df_clean[col]).sum())
+            _clipped += int(((_before != df_clean[col]) & _before.notna() & df_clean[col].notna()).sum())
     df_clean.attrs['clipped_cells'] = _clipped
     if _clipped:
         df_clean.attrs['degraded'] = True
@@ -131,6 +135,8 @@ def detect_and_handle_outliers(series, n_sigmas=3.0):
     返回:
         Series: 处理后的Series
     """
+    if isinstance(n_sigmas,bool) or not isinstance(n_sigmas,(int,float)) or not np.isfinite(n_sigmas) or n_sigmas<=0:
+        raise ValueError('n_sigmas须有限正数')
     # 因果滚动统计:只用历史窗口,不让未来决定历史钳位值
     _win = min(60, len(series)) or 1
     _mean = series.expanding(min_periods=2).mean().shift(1)
@@ -163,12 +169,16 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
     # 如果未指定列，则选择所有数值列但排除OHLCV数据
     if columns is None:
         columns = [col for col in df.select_dtypes(include=[np.number]).columns
-                   if col not in ['open', 'high', 'low', 'close', 'volume', 'target']]
+                   if col not in ['open','high','low','close','volume','target',
+                                  'future_return','label','y','next_return','signal',
+                                  'is_latest','code','stock_code','ts_code']]
 
     if method not in ('sma', 'ewm', 'kalman', 'savgol'):
         raise ValueError(f"未知滤波方法拒绝静默无操作: {method!r}")
     if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
         raise ValueError(f"window须正整数: {window!r}")
+    columns = [c for c in columns if c not in ('target','future_return','label','y',
+               'next_return','signal','is_latest','code','stock_code','ts_code')]
     # 应用相应的滤波方法
     for col in columns:
         if method == 'sma':  # 简单移动平均
@@ -183,7 +193,7 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
 
     # 对滤波后产生的缺失值进行处理
     _price=[c for c in ('open','high','low','close','volume') if c in df_filtered.columns]
-    _fill=[c for c in df_filtered.columns if c not in _price]
+    _fill=[c for c in df_filtered.columns if c not in set(_price)|{'target','future_return','date','datetime','symbol','code','stock_code','ts_code','is_latest'}]
     _n = int(df_filtered[_fill].isna().sum().sum()) if _fill else 0
     if _fill: df_filtered[_fill]=df_filtered[_fill].ffill()
     df_filtered.attrs = dict(getattr(df_filtered, 'attrs', {}) or {})
@@ -205,8 +215,11 @@ def simple_kalman_filter(series, q=0.01, r=0.1):
     返回:
         Series: 滤波后的Series
     """
-    # 初始化
+    if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not np.isfinite(v) or v<0 for v in (q,r)):
+        raise ValueError('q/r须有限非负')
     n = len(series)
+    if n==0:
+        return pd.Series([],index=series.index,dtype=float)
     filtered = np.zeros(n)
     prediction = series.iloc[0]  # 初始预测值
     error_estimate = 1.0  # 初始误差估计
@@ -238,6 +251,8 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     """
     _validate_label_params(future_period, threshold)
     df = df.copy()
+    _cl=pd.to_numeric(df['close'],errors='coerce')
+    df['close']=_cl.where(np.isfinite(_cl)&(_cl>0))
     _sc = _sym_col_of(df)
     if _sc:
         df['future_return'] = df.groupby(_sc,sort=False)['close'].shift(-future_period) / df['close'] - 1
@@ -246,7 +261,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
 
     # 定义标签生成函数
     def create_target(x):
-        if pd.isna(x):
+        if pd.isna(x) or not np.isfinite(x):
             return np.nan  # 保留NaN值
         if x > threshold:
             return 1  # 买入信号
@@ -270,18 +285,28 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # Causal fill only (full-sample mean fill leaks the future).
     feature_fill = [c for c in df.columns
                     if c not in ('target', 'future_return', 'open', 'high',
-                                 'low', 'close', 'volume')]  # 价格列不ffill冒充现价
+                                 'low', 'close', 'volume', 'date', 'datetime',
+                                 'symbol', 'code', 'stock_code', 'ts_code')]
     if feature_fill:
         df[feature_fill] = df.groupby(_sc,sort=False)[feature_fill].ffill() if _sc else df[feature_fill].ffill()
 
     # 选择特征列，排除标签和原始价格数据
     feature_columns = [col for col in df.columns if col not in [
-        'target', 'future_return', 'date', 'open', 'high', 'low', 'close', 'volume']]
+        'target', 'future_return', 'label', 'y', 'next_return', 'signal', 'is_latest',
+        'date', 'datetime', 'symbol', 'code', 'stock_code', 'ts_code', 'name',
+        'industry', 'sector', 'adj_close', 'adj_factor', 'volume_price',
+        'open', 'high', 'low', 'close', 'volume']]
 
-    # 增加一个标记，指示哪些行是最新的数据点（可能没有实际标签）
-    df['is_latest'] = False
-    if len(latest_dates) > 0:
-        df.loc[df.index.isin(latest_dates), 'is_latest'] = True
+    # is_latest按行位置标记(面板同日多股不用日期标签集合误标)
+    import numpy as _np
+    _mask_arr = _np.zeros(len(df), dtype=bool)
+    if _sc:
+        _tmp = df.reset_index(drop=True)
+        for _, _g in _tmp.groupby(_sc, sort=False):
+            _mask_arr[_g.index[-future_period:]] = True
+    elif len(df):
+        _mask_arr[max(0, len(df) - future_period):] = True
+    df['is_latest'] = _mask_arr
 
     return df, feature_columns
 
@@ -400,16 +425,21 @@ def preprocess_data(df):
     # become NaN; prices themselves are never rewritten here.
     for col in ['returns', 'log_returns']:
         if col in result.columns:
-            series = result[col]
-            med = series.median()
-            mad = (series - med).abs().median()
-            if mad and not pd.isna(mad) and mad > 0:
-                robust_z = 0.6745 * (series - med) / mad
-                outliers = robust_z.abs() > 10
-                if outliers.any():
-                    warnings.warn(
-                        f"检测到 {col} 列中有 {int(outliers.sum())} 个异常值，置NaN")
-                    result.loc[outliers, col] = np.nan
+            # 因果expanding median/MAD(全样本含未来泄漏),面板按symbol分组
+            _sc2 = _sym_col_of(result)
+            def _causal_outliers(series):
+                med = series.expanding(min_periods=20).median()
+                mad = (series - med).abs().expanding(min_periods=20).median()
+                z = 0.6745 * (series - med) / mad.replace(0, np.nan)
+                return z.abs() > 10
+            if _sc2:
+                outliers = result.groupby(_sc2, sort=False)[col].transform(
+                    lambda x: _causal_outliers(x)).fillna(False).astype(bool)
+            else:
+                outliers = _causal_outliers(result[col]).fillna(False)
+            if outliers.any():
+                warnings.warn(f"检测到 {col} 列中有 {int(outliers.sum())} 个异常值，置NaN")
+                result.loc[outliers, col] = np.nan
 
     # 如果有调整收盘价，计算调整后的开高低价
     if 'adj_close' in result.columns and 'close' in result.columns:
@@ -437,6 +467,10 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         (DataFrame, Series): 特征DataFrame和目标Series
     """
     _validate_label_params(lookahead_periods, threshold)
+    df=df.copy()
+    if 'close' in df.columns:
+        _cl=pd.to_numeric(df['close'],errors='coerce')
+        df['close']=_cl.where(np.isfinite(_cl)&(_cl>0))
     if target_type not in ('regression','classification'):
         raise ValueError(f'未知target_type拒绝静默分类: {target_type}')
     if df.empty:
@@ -446,10 +480,12 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     # 从features中排除不应该用作特征的列
     # Raw OHLCV/date/id columns are not features (price level leaks the
     # label scale and does not generalise across symbols).
-    cols_to_exclude = ['returns', 'log_returns', 'target', 'signal',
-                       'position', 'open', 'high', 'low', 'close', 'volume',
-                       'date', 'datetime', 'symbol', 'code', 'ts_code',
-                       'future_return']
+    cols_to_exclude = ['returns', 'log_returns', 'target', 'signal', 'label', 'y',
+                       'next_return', 'position', 'open', 'high', 'low', 'close', 'volume',
+                       'date', 'datetime', 'symbol', 'code', 'stock_code', 'ts_code',
+                       'future_return', 'is_latest', 'adj_close', 'adj_factor',
+                       'adj_open', 'adj_high', 'adj_low', 'range', 'volume_price',
+                       'name', 'industry', 'sector']
     feature_cols = [
         col for col in features.columns if col not in cols_to_exclude]
     features = features[feature_cols]
@@ -479,7 +515,9 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         raise ValueError("DataFrame必须包含'close'列")
 
     # 删除包含NaN的行
-    valid_indices = ~(features.isnull().any(axis=1) | target.isnull())
+    _num=features.select_dtypes(include=[np.number])
+    _finite=np.isfinite(_num).all(axis=1) if len(_num.columns) else pd.Series(True,index=features.index)
+    valid_indices = ~(features.isnull().any(axis=1) | target.isnull() | ~_finite | ~np.isfinite(pd.to_numeric(target,errors='coerce')))
     features = features[valid_indices]
     target = target[valid_indices]
 

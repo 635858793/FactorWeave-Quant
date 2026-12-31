@@ -510,12 +510,14 @@ class CacheableService(BaseService):
             return
 
         from datetime import timedelta
-        ttl_delta = None
+        ttl_delta = timedelta(days=1)  # 默认1天,禁止永不过期陈旧冒新鲜
         if ttl is not None:
-            if isinstance(ttl, (int, float)):
-                ttl_delta = timedelta(seconds=ttl)
-            elif isinstance(ttl, timedelta):
-                ttl_delta = ttl
+            if isinstance(ttl, bool):
+                ttl_delta = timedelta(seconds=1) if ttl else timedelta(days=1)
+            elif isinstance(ttl, (int, float)) and ttl==ttl and abs(ttl)!=float('inf') and ttl>0:
+                ttl_delta = timedelta(seconds=min(ttl, 30*86400))
+            elif isinstance(ttl, timedelta) and ttl.total_seconds()>0:
+                ttl_delta = min(ttl, timedelta(days=30))
 
         self._unified_cache.set(key, value, ttl=ttl_delta, namespace=self._namespace)
 

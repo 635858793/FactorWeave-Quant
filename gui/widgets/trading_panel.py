@@ -1289,7 +1289,9 @@ class TradingPanel(QWidget):
             # 1. 尝试从持仓获取当前价格
             position = self.trading_service.get_position(self._current_stock_code)
             if position and position.current_price:
-                return position.current_price
+                import math as _m
+                if _m.isfinite(float(position.current_price)) and float(position.current_price)>0:
+                    return position.current_price
 
             # 2. 尝试从 MarketService 获取实时行情
             try:
@@ -1297,7 +1299,9 @@ class TradingPanel(QWidget):
                 market_service = self.trading_service._service_container.resolve(MarketService)
                 quote = market_service.get_quote(self._current_stock_code)
                 if quote and quote.current_price:
-                    return quote.current_price
+                    import math as _m
+                    if _m.isfinite(float(quote.current_price)) and float(quote.current_price)>0:
+                        return quote.current_price
             except Exception as e:
                 logger.warning(f"Failed to get quote from MarketService: {e}")
 

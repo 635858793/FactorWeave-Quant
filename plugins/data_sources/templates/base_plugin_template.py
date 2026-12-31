@@ -165,15 +165,18 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         Returns:
             bool: 配置是否有效
         """
-        # 基础验证
-        if 'timeout' in self.config and self.config['timeout'] <= 0:
-            self.logger.error("timeout 必须大于0")
-            return False
-
-        if 'max_retries' in self.config and self.config['max_retries'] < 0:
-            self.logger.error("max_retries 必须大于等于0")
-            return False
-
+        # 基础验证:有限数校验,NaN比较恒False不得放行,字符串/bool拒绝
+        import math as _math
+        if 'timeout' in self.config:
+            _t = self.config['timeout']
+            if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _math.isfinite(_t) or not (0 < _t <= 300):
+                self.logger.error("timeout 须(0,300]有限数")
+                return False
+        if 'max_retries' in self.config:
+            _r = self.config['max_retries']
+            if isinstance(_r, bool) or not isinstance(_r, int) or not (0 <= _r <= 10):
+                self.logger.error("max_retries 须0..10整数")
+                return False
         return True
 
     def _do_connect(self) -> bool:
@@ -458,6 +461,7 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             List: 资产列表（通常为DataFrame或list）
         """
         logger.warning(f"[{self.__class__.__name__}] get_asset_list 未实现，返回空列表")
+        self.last_error = 'not_implemented:get_asset_list'
         return []
 
     def get_real_time_quotes(self, symbols: list):
@@ -471,8 +475,9 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             pd.DataFrame: 实时行情数据
         """
         logger.warning(f"[{self.__class__.__name__}] get_real_time_quotes 未实现，返回空DataFrame")
+        self.last_error = 'not_implemented:get_real_time_quotes'
         import pandas as pd
-        return pd.DataFrame()
+        _df = pd.DataFrame(); _df.attrs['error'] = self.last_error; return _df
 
     @property
     def plugin_info(self):

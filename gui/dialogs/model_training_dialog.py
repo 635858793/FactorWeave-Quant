@@ -291,8 +291,11 @@ class ModelTrainingDialog(BaseDialog):
                     status_item.setForeground(QColor(0, 0, 255))
                 self.tasks_table.setItem(row, 3, status_item)
                 # 进度
-                progress = task.get('progress', 0.0)
-                progress_item = QTableWidgetItem(f"{progress:.1f}%")
+                progress = task.get('progress')
+                import math as _m
+                progress_item = QTableWidgetItem(
+                    f"{float(progress):.1f}%" if isinstance(progress,(int,float))
+                    and not isinstance(progress,bool) and _m.isfinite(float(progress)) else "--")
                 self.tasks_table.setItem(row, 4, progress_item)
                 # 创建时间
                 created_at = task.get('created_at', '')
@@ -348,12 +351,14 @@ class ModelTrainingDialog(BaseDialog):
             self._update_log_task_filter()
 
         except Exception as e:
+            self.tasks_table.setRowCount(0)
             self.logger.error(f"加载训练任务失败: {e}")
 
     def load_versions(self):
         """加载模型版本列表"""
         try:
             if not self.training_service:
+                self.versions_table.setRowCount(0)
                 return
 
             self.versions = self.training_service.get_all_versions()
@@ -393,9 +398,9 @@ class ModelTrainingDialog(BaseDialog):
                         pass
                 self.versions_table.setItem(row, 5, QTableWidgetItem(created_at))
                 # 当前版本
-                is_current = "是" if version.get('is_current', False) else "否"
+                is_current = "是" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(version.get('is_current'), default=False) else "否"
                 current_item = QTableWidgetItem(is_current)
-                if version.get('is_current', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(version.get('is_current'), default=False):
                     current_item.setForeground(QColor(0, 128, 0))
                 self.versions_table.setItem(row, 6, current_item)
                 # 操作按钮
@@ -403,7 +408,7 @@ class ModelTrainingDialog(BaseDialog):
                 action_layout = QHBoxLayout(action_widget)
                 action_layout.setContentsMargins(2, 2, 2, 2)
 
-                if not version.get('is_current', False):
+                if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(version.get('is_current'), default=False):
                     set_current_btn = QPushButton("设为当前")
                     set_current_btn.clicked.connect(lambda checked, vid=version['version_id']: self.set_current_version(vid))
                     action_layout.addWidget(set_current_btn)
@@ -419,6 +424,7 @@ class ModelTrainingDialog(BaseDialog):
                 self.versions_table.setCellWidget(row, 7, action_widget)
 
         except Exception as e:
+            self.versions_table.setRowCount(0)
             self.logger.error(f"加载模型版本失败: {e}")
 
     def load_governance_data(self):
@@ -434,7 +440,7 @@ class ModelTrainingDialog(BaseDialog):
 
             self.governance_table.setRowCount(len(grouped))
             for row, (model_type, version_list) in enumerate(grouped.items()):
-                current_version = next((v for v in version_list if v.get('is_current')), None)
+                current_version = next((v for v in version_list if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(v.get('is_current'), default=False)), None)
                 best_version = max(
                     version_list,
                     key=lambda v: v.get('performance_metrics', {}).get('net_return', float('-inf'))

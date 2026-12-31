@@ -187,10 +187,10 @@ class RecommendationFusionEngine:
                     fused_rec['coverage']=1.0; fused_recommendations.append(fused_rec)
                 elif traditional_rec:
                     # 只有传统推荐
-                    fused_recommendations.append({**traditional_rec,'coverage':0.5,'single_source':True})
+                    fused_recommendations.append({**__import__('copy').deepcopy(traditional_rec),'coverage':0.5,'single_source':True})
                 elif bettafish_rec:
                     # 只有BettaFish推荐
-                    fused_recommendations.append({**bettafish_rec,'coverage':0.5,'single_source':True})
+                    fused_recommendations.append({**__import__('copy').deepcopy(bettafish_rec),'coverage':0.5,'single_source':True})
             
             # 按分数排序
             fused_recommendations.sort(key=lambda x: x.get('score', 0), reverse=True)
@@ -278,7 +278,7 @@ class RecommendationFusionEngine:
             _present = [(sc, self.weights[k]) for sc, k in
                         ((traditional_score, 'traditional'),
                          (bettafish_score, 'bettafish'))
-                        if isinstance(sc, (int, float)) and sc > 0]  # 零分=无信号,不占权重分母
+                        if isinstance(sc, (int, float)) and not isinstance(sc,bool) and __import__('math').isfinite(sc) and sc > 0]
             _wsum = sum(w for _, w in _present)
             fused_score = (sum(sc * w for sc, w in _present) / _wsum
                            if _present and _wsum > 0 else 0.0)
@@ -301,8 +301,8 @@ class RecommendationFusionEngine:
                                    ((traditional_score, 'traditional'),
                                     (bettafish_score, 'bettafish'))
                                    if not (isinstance(sc, (int, float)) and sc > 0)],
-                'traditional_metadata': traditional_rec.get('metadata', {}),
-                'bettafish_metadata': bettafish_rec.get('metadata', {})
+                'traditional_metadata': __import__('copy').deepcopy(traditional_rec.get('metadata', {})),
+                'bettafish_metadata': __import__('copy').deepcopy(bettafish_rec.get('metadata', {}))
             }
             
             # 融合推荐类型
@@ -878,7 +878,7 @@ class HybridRecommendationEngine(BaseService):
             if _bf_err:
                 return result, 'degraded', _bf_err
             if result:
-                await self._cache_bettafish_signals(user_id, stock_codes or [], result)
+                await self._cache_bettafish_signals(user_id, stock_codes or [], result, context)
             return result, ('ok' if result else 'empty'), None
             
         except Exception as e:
@@ -1369,7 +1369,8 @@ class HybridRecommendationEngine(BaseService):
             # 生成BettaFish缓存键
             key_content = {
                 'user_id': user_id,
-                'stock_codes': sorted(stock_codes) if stock_codes else []
+                'stock_codes': sorted(stock_codes) if stock_codes else [],
+                'context': context or {}  # 迭代128: 上下文入键防串号
             }
             cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             
@@ -1421,7 +1422,7 @@ class HybridRecommendationEngine(BaseService):
             logger.error(f"缓存传统推荐失败: {e}")
             await self._update_cache_metrics("traditional", "set", False, error=str(e))
             
-    async def _cache_bettafish_signals(self, user_id: str, stock_codes: List[str], signals: List[Dict]) -> None:
+    async def _cache_bettafish_signals(self, user_id: str, stock_codes: List[str], signals: List[Dict], context: Dict = None) -> None:
         """
         缓存BettaFish信号结果
         
@@ -1437,7 +1438,8 @@ class HybridRecommendationEngine(BaseService):
             # 生成缓存键
             key_content = {
                 'user_id': user_id,
-                'stock_codes': sorted(stock_codes) if stock_codes else []
+                'stock_codes': sorted(stock_codes) if stock_codes else [],
+                'context': context or {}  # 迭代128: 上下文入键防串号
             }
             cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             

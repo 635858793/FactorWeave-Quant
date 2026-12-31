@@ -107,6 +107,9 @@ class PositionManager:
         _unknown = [p for p in positions if p.position_type not in (PositionType.LONG, PositionType.SHORT, getattr(PositionType,'EMPTY',None))]
         if _unknown or any(isinstance(p.quantity,bool) or isinstance(p.current_price,bool) or not _m.isfinite(p.quantity) or not _m.isfinite(p.current_price) or p.quantity < 0 or p.current_price < 0 for p in positions):
             return {'long': None, 'short': None, 'net': None, 'assessed': False}
+        # 有量无价(停牌/坏价=0)或EMPTY带量:市值未知,不得冒充零敞口assessed
+        if any(p.quantity > 0 and (p.current_price <= 0 or p.position_type == getattr(PositionType,'EMPTY',None)) for p in positions):
+            return {'long': None, 'short': None, 'net': None, 'assessed': False}
         long_value = sum(p.quantity * p.current_price for p in positions if p.position_type == PositionType.LONG)
         short_value = sum(p.quantity * p.current_price for p in positions if p.position_type == PositionType.SHORT)
         return {'long': long_value, 'short': short_value, 'net': long_value - short_value, 'assessed': True}

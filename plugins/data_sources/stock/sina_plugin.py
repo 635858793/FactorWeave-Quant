@@ -14,6 +14,9 @@ import json
 import time
 import requests
 import pandas as pd
+
+def _empty_marked(reason="empty"):
+    _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 from urllib.parse import quote
@@ -320,7 +323,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             self.logger.warning("新浪历史K线接口不可用或周期不支持，回退当日降级数据")
             quote_data = self._internal_get_real_time_quotes([symbol])
             if not quote_data:
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 当日兜底仅日线且请求区间含今日;否则空+error不冒充历史
             if str(freq).upper() not in ('D','1D','DAY','DAILY'):
@@ -425,18 +428,21 @@ class SinaPlugin(StandardDataSourcePlugin):
         try:
             if self._session is None:
                 self.logger.debug("新浪插件未连接，跳过历史K线请求")
-                return pd.DataFrame()
+                return _empty_marked()
 
             scale = self._freq_to_sina_scale(freq)
             if scale is None:
                 self.logger.debug(f"新浪不支持周期 {freq}，跳过历史K线")
-                return pd.DataFrame()
+                return _empty_marked()
 
             sina_symbol = self._convert_to_sina_symbol(symbol)
             if not sina_symbol:
-                return pd.DataFrame()
+                return _empty_marked()
 
-            datalen = min(int(count or 500), 1023)
+            if count is not None and (isinstance(count,bool) or not isinstance(count,int) or count<=0):
+                self.logger.warning(f"新浪count非法拒绝: {count!r}")
+                return _empty_marked()
+            datalen = min(count or 500, 1023)
             url = ("https://quotes.sina.cn/cn/api/jsonp_v2.php/"
                    "var%20_data=/CN_MarketDataService.getKLineData")
             params = {'symbol': sina_symbol, 'scale': scale, 'ma': 'no', 'datalen': datalen}
@@ -445,18 +451,18 @@ class SinaPlugin(StandardDataSourcePlugin):
             if response is None or response.status_code != 200:
                 self.logger.warning(
                     f"新浪历史K线请求失败: HTTP {response.status_code if response else '无响应'}")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # JSONP 响应: var _data=[{...},...]; 提取数组部分
             content = response.text
             match = re.search(r'\[.*\]', content, re.S)
             if not match:
                 self.logger.warning("新浪历史K线返回格式异常（无JSON数组）")
-                return pd.DataFrame()
+                return _empty_marked()
 
             rows = json.loads(match.group(0))
             if not rows:
-                return pd.DataFrame()
+                return _empty_marked()
 
             df = pd.DataFrame(rows)
             df['datetime'] = pd.to_datetime(df['day'])
@@ -471,7 +477,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
         except Exception as e:
             self.logger.error(f"新浪历史K线获取失败: {symbol} - {e}")
-            return pd.DataFrame()
+            return _empty_marked()
 
     def _convert_to_sina_symbol(self, symbol: str) -> str:
         """将标准股票代码转换为新浪格式"""
@@ -814,41 +820,39 @@ class SinaPlugin(StandardDataSourcePlugin):
         return indices
 
     def _make_rate_limited_request(self, url: str, params: Dict = None) -> requests.Response:
-        """执行频率限制的请求"""
-        current_time = time.time()
-
-        # 重置频率限制计数器
-        if current_time - self._rate_limit_reset_time >= self.config.rate_limit_period:
-            self._request_count = 0
-            self._rate_limit_reset_time = current_time
-
-        # 检查频率限制
-        if self._request_count >= self.config.rate_limit_requests:
-            sleep_time = self.config.rate_limit_period - (current_time - self._rate_limit_reset_time)
-            if sleep_time > 0:
-                self.logger.debug(f"达到频率限制，等待 {sleep_time:.1f} 秒")
-                time.sleep(sleep_time)
+        """频率限制请求:检查+占位+发送同锁串行,失败也计数,配置非法用默认。"""
+        import threading as _th, math as _math
+        if '_rate_lock' not in self.__dict__:
+            self._rate_lock = _th.Lock()
+        _limit = getattr(self.config, 'rate_limit_requests', 100)
+        _period = getattr(self.config, 'rate_limit_period', 60)
+        if isinstance(_limit, bool) or not isinstance(_limit, (int, float)) or not _math.isfinite(_limit) or _limit <= 0:
+            _limit = 100
+        if isinstance(_period, bool) or not isinstance(_period, (int, float)) or not _math.isfinite(_period) or _period <= 0:
+            _period = 60
+        with self._rate_lock:
+            current_time = time.time()
+            if current_time - self._rate_limit_reset_time >= _period:
                 self._request_count = 0
-                self._rate_limit_reset_time = time.time()
-
-        # 请求间隔控制
-        time_since_last = current_time - self._last_request_time
-        if time_since_last < 0.2:  # 最小200ms间隔
-            time.sleep(0.2 - time_since_last)
-
-        # 执行请求
-        try:
-            if params:
-                response = self._session.get(url, params=params, timeout=self.config.timeout)
-            else:
-                response = self._session.get(url, timeout=self.config.timeout)
-            self._request_count += 1
+                self._rate_limit_reset_time = current_time
+            if self._request_count >= _limit:
+                sleep_time = _period - (current_time - self._rate_limit_reset_time)
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                    self._request_count = 0
+                    self._rate_limit_reset_time = time.time()
+            time_since_last = time.time() - self._last_request_time
+            if time_since_last < 0.2:
+                time.sleep(0.2 - time_since_last)
+            self._request_count += 1  # 先占位,失败也计数防无限锤接口
             self._last_request_time = time.time()
-            return response
-
-        except requests.RequestException as e:
-            self.logger.error(f"请求失败: {url} - {e}")
-            raise PluginConnectionError(f"网络请求失败: {str(e)}")
+            try:
+                if params:
+                    return self._session.get(url, params=params, timeout=self.config.timeout)
+                return self._session.get(url, timeout=self.config.timeout)
+            except requests.RequestException as e:
+                self.logger.error(f"请求失败: {url} - {e}")
+                raise PluginConnectionError(f"网络请求失败: {str(e)}")
 
     def _internal_get_fund_flow_data(self, symbol: str, **params) -> pd.DataFrame:
         """获取资金流数据（使用真实API）"""
@@ -857,7 +861,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             sina_symbol = self._convert_to_sina_symbol(symbol)
             if not sina_symbol:
                 self.logger.error(f"无法转换股票代码: {symbol}")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 资金流数据API
             url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs"
@@ -869,7 +873,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             response = self._session.get(url, params=params_dict, timeout=self.config.timeout)
             if response.status_code != 200:
                 self.logger.error(f"资金流API请求失败: HTTP {response.status_code}")
-                return pd.DataFrame()
+                return _empty_marked()
 
             # 新浪返回的是JSON格式
             content = response.text
@@ -880,7 +884,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
                     if not isinstance(data, list):
                         self.logger.warning(f"资金流数据格式异常: {symbol}")
-                        return pd.DataFrame()
+                        return _empty_marked()
 
                     fund_flow_data = []
                     for item in data:
@@ -913,11 +917,11 @@ class SinaPlugin(StandardDataSourcePlugin):
                     self.logger.error(f"解析资金流JSON数据失败: {e}")
 
             self.logger.warning(f"资金流数据为空: {symbol}")
-            return pd.DataFrame()
+            return _empty_marked()
 
         except Exception as e:
             self.logger.error(f"获取资金流数据失败: {symbol} - {e}")
-            return pd.DataFrame()
+            return _empty_marked()
 
     # 注意：新浪财经不提供真正的基本面数据（PE、PB等）API
     # etag.php接口返回的仍然是行情数据格式，不是基本面数据

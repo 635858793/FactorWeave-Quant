@@ -44,10 +44,11 @@ class EnhancedEvaluationWorker(QThread):
     error = pyqtSignal(str)
     
     def __init__(self, selector: IntelligentModelSelector, model_type: str,
-                 y_true, y_pred, y_pred_proba=None, task_type='classification'):
+                 y_true, y_pred, y_pred_proba=None, task_type='classification', prepare=None):
         super().__init__()
         self.selector = selector
         self.model_type = model_type
+        self.prepare = prepare  # 迭代129: 取数+训练在工作线程,不冻主线程
         self.y_true = y_true
         self.y_pred = y_pred
         self.y_pred_proba = y_pred_proba
@@ -57,6 +58,10 @@ class EnhancedEvaluationWorker(QThread):
         """执行评估"""
         try:
             self.progress.emit("开始增强评估...", 10)
+            if self.prepare is not None:
+                self.y_true, self.y_pred, self.y_pred_proba = self.prepare()
+                if self.y_true is None or self.y_pred is None:
+                    raise RuntimeError("无法准备评估数据，请检查股票代码和网络连接")
             
             # 执行增强评估
             performance = self.selector.evaluate_model_performance_enhanced(
@@ -89,7 +94,7 @@ class VisualizationWorker(QThread):
     
     def __init__(self, selector: IntelligentModelSelector, model_type: str,
                  y_true, y_pred, y_pred_proba=None, task_type='classification',
-                 save_dir=None, feature_names=None, feature_importance=None):
+                 save_dir=None, feature_names=None, feature_importance=None, prepare=None):
         super().__init__()
         self.selector = selector
         self.model_type = model_type
@@ -100,11 +105,16 @@ class VisualizationWorker(QThread):
         self.save_dir = save_dir
         self.feature_names = feature_names
         self.feature_importance = feature_importance
+        self.prepare = prepare
     
     def run(self):
         """执行可视化"""
         try:
             self.progress.emit("开始生成可视化图表...", 10)
+            if self.prepare is not None:
+                self.y_true, self.y_pred, self.y_pred_proba = self.prepare()
+                if self.y_true is None or self.y_pred is None:
+                    raise RuntimeError("无法准备可视化数据，请检查股票代码和网络连接")
             
             # 执行可视化
             chart_paths = self.selector.visualize_model_performance(
@@ -663,26 +673,10 @@ class IntelligentModelSelectionDialog(BaseDialog):
                 QMessageBox.warning(self, "警告", "请输入股票代码")
                 return
             
-            # 准备评估数据
             self.eval_result_text.setText("正在获取数据并准备评估...")
-            y_true, y_pred, y_pred_proba = self._prepare_evaluation_data(
-                stock_code, period, count, task_type
-            )
-            
-            if y_true is None or y_pred is None:
-                QMessageBox.warning(self, "警告", "无法准备评估数据，请检查股票代码和网络连接")
-                self.eval_result_text.setText("评估失败：无法获取数据")
-                return
-            
-            # 创建工作线程
             self.evaluation_worker = EnhancedEvaluationWorker(
-                self.intelligent_selector,
-                model_type,
-                y_true,
-                y_pred,
-                y_pred_proba,
-                task_type
-            )
+                self.intelligent_selector, model_type, None, None, None, task_type,
+                prepare=lambda: self._prepare_evaluation_data(stock_code, period, count, task_type))
             
             # 连接信号
             self.evaluation_worker.progress.connect(self._on_eval_progress)
@@ -853,17 +847,9 @@ class IntelligentModelSelectionDialog(BaseDialog):
                 QMessageBox.warning(self, "警告", "请输入股票代码")
                 return
             
-            # 准备可视化数据
             self.viz_result_text.setText("正在获取数据并准备可视化...")
-            y_true, y_pred, y_pred_proba = self._prepare_evaluation_data(
-                stock_code, period, count, task_type
-            )
-            
-            if y_true is None or y_pred is None:
-                QMessageBox.warning(self, "警告", "无法准备可视化数据，请检查股票代码和网络连接")
-                self.viz_result_text.setText("可视化失败：无法获取数据")
-                return
-            
+            y_true = y_pred = y_pred_proba = None
+
             feature_names, feature_importance = self._get_feature_importance(model_type, task_type)
             
             # 创建工作线程
@@ -876,7 +862,8 @@ class IntelligentModelSelectionDialog(BaseDialog):
                 task_type,
                 save_dir,
                 feature_names,
-                feature_importance
+                feature_importance,
+                prepare=lambda: self._prepare_evaluation_data(stock_code, period, count, task_type)
             )
             
             # 连接信号

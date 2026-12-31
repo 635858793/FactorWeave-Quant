@@ -797,10 +797,17 @@ class SettingsDialog(BaseDialog):
             # 尝试连接数据库
             db = FactorWeaveAnalyticsDB()
             # 检查连接池状态
-            if hasattr(db, 'pool') and db._check_connection():
-                pool_status = db.get_pool_status()
+            _pool_status = db.get_pool_status() if hasattr(db, 'pool') else None
+            _pool_ok = (isinstance(_pool_status, dict)
+                        and not _pool_status.get('error')
+                        and _pool_status.get('status') not in (
+                            'error', 'failed', 'unknown', None)
+                        and 'checked_out' in _pool_status
+                        and 'pool_size' in _pool_status)
+            if hasattr(db, 'pool') and db._check_connection() and _pool_ok:
+                pool_status = _pool_status
                 self.duckdb_status_label.setText(
-                    f"状态: DuckDB连接池正常 (活跃: {pool_status.get('checked_out', 0)}/{pool_status.get('pool_size', 0)})"
+                    f"状态: DuckDB连接池正常 (活跃: {pool_status.get('checked_out')}/{pool_status.get('pool_size')})"
                 )
                 self.duckdb_status_label.setStyleSheet("""
                     QLabel {

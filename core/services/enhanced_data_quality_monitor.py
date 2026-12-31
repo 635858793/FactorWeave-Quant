@@ -444,21 +444,26 @@ class EnhancedDataQualityMonitor:
             _checked = False
             for col in data.columns:
                 if data[col].dtype == 'object':
-                    _checked = True
+                    _nonnull = data[col].dropna()
+                    if len(_nonnull):
+                        _checked = True
                     # 字符串列格式一致性检查
-                    unique_formats = data[col].dropna().map(lambda x: type(x).__name__).nunique()
+                    unique_formats = _nonnull.map(lambda x: type(x).__name__).nunique()
                     if unique_formats > 1:
                         consistency_score -= 0.1
 
                 # 检查数值范围一致性
                 elif np.issubdtype(data[col].dtype, np.number):
                     if col in ['price', 'volume']:
-                        _checked = True
-                        # 价格和成交量应该在合理范围内
-                        q99 = data[col].quantile(0.99)
-                        q01 = data[col].quantile(0.01)
-                        if q99 / q01 > 1000:  # 极值比例过大
-                            consistency_score -= 0.1
+                        _finite = data[col][np.isfinite(data[col].astype(float))]
+                        if len(_finite):
+                            _checked = True
+                            q99 = _finite.quantile(0.99)
+                            q01 = _finite.quantile(0.01)
+                            if not (np.isfinite(q99) and np.isfinite(q01)) or q01 <= 0:
+                                consistency_score -= 0.1
+                            elif q99 / q01 > 1000:
+                                consistency_score -= 0.1
 
             if not _checked:
                 return None
@@ -790,6 +795,8 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"获取质量指标失败: {e}")
+            self.last_error = str(e)
+            self.last_metrics_degraded = True
             return []
 
     def get_quality_trends(self, data_source: str, days: int = 7) -> Dict[str, List[float]]:
@@ -819,7 +826,7 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"获取质量趋势失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def generate_quality_report(self, time_range: Tuple[datetime, datetime] = None) -> Dict[str, Any]:
         """生成质量报告"""

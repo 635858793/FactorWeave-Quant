@@ -362,6 +362,7 @@ class AnalysisService(BaseService):
         try:
             if indicator_id not in self._indicators:
                 logger.error(f"Indicator {indicator_id} not found")
+                self.last_calculate_error = f"indicator_not_found:{indicator_id}"
                 return []
 
             config = self._indicators[indicator_id]
@@ -373,6 +374,7 @@ class AnalysisService(BaseService):
             # 获取市场数据
             market_data = self._get_market_data(symbol, timeframe, start_date, end_date)
             if not market_data:
+                self.last_calculate_error = f"no_market_data:{symbol}"
                 return []
 
             # 计算指标值
@@ -384,15 +386,20 @@ class AnalysisService(BaseService):
                 cache_key = (f"{indicator_id}_{symbol}_{timeframe.value}_"
                              f"{start_date}_{end_date}_{sorted(_params.items()) if isinstance(_params, dict) else _params}")
                 self._put_to_cache(cache_key, values, cache_type='indicator')
+            _bucket = self._indicator_values[indicator_id]
             for value in values:
-                self._indicator_values[indicator_id][f"{symbol}_{timeframe.value}_{value.timestamp}"] = value
+                _bucket[f"{symbol}_{timeframe.value}_{value.timestamp}"] = value
+            while len(_bucket) > 10000:  # 迭代127: 指标值容量上限
+                _bucket.pop(next(iter(_bucket)), None)
 
             self._analysis_metrics.calculated_indicators += 1
+            self.last_calculate_error = None if values else f"no_indicator_values:{indicator_id}:{symbol}"
             logger.info(f"Calculated indicator {indicator_id} for {symbol}")
             return values
 
         except Exception as e:
             logger.error(f"Failed to calculate indicator {indicator_id}: {e}")
+            self.last_calculate_error = f"calculate_failed:{indicator_id}:{type(e).__name__}"
             return []
 
     def _compute_indicator_values(self, config: IndicatorConfig, market_data: List[MarketData]) -> List[IndicatorValue]:
@@ -662,6 +669,13 @@ class AnalysisService(BaseService):
             # 获取指标值
             rsi_values = self.get_indicator_values("rsi", symbol, timeframe)
             ma_values = self.get_indicator_values("ma_20", symbol, timeframe)
+            # 未预计算/无指标值=未评估,与真实评估后无信号区分
+            _rsi_ok = bool(rsi_values) and isinstance(
+                getattr(rsi_values[-1], 'value', None), (int, float)) and \
+                not isinstance(rsi_values[-1].value, bool) and \
+                rsi_values[-1].value == rsi_values[-1].value and \
+                abs(rsi_values[-1].value) != float('inf')
+            self.last_signal_error = None if _rsi_ok else f"indicator_missing:rsi:{symbol}"
 
             if rsi_values:
                 latest_rsi = rsi_values[-1]
@@ -693,9 +707,20 @@ class AnalysisService(BaseService):
 
             # 存储信号
             with self._signal_lock:
+                # 迭代127: 信号过期真执行+总量封顶
+                _cfg = getattr(self, '_analysis_config', None) or {}
+                _exp_h = (_cfg.get('signal_expiry_hours', 24) if isinstance(_cfg, dict) else getattr(_cfg, 'signal_expiry_hours', 24)) or 24
+                _cut = datetime.now() - timedelta(hours=float(_exp_h))
+                for _sid in [k for k, v in self._active_signals.items()
+                             if getattr(v, 'generated_time', None) and v.generated_time < _cut]:
+                    self._active_signals.pop(_sid, None)
                 for signal in signals:
                     self._signals[signal.signal_id] = signal
                     self._active_signals[signal.signal_id] = signal
+                while len(self._signals) > 10000:
+                    self._signals.pop(next(iter(self._signals)), None)
+                while len(self._active_signals) > 10000:
+                    self._active_signals.pop(next(iter(self._active_signals)), None)
                     self._analysis_metrics.total_signals += 1
                     self._analysis_metrics.active_signals += 1
 
@@ -740,7 +765,7 @@ class AnalysisService(BaseService):
                     filtered_data.append(d)
                 return filtered_data
 
-            return data
+            return __import__('copy').deepcopy(list(data))  # 迭代127: 不直返内部list
 
     # 公共接口方法
 
@@ -750,10 +775,11 @@ class AnalysisService(BaseService):
         with self._indicator_lock:
             indicator_data = self._indicator_values.get(indicator_id, {})
             values = []
+            _prefix = f"{symbol}_{timeframe.value}_"  # 迭代127: 结构化键精确匹配防子串串号
             for key, value in indicator_data.items():
-                if symbol in key and timeframe.value in key:
+                if key.startswith(_prefix):
                     values.append(value)
-            return sorted(values, key=lambda x: x.timestamp)
+            return __import__('copy').deepcopy(sorted(values, key=lambda x: x.timestamp))
 
     def get_signals(self, symbol: Optional[str] = None, active_only: bool = True) -> List[TechnicalSignal]:
         """获取信号"""
@@ -761,7 +787,7 @@ class AnalysisService(BaseService):
             signals = list(self._active_signals.values()) if active_only else list(self._signals.values())
             if symbol:
                 signals = [s for s in signals if s.symbol == symbol]
-            return signals
+            return __import__('copy').deepcopy(signals)
 
     def get_analysis_metrics(self) -> AnalysisMetrics:
         """获取分析指标"""

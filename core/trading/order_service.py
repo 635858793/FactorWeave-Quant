@@ -170,7 +170,7 @@ class OrderService:
 
     def create_order(self, request: OrderRequest) -> Optional[Order]:
         """创建订单。同 client_order_id 并发重试串行化,防双创建。"""
-        if getattr(self, '_disposed', False):
+        if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             logger.error('OrderService已dispose拒绝创建复活'); return None
         client_order_id = (getattr(request, 'client_order_id', None)
                            or (request.metadata or {}).get('client_order_id'))
@@ -281,29 +281,21 @@ class OrderService:
                 try:
                     # 分页扫全账户订单:此前 limit=1000 截断,账户超1000单后
                     # 旧 client_order_id 查不到会重复下单。
-                    _offset = 0
-                    while True:
-                        _page = self.repository.query_orders(
-                            OrderQuery(account_id=account_id, limit=1000,
-                                       offset=_offset),
-                            raise_on_error=True) or []
-                        for prev in _page:
-                            prev_client = (getattr(prev, 'client_order_id', None)
-                                           or (prev.metadata or {}).get('client_order_id'))
-                            if prev_client == client_order_id:
-                                if self._payload_fingerprint(prev) != _fp:
-                                    logger.error(
-                                        f"client_order_id 落盘载荷冲突, 拒绝: "
-                                        f"{client_order_id} 原单 {prev.order_id}")
-                                    return None
-                                if not self._strategy_still_enabled(strategy_manager, request):
-                                    return None
-                                self._remember_client_order(key, prev.order_id)
-                                logger.info(f"client_order_id 落盘幂等命中: {prev.order_id}")
-                                return prev
-                        if len(_page) < 1000:
-                            break
-                        _offset += len(_page)
+                    for prev in self.repository.iter_orders(
+                            OrderQuery(account_id=account_id, sort_order='asc'), max_total=200000):
+                        prev_client = (getattr(prev, 'client_order_id', None)
+                                       or (prev.metadata or {}).get('client_order_id'))
+                        if prev_client == client_order_id:
+                            if self._payload_fingerprint(prev) != _fp:
+                                logger.error(
+                                    f"client_order_id 落盘载荷冲突, 拒绝: "
+                                    f"{client_order_id} 原单 {prev.order_id}")
+                                return None
+                            if not self._strategy_still_enabled(strategy_manager, request):
+                                return None
+                            self._remember_client_order(key, prev.order_id)
+                            logger.info(f"client_order_id 落盘幂等命中: {prev.order_id}")
+                            return prev
                 except Exception as e:
                     # 扫描失败拒绝创建:DB故障冒充无原单会重复下单
                     logger.error(f"client_order_id 落盘去重扫描失败,拒绝创建: {e}")
@@ -422,14 +414,15 @@ class OrderService:
 
     def submit_order(self, order_id: str) -> ExecutionResult:
         """提交订单（带并发控制 + 批次4 状态机闸门/结果映射）"""
-        if getattr(self, '_disposed', False):
+        if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
                                    message='OrderService已dispose拒绝提交', error_code='DISPOSED')
         lock = self._get_order_lock(order_id)
+        _dispatched = False
         try:
             with lock:
                 logger.info(f"开始提交订单: {order_id}")
-                order = self.repository.get_order(order_id, raise_on_error=True)
+                order = self.repository.get_order(order_id, use_cache=False, raise_on_error=True)
                 if not order:
                     logger.error(f"订单不存在: {order_id}")
                     return ExecutionResult(
@@ -476,6 +469,7 @@ class OrderService:
                         message=validation_result.message,
                         error_code=validation_result.error_code)
 
+                _dispatched = True  # 此后异常结果未知,禁止翻FAILED诱发重报
                 result = self.executor.submit_order(order)
 
                 # 结果映射由 executor._apply_submit_result 落状态;
@@ -526,16 +520,23 @@ class OrderService:
                 return result
         except Exception as e:
             logger.error(f"提交订单异常: {e}")
+            if _dispatched:
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"报单后置处理异常结果未知待对账,禁止重报: {e}",
+                    error_code="SUBMIT_UNKNOWN",
+                    details={'operation': 'submit', 'reconciliation_required': True})
             return ExecutionResult(
                 order_id=order_id, status=ExecutionStatus.FAILED,
                 message=f"提交订单异常: {str(e)}", error_code="SUBMIT_ERROR")
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
         """取消订单（带并发控制）"""
-        if getattr(self, '_disposed', False):
+        if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
                                    message='OrderService已dispose拒绝撤单', error_code='DISPOSED')
         lock = self._get_order_lock(order_id)
+        _dispatched = False
         try:
             with lock:
                 logger.info(f"开始取消订单: {order_id}")
@@ -543,12 +544,20 @@ class OrderService:
                 # 发布取消请求事件
                 self._publish_safe('order_cancel_requested', order_id=order_id)
 
+                _dispatched = True
                 result = self.executor.cancel_order(order_id)
 
                 return result
 
         except Exception as e:
             logger.error(f"取消订单异常: {e}")
+            if _dispatched:
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单后置处理异常结果未知待对账,禁止重发: {e}",
+                    error_code="CANCEL_UNKNOWN",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
             return ExecutionResult(
                 order_id=order_id,
                 status=ExecutionStatus.FAILED,
@@ -575,6 +584,7 @@ class OrderService:
             results = {}
             success_count = 0
             failed_count = 0
+            pending_count = 0
 
             # 批量发布取消请求事件
             for order_id in order_ids:
@@ -586,6 +596,8 @@ class OrderService:
 
                     if result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
                         success_count += 1
+                    elif result.status in (ExecutionStatus.PENDING, ExecutionStatus.UNKNOWN):
+                        pending_count += 1  # 已受理未确认 != 失败,防调用方误重试
                     else:
                         failed_count += 1
 
@@ -594,7 +606,9 @@ class OrderService:
                     results[order_id] = False
                     failed_count += 1
 
-            logger.info(f"批量取消订单完成: 成功 {success_count}, 失败 {failed_count}")
+            self.last_batch_cancel_detail = {'success': success_count,
+                'pending': pending_count, 'failed': failed_count}
+            logger.info(f"批量取消订单完成: 成功 {success_count}, 待确认 {pending_count}, 失败 {failed_count}")
 
             # 发布批量取消事件:发布失败不把已撤订单全报失败诱发重试
             if success_count > 0:
@@ -632,7 +646,7 @@ class OrderService:
                 logger.info(f"开始修改订单: {order_id}")
 
                 # 1. 获取订单
-                order = self.repository.get_order(order_id, raise_on_error=True)
+                order = self.repository.get_order(order_id, use_cache=False, raise_on_error=True)
                 if not order:
                     logger.error(f"订单不存在: {order_id}")
                     return _fail('modify_failed')
@@ -751,7 +765,7 @@ class OrderService:
 
     def query_orders(self, query: OrderQuery) -> List[Order]:
         """查询订单"""
-        if getattr(self, '_disposed', False):
+        if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             self.last_query_error = 'disposed'; return []
         try:
             result = self.repository.query_orders(query, raise_on_error=True)
@@ -784,6 +798,18 @@ class OrderService:
             logger.error(f"获取活跃订单异常: {e}")
             self.last_active_orders_error = str(e)
             return []
+
+    def get_trading_interface_for_account(self, account) -> Optional[Any]:
+        """按账户取接口(与下单同路:指纹/绑定/连接态校验)。
+        资产注册表单例仅一只账户时才可用,多账户/miniQMT同步须走此路。"""
+        try:
+            if self.executor is None:
+                return None
+            fn = getattr(self.executor, '_get_trading_interface_for_account', None)
+            return fn(account) if callable(fn) else None
+        except Exception as e:
+            logger.warning(f"按账户取交易接口失败: {e}")
+            return None
 
     def get_trading_interface(self, asset_type) -> Optional[Any]:
         """获取指定资产类型的交易接口 (R254-P1: 委托 OrderExecutor 公开接口)
@@ -858,7 +884,7 @@ class OrderService:
 
     def delete_order(self, order_id: str) -> bool:
         """删除订单"""
-        if getattr(self, '_disposed', False):
+        if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             self.last_query_error = 'disposed'
             logger.error("订单服务已dispose,拒绝删单")
             return False
@@ -997,6 +1023,7 @@ class OrderService:
         """
         if self._disposed:
             return True
+        self._disposing=True  # 先关闸;锁表最后清,防在途与新单双锁双报
         _errors=[]
         steps = [
             ('退订order_terminal_state', lambda: self.event_bus.unsubscribe(
@@ -1010,8 +1037,6 @@ class OrderService:
             except Exception as e:
                 logger.warning(f"OrderService.dispose {name}失败: {e}", exc_info=True); _errors.append(name)
         try:
-            with self._lock_manager_lock:
-                self._order_locks.clear()
             # R238-D-001 补全: OrderExecutor (5+ 交易接口连接) 与 OrderAnalyzer 子组件释放
             for name, comp in (('monitor', self.monitor),
                                ('executor', self.executor),
@@ -1026,6 +1051,8 @@ class OrderService:
             _errors.append(str(e))
         if _errors:
             logger.error(f"订单服务释放未完成: {_errors}"); return False
+        with self._lock_manager_lock:
+            self._order_locks.clear()
         self._disposed = True
         logger.info("订单服务已释放"); return True
 
@@ -1036,30 +1063,65 @@ class OrderService:
         return self.executor.query_order_status(order_id)
 
     def reconcile_active_orders(self) -> int:
-        """对活跃订单逐个查单对账, 返回处理数。"""
-        count = 0
+        """对活跃+终态待对账订单逐个查单, 返回真对平数;失败/降级不计成功。"""
         _active, _err = self._get_active_orders_checked()
         if _err:
             self.last_check_error = _err
             return -1
-        for order in _active:
+        _orders=list(_active); _seen={o.order_id for o in _orders}
+        try:  # 终态但标reconciliation_required的单也须消费,否则永不对账
+            from core.trading.order_repository import OrderQuery as _OQ
+            for _o in self.repository.iter_orders(_OQ(sort_order='asc'), max_total=200000):
+                _md=getattr(_o,'metadata',None) or {}
+                if _o.order_id not in _seen and (_md.get('reconciliation_required') or _md.get('fill_pending_reconcile')):
+                    _orders.append(_o); _seen.add(_o.order_id)
+        except Exception as e:
+            self.last_reconcile_error=f'terminal_reconcile_scan_failed:{e}'
+            logger.warning(f"终态待对账扫描失败: {e}")
+        _resolved=_failed=_degraded=0
+        for order in _orders:
             try:
-                self.query_order_status(order.order_id)
-                count += 1
+                _r=self.query_order_status(order.order_id)
+                _st=str(getattr(getattr(_r,'status',None),'value',getattr(_r,'status',''))).lower()
+                _det=getattr(_r,'details',None) or {}
+                if _r is None or _st in ('failed','error','unknown') or _det.get('stale') or _det.get('reconciliation_required') or _det.get('degraded'):
+                    if _det.get('stale') or _det.get('reconciliation_required') or _det.get('degraded'): _degraded+=1
+                    else: _failed+=1
+                else: _resolved+=1
             except Exception as e:
+                _failed+=1
                 logger.warning(f"查单对账失败 {order.order_id}: {e}")
-        return count
+        self.last_reconcile_detail={'resolved':_resolved,'failed':_failed,'degraded':_degraded,'total':len(_orders)}
+        if _failed or _degraded:
+            self.last_reconcile_error=f'reconcile_incomplete:failed={_failed},degraded={_degraded}'
+        else:
+            self.last_reconcile_error=None
+        return _resolved
 
     def check_orders(self):
         """检查订单状态; 失败时 last_check_error 区分真无告警"""
         try:
             # 先查单对账再告警检查, 否则状态/资金长期停旧值
+            try:
+                if self.executor is not None and hasattr(self.executor,'retry_persist_pending'):
+                    self.executor.retry_persist_pending()
+            except Exception as _e:
+                self.last_check_error=f'persist_retry_failed:{_e}'
+                return {'success': False, 'error': self.last_check_error, 'alerts': []}
             _rec = self.reconcile_active_orders()
+            if getattr(self,'last_reconcile_error',None):
+                self.last_check_error=self.last_reconcile_error
+                return {'success': False, 'error': self.last_check_error, 'alerts': [],
+                        'reconcile': getattr(self,'last_reconcile_detail',None)}
             if _rec is not None and _rec < 0:
                 self.last_check_error = getattr(self, 'last_check_error', None) or 'reconcile_failed'
                 return {'success': False, 'error': self.last_check_error, 'alerts': []}
             if self.monitor:
                 alerts = self.monitor.check_orders()
+                _merr = getattr(self.monitor, 'last_check_error', None)
+                if _merr:
+                    self.last_check_error = _merr
+                    return {'success': False, 'error': _merr, 'alerts': alerts or []}
                 self.last_check_error = None
                 logger.info(f"订单检查完成: 发现 {len(alerts)} 个告警")
                 return alerts

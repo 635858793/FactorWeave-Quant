@@ -136,7 +136,12 @@ class CacheGauge(QWidget):
         self.animation.setEasingCurve(QEasingCurve.OutCubic)
 
     def set_value(self, value: float):
-        self.target_value = max(0, min(value, self.max_value))
+        import math as _m
+        if value is None or isinstance(value,bool) or not _m.isfinite(float(value)):
+            self.target_value = 0.0; self._unassessed = True  # 迭代129: NaN不钳满格
+        else:
+            self._unassessed = False
+            self.target_value = max(0, min(float(value), self.max_value))
         self.animation.setStartValue(self.current_value)
         self.animation.setEndValue(self.target_value)
         self.animation.start()
@@ -1105,6 +1110,9 @@ class CacheStatusMonitor(QWidget):
             for label in (self.total_items_label, self.cache_size_label,
                           self.daily_hits_label, self.daily_evictions_label):
                 label.setText("N/A")
+            for _g in (self.hit_rate_gauge, self.memory_usage_gauge,
+                       self.response_time_gauge, self.eviction_rate_gauge):
+                _g.set_value(float('nan'))  # 迭代129: 失效清仪表不留陈旧值
             return
         hits = sum(l.get("hits", 0) for l in levels)
         misses = sum(l.get("misses", 0) for l in levels)

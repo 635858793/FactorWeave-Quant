@@ -24,6 +24,10 @@
 """
 
 import pandas as pd
+
+_ASSET_COLS=['code','name','market','industry','sector','list_date','status','asset_type']
+def _empty_assets(reason="asset_list_unavailable"):
+    _d=pd.DataFrame(columns=_ASSET_COLS); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
 import asyncio
 from typing import Dict, Any, Optional, List
 from datetime import datetime
@@ -108,7 +112,7 @@ class AssetFallbackLoader:
                                  **filters) -> pd.DataFrame:
         """默认资产列表获取方法"""
         logger.warning(f"未找到 {asset_type.value} 资产类型的获取方法，返回空 DataFrame")
-        return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+        return _empty_assets()
 
     def _get_stock_a_asset_list(self,
                                  asset_type: AssetType,
@@ -200,11 +204,11 @@ class AssetFallbackLoader:
 
             # 3. 返回空 DataFrame
             logger.warning(f"⚠️ 无法获取 {asset_type.value} 资产列表，所有数据源均不可用")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
         except Exception as e:
             logger.error(f"❌ 获取 {asset_type.value} 资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_index_asset_list(self,
                                asset_type: AssetType,
@@ -307,7 +311,7 @@ class AssetFallbackLoader:
 
         except Exception as e:
             logger.error(f"❌ 获取基金资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_bond_asset_list(self,
                               asset_type: AssetType,
@@ -347,7 +351,7 @@ class AssetFallbackLoader:
 
         except Exception as e:
             logger.error(f"❌ 获取债券资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_crypto_asset_list(self,
                                 asset_type: AssetType,
@@ -528,7 +532,7 @@ class AssetFallbackLoader:
 
         except Exception as e:
             logger.error(f"❌ 获取期权资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_warrant_asset_list(self,
                                  asset_type: AssetType,
@@ -553,7 +557,7 @@ class AssetFallbackLoader:
 
         except Exception as e:
             logger.error(f"❌ 获取涡轮资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_commodity_asset_list(self,
                                    asset_type: AssetType,
@@ -644,7 +648,7 @@ class AssetFallbackLoader:
 
         except Exception as e:
             logger.error(f"❌ 获取 {sector_type} 板块资产列表失败: {e}")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
     def _get_macro_asset_list(self,
                                asset_type: AssetType,
@@ -819,7 +823,7 @@ class AssetFallbackLoader:
             sectors = concept_sectors
         else:
             logger.warning(f"内置{sector_type}板块数据未接入,返回空表不换标签冒充")
-            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+            return _empty_assets()
 
         df = pd.DataFrame(sectors)
         df['asset_type'] = f'{sector_type}_sector'

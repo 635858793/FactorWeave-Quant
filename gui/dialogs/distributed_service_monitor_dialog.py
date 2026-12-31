@@ -445,11 +445,11 @@ class DistributedServiceMonitorDialog(BaseDialog):
                 self.nodes_table.setItem(row, 5, QTableWidgetItem(
                     f"{mem_usage:.1f}%" if isinstance(mem_usage,(int,float)) and not isinstance(mem_usage,bool) and mem_usage==mem_usage else "--"))
 
-                current_tasks = node.get('current_tasks', 0)
-                self.nodes_table.setItem(row, 6, QTableWidgetItem(str(current_tasks)))
+                current_tasks = node.get('current_tasks')
+                self.nodes_table.setItem(row, 6, QTableWidgetItem(str(current_tasks) if isinstance(current_tasks,int) and not isinstance(current_tasks,bool) and current_tasks>=0 else "--"))
 
-                uptime = node.get('uptime_seconds', 0)
-                uptime_str = self._format_uptime(uptime)
+                uptime = node.get('uptime_seconds')
+                uptime_str = self._format_uptime(uptime) if isinstance(uptime,(int,float)) and not isinstance(uptime,bool) and uptime==uptime and uptime>=0 else "--"
                 self.nodes_table.setItem(row, 7, QTableWidgetItem(uptime_str))
 
                 last_heartbeat = node.get('last_heartbeat')
@@ -530,8 +530,8 @@ class DistributedServiceMonitorDialog(BaseDialog):
                 assigned_node = task.get('assigned_node', 'N/A')
                 self.tasks_table.setItem(row, 5, QTableWidgetItem(assigned_node))
 
-                progress = task.get('progress', 0)
-                progress_item = QTableWidgetItem(f"{progress}%")
+                progress = task.get('progress')
+                progress_item = QTableWidgetItem(f"{progress}%" if isinstance(progress,(int,float)) and not isinstance(progress,bool) and progress==progress else "--")
                 if status == 'running':
                     progress_item.setBackground(QColor(255, 255, 0))
                 self.tasks_table.setItem(row, 6, progress_item)

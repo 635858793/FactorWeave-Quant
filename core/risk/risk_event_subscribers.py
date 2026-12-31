@@ -44,10 +44,14 @@ class RiskEventSubscriber:
             logger.warning("RiskEventSubscriber已经初始化，跳过重复初始化")
             return
 
-        self._subscribe_risk_alert_events()
-        self._subscribe_order_execution_events()
-        self._subscribe_trading_events()
-
+        try:
+            self._subscribe_risk_alert_events()
+            self._subscribe_order_execution_events()
+            self._subscribe_trading_events()
+        except Exception:
+            # 中途失败回滚已订阅,重试不双订阅(紧急平仓双触发)
+            self.unsubscribe_all()
+            raise
         self._initialized = True
         logger.info(f"RiskEventSubscriber初始化完成，共 {len(self._subscriptions)} 个EventBus订阅")
 
@@ -60,6 +64,8 @@ class RiskEventSubscriber:
         ]
 
         for event_name, handler in risk_events:
+            if (event_name, handler) in self._subscriptions:
+                continue
             self._event_bus.subscribe(event_name, handler)
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅风险事件: {event_name}")
@@ -79,6 +85,8 @@ class RiskEventSubscriber:
         ]
 
         for event_name, handler in order_events:
+            if (event_name, handler) in self._subscriptions:
+                continue
             self._event_bus.subscribe(event_name, handler)
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅订单事件: {event_name}")
@@ -89,6 +97,8 @@ class RiskEventSubscriber:
         ]
 
         for event_name, handler in trading_events:
+            if (event_name, handler) in self._subscriptions:
+                continue
             self._event_bus.subscribe(event_name, handler)
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅交易事件: {event_name}")
@@ -128,7 +138,19 @@ class RiskEventSubscriber:
     def _handle_risk_emergency_liquidation(self, event):
         logger.critical(f"[RiskEventSubscriber] 收到紧急平仓事件: {getattr(event, 'alert', {})}")
         _detail = {}
-        # R269-D2: 自动响应 —— 取消所有活跃订单 + 熔断新订单
+        # 先熔断再撤单再平仓:先撤后熔断窗口内新开仓单不在已撤清单内
+        executor = self._resolve_executor()
+        if executor is not None:
+            try:
+                executor.halt_trading(
+                    reason="紧急平仓事件",
+                    duration_minutes=getattr(event, 'duration_minutes', None))
+                _detail['halted'] = bool(executor.is_halted()) if hasattr(executor, 'is_halted') else True
+            except Exception as e:
+                _detail['halt_error'] = str(e)
+                logger.error(f"风控熔断执行失败: {e}")
+        else:
+            _detail['executor_error'] = 'executor_unavailable'
         order_service = self._resolve_order_service()
         if order_service is not None:
             try:
@@ -146,16 +168,7 @@ class RiskEventSubscriber:
         else:
             _detail['cancel_error'] = 'order_service_unavailable'
             logger.warning("OrderService 不可用, 跳过平仓执行")
-        executor = self._resolve_executor()
         if executor is not None:
-            try:
-                executor.halt_trading(
-                    reason="紧急平仓事件",
-                    duration_minutes=getattr(event, 'duration_minutes', None))
-                _detail['halted'] = bool(executor.is_halted()) if hasattr(executor, 'is_halted') else True
-            except Exception as e:
-                _detail['halt_error'] = str(e)
-                logger.error(f"风控熔断执行失败: {e}")
             try:
                 result = executor.emergency_liquidate(reason="紧急平仓事件")
                 _detail['liquidate'] = result
@@ -163,8 +176,6 @@ class RiskEventSubscriber:
             except Exception as e:
                 _detail['liquidate_error'] = str(e)
                 logger.critical(f"紧急平仓单生成失败: {e}")
-        else:
-            _detail['executor_error'] = 'executor_unavailable'
         _liq = _detail.get('liquidate') or {}
         _cd = _detail.get('cancel_detail') or {}
         _cancel_ok = (isinstance(_detail.get('cancelled'), int)
@@ -251,17 +262,20 @@ class RiskEventSubscriber:
         self._audit_logger._on_trading_circuit_breaker(event)
 
     def unsubscribe_all(self):
-        """取消所有EventBus订阅"""
+        """取消所有EventBus订阅;失败保留登记防 re-init 双订阅"""
+        _failed = []
         for event_name, handler in self._subscriptions:
             try:
                 self._event_bus.unsubscribe(event_name, handler)
                 logger.debug(f"RiskEventSubscriber取消订阅: {event_name}")
             except Exception as e:
                 logger.warning(f"RiskEventSubscriber取消订阅失败 {event_name}: {e}")
+                _failed.append((event_name, handler))
 
-        self._subscriptions.clear()
-        self._initialized = False
+        self._subscriptions = _failed
+        self._initialized = bool(_failed)
         logger.info("RiskEventSubscriber已取消所有EventBus订阅")
+        return len(_failed)
 
     def get_subscription_count(self) -> int:
         """获取当前订阅数量"""
@@ -277,6 +291,7 @@ class RiskEventSubscriber:
 
     def dispose(self):
         """释放资源（兼容ServiceContainer的dispose模式）"""
+        self._disposed = True
         self.unsubscribe_all()
         if self._audit_logger:
             try:
@@ -292,7 +307,10 @@ _global_risk_subscriber: Optional[RiskEventSubscriber] = None
 def get_risk_event_subscriber(audit_logger: Optional[ComplianceAuditLogger] = None) -> RiskEventSubscriber:
     """获取全局风险事件订阅管理器"""
     global _global_risk_subscriber
-    if _global_risk_subscriber is None:
+    if _global_risk_subscriber is None or getattr(_global_risk_subscriber, '_disposed', False) \
+            or not _global_risk_subscriber.is_initialized():
+        if _global_risk_subscriber is not None and _global_risk_subscriber.get_subscription_count():
+            return _global_risk_subscriber  # 退订失败登记未清,不新建防双订阅
         _global_risk_subscriber = RiskEventSubscriber(audit_logger=audit_logger)
         _global_risk_subscriber.initialize()
     return _global_risk_subscriber
@@ -302,5 +320,7 @@ def reset_risk_event_subscriber():
     """重置全局风险事件订阅管理器"""
     global _global_risk_subscriber
     if _global_risk_subscriber is not None:
-        _global_risk_subscriber.unsubscribe_all()
+        _failed = _global_risk_subscriber.unsubscribe_all()
+        if _failed:
+            raise RuntimeError(f"退订失败{_failed}项,保留全局登记防双订阅")
         _global_risk_subscriber = None

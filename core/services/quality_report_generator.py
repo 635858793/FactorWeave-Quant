@@ -298,6 +298,7 @@ class QualityReportGenerator:
         except Exception as e:
             logger.error(f"获取质量指标数据失败: {e}")
             self.last_fetch_error = str(e)  # 取数失败 != 真空
+            self.last_metrics_degraded = True
             return []
 
     async def _analyze_quality_trends(self, quality_metrics: List[QualityMetrics], config: ReportConfig) -> List[QualityTrend]:
@@ -1062,7 +1063,7 @@ class QualityReportGenerator:
     def _generate_empty_report(self, config: ReportConfig) -> Dict[str, Any]:
         """生成空报告"""
         return {
-            'success': True,'empty': True,
+            'success': False,'empty': True,'degraded': True,
             'format': config.format.value,
             'content': '暂无数据质量信息',
             'metadata': {
@@ -1230,7 +1231,7 @@ class QualityReportGenerator:
                     if current_time >= next_run:
                         from utils.async_utils import run_async_safe
                         result = run_async_safe(self.generate_report(schedule_info['config']))
-                        ok = isinstance(result, dict) and result.get('success') is not False
+                        ok = isinstance(result, dict) and result.get('success') is True and not result.get('empty') and not result.get('degraded')
                         schedule_info['last_run'] = current_time
                         schedule_info['last_success'] = ok
                         if not ok:

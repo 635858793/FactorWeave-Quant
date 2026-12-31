@@ -1181,17 +1181,12 @@ class DuckDBConfigDialog(BaseDialog):
                 # 测试类型
                 self.test_results_table.setItem(row, 1, QTableWidgetItem(result.get('test_type', '')))
 
-                # 成功率
-                success_rate = result.get('success_rate', 0)
-                self.test_results_table.setItem(row, 2, QTableWidgetItem(f"{success_rate:.1f}%"))
-
-                # 平均查询时间
-                avg_time = result.get('average_query_time', 0)
-                self.test_results_table.setItem(row, 3, QTableWidgetItem(f"{avg_time:.4f}s"))
-
-                # 总时间
-                total_time = result.get('total_test_time', 0)
-                self.test_results_table.setItem(row, 4, QTableWidgetItem(f"{total_time:.4f}s"))
+                # 缺失/非有限显--,不冒充测得0
+                def _fmt(v, spec):
+                    return format(v, spec) if isinstance(v,(int,float)) and not isinstance(v,bool) and v==v and abs(v)!=float('inf') else "--"
+                self.test_results_table.setItem(row, 2, QTableWidgetItem(_fmt(result.get('success_rate'), ".1f") + ("%" if _fmt(result.get('success_rate'), ".1f") != "--" else "")))
+                self.test_results_table.setItem(row, 3, QTableWidgetItem(_fmt(result.get('average_query_time'), ".4f") + ("s" if _fmt(result.get('average_query_time'), ".4f") != "--" else "")))
+                self.test_results_table.setItem(row, 4, QTableWidgetItem(_fmt(result.get('total_test_time'), ".4f") + ("s" if _fmt(result.get('total_test_time'), ".4f") != "--" else "")))
 
                 # 备注
                 notes = result.get('notes', '')

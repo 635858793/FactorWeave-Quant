@@ -379,15 +379,21 @@ class LLMConfigDialog(BaseDialog):
             extra_params_text = self.extra_params_edit.toPlainText().strip()
             if extra_params_text:
                 import json
-                config.extra_params = json.loads(extra_params_text)
+                _ep = json.loads(extra_params_text)
+                if not isinstance(_ep, dict):
+                    raise ValueError('extra_params必须是JSON对象')
+                config.extra_params = _ep
 
-            # 保存配置
-            self.llm_config_service.set_config(config)
+            # 保存配置(查返回值,失败不报成功)
+            if self.llm_config_service.set_config(config) is False:
+                raise RuntimeError('LLM配置保存返回失败')
 
-            # 设置为当前提供商
-            self.llm_config_service.set_current_provider(self.current_provider)
-
-            QMessageBox.information(self, "成功", "LLM配置保存成功")
+            if config.enabled:
+                if self.llm_config_service.set_current_provider(self.current_provider) is False:
+                    raise RuntimeError('切换当前提供商返回失败')
+                QMessageBox.information(self, "成功", "LLM配置保存成功")
+            else:
+                QMessageBox.information(self, "成功", "LLM配置已保存但未启用,未切换当前提供商")
             self.config_updated.emit()
 
         except Exception as e:

@@ -212,6 +212,10 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             positive_threshold = config.get("positive_threshold", 65.0)
             negative_threshold = config.get("negative_threshold", 35.0)
 
+            for _tv in (positive_threshold, negative_threshold):
+                _ok, _msg = validate_number_range(_tv, 0.0, 100.0)
+                if not _ok or isinstance(_tv, bool):
+                    return False, f"阈值非法: {_msg}"
             if positive_threshold <= negative_threshold:
                 return False, "正面阈值必须大于负面阈值"
 

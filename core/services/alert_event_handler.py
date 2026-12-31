@@ -110,45 +110,59 @@ class AlertEventHandler:
             # asyncio.run 为当前子线程临时创建并关闭 loop, 不依赖既有循环;
             # 告警为低频事件, 每次创建 loop 开销可忽略。
             asyncio.run(self._send_external_alert(alert))
+            return True
         except Exception as e:
             logger.warning(f"发送外部告警失败: {e}")
             self.last_external_alert_error = str(e)
+            return False
 
     def _is_throttled(self, category: str, metric_name: str,
-                      window_seconds: int = 300) -> bool:
-        """同类别+指标在窗口内只放行一次 (R292 告警节流)"""
-        key = f"{category}:{metric_name or 'unknown'}"
+                      window_seconds: int = 300, level=None, source: str = '') -> bool:
+        """节流键含level/source:级别升级不被低级别抑制。占位后失败须回滚。"""
+        key = f"{category}:{metric_name or 'unknown'}:{getattr(level, 'value', level)}:{source}"
         now = datetime.now()
         with self._throttle_lock:
+            # 过期清理+容量上限,防无界
+            if len(self._alert_throttle) > 1024:
+                for _k in [k for k, v in self._alert_throttle.items()
+                           if not is_fresh_dt(v, window_seconds, now=now)]:
+                    del self._alert_throttle[_k]
+                while len(self._alert_throttle) > 1024:
+                    self._alert_throttle.pop(next(iter(self._alert_throttle)))
             last = self._alert_throttle.get(key)
             if last is not None and is_fresh_dt(last, window_seconds, now=now):
                 return True
             self._alert_throttle[key] = now
             return False
 
+    def _unthrottle(self, category, metric_name, level=None, source=''):
+        key = f"{category}:{metric_name or 'unknown'}:{getattr(level, 'value', level)}:{source}"
+        with self._throttle_lock:
+            self._alert_throttle.pop(key, None)
+
     def _dispatch_alert(self, level, category: str, message: str, source: str,
                         metadata: Dict[str, Any] = None) -> None:
-        """统一告警分发: 去重 → 落历史文件 → 外部渠道 (R242-A-002 新增)
-
-        process_alert 签名 (alert_deduplication_service.py:130) 接收分离参数,
-        返回 AlertMessage 对象或 None (去重时返回 None)
-        """
+        """统一告警分发:节流占位→处理/发送,失败或去重回滚占位不静默抑制。"""
+        metadata = metadata or {}
+        _metric = metadata.get('metric_name')
+        # 响应时间按操作区分,不同操作不共用节流键
+        if _metric == 'response_time' and metadata.get('operation_name'):
+            _metric = f"response_time:{metadata['operation_name']}"
         try:
-            metadata = metadata or {}
-            # R292 修复: 同类别+指标节流 (默认 5 分钟)。资源阈值告警消息内嵌实时数值
-            # (L165), get_fingerprint (alert_deduplication_service.py:63) 基于完整
-            # message, 指纹每秒变化 → 去重永不命中 → "新告警"每秒重复 +
-            # 历史文件/外部渠道每秒触发一次。
-            if self._is_throttled(category, metadata.get('metric_name')):
+            if self._is_throttled(category, _metric, level=level, source=source):
                 return
             alert = self.alert_service.process_alert(
                 level=level, category=category, message=message,
                 source=source, metadata=metadata)
-            if alert is not None:
-                self._save_alert_to_file(alert)
-                logger.info(f"处理告警: {message}")
-                self._send_external_alert_async(alert)
+            if alert is None:
+                self._unthrottle(category, _metric, level=level, source=source)
+                return
+            self._save_alert_to_file(alert)
+            logger.info(f"处理告警: {message}")
+            if self._send_external_alert_async(alert) is False:
+                self._unthrottle(category, _metric, level=level, source=source)
         except Exception as e:
+            self._unthrottle(category, _metric, level=level, source=source)
             logger.error(f"分发告警失败: {e}")
 
     def _resource_type_metric_name(self, resource_type) -> str:
@@ -277,7 +291,7 @@ class AlertEventHandler:
                     message=f"操作 '{operation_name}' 响应时间超过阈值",
                     source="MetricsAggregationService",
                     metadata={
-                        'metric_name': 'response_time',
+                        'metric_name': 'response_time', 'operation_name': operation_name,
                         'current_value': current_value,
                         'threshold_value': threshold_value,
                         'recommendation': self._get_application_recommendation(

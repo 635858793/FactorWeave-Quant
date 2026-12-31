@@ -50,7 +50,7 @@ def _src_ts(obj, *keys):
             v = obj.get(k) if hasattr(obj,'get') else None
         except Exception:
             v = None
-        if v in (None,'',0):
+        if v in (None,'',0) or isinstance(v,bool):
             continue
         try:
             if isinstance(v,(int,float)):
@@ -138,7 +138,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             version="1.0.0",
             author="FactorWeave-Quant增强团队",
             description="Level-2实时行情（未接入：端点未经验证，无可信真源，默认禁用）",
-            supported_data_types=list(self.config.supported_data_types),
+            supported_data_types=[],  # 未接入不宣称
             supported_asset_types=list(self.config.supported_asset_types),
             capabilities={
                 # 未接入真源:plugin_info与get_capabilities同源,不宣称可用能力误派任务
@@ -191,7 +191,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
 
     def get_supported_data_types(self) -> List[DataType]:
         """获取支持的数据类型"""
-        return list(self.config.supported_data_types)
+        return []  # 迭代129: 未接入真源不宣称支持防误派
 
     def get_capabilities(self) -> Dict[str, Any]:
         """获取插件能力（兼容 EnhancedRealtimeDataManager 的能力匹配格式）"""
@@ -458,6 +458,22 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         except Exception as e:
             logger.error(f"处理WebSocket消息失败 {source_id}: {e}")
 
+    def _is_subscribed(self, symbol) -> bool:
+        # 迭代121: 未订阅 symbol 不得注入缓存/冒充支持资产
+        return (symbol in getattr(self, '_callbacks', {})
+                or any(symbol in v for v in
+                       getattr(self, '_subscriptions', {}).values()))
+
+    def _cache_quote(self, symbol, quote) -> bool:
+        if not self._is_subscribed(symbol):
+            logger.warning(f"Level2未订阅symbol拒绝注入缓存: {symbol}")
+            return False
+        if symbol not in self._quote_cache and len(self._quote_cache) >= 5000:
+            logger.error("Level2 quote缓存symbol超上限拒绝新symbol")
+            return False
+        self._quote_cache[symbol] = quote
+        return True
+
     def _handle_sina_message(self, data: Dict):
         """处理新浪数据"""
         try:
@@ -465,7 +481,10 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                 symbol = data['symbol']
 
                 # 更新实时行情缓存
-                self._quote_cache[symbol] = {
+                if not self._is_subscribed(symbol):
+                    logger.warning(f"Level2未订阅symbol拒绝注入缓存: {symbol}")
+                    return
+                _q = {
                     'symbol': symbol, 'source': 'sina',
                     'timestamp': _src_ts(data,'trade_time','time','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(data,'trade_time','time','timestamp','datetime') is None,
                     'last_price': _pos(data.get('price')),
@@ -474,6 +493,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     'volume': int(data.get('volume', 0)),
                     'turnover': float(data.get('amount', 0))
                 }
+                if not self._cache_quote(symbol, _q):
+                    return
 
                 # 如果有tick数据，添加到tick缓存
                 if 'trade_time' in data:
@@ -486,6 +507,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     }
 
                     if symbol not in self._tick_cache:
+                        if len(self._tick_cache) >= 5000:
+                            logger.error("Level2 tick缓存symbol超上限")
+                            return
                         self._tick_cache[symbol] = []
 
                     self._tick_cache[symbol].append(tick_data)
@@ -507,8 +531,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             if 'data' in data and 'diff' in data['data']:
                 for item in data['data']['diff']:
                     symbol = item.get('f12', '')  # 股票代码
-                    if symbol:
-                        self._quote_cache[symbol] = {
+                    if symbol and self._is_subscribed(symbol):
+                        _q = {
                             'symbol': symbol, 'source': 'eastmoney',
                             'timestamp': _src_ts(item,'f124','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(item,'f124','time','timestamp') is None,
                             'last_price': _pos(item.get('f2')),  # 最新价
@@ -517,8 +541,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                             'volume': int(item.get('f5', 0)),        # 成交量
                             'turnover': float(item.get('f6', 0))     # 成交额
                         }
-
-                        self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
+                        if self._cache_quote(symbol, _q):
+                            self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
 
         except Exception as e:
             logger.error(f"处理东方财富数据失败: {e}")
@@ -529,7 +553,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             # 腾讯数据格式处理
             if 'data' in data:
                 for symbol, quote_data in data['data'].items():
-                    self._quote_cache[symbol] = {
+                    if not self._is_subscribed(symbol):
+                        continue
+                    _q = {
                         'symbol': symbol, 'source': 'tencent',
                         'timestamp': _src_ts(quote_data,'30','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(quote_data,'30','time','timestamp') is None,
                         'last_price': _pos(quote_data.get('3')),   # 最新价
@@ -538,8 +564,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                         'volume': int(quote_data.get('6', 0)),         # 成交量
                         'turnover': float(quote_data.get('37', 0))     # 成交额
                     }
-
-                    self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
+                    if self._cache_quote(symbol, _q):
+                        self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
 
         except Exception as e:
             logger.error(f"处理腾讯数据失败: {e}")
@@ -594,7 +620,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                 logger.warning("Level2无已连接数据源,订阅拒绝(不假成功)")
                 return False
 
-            sent_any = False
+            if len(self._callbacks) + len(set(symbols)) > 5000:
+                self.last_error = '订阅标的超上限5000'; return False
+            _failed = []
             for symbol in symbols:
                 sent = False
                 for source_id in connected:
@@ -612,11 +640,13 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     if symbol not in subs:
                         subs.append(symbol)
                 if sent:
-                    sent_any = True
                     cbs = self._callbacks.setdefault(symbol, [])
                     if callback not in cbs:
                         cbs.append(callback)
-            return sent_any
+                else:
+                    _failed.append(symbol)
+            self.last_subscribe_failed = _failed
+            return not _failed  # 迭代127: 部分成功不报全成功
 
         except Exception as e:
             logger.error(f"订阅实时数据失败: {e}")
@@ -707,14 +737,23 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             v = self._quote_cache.get(symbol)
             if v is None:
                 return None
-            received_at = v.get('received_at')
-            if received_at is None:
-                return None  # 无接收时间无法判龄,不冒充实时
-            age = (datetime.now() - received_at).total_seconds()
+            # 迭代127: 按源时间判龄,接收新鲜不掩盖源陈旧
+            if v.get('stale_unknown'):
+                return None
+            _src_ts = v.get('timestamp')
+            if _src_ts is None:
+                return None
+            try:
+                _ts = _src_ts if isinstance(_src_ts, datetime) else datetime.fromisoformat(str(_src_ts).replace('Z', '+00:00'))
+                age = (datetime.now(_ts.tzinfo) - _ts).total_seconds()
+            except Exception:
+                return None
             if age > 60 or age < -5:
                 return None
             out = copy.deepcopy(v)
             out['age_seconds'] = age
+            _recv = v.get('received_at')
+            out['received_age_seconds'] = (datetime.now() - _recv).total_seconds() if isinstance(_recv, datetime) else None
             out['stale'] = False
             return out
         except Exception as e:
@@ -733,13 +772,14 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             ]
 
             if not filtered_ticks:
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs['error'] = 'no_data'; _e.attrs['degraded'] = True; return _e
 
             return pd.DataFrame(filtered_ticks)
 
         except Exception as e:
             logger.error(f"获取tick数据失败: {symbol}, {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_order_book(self, symbol: str) -> Optional[Dict]:
         """获取订单簿数据"""
@@ -751,16 +791,18 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             return None
 
     def get_supported_symbols(self) -> List[str]:
-        """获取支持的股票代码列表"""
-        # 返回当前缓存中的所有股票代码
-        return list(self._quote_cache.keys())
+        """获取支持的股票代码列表(已订阅,非缓存注入)"""
+        _subs = set(getattr(self, '_callbacks', {}).keys())
+        for _v in getattr(self, '_subscriptions', {}).values():
+            _subs.update(_v)
+        return sorted(_subs)
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> List[Dict[str, Any]]:
         """获取资产列表"""
         try:
             # Level-2插件主要提供实时数据，返回当前订阅的资产
             assets = []
-            for symbol in self._quote_cache.keys():
+            for symbol in self.get_supported_symbols():
                 assets.append({
                     'code': symbol,
                     'name': f"Level-2实时数据-{symbol}",
@@ -771,6 +813,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             return assets
         except Exception as e:
             logger.error(f"获取资产列表失败: {e}")
+            self.last_error = str(e)
             return []
 
     def get_kdata(self, symbol: str, freq: str = "D", start_date: str = None,
@@ -779,10 +822,11 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         try:
             # Level-2插件主要提供实时数据，K线数据需要从其他数据源获取
             logger.warning(f"Level-2插件不提供K线数据，请使用其他数据源获取 {symbol} 的K线数据")
-            return pd.DataFrame()
+            _e = pd.DataFrame(); _e.attrs['error'] = 'not_implemented'; _e.attrs['degraded'] = True; return _e
         except Exception as e:
             logger.error(f"获取K线数据失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def cleanup(self):
         """清理资源"""
@@ -809,23 +853,17 @@ PLUGIN_METADATA = {
     'name': 'Level-2实时数据源',
     'version': '1.0.0',
     'author': 'FactorWeave-Quant增强团队',
-    'description': '提供Level-2实时行情数据，支持tick数据和订单簿数据',
+    'description': 'Level-2实时行情（未接入：无可信真源，默认禁用）',
     'plugin_class': Level2RealtimePlugin,
     'factory_function': create_plugin,
-    'supported_data_types': [
-        DataType.REAL_TIME_QUOTE,
-        DataType.TICK_DATA,
-        DataType.ORDER_BOOK,
-        DataType.LEVEL2_DATA
-    ],
+    'supported_data_types': [],  # 未接入不宣称
     'supported_asset_types': [
         AssetType.STOCK_A,
         AssetType.INDEX,
         AssetType.FUND  # ETF属于基金类型
     ],
     'capabilities': {
-        'data_types': ['realtime_quote', 'tick_data', 'order_book', 'level2_data'],
-        'asset_types': ['stock', 'index', 'etf'],
-        'features': ['realtime_streaming', 'websocket', 'level2_depth', 'tick_by_tick']
+        'data_types': [], 'asset_types': ['stock', 'index', 'etf'],
+        'features': [], 'not_connected': True
     }
 }

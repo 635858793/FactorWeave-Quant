@@ -942,10 +942,13 @@ class AISelectionIntegrationService:
         # 获取候选股票列表
         if progress_callback:
             progress_callback(10, "获取候选股票列表...")
-        candidate_stocks = await self._get_candidate_stocks(criteria, error_collector)
+        _cand = await self._get_candidate_stocks(criteria, error_collector)
+        if isinstance(_cand, tuple):
+            candidate_stocks, _pool_meta = _cand
+        else:  # 兼容旧替身/调用
+            candidate_stocks, _pool_meta = _cand, {}
         universe_metadata = survivorship_bias_metadata(
-            pool_source=getattr(self, '_last_candidate_pool_source',
-                                'unknown'),
+            pool_source=_pool_meta.get('source', 'unknown'),
             selection_date=criteria.selection_date,
             candidate_count=len(candidate_stocks))
         if universe_metadata['survivorship_bias_warning']:
@@ -1047,10 +1050,10 @@ class AISelectionIntegrationService:
     async def _get_candidate_stocks(self, criteria: StockSelectionCriteria, error_collector: ErrorCollector) -> List[str]:
         """获取候选股票列表（来源记入 _last_candidate_pool_source 供
         幸存者偏差标注；均为当前时点列表，无 PIT 历史成分）"""
+        _meta = {'source': 'unknown', 'partial': False, 'missing_industries': []}
         if criteria.stock_codes:
-            self._last_candidate_pool_source = \
-                'criteria_stock_codes_user_supplied'
-            return criteria.stock_codes
+            _meta['source'] = 'criteria_stock_codes_user_supplied'
+            return list(criteria.stock_codes), _meta
             
         # 使用实际数据服务获取候选股票
         try:
@@ -1066,16 +1069,16 @@ class AISelectionIntegrationService:
                     _missing = [i for i in criteria.industries
                                 if not industry_stocks_dict.get(i)]
                     if _missing:
-                        self._last_candidate_pool_partial = True
-                        self._last_candidate_pool_missing_industries = _missing
+                        _meta['partial'] = True
+                        _meta['missing_industries'] = _missing
                         error_collector.add_error(
                             error_type=ErrorType.DATA_FETCH,
                             error_message=f"指定行业部分成分缺失: {_missing}",
                             error_detail="候选池为部分集,非完整指定行业池",
                             severity=ErrorSeverity.HIGH)
                     else:
-                        self._last_candidate_pool_partial = False
-                        self._last_candidate_pool_missing_industries = []
+                        _meta['partial'] = False
+                        _meta['missing_industries'] = []
                     for industry, stocks in industry_stocks_dict.items():
                         candidate_stocks.extend(stocks)
                         logger.info(f"行业 {industry} 获取到 {len(stocks)} 只股票")
@@ -1101,8 +1104,7 @@ class AISelectionIntegrationService:
                             continue
             
             if candidate_stocks:
-                self._last_candidate_pool_source = \
-                    'industry_constituents_current'
+                _meta['source'] = 'industry_constituents_current'
             if criteria.industries and not candidate_stocks:
                 # 指定行业但成分为空/查询失败: 禁止回退全池静默扩大选股范围
                 error_collector.add_error(
@@ -1110,10 +1112,12 @@ class AISelectionIntegrationService:
                     error_message="指定行业成分股为空或查询失败, 中止选股不回退全池",
                     error_detail=str(criteria.industries),
                     severity=ErrorSeverity.HIGH)
-                return []
+                return [], _meta
             # 如果没有指定行业，获取主要股票池
             if not candidate_stocks:
-                candidate_stocks = await self._get_main_stock_pool(criteria, error_collector)
+                candidate_stocks, _src, _partial = await self._get_main_stock_pool(criteria, error_collector)
+                _meta['source'] = _src
+                _meta['partial'] = _meta['partial'] or _partial
             
             # 应用市值筛选
             if criteria.market_cap_min or criteria.market_cap_max:
@@ -1126,7 +1130,7 @@ class AISelectionIntegrationService:
             candidate_stocks = list(dict.fromkeys(candidate_stocks))
             
             logger.info(f"获取候选股票 {len(candidate_stocks)} 只")
-            return candidate_stocks
+            return candidate_stocks, _meta
             
         except Exception as e:
             error_collector.add_error(
@@ -1136,10 +1140,9 @@ class AISelectionIntegrationService:
                 severity=ErrorSeverity.HIGH
             )
             if criteria.industries:
-                # 指定行业场景外层异常禁止回退全池静默扩大范围
-                return []
-            # 返回基础股票池作为后备
-            return await self._get_main_stock_pool(criteria, error_collector)
+                return [], {'source': 'unknown', 'partial': True, 'missing_industries': list(criteria.industries)}
+            _stocks, _src, _partial = await self._get_main_stock_pool(criteria, error_collector)
+            return _stocks, {'source': _src, 'partial': _partial, 'missing_industries': []}
     
     async def _get_industry_stocks_batch(self, industries: List[str]) -> Dict[str, List[str]]:
         """批量获取指定行业的股票列表"""
@@ -1197,25 +1200,22 @@ class AISelectionIntegrationService:
         try:
             # 使用UnifiedDataManager获取主要股票
             if hasattr(self._data_manager, 'get_main_stock_pool'):
-                self._last_candidate_pool_source = 'main_stock_pool_current'
                 stocks = await self._data_manager.get_main_stock_pool()
-                return [stock for stock in stocks if stock]
+                return [stock for stock in stocks if stock], 'main_stock_pool_current', False
             
             # 使用StockService获取股票列表
             if hasattr(self._data_manager, 'get_stock_list'):
-                self._last_candidate_pool_source = 'stock_list_current'
+                _partial = False
                 stock_list = self._data_manager.get_stock_list()
                 if stock_list is not None and not stock_list.empty:
                     _a = getattr(stock_list, 'attrs', {}) or {}
-                    if _a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('error') or _a.get('complete') is False:
+                    if _a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('error') or (_a.get('complete') is False or str(_a.get('complete')).strip().lower() in ('false','0')):
                         error_collector.add_error(error_type=ErrorType.DATA_FETCH,
                             error_message="候选股票池不完整(partial/degraded)",
                             error_detail=str(_a.get('error') or 'partial_pool'),
                             severity=ErrorSeverity.MEDIUM)
-                        self._last_candidate_pool_partial = True
-                    else:
-                        self._last_candidate_pool_partial = False
-                    return stock_list['code'].tolist() if 'code' in stock_list.columns else []
+                        _partial = True
+                    return (stock_list['code'].tolist() if 'code' in stock_list.columns else []), 'stock_list_current', _partial
             
             logger.warning("无法获取主要股票池")
             _err = None
@@ -1226,7 +1226,7 @@ class AISelectionIntegrationService:
             error_collector.add_error(error_type=ErrorType.DATA_FETCH,
                 error_message="候选池为空/查询失败", error_detail=str(_err or 'empty_pool'),
                 severity=ErrorSeverity.HIGH)
-            return []
+            return [], 'unknown', True
             
         except Exception as e:
             error_collector.add_error(
@@ -1235,7 +1235,7 @@ class AISelectionIntegrationService:
                 error_detail=str(e),
                 severity=ErrorSeverity.HIGH
             )
-            return []
+            return [], 'unknown', True
     
     @staticmethod
     def _selection_cache_key(strategy_id: str,
@@ -3139,7 +3139,9 @@ class AISelectionIntegrationService:
         return __import__('copy').deepcopy(_r) if _r is not None else None
     
     def _cache_result(self, cache_key: str, result: StockSelectionResult):
-        """缓存结果"""
+        """缓存结果(迭代128: 空选股不入正缓存防瞬时空毒化1小时)"""
+        if not getattr(result, 'selected_stocks', None):
+            return
         self._cache_service.set(cache_key, __import__('copy').deepcopy(result), ttl=timedelta(hours=1))
     
     # 其他策略实现方法
@@ -3351,6 +3353,18 @@ class AISelectionIntegrationService:
                         fcf_score = 50
                 score += fcf_score * fcf_weight
                 
+                # 缺失可选字段重归一:只按已评估维度权重,不把没数据当0分
+                def _has(_k):
+                    _v=fundamental_data.get(_k)
+                    return isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf')
+                _cov=(pe_weight if _has('pe_ratio') else 0)+(pb_weight if _has('pb_ratio') else 0)\
+                    +(dividend_weight if _has('dividend_yield') else 0)\
+                    +(industry_pb_weight if (_has('industry_pb') and _has('pb_ratio')) else 0)\
+                    +(fcf_weight if _has('fcf_yield') else 0)
+                _tot=pe_weight+pb_weight+dividend_weight+industry_pb_weight+fcf_weight
+                self.__dict__.setdefault('last_value_coverage',{})[stock_code]=(_cov/_tot if _tot>0 else 0.0)
+                if _cov<=0: continue
+                score=score/_cov
                 stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
@@ -3472,7 +3486,18 @@ class AISelectionIntegrationService:
                     elif industry_growth > 0.10:  # > 10%
                         industry_growth_score = 50
                 score += industry_growth_score * industry_growth_weight
-                
+                # 缺失可选维度重归一(与价值策略同口径),不把没数据当0分
+                def _has(_k):
+                    _v=fundamental_data.get(_k)
+                    return isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf')
+                _mom_ok = price_data is not None and not getattr(price_data,'empty',True) and 'close' in getattr(price_data,'columns',[])
+                _cov=(revenue_weight if _has('revenue_growth') else 0)+(profit_weight if _has('profit_growth') else 0)\
+                    +(roe_weight if _has('roe') else 0)+(momentum_weight if _mom_ok else 0)\
+                    +(industry_growth_weight if _has('industry_growth') else 0)
+                _tot=revenue_weight+profit_weight+roe_weight+momentum_weight+industry_growth_weight
+                self.__dict__.setdefault('last_growth_coverage',{})[stock_code]=(_cov/_tot if _tot>0 else 0.0)
+                if _cov<=0: continue
+                score=score/_cov
                 stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
@@ -3609,7 +3634,18 @@ class AISelectionIntegrationService:
                     elif dividend_growth > 0.02:  # > 2%
                         dividend_stability_score = 40
                 score += dividend_stability_score * dividend_stability_weight
-                
+                def _has(_k):
+                    _v=fundamental_data.get(_k)
+                    return isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf')
+                _cov=(roe_weight if _has('roe') else 0)+(roa_weight if _has('roa') else 0)\
+                    +(debt_ratio_weight if (_has('debt_ratio') or _has('asset_liability_ratio')) else 0)\
+                    +(cash_flow_weight if _has('operating_cash_flow') else 0)\
+                    +(profit_margin_weight if (_has('net_profit') and _has('gross_profit')) else 0)\
+                    +(dividend_stability_weight if _has('dividend_growth') else 0)
+                _tot=roe_weight+roa_weight+debt_ratio_weight+cash_flow_weight+profit_margin_weight+dividend_stability_weight
+                self.__dict__.setdefault('last_quality_coverage',{})[stock_code]=(_cov/_tot if _tot>0 else 0.0)
+                if _cov<=0: continue
+                score=score/_cov
                 stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:

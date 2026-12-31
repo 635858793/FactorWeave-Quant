@@ -322,7 +322,7 @@ class PerformanceDatabase:
                             model_type=row[0], metrics=metrics, composite_score=row[2],
                             reliability_score=row[3], sample_size=row[4],
                             evaluation_timestamp=datetime.fromisoformat(row[5]),
-                            assessed=bool(row[6]) if len(row)>6 and row[6] is not None else False)
+                            assessed=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[6]) if len(row)>6 and row[6] is not None else False)
                         performances.append(performance)
                     except Exception as _e:
                         self.last_history_dropped+=1; logger.warning(f"性能历史坏行隔离: {_e}")

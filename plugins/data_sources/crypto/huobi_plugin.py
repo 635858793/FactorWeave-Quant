@@ -42,6 +42,15 @@ from core.plugin_types import PluginType, AssetType, DataType
 logger = logger.bind(module=__name__)
 
 
+
+def _empty_error_df(obj=None, msg=None):
+    """空表带错误标记:故障/无数据不冒充正常空结果。"""
+    df = pd.DataFrame()
+    _e = msg or getattr(obj, 'last_error', None) or 'empty_or_unavailable'
+    df.attrs.update({'error': str(_e), 'degraded': True, 'stale': True})
+    return df
+
+
 class HuobiPlugin(HTTPAPIPluginTemplate):
     """
     火币加密货币数据源插件（生产级）
@@ -241,7 +250,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['symbols']
             response = self._request('GET', endpoint)
 
-            if response and response.get('status') == 'ok':
+            if response and response.get('status') == 'ok' and isinstance(response.get('data'),list) and response.get('data'):
                 import copy as _c
                 self._symbols_info = _c.deepcopy(response)
                 self._symbols_info_time = current_time
@@ -268,7 +277,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             symbols_info = self.get_symbols_info()
 
             if not symbols_info or 'data' not in symbols_info:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             symbols_data = [
                 {
@@ -284,13 +293,16 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 if symbol_info.get('state') == 'online'
             ]
 
+            if not symbols_data:
+                self.last_error = 'symbols_empty'
+                return _empty_error_df(self)
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取火币交易对列表成功，共 {len(df)} 个交易对")
             return df
 
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_kdata(
         self,
@@ -316,25 +328,27 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
-            huobi_interval = interval_mapping.get(interval, '1day')
+            huobi_interval = interval_mapping.get(interval)
+            if huobi_interval is None:
+                raise ValueError(f'unsupported_interval:{interval}')
 
             # 构建请求参数
             endpoint = self.config['api_endpoints']['kline']
             params = {
                 'symbol': symbol.lower(),
                 'period': huobi_interval,
-                'size': min(limit, 2000)  # 火币限制最大2000
+                'size': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 2000)  # 火币限制最大2000
             }
 
             # 发送请求
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('status') != 'ok':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 转换为DataFrame
             df = pd.DataFrame(data)
@@ -377,7 +391,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_24hr_ticker(self) -> pd.DataFrame:
         """
@@ -391,11 +405,11 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint)
 
             if not response or response.get('status') != 'ok':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(data)
 
@@ -434,7 +448,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取24小时统计数据失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_real_time_price(self, symbols: Optional[List[str]] = None) -> pd.DataFrame:
         """
@@ -463,7 +477,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                     df=df[df['price'].notna() & (df['price']>0)]
                     return df
 
-                return pd.DataFrame()
+                return _empty_error_df(self)
             else:
                 # 多个交易对，使用24hr ticker
                 df = self.get_24hr_ticker()
@@ -474,7 +488,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, depth_type: str = 'step0') -> Dict[str, Any]:
         """
@@ -497,7 +511,8 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('status') != 'ok':
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
 
             tick = response.get('tick', {})
             depth_data = {
@@ -509,16 +524,18 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
                     not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
-                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']) or (depth_data['bids'] and depth_data['asks'] and depth_data['bids'][0][0] >= depth_data['asks'][0][0]):
                 self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
                 self.last_error = 'empty_or_nonfinite_depth'
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
-            return {}
+            self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+            return {'error': self.last_error, 'degraded': True}
 
     def get_recent_trades(self, symbol: str, size: int = 2000) -> pd.DataFrame:
         """
@@ -541,11 +558,11 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('status') != 'ok':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 展开嵌套的data结构
             trades = [
@@ -572,7 +589,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取最近成交失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def fetch_data(
         self,

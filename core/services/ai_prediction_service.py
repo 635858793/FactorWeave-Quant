@@ -606,7 +606,7 @@ class AIPredictionService(BaseService):
             minimize = ml_libs['minimize']
             result = minimize(objective_function, x0, bounds=bounds, method='L-BFGS-B')
 
-            if result.success:
+            if result.success and all(isinstance(v,(int,float)) and v==v and abs(v)!=float('inf') for v in result.x):
                 optimal_batch_size = int(max(500, min(5000, result.x[0])))
                 optimal_workers = int(max(2, min(8, result.x[1])))
 
@@ -642,8 +642,8 @@ class AIPredictionService(BaseService):
                     'reasoning': f"基于{len(historical_data)}条历史记录的ML优化",
                     'method': 'machine_learning',
                     'expected_improvement': {
-                        'execution_time_reduction': max(0, (current_time - optimal_time) / current_time),
-                        'success_rate_improvement': max(0, optimal_success - current_success)
+                        'execution_time_reduction': (max(0,(current_time-optimal_time)/current_time) if current_time and current_time==current_time and optimal_time==optimal_time else None),
+                        'success_rate_improvement': (max(0,optimal_success-current_success) if optimal_success==optimal_success and current_success==current_success else None)
                     },
                     'model_performance': {
                         'time_model_score': np.mean(time_cv_scores),
@@ -821,13 +821,16 @@ class AIPredictionService(BaseService):
                 'detailed_errors': True
             }
 
+            self.last_load_error = None
             logger.info("AI预测配置已从数据库加载")
+            return True
 
         except Exception as e:
-            logger.warning(f"从数据库加载配置失败，使用默认配置: {e}")
-            # 使用默认配置
+            # 加载失败不得默认启用复活已保存禁用
+            self.last_load_error = str(e)
+            logger.warning(f"从数据库加载配置失败，保持禁用: {e}")
             self.model_config = {
-                'enabled': True,
+                'enabled': False,
                 'model_type': AIModelType.ENSEMBLE,
                 'confidence_threshold': 0.7,
                 'prediction_horizon': 5,
@@ -852,7 +855,7 @@ class AIPredictionService(BaseService):
             }
 
             self.cache_config = {
-                'enable_cache': True,
+                'enable_cache': False,
                 'cache_ttl': 300,
                 'max_cache_size': 1000
             }
@@ -878,6 +881,7 @@ class AIPredictionService(BaseService):
                 'log_level': 'INFO',
                 'detailed_errors': True
             }
+            return False
 
     def _validate_kdata(self, kdata: pd.DataFrame) -> bool:
         """
@@ -998,11 +1002,15 @@ class AIPredictionService(BaseService):
     def _check_cache_expiry_and_limit(self):
         """检查并清理过期缓存，强制执行缓存大小限制"""
         if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.cache_config.get('enable_cache', True), default=True):
+            self._predictions_cache.clear(); self._cache_timestamps.clear()
             return
-
-        import time
+        import time, math as _math
         cache_ttl = self.cache_config.get('cache_ttl', 300)
         max_cache_size = self.cache_config.get('max_cache_size', 1000)
+        if isinstance(cache_ttl, bool) or not isinstance(cache_ttl, (int, float)) or not _math.isfinite(cache_ttl) or cache_ttl <= 0:
+            cache_ttl = 300
+        if isinstance(max_cache_size, bool) or not isinstance(max_cache_size, int) or max_cache_size <= 0:
+            max_cache_size = 1000
         current_time = time.time()
 
         expired_keys = []
@@ -1327,7 +1335,8 @@ class AIPredictionService(BaseService):
             cache_key = self._generate_cache_key(kdata, "predict_patterns", patterns=hashlib.sha256(repr(patterns).encode()).hexdigest()[:16])
             import time
             self._check_cache_expiry_and_limit()
-            if '_hashfailed' not in cache_key and cache_key in self._predictions_cache:
+            _cache_on = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.cache_config.get('enable_cache', True), default=True)
+            if _cache_on and '_hashfailed' not in cache_key and cache_key in self._predictions_cache:
                 logger.debug(f"使用缓存的形态预测结果: {cache_key}")
                 self._cache_hits += 1
                 import copy as _copy
@@ -1335,7 +1344,7 @@ class AIPredictionService(BaseService):
 
             self._cache_misses += 1
             prediction = self._generate_pattern_prediction(kdata, patterns)
-            if '_hashfailed' not in cache_key and not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
+            if _cache_on and '_hashfailed' not in cache_key and not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
                 import copy as _copy
                 self._predictions_cache[cache_key] = _copy.deepcopy(prediction)
                 self._cache_timestamps[cache_key] = time.time()
@@ -2029,7 +2038,7 @@ class AIPredictionService(BaseService):
             rule_result = self._predict_with_rule_based_method(kdata)
 
             # 加权投票: 名义权重只给真模型; DL 实为规则时三路等权
-            dl_real = bool(dl_result.get('real_model_used'))
+            dl_real = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(dl_result.get('real_model_used'))
             if dl_real:
                 models = [(dl_result, 0.4), (stat_result, 0.35),
                           (rule_result, 0.25)]
@@ -2574,7 +2583,7 @@ class AIPredictionService(BaseService):
             'model_types': {k: type(v).__name__ for k, v in self._models.items()},
             'deep_learning_available': DL_AVAILABLE,
             'tensorflow_available': TENSORFLOW_AVAILABLE,
-            'config': self.model_config,
+            'config': __import__('copy').deepcopy(self.model_config),
             'cache_size': len(self._predictions_cache),
             'supported_predictions': [
                 PredictionType.PATTERN, PredictionType.TREND, PredictionType.SENTIMENT,
@@ -2690,7 +2699,7 @@ class AIPredictionService(BaseService):
             'model_types': {k: type(v).__name__ for k, v in self._models.items()},
             'deep_learning_available': DL_AVAILABLE,
             'tensorflow_available': TENSORFLOW_AVAILABLE,
-            'config': self.model_config,
+            'config': __import__('copy').deepcopy(self.model_config),
             'cache_size': len(self._predictions_cache)
         }
 
@@ -2711,13 +2720,17 @@ class AIPredictionService(BaseService):
                        AIModelType.STATISTICAL, AIModelType.RULE_BASED]
         return model_type in valid_types
 
-    def reload_config(self):
-        """重新加载配置"""
+    def reload_config(self) -> bool:
+        """重新加载配置,返回成败不恒报成功"""
         try:
-            self._load_config_from_database()
-            logger.info("AI预测服务配置已重新加载")
+            ok = self._load_config_from_database()
+            if ok:
+                logger.info("AI预测服务配置已重新加载")
+            return bool(ok)
         except Exception as e:
+            self.last_load_error = str(e)
             logger.error(f"重新加载配置失败: {e}")
+            return False
 
     def get_current_config(self) -> Dict[str, Any]:
         """获取当前有效配置(深拷贝)"""

@@ -250,10 +250,10 @@ class DataAdapter:
                 logger.error(f"未知的目标数据模式: {target_schema}")
                 return None
                 
-            # 检查缓存
             cache_key = f"normalize_{_df_fingerprint(data)}_{target_schema}"
             if cache_key in self.cache:
-                return self.cache[cache_key].copy()
+                _v = self.cache.pop(cache_key); self.cache[cache_key] = _v
+                return _v.copy()
                 
             schema = self.schemas[target_schema]
             
@@ -272,10 +272,12 @@ class DataAdapter:
             if normalized_df is not None:
                 quality_report = self.validate_data(normalized_df, schema)
                 self.quality_reports[cache_key] = quality_report
-                
-                # 缓存结果
+                while len(self.quality_reports) > 32:
+                    self.quality_reports.pop(next(iter(self.quality_reports)))
                 if quality_report.is_valid:
                     self.cache[cache_key] = normalized_df.copy()
+                    while len(self.cache) > 32:
+                        self.cache.pop(next(iter(self.cache)))
                 else:
                     logger.warning(f"数据标准化后验证失败: {quality_report.errors}")
                     

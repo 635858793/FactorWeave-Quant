@@ -386,6 +386,15 @@ class AccountRepository:
             logger.error(f"数据库迁移失败: {e}")
 
 
+    def _ensure_row_version(self, db_service, table):
+        # row_version列迁移(同update_time并发双写CAS,时间戳LWW不够)
+        try:
+            db_service.execute_query(
+                f"ALTER TABLE {table} ADD COLUMN row_version INTEGER DEFAULT 0",
+                {}, pool_name="tradeaccount_sqlite")
+        except Exception:
+            pass  # 列已存在
+
     def _upsert_cas(self, db_service, table, pk, cols, data, existing, extra_where='', identity_cols=()):
         """INSERT或带CAS条件UPDATE(迭代102: 预检与REPLACE之间TOCTOU)。
 
@@ -393,16 +402,20 @@ class AccountRepository:
         update_time<=新值(+extra_where如未closed)条件,零行=被并发
         关户/更新,报失败不复活不覆盖。表名/列名为内部常量白名单。
         """
+        self._ensure_row_version(db_service, table)
         if existing is None:
-            sql = (f"INSERT INTO {table} ({', '.join(cols)}) VALUES "
-                   f"({', '.join(':' + c for c in cols)})")
+            sql = (f"INSERT INTO {table} ({', '.join(cols)}, row_version) VALUES "
+                   f"({', '.join(':' + c for c in cols)}, 1)")
             return db_service.execute_query(sql, data, pool_name="tradeaccount_sqlite")
         sets = ', '.join(f"{c} = :{c}" for c in cols if c != pk)
-        # 身份字段进CAS:预检后并发改身份/归属,旧快照整行覆盖零行冲突
         _idn = ''.join(f" AND CAST({c} AS TEXT) = CAST(:{c} AS TEXT)" for c in identity_cols)
-        sql = (f"UPDATE {table} SET {sets} WHERE {pk} = :{pk}"
-               f" AND (update_time IS NULL OR update_time <= :update_time){_idn}{extra_where}")
-        return db_service.execute_query(sql, data, pool_name="tradeaccount_sqlite")
+        _data = dict(data)
+        _ov = existing.get('row_version') if isinstance(existing, dict) else None
+        _data['__old_row_version'] = _ov if isinstance(_ov, int) and not isinstance(_ov, bool) else 0
+        sql = (f"UPDATE {table} SET {sets}, row_version = COALESCE(row_version, 0) + 1 WHERE {pk} = :{pk}"
+               f" AND (update_time IS NULL OR update_time <= :update_time)"
+               f" AND COALESCE(row_version, 0) = :__old_row_version{_idn}{extra_where}")
+        return db_service.execute_query(sql, _data, pool_name="tradeaccount_sqlite")
 
     def save_account(self, account: Account) -> bool:
         """保存账户:与加载校验对称,保存成功必须可重载"""
@@ -418,8 +431,9 @@ class AccountRepository:
                 return False
         try:
             db_service = self._get_database_service()
+            self._ensure_row_version(db_service, 'accounts')
             _existing = db_service.fetch_one(
-                "SELECT status, update_time, create_time, user_id FROM accounts WHERE account_id = :account_id",
+                "SELECT status, update_time, create_time, user_id, row_version FROM accounts WHERE account_id = :account_id",
                 {'account_id': account.account_id}, pool_name="tradeaccount_sqlite")
             if _existing and str(_existing.get('status') or '').lower() == 'closed':
                 logger.error(f"已关闭账户拒绝落盘复活: {account.account_id}")
@@ -495,20 +509,19 @@ class AccountRepository:
                     params['user_id'] = query.user_id
                 if query.account_type:
                     sql += " AND account_type = :account_type"
-                    params['account_type'] = query.account_type
+                    params['account_type'] = getattr(query.account_type,'value',query.account_type)
                 if query.status:
                     sql += " AND status = :status"
-                    params['status'] = query.status.value
+                    params['status'] = getattr(query.status,'value',query.status)
 
             _sb=(query.sort_by if query and query.sort_by in {'update_time','create_time','account_id','balance','total_assets'} else 'update_time')
             _so=('DESC' if not query or str(query.sort_order).upper()=='DESC' else 'ASC')
             sql += f" ORDER BY {_sb} {_so}, account_id ASC"
             if query:
-                if int(query.limit) <= 0:
-                    return []
-                # limit钳1000须留截断标记,不得冒充全量(迭代109)
-                self.last_query_truncated = int(query.limit) > 1000
-                sql += f" LIMIT {min(int(query.limit),1000)} OFFSET {max(0,int(query.offset))}"
+                if isinstance(query.limit,bool) or not isinstance(query.limit,int) or query.limit<=0 or isinstance(query.offset,bool) or not isinstance(query.offset,int) or not (0<=query.offset<=200000):
+                    raise ValueError('limit/offset非法')
+                self.last_query_truncated = query.limit > 1000
+                sql += f" LIMIT {min(query.limit,1000)} OFFSET {query.offset}"
                 results = db_service.fetch_all(sql, params, pool_name="tradeaccount_sqlite")
             else:
                 results = self._fetch_all_paged(db_service, sql, params)
@@ -576,8 +589,9 @@ class AccountRepository:
                 return False
             Position.from_dict(position.to_dict())  # 保存/加载校验对称
             db_service = self._get_database_service()
+            self._ensure_row_version(db_service, 'positions')
             _ex = db_service.fetch_one(
-                "SELECT account_id, asset_type, stock_code, side, open_time, update_time FROM positions WHERE position_id = :position_id",
+                "SELECT account_id, asset_type, stock_code, side, open_time, update_time, row_version FROM positions WHERE position_id = :position_id",
                 {'position_id': position.position_id}, pool_name="tradeaccount_sqlite")
             if _ex:
                 _idn={'account_id':position.account_id,'asset_type':getattr(position.asset_type,'value',position.asset_type),'stock_code':position.stock_code,'side':getattr(position.side,'value',position.side)}
@@ -625,23 +639,22 @@ class AccountRepository:
                     params['account_id'] = query.account_id
                 if query.asset_type:
                     sql += " AND asset_type = :asset_type"
-                    params['asset_type'] = query.asset_type.value
+                    params['asset_type'] = getattr(query.asset_type,'value',query.asset_type)
                 if query.stock_code:
                     sql += " AND stock_code = :stock_code"
                     params['stock_code'] = query.stock_code
                 if query.side:
                     sql += " AND side = :side"
-                    params['side'] = query.side.value
+                    params['side'] = getattr(query.side,'value',query.side)
 
             _sb=(query.sort_by if query and query.sort_by in {'update_time','open_time','account_id','quantity','market_value','stock_code'} else 'update_time')
             _so=('DESC' if not query or str(query.sort_order).upper()=='DESC' else 'ASC')
             sql += f" ORDER BY {_sb} {_so}, position_id ASC"
             if query:
-                if int(query.limit) <= 0:
-                    return []
-                # limit钳1000须留截断标记,不得冒充全量(迭代109)
-                self.last_query_truncated = int(query.limit) > 1000
-                sql += f" LIMIT {min(int(query.limit),1000)} OFFSET {max(0,int(query.offset))}"
+                if isinstance(query.limit,bool) or not isinstance(query.limit,int) or query.limit<=0 or isinstance(query.offset,bool) or not isinstance(query.offset,int) or not (0<=query.offset<=200000):
+                    raise ValueError('limit/offset非法')
+                self.last_query_truncated = query.limit > 1000
+                sql += f" LIMIT {min(query.limit,1000)} OFFSET {query.offset}"
                 results = db_service.fetch_all(sql, params, pool_name="tradeaccount_sqlite")
             else:
                 results = self._fetch_all_paged(db_service, sql, params)
@@ -687,8 +700,9 @@ class AccountRepository:
                     return False
             FundInfo.from_dict(fund_info.to_dict())  # 保存/加载校验对称
             db_service = self._get_database_service()
+            self._ensure_row_version(db_service, 'fund_infos')
             _ex = db_service.fetch_one(
-                "SELECT update_time FROM fund_infos WHERE account_id = :account_id",
+                "SELECT update_time, row_version FROM fund_infos WHERE account_id = :account_id",
                 {'account_id': fund_info.account_id}, pool_name="tradeaccount_sqlite")
             if _ex and _ex.get('update_time'):
                 try:
@@ -746,13 +760,11 @@ class AccountRepository:
                 self.last_query_error = 'limit无效'
                 if raise_on_error: raise ValueError('limit无效')
                 return []
-            if limit >= 1000:
-                results = self._fetch_all_paged(
-                    db_service,
-                    "SELECT * FROM fund_infos ORDER BY update_time DESC, account_id ASC", {})
-            else:
-                sql = f"SELECT * FROM fund_infos ORDER BY update_time DESC, account_id ASC LIMIT {limit}"
-                results = db_service.fetch_all(sql, pool_name="tradeaccount_sqlite")
+            _cap = min(limit, 200000)
+            sql = f"SELECT * FROM fund_infos ORDER BY update_time DESC, account_id ASC LIMIT {_cap + 1}"
+            results = db_service.fetch_all(sql, pool_name="tradeaccount_sqlite") or []
+            self.last_query_truncated = len(results) > _cap
+            results = results[:_cap]
             return [FundInfo.from_dict(r) for r in results]
 
         except Exception as e:

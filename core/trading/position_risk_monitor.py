@@ -250,11 +250,17 @@ class PositionRiskMonitor:
             _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
             if len(_ohlc)<4:
                 return False
-            _finite=pd.to_numeric(kdata['close'],errors='coerce').notna().mean()
-            if not (_finite>=0.9):
+            import numpy as _np
+            for _c in _ohlc:
+                _v=pd.to_numeric(kdata[_c],errors='coerce')
+                if not ((_v.notna() & _np.isfinite(_v) & (_v>0)).mean()>=0.9):
+                    return False
+            if dates.isna().mean()>0.1 or dates.nunique()<21:
+                return False
+            if not dates.dropna().is_monotonic_increasing:
                 return False
             last = pd.Timestamp(dates.iloc[-1])
-            if pd.isna(last):
+            if pd.isna(last) or dates.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
                 return False
             stale = (pd.Timestamp.now().normalize() - last.normalize()).days
             return 0 <= stale <= 10

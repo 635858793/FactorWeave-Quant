@@ -525,7 +525,7 @@ class AssetSearchWorker(QObject):
             # 仅全量(_all)且非partial标记入缓存带TTL;搜索子集不冒充全量
             if assets and not _text and not getattr(assets,'_partial',False):
                 import time as _t
-                self.asset_cache[f"{_type}_all"] = (_t.time(), assets)
+                self.asset_cache[f"{_type}_all"] = (_t.time(), __import__('copy').deepcopy(assets))
             
             # 显示搜索结果
             logger.info(f"准备显示搜索结果，资产数量: {len(assets)}")
@@ -598,7 +598,7 @@ class AssetSearchWorker(QObject):
             """)
             
             # 发射选择信号
-            self.asset_selected.emit(asset_data)
+            self.asset_selected.emit(__import__('copy').deepcopy(asset_data))
             
             logger.info(f"已选择资产: {asset_data['display']}")
             
@@ -611,14 +611,14 @@ class AssetSearchWorker(QObject):
             # 首先尝试从当前搜索结果中获取
             for asset in self.search_results:
                 if asset['display'] == self.selected_label.text():
-                    return asset
+                    import copy as _c; return _c.deepcopy(asset)
             
             # 如果搜索结果中没有，尝试从缓存中获取
             cache_key = f"{self.current_asset_type.value}_all"
             if cache_key in self.asset_cache:
                 for asset in (self.asset_cache[cache_key][1] if isinstance(self.asset_cache[cache_key],tuple) else self.asset_cache[cache_key]):
                     if asset['display'] == self.selected_label.text():
-                        return asset
+                        import copy as _c; return _c.deepcopy(asset)
             
             # 如果仍然没有找到，检查是否是默认的"未选择"状态
             if self.selected_label.text() == "未选择":
@@ -637,7 +637,7 @@ class AssetSearchWorker(QObject):
             for asset in self.search_results:
                 if asset['code'] == asset_code:
                     self.selected_label.setText(asset['display'])
-                    self.asset_selected.emit(asset)
+                    self.asset_selected.emit(__import__('copy').deepcopy(asset))
                     return True
             
             # 如果当前搜索结果中没有，尝试从缓存中加载
@@ -646,7 +646,7 @@ class AssetSearchWorker(QObject):
                 for asset in (self.asset_cache[cache_key][1] if isinstance(self.asset_cache[cache_key],tuple) else self.asset_cache[cache_key]):
                     if asset['code'] == asset_code:
                         self.selected_label.setText(asset['display'])
-                        self.asset_selected.emit(asset)
+                        self.asset_selected.emit(__import__('copy').deepcopy(asset))
                         return True
             
             logger.warning(f"未找到资产代码: {asset_code}")

@@ -415,7 +415,9 @@ class UnifiedChartService(QObject):
             _src = (getattr(_ds, 'plugin_id', None) or getattr(_ds, 'name', None)
                     or getattr(_ds, 'source_id', None)
                     or (type(_ds).__qualname__ if _ds is not None else 'none'))
-            cache_key = f"{_src}_{stock_code}_{period}_{'-'.join(sorted(indicators or []))}"
+            import json as _json, hashlib as _hl
+            _cfg=_hl.sha256(repr(getattr(_ds,'config',None)).encode()).hexdigest()[:12]
+            cache_key = f"{_src}_{_cfg}_{stock_code}_{period}_{_json.dumps(sorted(indicators or []))}"
             if self.cache:
                 cached_data = self.cache.get(cache_key, namespace="chart_service")
                 if cached_data:
@@ -721,12 +723,12 @@ def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs):
                 layout.addWidget(self.error_label)
 
             def update_chart(self, data=None):
-                """模拟ChartWidget的update_chart方法"""
-                pass
+                """图表不可用:明示数据未显示并返False,不静默no-op冒充已上图"""
+                self.error_label.setText("图表不可用，数据未显示")
+                return False
 
             def apply_theme(self):
-                """模拟ChartWidget的apply_theme方法"""
-                pass
+                return False
 
         return FallbackChartWidget(parent)
 

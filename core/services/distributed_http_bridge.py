@@ -193,7 +193,15 @@ class DistributedHTTPBridge:
                                   timeout: int) -> TaskResult:
         """拆分任务到多个节点并行执行"""
         symbols = task_data["symbols"]
-        available_nodes = self.get_available_nodes()
+        # 迭代125: 拆分前逐节点健康过滤,死/过载节点不派单
+        available_nodes = []
+        for _n in self.get_available_nodes():
+            _full = self.available_nodes.get(_n.get('node_id'), _n)
+            _h = await self._get_node_health(_full)
+            if _h and _h.status in ("healthy", "active", "busy"):
+                available_nodes.append(_n)
+        if not available_nodes:
+            return await self._execute_on_single_node(task_id, task_type, task_data, priority, timeout)
 
         # 将股票列表分配到各个节点
         import math
@@ -483,16 +491,17 @@ class DistributedHTTPBridge:
     async def _get_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
         """获取节点健康状态 (同节点并发探测单飞合并)。"""
         node_id = node['node_id']
-        inflight = self._health_inflight.get(node_id)
+        _key=f"{node_id}@{node.get('host')}:{node.get('port')}"
+        inflight = self._health_inflight.get(_key)
         if inflight is not None and not inflight.done():
             return await inflight
         task = asyncio.ensure_future(self._probe_node_health(node))
-        self._health_inflight[node_id] = task
+        self._health_inflight[_key] = task
         try:
             return await task
         finally:
-            if self._health_inflight.get(node_id) is task:
-                del self._health_inflight[node_id]
+            if self._health_inflight.get(_key) is task:
+                del self._health_inflight[_key]
 
     async def _probe_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
         node_id = node['node_id']
@@ -529,7 +538,8 @@ class DistributedHTTPBridge:
         except Exception as e:
             logger.warning(f"获取节点健康状态失败 {node_id}: {e}")
             # 从可用节点列表中移除并失效健康缓存,防旧健康复活路由
-            if node_id in self.available_nodes:
+            _cur=self.available_nodes.get(node_id)
+            if _cur and _cur.get('host')==node.get('host') and _cur.get('port')==node.get('port'):
                 del self.available_nodes[node_id]
             self.node_health_cache.pop(_ck, None)
             self._health_fetched_at.pop(_ck, None)
@@ -537,7 +547,7 @@ class DistributedHTTPBridge:
 
     async def cancel_task(self, task_id: str, node_id: Optional[str] = None) -> Dict[str, Any]:
         """向节点发真取消并以回执为准; 无节点/无回执不报已取消。"""
-        nodes = [self.available_nodes[node_id]] if node_id and node_id in self.available_nodes else list(self.available_nodes.values())
+        nodes = [self.available_nodes[node_id]] if node_id and node_id in self.available_nodes else ([] if node_id else list(self.available_nodes.values()))
         if not nodes or self.http_client is None:
             return {"cancelled": False, "status": "unconfirmed", "reason": "no_node_or_client"}
         last = None
@@ -574,13 +584,17 @@ class DistributedHTTPBridge:
     def add_node(self, node_id: str, host: str, port: int, **kwargs):
         """添加节点"""
         self._invalidate_health(node_id)  # 同id换端点旧健康失效
+        if node_id not in self.available_nodes and len(self.available_nodes) >= 1000:
+            logger.warning("bridge节点注册表已达上限1000,拒绝新增"); return False
+        _extra = {k: v for k, v in kwargs.items() if k in ('api_key','capabilities','node_type')}
         self.available_nodes[node_id] = {
             'node_id': node_id,
             'host': host,
             'port': port,
-            **kwargs
+            **_extra
         }
         logger.info(f"添加节点: {node_id} ({host}:{port})")
+        return True
 
     def remove_node(self, node_id: str):
         """移除节点"""

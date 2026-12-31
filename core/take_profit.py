@@ -34,7 +34,9 @@ class TakeProfitStrategy(ABC):
         if isinstance(value,(int,float)) and not isinstance(value,bool):
             import math
             if not math.isfinite(value): raise ValueError(f'{key}须有限')
-            if any(s in key for s in ('pct','ratio','loss','profit','lock')) and not (0 <= float(value) < 1):
+            if ('multiplier' in key or key.endswith('_period')) and float(value) <= 0:
+                raise ValueError(f'{key}须为正')
+            if any(s in key for s in ('pct','ratio','loss','profit','lock','trailing','factor')) and not (0 <= float(value) < 1):
                 raise ValueError(f'{key}比例须[0,1)')
         setattr(self, f"_{key}", value)
 
@@ -65,6 +67,8 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         if params is not None and isinstance(params, dict):
             for key, value in params.items():
                 self.set_param(key, value)
+        if self.get_param('min_take_profit') > self.get_param('max_take_profit'):
+            raise ValueError('min_take_profit不得大于max_take_profit')
 
     def calculate_profit_price(self, data: pd.DataFrame, current_price: float, 
                              position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:

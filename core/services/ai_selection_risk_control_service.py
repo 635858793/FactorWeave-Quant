@@ -970,7 +970,8 @@ class AISelectionRiskControlService:
             
             # 综合偏见风险
             if bias_indicators:
-                bias_risk = np.mean(bias_indicators)
+                # 迭代121: 未知子项=1.0 不得被均值稀释成低风险,取 max
+                bias_risk = max(bias_indicators)
             else:
                 bias_risk = 1.0  # 无指标未评估按最高偏见风险,不冒充中性进总体max
             
@@ -1014,23 +1015,25 @@ class AISelectionRiskControlService:
         """评估偏好偏见"""
         try:
             # 基于用户画像评估选股结果的偏好偏见
-            bias_score = 0.0
-            
-            # 1. 风格偏好偏见
+            # 迭代121: 按已评估维度权重 renormalize,缺字段不得稀释
+            # 未知子检查的 1.0;无任何画像维度=未评估按最高风险
+            _parts = []
             if user_profile.investment_style:
-                style_based_selection = self._check_style_based_selection(selected_stocks, user_profile.investment_style)
-                bias_score += style_based_selection * 0.4
-            
-            # 2. 风险偏好偏见
+                _parts.append((self._check_style_based_selection(
+                    selected_stocks, user_profile.investment_style), 0.4))
             if user_profile.risk_tolerance:
-                risk_based_selection = self._check_risk_based_selection(selected_stocks, user_profile.risk_tolerance)
-                bias_score += risk_based_selection * 0.3
-            
-            # 3. 行业偏好偏见
+                _parts.append((self._check_risk_based_selection(
+                    selected_stocks, user_profile.risk_tolerance), 0.3))
             if user_profile.preferred_sectors:
-                sector_based_selection = self._check_sector_based_selection(selected_stocks, user_profile.preferred_sectors)
-                bias_score += sector_based_selection * 0.3
-            
+                _parts.append((self._check_sector_based_selection(
+                    selected_stocks, user_profile.preferred_sectors), 0.3))
+            if not _parts:
+                return 1.0
+            if any(not (isinstance(v, (int, float)) and v == v
+                        and abs(v) != float('inf')) for v, _ in _parts):
+                return 1.0
+            bias_score = (sum(v * w for v, w in _parts)
+                          / sum(w for _, w in _parts))
             return min(1.0, bias_score)
             
         except Exception as e:

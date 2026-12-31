@@ -533,6 +533,7 @@ class CloudSyncManager:
         )
 
         self.sync_tasks.append(task)
+        self._prune_sync_tasks()
         logger.info(f"提交上传任务: {task.task_id}")
         return task.task_id
 
@@ -546,8 +547,21 @@ class CloudSyncManager:
         )
 
         self.sync_tasks.append(task)
+        self._prune_sync_tasks()
         logger.info(f"提交下载任务: {task.task_id}")
         return task.task_id
+
+    def _prune_sync_tasks(self, cap=1000):
+        # 终态任务限长+清payload,活跃任务不淘汰
+        for t in self.sync_tasks:
+            if t.status in ('completed', 'failed', 'cancelled'):
+                t.payload = None
+        while len(self.sync_tasks) > cap:
+            _i = next((i for i, t in enumerate(self.sync_tasks)
+                       if t.status in ('completed', 'failed', 'cancelled')), None)
+            if _i is None:
+                break
+            self.sync_tasks.pop(_i)
 
     def get_task_status(self, task_id: str) -> Optional[SyncTask]:
         """获取任务状态"""

@@ -63,7 +63,7 @@ class DataMaskingService(ConfigurableService):
             self._ensure_initialized()
             self.increment_operation_count()
 
-            masked_data = data.copy()
+            import copy as _copy; masked_data = _copy.deepcopy(data)
             
             for field in fields:
                 if field not in masked_data:
@@ -89,7 +89,7 @@ class DataMaskingService(ConfigurableService):
             logger.error(f"数据脱敏失败(fail-closed全遮): {e}")
             self._metrics['error_count'] += 1
             self._metrics['last_error'] = str(e)
-            masked_data = dict(data)
+            import copy as _copy; masked_data = _copy.deepcopy(data)
             for field in fields:
                 if masked_data.get(field) is not None:
                     masked_data[field] = '***'

@@ -457,6 +457,8 @@ class TradingService(BaseService, ModeAwareMixin):
                      side: OrderSide, quantity: int, price: Optional[Decimal] = None,
                      client_order_id: Optional[str] = None) -> Tuple[bool, str]:
         """创建订单. client_order_id 幂等: 同键重试返回原订单, 不重复下单."""
+        if self.get_mode() == TradingMode.LIVE:
+            return False, "模拟盘不支持真实下单,请走OrderService/券商链路"
         try:
             if isinstance(quantity,bool) or int(quantity)!=quantity or quantity<=0:
                 return False, "quantity must be positive int"
@@ -634,7 +636,9 @@ class TradingService(BaseService, ModeAwareMixin):
             raise
 
     def execute_order(self, order_id: str, filled_price: Decimal) -> Tuple[bool, str]:
-        """执行订单"""
+        """执行订单(本地模拟成交;实盘模式拒绝,不得假成交)."""
+        if self.get_mode() == TradingMode.LIVE:
+            return False, "模拟盘不支持真实成交,请走OrderService/券商链路"
         try:
             with self._order_lock:
                 if order_id not in self._orders:
@@ -718,7 +722,7 @@ class TradingService(BaseService, ModeAwareMixin):
                 logger.warning(f"TradeExecutedEvent发布失败(已成交): {_e}")
 
             logger.info(f"Order executed: {order_id} - {order.quantity}@{filled_price}")
-            return True, "Order executed successfully"
+            return True, "Simulated order executed (local only, not broker fill)"
 
         except Exception as e:
             logger.error(f"Failed to execute order: {e}")
@@ -1240,7 +1244,12 @@ class TradingService(BaseService, ModeAwareMixin):
             if account.trading_interface_type != TradingInterfaceType.CTP:
                 return False, f"账户不是CTP类型: {account_id}"
             
-            is_simulation = account.account_id.startswith("simnow_")
+            # 迭代127 P0: 身份按broker/front核实,禁止以account_id命名前缀判模拟
+            # (真实柜台账户自命名simnow_前缀会标模拟,paper模式向真实前置真报单)
+            from core.trading.order_executor import _ctp_simulation_identity
+            is_simulation = _ctp_simulation_identity(account)
+            if is_simulation is None:
+                return False, f"CTP模拟身份无法核实(broker/front/显式字段冲突或未知),拒绝连接: {account_id}"
             
             config = CTPConfig(
                 trade_front=account.ctp_trade_front,
@@ -1289,6 +1298,7 @@ class TradingService(BaseService, ModeAwareMixin):
             # R255-P0 双实例打通: 将已登录的 CTP 实例注入 OrderExecutor 账户缓存,
             # 下单路径复用本实例, 不再由 OrderExecutor 新建独立 CTP 接口 (避免
             # "CTP已连接"却用另一实例下单的割裂). OrderExecutor 不可解析时静默跳过.
+            _inject_ok = False
             try:
                 from core.trading.order_executor import OrderExecutor
                 resolve_oe = getattr(
@@ -1298,11 +1308,14 @@ class TradingService(BaseService, ModeAwareMixin):
                     if order_executor.set_trading_interface(ctp_interface, account_id=account_id) is False:
                         logger.warning(f"CTP接口注入被拒绝(degraded): {account_id}")
                     else:
+                        _inject_ok = True
                         logger.info(f"CTP交易接口已注入 OrderExecutor: {account_id}")
             except Exception as e:
-                logger.warning(f"注入 CTP 接口到 OrderExecutor 失败(不影响连接): {e}")
+                logger.warning(f"注入 CTP 接口到 OrderExecutor 失败(degraded): {e}")
 
             env_type = "SimNow模拟环境" if is_simulation else "实盘环境"
+            if not _inject_ok:
+                return True, f"CTP已登录但执行器注入未确认(degraded,下单路径未接通): {account_id} ({env_type})"
             if not _market_ok:
                 logger.warning(f"CTP交易已连接但行情未连接(degraded): {account_id}")
                 return True, f"CTP交易接口连接成功但行情未连接(degraded): {account_id} ({env_type})"
@@ -1351,7 +1364,8 @@ class TradingService(BaseService, ModeAwareMixin):
                     self._service_container, 'try_resolve', self._service_container.resolve)
                 order_executor = resolve_oe(OrderExecutor)
                 if order_executor is not None and hasattr(order_executor, 'clear_trading_interface'):
-                    order_executor.clear_trading_interface(account_id)
+                    if order_executor.clear_trading_interface(account_id) is False:
+                        return False, f"CTP已断开但执行器接口注销未确认,待对账: {account_id}"
             except Exception as e:
                 logger.warning(f"注销 OrderExecutor CTP 接口失败: {e}")
                 return False, f"CTP已断开但执行器接口注销失败,待对账: {e}"

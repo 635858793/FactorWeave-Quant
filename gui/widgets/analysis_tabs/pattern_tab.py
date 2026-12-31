@@ -44,7 +44,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
         try:
             self.hide_loading()
             if isinstance(results, dict) and results.get('error'):
-                self.status_label.setText("分析失败")
+                self.clear_patterns(); self.status_label.setText("分析失败")
                 self.error_occurred.emit(results['error'])
                 return
             self.status_label.setText("分析完成")

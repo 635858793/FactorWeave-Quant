@@ -260,7 +260,7 @@ class StockService(CacheableService, ConfigurableService):
                     from core.services.unified_data_manager import UnifiedDataManager as _UDM
                     _UDM._stamp_kdata_attrs(kdata, count, period)
                 except Exception: pass
-                if not kdata.attrs.get('error') and not kdata.attrs.get('partial'):
+                if __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(kdata.attrs):
                     self.put_to_cache(cache_key, kdata, ttl=300)
                 self.last_error = kdata.attrs.get('error')
 
@@ -970,7 +970,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.error(f"获取 {stock_code} 额外市场数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
     
     def _get_stock_shares_data(self, stock_code: str) -> Dict[str, Any]:
         """
@@ -1012,7 +1012,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.warning(f"获取股票 {stock_code} 股本数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def batch_update_stock_shares(self, stock_codes: List[str]) -> Dict[str, Any]:
         """
@@ -1182,7 +1182,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.warning(f"获取加密货币 {crypto_code} 供应量数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
     
     def _get_fund_units_data(self, fund_code: str) -> Dict[str, Any]:
         """
@@ -1216,7 +1216,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.warning(f"获取基金 {fund_code} 份额数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
     
     def _get_futures_open_interest(self, futures_code: str) -> Dict[str, Any]:
         """
@@ -1251,7 +1251,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.warning(f"获取期货 {futures_code} 持仓量数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
     
     def _get_index_market_cap(self, index_code: str) -> Dict[str, Any]:
         """
@@ -1285,7 +1285,7 @@ class StockService(CacheableService, ConfigurableService):
             
         except Exception as e:
             logger.warning(f"获取指数 {index_code} 成分股市值数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def _generate_mock_stock_list(self) -> List[Dict[str, Any]]:
         """真实数据不可用时的降级处理"""

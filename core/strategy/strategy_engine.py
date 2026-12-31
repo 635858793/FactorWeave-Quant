@@ -91,6 +91,7 @@ class StrategyEngine:
         self._strategy_params_override: Dict[str, Dict[str, Any]] = {}
         self._code_fingerprint_cache: Dict[str, Tuple[int, int, str]] = {}
         self._auto_submit_orders = strict_bool(engine_config.get('auto_submit_orders', False))
+        self._auto_submit_max_age_seconds = engine_config.get('auto_submit_max_age_seconds', 4 * 86400)
         from collections import OrderedDict as _OD
         self._submitted_signal_keys = _OD()  # auto_submit 去重指纹(有序, LRU淘汰最旧不全清)
         self._submitted_keys_lock = threading.Lock()  # 检查-预留原子化防并行双下单
@@ -177,17 +178,21 @@ class StrategyEngine:
                     strategy_name, strategy_instance, data_hash, overrides)
 
             # auto_submit 有下单副作用: 缓存命中不得跳过待提交信号
+            use_cache = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(use_cache)
+            save_to_db = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(save_to_db)
             if use_cache and not self._auto_submit_orders:
                 cached_result = self.cache.get(cache_key)
                 if cached_result is not None:
                     execution_info['cache_hit'] = True
+                    execution_info['persisted'] = False
+                    execution_info['persist_skipped'] = 'cache_hit' if save_to_db else None
                     execution_info['success'] = True
                     execution_info['signals_count'] = len(cached_result)
                     execution_info['execution_time'] = time.time() - start_time
 
                     self._update_stats('cache_hit')
                     self.logger.debug(f"缓存命中: {strategy_name}")
-                    return cached_result, execution_info
+                    return __import__('copy').deepcopy(cached_result), execution_info
 
             # 使用RLock保护执行，防止热更新时的并发读写
             with self._strategy_update_lock:
@@ -213,7 +218,7 @@ class StrategyEngine:
                 if strategy_name in ['default_momentum', 'default_reversion']:
                     priority = 8  # 内置策略优先级更高
                 
-                self.cache.put(cache_key, signals, strategy_name=strategy_name, priority=priority)
+                self.cache.put(cache_key, __import__('copy').deepcopy(signals), strategy_name=strategy_name, priority=priority)
 
             # 更新执行信息
             execution_info['success'] = True
@@ -288,6 +293,25 @@ class StrategyEngine:
                             except Exception:
                                 return None
                         _latest_norm = _norm_ts(_latest_ts)
+                        # 新鲜度门:历史/断流旧bar与未来戳不得当实时信号下单
+                        _max_age = self.__dict__.get('_auto_submit_max_age_seconds', 4 * 86400)
+                        try:
+                            _max_age = float(_max_age)
+                            if not (_max_age > 0) or _max_age != _max_age:
+                                _max_age = 4 * 86400
+                        except Exception:
+                            _max_age = 4 * 86400
+                        _stale = True
+                        if _latest_norm is not None:
+                            import pandas as _pd2
+                            _now = _pd2.Timestamp.now(tz=_latest_norm.tz) if _latest_norm.tz else _pd2.Timestamp.now()
+                            _age = (_now - _latest_norm).total_seconds()
+                            _stale = _age > _max_age or _age < -300
+                        if _stale:
+                            execution_info['order_submit_degraded'] = 'stale_latest_bar'
+                            execution_info['success'] = False
+                            self.logger.warning(f"最新bar陈旧/未来({_latest_ts!r}),拒绝auto_submit")
+                            raise RuntimeError('stale_latest_bar')
                         _matched_latest = 0
                         def _sig_ident(_s):
                             _m = getattr(_s, 'metadata', None) or {}
@@ -329,7 +353,12 @@ class StrategyEngine:
                                 while len(self._submitted_signal_keys) >= 10000:
                                     self._submitted_signal_keys.popitem(last=False)
                                 self._submitted_signal_keys[_key] = True  # 先预留防并行双下单
-                            _release_key = lambda: self._submitted_signal_keys.pop(_key, None)
+                            def _release_key(_k=_key):
+                                with self._submitted_keys_lock:
+                                    self._submitted_signal_keys.pop(_k, None)
+                            def _keep_key(_k=_key):
+                                with self._submitted_keys_lock:
+                                    self._submitted_signal_keys[_k] = True
                             if signal.signal_type not in _valid_trade_types:
                                 _release_key()
                             if signal.signal_type in _valid_trade_types:
@@ -347,20 +376,20 @@ class StrategyEngine:
                                         try:
                                             _sub = order_service.submit_order(_created.order_id)
                                         except Exception as _se:
-                                            self._submitted_signal_keys[_key] = True
+                                            _keep_key()
                                             execution_info['order_submit_degraded'] = f'submit_exception_pending_reconcile:{_se}'
                                             execution_info['success'] = False
                                             continue
                                         _st = str(getattr(getattr(_sub, 'status', None), 'value', getattr(_sub, 'status', '')) or '').lower()
                                         if _st in ('success', 'simulated'):
-                                            self._submitted_signal_keys[_key] = True
+                                            _keep_key()
                                             execution_info.setdefault('submitted_order_ids', []).append(_created.order_id)
                                         elif _st in ('failed', 'rejected', 'error'):
                                             _release_key()
                                             execution_info['order_submit_degraded'] = f'submit_failed:{_st}'
                                             execution_info['success'] = False
                                         else:
-                                            self._submitted_signal_keys[_key] = True
+                                            _keep_key()
                                             execution_info.setdefault('pending_reconcile_order_ids', []).append(_created.order_id)
                                             execution_info['order_submit_degraded'] = f'submit_not_confirmed_pending_reconcile:{_st}'
                                             execution_info['success'] = False
@@ -377,7 +406,8 @@ class StrategyEngine:
                                 f"策略 {strategy_name} {len(signals)}个信号零匹配最新bar"
                                 f" latest={_latest_ts!r}, 疑时间戳类型不一致/数据陈旧")
                 except Exception as e:
-                    execution_info['order_submit_degraded'] = f'convert_exception:{e}'
+                    if str(e) != 'stale_latest_bar':
+                        execution_info['order_submit_degraded'] = f'convert_exception:{e}'
                     execution_info['success'] = False
                     self.logger.error(f"信号→订单转换失败: {e}", exc_info=True)
 
@@ -591,14 +621,14 @@ class StrategyEngine:
             stats['average_execution_time'] = stats['total_execution_time'] / \
                 stats['total_executions']
         else:
-            stats['average_execution_time'] = 0.0
+            stats['average_execution_time'] = None
 
         # 计算成功率
         if stats['total_executions'] > 0:
             stats['success_rate'] = stats['successful_executions'] / \
                 stats['total_executions']
         else:
-            stats['success_rate'] = 0.0
+            stats['success_rate'] = None
 
         # 添加线程池信息
         stats['thread_pool'] = {
@@ -688,6 +718,8 @@ class StrategyEngine:
                 import copy as _copy
                 merged = _copy.deepcopy(self._strategy_params_override.get(strategy_name, {}))
                 merged.update(_copy.deepcopy(params))
+                if str(strategy_name) not in self._strategy_params_override and len(self._strategy_params_override) >= 512:
+                    raise ValueError('策略参数覆盖登记超512上限拒绝')
                 self._strategy_params_override[strategy_name] = merged
                 self.clear_cache(strategy_name)
 
@@ -707,11 +739,10 @@ class StrategyEngine:
         """
         self.logger.info("正在关闭策略执行引擎...")
         self._shutdown = True  # 终态闸: shutdown 后 execute 不得复活
-        self.executor.shutdown(wait=wait)
+        self.executor.shutdown(wait=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(wait,default=True))
 
-        # 清理缓存
-        self.cache.clear()
-
+        # 统一缓存为共享服务,shutdown不清全表(连带清新引擎/其他使用者);
+        # 本引擎信号缓存靠TTL/参数指纹失效
         self.logger.info("策略执行引擎已关闭")
 
     @staticmethod
@@ -719,11 +750,13 @@ class StrategyEngine:
         """参数规范化：dict 键序无关、tuple/list 等价、Enum 取值、
         set 排序；类型仍可区分（1 / "1" / True 哈希不同）。"""
         if isinstance(value, Enum):
-            return {'__enum__': f"{type(value).__name__}.{value.name}",
+            return {'__enum__': f"{type(value).__module__}.{type(value).__qualname__}.{value.name}",
                     'value': StrategyEngine._normalize_for_hash(value.value)}
         if isinstance(value, dict):
-            return {str(k): StrategyEngine._normalize_for_hash(value[k])
-                    for k in sorted(value, key=str)}
+            _items = [[StrategyEngine._normalize_for_hash(k),
+                       StrategyEngine._normalize_for_hash(v)] for k, v in value.items()]
+            _items.sort(key=lambda kv: json.dumps(kv[0], sort_keys=True, default=str))
+            return {'__dict__': _items}
         if isinstance(value, (list, tuple)):
             return [StrategyEngine._normalize_for_hash(v) for v in value]
         if isinstance(value, (set, frozenset)):
@@ -774,6 +807,8 @@ class StrategyEngine:
                 return cached[2]
             with open(path, 'rb') as fh:
                 digest = hashlib.sha256(fh.read()).hexdigest()
+            while len(self._code_fingerprint_cache) >= 1024 and path not in self._code_fingerprint_cache:
+                self._code_fingerprint_cache.pop(next(iter(self._code_fingerprint_cache)), None)
             self._code_fingerprint_cache[path] = (st.st_mtime_ns, st.st_size, digest)
             return digest
         except Exception:
@@ -805,16 +840,21 @@ class StrategyEngine:
                     if not strategy.set_parameter(key, remaining.pop(key)):
                         rejected.append(key)
         if remaining:
-            if hasattr(strategy, 'update_params'):
+            if hasattr(strategy, 'update_params') or hasattr(strategy, 'set_params'):
+                _fn = getattr(strategy, 'update_params', None) or getattr(strategy, 'set_params')
                 try:
-                    strategy.update_params(remaining)
+                    _fn(remaining)
                 except Exception:
                     rejected.extend(remaining)
-            elif hasattr(strategy, 'set_params'):
-                try:
-                    strategy.set_params(remaining)
-                except Exception:
-                    rejected.extend(remaining)
+                else:
+                    # 回读核验:未知参数被静默忽略不得报成功
+                    _known = getattr(strategy, 'parameters', {}) or {}
+                    for _k, _v in remaining.items():
+                        _cur = _known.get(_k, getattr(strategy, _k, None)) if isinstance(_known, dict) else getattr(strategy, _k, None)
+                        if _k not in _known and not hasattr(strategy, _k):
+                            rejected.append(_k)
+                        elif _cur != _v:
+                            rejected.append(_k)
             else:
                 for key, value in remaining.items():
                     if (hasattr(strategy, key) and not key.startswith('_')
@@ -855,10 +895,12 @@ class StrategyEngine:
             hold_signals = [s for s in signals if s.signal_type.value not in ('BUY','SELL','STRONG_BUY','STRONG_SELL')]
 
             # 信号数单列,total_trades只计配对完成笔数(见paired_trades)
-            buy_prices = [s.price for s in buy_signals if s.price > 0]
-            sell_prices = [s.price for s in sell_signals if s.price > 0]
-            buy_confidences = [s.confidence for s in buy_signals]
-            sell_confidences = [s.confidence for s in sell_signals]
+            import math as _mf
+            _fin = lambda v: isinstance(v,(int,float)) and not isinstance(v,bool) and _mf.isfinite(v)
+            buy_prices = [s.price for s in buy_signals if _fin(s.price) and s.price > 0]
+            sell_prices = [s.price for s in sell_signals if _fin(s.price) and s.price > 0]
+            buy_confidences = [s.confidence for s in buy_signals if _fin(s.confidence)]
+            sell_confidences = [s.confidence for s in sell_signals if _fin(s.confidence)]
 
             avg_buy_price = np.mean(buy_prices) if buy_prices else None
             avg_sell_price = np.mean(sell_prices) if sell_prices else None
@@ -866,16 +908,19 @@ class StrategyEngine:
             avg_sell_confidence = np.mean(sell_confidences) if sell_confidences else None
 
             sorted_signals = sorted(signals, key=lambda s: s.timestamp)
-            buy_queue = []
+            buy_queues = {}  # 迭代128: 按标的+账户分组配对,防跨标的假收益
             returns = []
             for s in sorted_signals:
-                if s.signal_type.value in ('BUY','STRONG_BUY') and s.price > 0:
-                    buy_queue.append(s.price)
-                elif s.signal_type.value in ('SELL','STRONG_SELL') and s.price > 0:
-                    if buy_queue:
-                        buy_price = buy_queue.pop(0)
-                        r = (s.price - buy_price) / buy_price
-                        returns.append(r)
+                _md = s.metadata or {}
+                _key = (str(_md.get('symbol') or _md.get('stock_code') or ''),
+                        str(_md.get('account_id') or ''))
+                if s.signal_type.value in ('BUY','STRONG_BUY') and _fin(s.price) and s.price > 0:
+                    buy_queues.setdefault(_key, []).append(s.price)
+                elif s.signal_type.value in ('SELL','STRONG_SELL') and _fin(s.price) and s.price > 0:
+                    _q = buy_queues.get(_key) or []
+                    if _q:
+                        buy_price = _q.pop(0)
+                        returns.append((s.price - buy_price) / buy_price)
             paired_trades = len(returns)
 
             winning_trades = sum(1 for r in returns if r > 0)
@@ -982,10 +1027,14 @@ def initialize_strategy_engine(max_workers: int = None, cache_size: int = 1000,
         _old = _strategy_engine
         _new = StrategyEngine(max_workers=max_workers, cache_size=cache_size, cache_ttl=cache_ttl)
         if _old is not None:
-            from collections import OrderedDict as _OD
-            _merged=_OD(getattr(_old,'_submitted_signal_keys',{}) or {})
-            _merged.update(getattr(_new,'_submitted_signal_keys',{}) or {})
-            _new._submitted_signal_keys=_merged  # merge before publishing; failure keeps old
+            # 共享同一去重表+锁:旧引擎在途预留新引擎可见,防重执行重复报单
+            _new._submitted_signal_keys = _old._submitted_signal_keys
+            _new._submitted_keys_lock = _old._submitted_keys_lock
+            import copy as _copy
+            _new._strategy_params_override = _copy.deepcopy(
+                getattr(_old, '_strategy_params_override', {}) or {})
+            with _old._stats_lock:
+                _new._execution_stats = dict(_old._execution_stats)
         _strategy_engine = _new
         if _old is not None and _old is not _new:
             try: _old.shutdown()

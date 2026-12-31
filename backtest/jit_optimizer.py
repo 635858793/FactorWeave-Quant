@@ -716,68 +716,74 @@ def calculate_volatility_jit(returns: np.ndarray) -> float:
     return np.sqrt(var) * np.sqrt(252.0)
 
 # 技术指标函数
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True)
 def moving_average_jit(prices: np.ndarray, window: int) -> np.ndarray:
-    """移动平均（JIT优化）"""
+    """移动平均:滑动和O(n)(原O(n*window));含非有限窗口NaN,移出后恢复。
+    不用fastmath:其有限性假设会优化掉NaN检查。"""
     n = len(prices)
-    # Warmup is NaN, not 0: price > MA(0) fired spurious buy signals.
-    ma = np.empty(n)
-    for i in prange(n):
-        ma[i] = np.nan
-    if window <= 0:
+    ma = np.full(n, np.nan, dtype=np.float64)
+    if window <= 0 or n < window:
         return ma
-    for i in prange(window-1, n):
-        ma[i] = np.mean(prices[i-window+1:i+1])
-
+    running = 0.0
+    bad = 0
+    for i in range(n):
+        v = prices[i]
+        if np.isnan(v) or np.isinf(v):
+            bad += 1
+        else:
+            running += v
+        out = i - window
+        if out >= 0:
+            ov = prices[out]
+            if np.isnan(ov) or np.isinf(ov):
+                bad -= 1
+            else:
+                running -= ov
+        if i >= window - 1 and bad == 0:
+            ma[i] = running / window
     return ma
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
-    """RSI指标（JIT优化）"""
+    """RSI:Wilder递推;坏价窗口输出NaN但状态不毒化,坏段后以有效delta续推恢复。
+    原实现坏窗把avg置NaN致永久NaN,且逐窗扫描O(n*window)。不用fastmath。"""
     n = len(prices)
-    # Warmup NaN (was 0 = permanent oversold signal); Wilder seeding:
-    # first RSI at index `window` from the SMA of the first `window`
-    # deltas, then Wilder recursion. Flat series -> 50, all-gain -> 100.
-    rsi = np.empty(n)
-    for i in range(n):
-        rsi[i] = np.nan
+    rsi = np.full(n, np.nan, dtype=np.float64)
     if window <= 0 or n < window + 1:
         return rsi
-
-    deltas = np.diff(prices)
-    gains = np.where(deltas > 0, deltas, 0.0)
-    losses = np.where(deltas < 0, -deltas, 0.0)
-    # 非有限价格毒化:含NaN/Inf的窗口输出NaN,不冒充中性50
-    bad = np.zeros(n, dtype=np.bool_)
+    # bad前缀计数判窗O(1)
+    bad_pref = np.zeros(n + 1, dtype=np.int64)
     for i in range(n):
-        bad[i] = not (prices[i] == prices[i]) or prices[i] == np.inf or prices[i] == -np.inf
-
-    avg_gain = np.mean(gains[:window])
-    avg_loss = np.mean(losses[:window])
-    for i in range(window, n):
-        if i > window:
-            avg_gain = (avg_gain * (window - 1) + gains[i - 1]) / window
-            avg_loss = (avg_loss * (window - 1) + losses[i - 1]) / window
-        _bad_win = False
-        for _j in range(i - window, i + 1):
-            if bad[_j]:
-                _bad_win = True
-                break
-        if _bad_win:
-            rsi[i] = np.nan
-            avg_gain = np.nan
-            avg_loss = np.nan
-        elif avg_loss == 0.0:
+        bad_pref[i + 1] = bad_pref[i] + (1 if (np.isnan(prices[i]) or np.isinf(prices[i])) else 0)
+    avg_gain = 0.0
+    avg_loss = 0.0
+    seed = 0
+    seeded = False
+    for i in range(1, n):
+        if bad_pref[i + 1] - bad_pref[i - 1] > 0:
+            continue  # delta含坏价:跳过,不更新状态
+        delta = prices[i] - prices[i - 1]
+        gain = delta if delta > 0 else 0.0
+        loss = -delta if delta < 0 else 0.0
+        if not seeded:
+            avg_gain += gain; avg_loss += loss; seed += 1
+            if seed < window:
+                continue
+            avg_gain /= window; avg_loss /= window; seeded = True
+        else:
+            avg_gain = (avg_gain * (window - 1) + gain) / window
+            avg_loss = (avg_loss * (window - 1) + loss) / window
+        if bad_pref[i + 1] - bad_pref[max(0, i - window)] > 0:
+            continue  # 窗口含坏价:未评估,不冒充
+        if avg_loss == 0.0:
             rsi[i] = 100.0 if avg_gain > 0.0 else 50.0
         elif avg_gain == 0.0:
             rsi[i] = 0.0
         else:
             rs = avg_gain / avg_loss
             rsi[i] = 100.0 - (100.0 / (1.0 + rs))
-
     return rsi
 
-# 批量计算优化
 @njit(cache=True, fastmath=True, parallel=True)
 def batch_calculate_metrics(returns_matrix: np.ndarray) -> np.ndarray:
     """批量计算多个策略的指标（JIT优化）"""

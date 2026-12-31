@@ -87,6 +87,9 @@ class ScheduledTask:
     dependencies: List[str] = None  # 依赖的任务ID列表
 
     def __post_init__(self):
+        # 迭代121: 落盘 "false" 不得真值把任务当已取消跳过
+        from core.bool_parsing import strict_bool
+        self.cancel_requested = strict_bool(self.cancel_requested, default=False)
         if self.created_at is None:
             self.created_at = datetime.now().isoformat()
         if self.executions is None:
@@ -560,6 +563,15 @@ class TaskScheduler(QObject):
                 return False, result, "任务执行返回False"
             if result is None or result == 0 and not isinstance(result, bool) or result == "":
                 return False, result, "任务执行返回空/零无回执"
+            if isinstance(result, (list, dict)) and len(result) == 0:
+                return False, result, "任务执行返回空容器无回执"
+            if isinstance(result, str) and result.strip().lower() in ('false','failed','error'):
+                return False, result, "任务执行返回失败字符串"
+            from core.bool_parsing import strict_bool as _sb
+            if isinstance(result, dict) and ('success' in result
+                    and not _sb(result.get('success'), default=False)
+                    or str(result.get('status','')).lower() in ('failed','error','not_implemented','partial','degraded','cancelled','unknown','pending','running')):
+                return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
             if isinstance(result, dict) and (result.get('success') is False
                     or str(result.get('status','')).lower() in ('failed','error','not_implemented','partial','degraded','cancelled','unknown','pending','running')):
                 return False, result, str(result.get('error') or result.get('message') or '任务内层失败')

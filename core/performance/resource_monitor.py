@@ -540,7 +540,7 @@ class UnifiedResourceMonitor(QObject):
         history = list(self._usage_history[resource_type])
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(history[-limit:])
+        return __import__('copy').deepcopy(history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def get_alert_history(self, limit: int = 100) -> List[ResourceAlert]:
         """
@@ -555,7 +555,7 @@ class UnifiedResourceMonitor(QObject):
         history = list(self._alert_history)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(history[-limit:])
+        return __import__('copy').deepcopy(history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""

@@ -168,7 +168,10 @@ class EnhancedRiskMonitor:
         self._prediction_cache = {}  # 预测结果缓存
         self._cache_ttl = 300  # 缓存有效期（秒）
         self.monitoring_thread = None
-        self.alert_queue = queue.Queue()
+        self.alert_queue = queue.Queue(maxsize=1000)
+        self._alert_dropped = 0
+        self._monitor_lock = threading.Lock()
+        self._monitor_generation = 0
 
         self._current_positions = []
         self._total_assets = None  # 集中度分母(总资产含现金, 批次7)
@@ -189,7 +192,13 @@ class EnhancedRiskMonitor:
         self.model_performance = {}
 
         # 配置参数
-        self.monitoring_interval = self.config.get('monitoring_interval', 30)  # 30秒
+        _mi = self.config.get('monitoring_interval', 30)
+        import math as _m
+        if isinstance(_mi, bool) or not isinstance(_mi, (int, float)) or not _m.isfinite(_mi) or _mi <= 0:
+            logger.warning(f"monitoring_interval非法({_mi!r}),回退30秒")
+            self.last_monitor_error = f"invalid_monitoring_interval:{_mi!r}"
+            _mi = 30
+        self.monitoring_interval = float(_mi)
         self.alert_cooldown = self.config.get('alert_cooldown', 300)  # 5分钟冷却
         self.max_alerts_per_hour = self.config.get('max_alerts_per_hour', 10)
 
@@ -267,27 +276,43 @@ class EnhancedRiskMonitor:
             logger.error(f"初始化数据库失败: {e}")
 
     def start_monitoring(self):
-        """启动风险监控"""
-        if self.is_monitoring:
-            logger.warning("风险监控已在运行")
-            return
-
-        self.is_monitoring = True
-        self.monitoring_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
-        self.monitoring_thread.start()
-
+        """启动风险监控;generation防启停竞态双循环"""
+        with self._monitor_lock:
+            if self.is_monitoring and self.monitoring_thread and self.monitoring_thread.is_alive():
+                logger.warning("风险监控已在运行")
+                return True
+            self._monitor_generation += 1
+            _gen = self._monitor_generation
+            self.is_monitoring = True
+            self.monitoring_thread = threading.Thread(
+                target=self._monitoring_loop, args=(_gen,), daemon=True)
+            self.monitoring_thread.start()
         logger.info("增强版风险监控已启动")
+        return True
 
     def stop_monitoring(self):
-        """停止风险监控 - 非阻塞方式"""
-        self.is_monitoring = False
-        # 不等待线程结束，因为线程是 daemon=True，会自动清理
-        # 如果使用 join() 会阻塞主线程，导致UI卡顿
-        logger.info("增强版风险监控已停止（非阻塞）")
+        """停止风险监控:递增generation使旧循环退出,join查活"""
+        with self._monitor_lock:
+            self.is_monitoring = False
+            self._monitor_generation += 1
+            _t = self.monitoring_thread
+        if _t is not None and _t.is_alive() and _t is not threading.current_thread():
+            _t.join(timeout=max(2.0, self.monitoring_interval + 1))
+        _alive = bool(_t and _t.is_alive())
+        if _alive:
+            self.last_monitor_error = "monitor_thread_not_stopped"
+        logger.info("增强版风险监控已停止")
+        return not _alive
 
-    def _monitoring_loop(self):
+    def _put_alert(self, alert):
+        try:
+            self.alert_queue.put_nowait(alert)
+        except queue.Full:
+            self._alert_dropped = getattr(self, '_alert_dropped', 0) + 1
+
+    def _monitoring_loop(self, _gen=None):
         """监控主循环"""
-        while self.is_monitoring:
+        while self.is_monitoring and (_gen is None or _gen == self._monitor_generation):
             try:
                 # 收集风险指标
                 risk_metrics = self._collect_risk_metrics()
@@ -298,7 +323,7 @@ class EnhancedRiskMonitor:
                         system_alerts = self.alert_system.check_risk_alerts(risk_metrics)
                         self.last_unknown_count = getattr(self.alert_system, 'last_unknown_count', 0)
                         for _sa in system_alerts or []:
-                            self.alert_queue.put(_sa)
+                            self._put_alert(_sa)
                         if system_alerts:
                             logger.info(f"RiskAlertSystem 检测到 {len(system_alerts)} 个业务风险预警")
                     except Exception as alert_error:
@@ -329,7 +354,7 @@ class EnhancedRiskMonitor:
 
                 # 处理预警
                 for alert in alerts:
-                    self.alert_queue.put(alert)
+                    self._put_alert(alert)
 
                 time.sleep(self.monitoring_interval)
 
@@ -469,13 +494,13 @@ class EnhancedRiskMonitor:
                             'market_conditions': _mkt
                         }
                     )
-                    if prediction_result and prediction_result.get('success'):
+                    if prediction_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(prediction_result.get('success')):
                         self._cache_prediction(cache_key, prediction_result)
                 else:
                     # 使用缓存结果
                     pass  # prediction_result already set
 
-                if prediction_result and prediction_result.get('success'):
+                if prediction_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(prediction_result.get('success')):
                     predicted_value = prediction_result.get('predicted_value', metric.value)
                     predictions[metric.name] = predicted_value
                     metric.prediction = predicted_value
@@ -575,7 +600,7 @@ class EnhancedRiskMonitor:
             logger.error(f"生成智能预警失败: {e}")
             self.last_monitor_error = f"生成智能预警失败: {e}"
             alerts.append(RiskAlert(
-                id=f"internal_error_{int(datetime.now().timestamp())}",
+                id=f"internal_error_{__import__('uuid').uuid4().hex}",
                 title="风险预警生成失败(未评估)",
                 message=f"智能预警生成异常, 已保留此前告警: {e}",
                 level=RiskLevel.HIGH, priority=AlertPriority.CRITICAL,
@@ -610,7 +635,7 @@ class EnhancedRiskMonitor:
                 level = self._check_alert_escalation(metric.name, level)
 
             alert = RiskAlert(
-                id=f"high_risk_{int(datetime.now().timestamp())}",
+                id=f"high_risk_{__import__('uuid').uuid4().hex}",
                 title="高风险指标预警",
                 message=f"检测到 {len(high_risk_metrics)} 个高风险指标，综合风险分数: {risk_score:.2f}",
                 level=level,
@@ -658,52 +683,52 @@ class EnhancedRiskMonitor:
 
     def _create_trend_alerts(self, metrics: List[RiskMetric],
                              predictions: Dict[str, float]) -> List[RiskAlert]:
-        """创建趋势预警"""
+        """创建趋势预警:逐指标隔离,非有限预测记未评估预警不静默无风险。"""
+        import math as _math
         alerts = []
-
-        try:
-            for metric in metrics:
-                if metric.name in predictions:
-                    predicted_value = predictions[metric.name]
-                    current_value = metric.value
-
-                    # 计算变化幅度
-                    change_rate = abs(predicted_value - current_value) / current_value if current_value != 0 else 0
-
-                    # 如果预测变化幅度超过30%，生成预警
-                    if change_rate > 0.3:
-                        direction = "上升" if predicted_value > current_value else "下降"
-
-                        alert = RiskAlert(
-                            id=f"trend_{metric.name}_{int(datetime.now().timestamp())}",
-                            title=f"{metric.name}风险趋势预警",
-                            message=f"预测{metric.name}将{direction} {change_rate:.1%}",
-                            level=RiskLevel.MEDIUM,
-                            priority=AlertPriority.WARNING,
-                            category=metric.category,
-                            metrics=[metric],
-                            impact_score=change_rate,
-                            recommendations=[
-                                f"密切关注{metric.name}的变化",
-                                "考虑提前采取风险控制措施",
-                                "评估对投资组合的潜在影响"
-                            ]
-                        )
-
-                        alerts.append(alert)
-
-            return alerts
-
-        except Exception as e:
-            logger.error(f"创建趋势预警失败: {e}")
-            return []
+        for metric in metrics:
+            if metric.name not in predictions:
+                continue
+            try:
+                predicted_value = float(predictions[metric.name])
+                current_value = float(metric.value)
+            except Exception as e:
+                logger.error(f"趋势预警指标{metric.name}解析失败: {e}")
+                predicted_value = current_value = float('nan')
+            if not (_math.isfinite(predicted_value) and _math.isfinite(current_value)):
+                alerts.append(RiskAlert(
+                    id=f"trend_unknown_{metric.name}_{int(datetime.now().timestamp())}",
+                    title=f"{metric.name}风险趋势未评估",
+                    message=f"{metric.name}预测/当前值非有限,趋势未评估不得按无风险处理",
+                    level=RiskLevel.MEDIUM, priority=AlertPriority.WARNING,
+                    category=metric.category, metrics=[metric],
+                    impact_score=None,
+                    recommendations=["检查预测与指标数据来源"]))
+                continue
+            change_rate = abs(predicted_value - current_value) / abs(current_value) if current_value != 0 else (0.0 if predicted_value == 0 else float('inf'))
+            if change_rate > 0.3:
+                direction = "上升" if predicted_value > current_value else "下降"
+                alerts.append(RiskAlert(
+                    id=f"trend_{metric.name}_{int(datetime.now().timestamp())}",
+                    title=f"{metric.name}风险趋势预警",
+                    message=f"预测{metric.name}将{direction} {change_rate:.1%}",
+                    level=RiskLevel.MEDIUM, priority=AlertPriority.WARNING,
+                    category=metric.category, metrics=[metric],
+                    impact_score=min(change_rate, 1.0) if _math.isfinite(change_rate) else 1.0,
+                    recommendations=["密切关注变化", "考虑提前采取风险控制措施",
+                                     "评估对投资组合的潜在影响"]))
+        return alerts
 
     def _create_portfolio_risk_alert(self, metrics: List[RiskMetric]) -> Optional[RiskAlert]:
         """创建组合风险预警"""
         try:
             # 计算组合整体风险分数
-            total_score = sum(self._metric_to_score(m) for m in metrics)
-            avg_score = total_score / len(metrics) if metrics else 0
+            import math as _math
+            _scores = [self._metric_to_score(m) for m in metrics]
+            _finite = [x for x in _scores if x is not None and _math.isfinite(x)]
+            if metrics and len(_finite) < len(metrics):
+                logger.warning(f"组合风险评分覆盖{len(_finite)}/{len(metrics)},非有限指标未评估")
+            avg_score = sum(_finite) / len(_finite) if _finite else 0
 
             # 只有当平均风险分数较高时才生成预警
             if avg_score > 0.6:
@@ -804,8 +829,12 @@ class EnhancedRiskMonitor:
             history = self._get_metric_history(metric_name, limit=5)
             if len(history) < 2:
                 return "unknown"
-            recent_values = [h['value'] for h in history[-3:]
+            # 迭代129: history最新在前,取最近3条升序并纳入当前值(此前方向反转)
+            recent_values = [h['value'] for h in reversed(history[:3])
                              if h.get('value') is not None]
+            import math as _mt
+            if current_value is not None and _mt.isfinite(float(current_value)):
+                recent_values.append(float(current_value))
             if len(recent_values) < 2:
                 return "unknown"
 
@@ -857,7 +886,7 @@ class EnhancedRiskMonitor:
             RiskLevel.EXTREME: 1.0
         }
 
-        return level_scores.get(metric.level, 1.0) * metric.confidence  # 未知等级按最高
+        _base=level_scores.get(metric.level, 1.0); _conf=metric.confidence if isinstance(metric.confidence,(int,float)) and not isinstance(metric.confidence,bool) and metric.confidence==metric.confidence else 0.0; return _base*max(min(float(_conf),1.0),0.5 if _base>=0.9 else 0.0)  # 极端风险不被低置信乘灭
 
 
     def _check_alert_escalation(self, metric_name: str, current_level: RiskLevel) -> RiskLevel:
@@ -1030,7 +1059,7 @@ class EnhancedRiskMonitor:
                 cursor = conn.cursor()
                 for alert in alerts:
                     cursor.execute('''
-                        INSERT OR REPLACE INTO risk_alerts 
+                        INSERT OR IGNORE INTO risk_alerts 
                         (id, title, message, level, priority, category, timestamp, impact_score)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ''', (
@@ -1051,19 +1080,22 @@ class EnhancedRiskMonitor:
                 cursor = conn.cursor()
 
                 # 获取最新指标
+                # 迭代129: 落库为本地naive时间,用本地上下界(此前SQLite UTC混用+无上界,陈旧/未来冒充新鲜)
+                from datetime import timedelta as _td
+                _now = datetime.now()
                 cursor.execute('''
-                    SELECT name, value, level, category, timestamp 
-                    FROM risk_metrics 
-                    WHERE timestamp > datetime('now', '-1 hour')
+                    SELECT name, value, level, category, timestamp
+                    FROM risk_metrics
+                    WHERE timestamp > ? AND timestamp <= ?
                     ORDER BY timestamp DESC
-                ''')
+                ''', (_now - _td(hours=1), _now + _td(minutes=5)))
                 recent_metrics = cursor.fetchall()
 
                 # 获取未解决的预警
                 cursor.execute('''
-                    SELECT COUNT(*) FROM risk_alerts 
-                    WHERE resolved = FALSE AND timestamp > datetime('now', '-24 hours')
-                ''')
+                    SELECT COUNT(*) FROM risk_alerts
+                    WHERE resolved = FALSE AND timestamp > ? AND timestamp <= ?
+                ''', (_now - _td(hours=24), _now + _td(minutes=5)))
                 active_alerts = cursor.fetchone()[0]
 
                 # 计算风险分布
@@ -1073,8 +1105,8 @@ class EnhancedRiskMonitor:
                     risk_distribution[level] = risk_distribution.get(level, 0) + 1
 
                 return {
-                    'monitoring_status': 'active' if self.is_monitoring else 'inactive',
-                    'total_metrics': len(recent_metrics),
+                    'monitoring_status': 'active' if (self.is_monitoring and getattr(self,'monitoring_thread',None) is not None and self.monitoring_thread.is_alive()) else ('degraded' if self.is_monitoring else 'inactive'),
+                    'total_metrics': len({m[0] for m in recent_metrics}), 'metric_rows': len(recent_metrics),
                     'active_alerts': active_alerts,
                     'risk_distribution': risk_distribution,
                     # 空表=未评估; last_update 用最近指标时刻, 无则 None
@@ -1099,11 +1131,13 @@ class EnhancedRiskMonitor:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                from datetime import timedelta as _td2
+                _now2 = datetime.now()
                 cursor.execute('''
                     SELECT name, value FROM risk_metrics
-                    WHERE timestamp > datetime('now', '-1 hour')
+                    WHERE timestamp > ? AND timestamp <= ?
                     ORDER BY timestamp DESC
-                ''')
+                ''', (_now2 - _td2(hours=1), _now2 + _td2(minutes=5)))
                 metrics = {}
                 for row in cursor.fetchall():
                     name = row[0]
@@ -1126,9 +1160,11 @@ class EnhancedRiskMonitor:
                     SELECT id, title, message, level, priority, category, timestamp, 
                            resolved, impact_score
                     FROM risk_alerts 
-                    WHERE timestamp > datetime('now', '-{} hours') AND resolved = ?
+                    WHERE timestamp > ? AND timestamp <= ? AND resolved = ?
                     ORDER BY timestamp DESC
-                '''.format(hours), (resolved,))
+                ''', (__import__('datetime').datetime.now() - __import__('datetime').timedelta(hours=max(1, min(int(hours), 8760))),
+                      __import__('datetime').datetime.now() + __import__('datetime').timedelta(minutes=5),
+                      1 if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(resolved) else 0))
 
                 results = cursor.fetchall()
                 return [{
@@ -1151,7 +1187,7 @@ class EnhancedRiskMonitor:
                 cursor.execute('''
                     UPDATE risk_alerts 
                     SET resolved = TRUE, resolution_time = ?, resolution_action = ?
-                    WHERE id = ?
+                    WHERE id = ? AND (resolved = FALSE OR resolved IS NULL)
                 ''', (datetime.now(), resolution_action, alert_id))
 
                 return cursor.rowcount > 0
@@ -1166,6 +1202,8 @@ class EnhancedRiskMonitor:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0: return []
+                limit=min(limit,1000)
                 cursor.execute('''
                     SELECT name, description, probability, impact, risk_score, 
                            affected_metrics, mitigation_strategies, timestamp
@@ -1206,11 +1244,11 @@ class EnhancedRiskMonitor:
             import math as _m
             def _fin(v):
                 return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
-            if portfolio_value and not _fin(portfolio_value):
+            if portfolio_value and (not _fin(portfolio_value) or portfolio_value < 0):
                 return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
                         'error': 'portfolio_value非有限,组合风险未评估'}
             for _pos in positions or []:
-                if not _fin(_pos.get('quantity')) or not _fin(_pos.get('price')):
+                if not _fin(_pos.get('quantity')) or not _fin(_pos.get('price')) or _pos.get('quantity') < 0 or _pos.get('price') <= 0:
                     return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
                             'error': '持仓数量/价格非有限,组合风险未评估'}
             if not positions:
@@ -1275,7 +1313,11 @@ class EnhancedRiskMonitor:
         denom = total_assets if total_assets else total_value
         if not denom or not _m.isfinite(denom) or not _m.isfinite(total_value):
             return 1.0  # 未知=最高风险,不冒充零集中
-        max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
+        _agg = {}
+        for pos in positions:  # 同股拆行聚合,防拆行绕集中度
+            _k = str(pos.get('symbol') or pos.get('code') or pos.get('stock_code') or id(pos))
+            _agg[_k] = _agg.get(_k, 0.0) + abs(pos['quantity'] * pos['price'])
+        max_position_ratio = max(_agg.values()) / denom
 
         # 集中度风险评分（最大持仓比例越高，风险越大）
         return min(max_position_ratio * 2, 1.0)
@@ -1302,8 +1344,9 @@ class EnhancedRiskMonitor:
                 continue
             weighted_vol += float(np.std(arr, ddof=1)) * weight
             total_weight += weight
-        if total_weight <= 0:
-            return 1.0
+        _all_weight = sum(abs(float(p.get('quantity',0) or 0) * float(p.get('price',0) or 0)) for p in positions)
+        if total_weight <= 0 or (_all_weight > 0 and total_weight / _all_weight < 0.5):
+            return 1.0  # 历史覆盖不足一半仓位=未评估最高风险
         return min((weighted_vol / total_weight) / 0.02, 1.0)
 
     def _calculate_liquidity_risk(self, positions: List[Dict]) -> float:
@@ -1405,7 +1448,11 @@ class EnhancedRiskMonitor:
                     # 持仓非空但市值全零/未知: 集中度未评估, 不得PASS
                     unknown.append('position_market_value')
                 else:
-                    max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
+                    _agg = {}
+                    for pos in positions:  # 同股拆行聚合
+                        _k = str(pos.get('symbol') or pos.get('code') or pos.get('stock_code') or id(pos))
+                        _agg[_k] = _agg.get(_k, 0.0) + abs(pos['quantity'] * pos['price'])
+                    max_position_ratio = max(_agg.values()) / denom
                     if max_position_ratio > _lim['max_single_position_ratio']:
                         violations.append({
                             'rule': 'concentration_limit',
@@ -1575,6 +1622,10 @@ class EnhancedRiskMonitor:
                 if _ord_acct and _sync_acct and str(_ord_acct) != str(_sync_acct):
                     violations.append({'rule': 'account_mismatch',
                         'message': '同步持仓账户与订单账户不一致,拒绝串号评估', 'severity': 'HIGH'})
+                if any(pos.get('price_stale') for pos in current_positions
+                       if pos.get('stock_code', pos.get('symbol', '')) == stock_code):
+                    warnings.append({'rule': 'stale_snapshot',
+                        'message': '同股持仓快照陈旧/时间未知,集中度按旧价评估', 'severity': 'MEDIUM'})
                 if _price_unknown:
                     warnings.append({
                         'rule': 'concentration_unknown',

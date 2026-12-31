@@ -833,7 +833,12 @@ class RoutingRuleManager:
         try:
             # 使用主要字段生成缓存键
             import json as _json
-            return _json.dumps(context, sort_keys=True, default=str)
+            def _norm(v):
+                if isinstance(v,dict): return {'__dict__':[[type(k).__name__,str(k),_norm(x)] for k,x in sorted(v.items(),key=lambda kv:(type(kv[0]).__name__,str(kv[0])))]}
+                if isinstance(v,(list,tuple)): return {f'__{type(v).__name__}__':[_norm(x) for x in v]}
+                if isinstance(v,(str,int,float,bool)) or v is None: return [type(v).__name__,v]
+                return ['__uncacheable__',__import__('uuid').uuid4().hex]
+            return _json.dumps(_norm(context), sort_keys=True)
 
         except Exception as e:
             logger.error(f"生成缓存键失败: {e}")

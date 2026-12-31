@@ -116,42 +116,19 @@ class XTPProTradingInterface(TradingInterface):
                 self._connected = True
                 return True
 
-            logger.info(f"连接XTP Pro交易服务器: {self.trade_server}")
-            logger.info(f"连接XTP Pro行情服务器: {self.quote_server}")
-
-            # 初始化XTP API
-            self._xtp_api = xtp_api.XTPApi()
-            
-            # 设置回调: 注册失败不得报连接成功, 否则成交回报静默丢失
-            if not self._setup_callbacks():
-                self.last_connect_error = 'callback_setup_failed'
-                self._connected = False
-                return False
-
-            # 连接交易服务器
-            result = self._xtp_api.Connect(self.trade_server, self.client_id)
-            if result != 0:
-                logger.error(f"连接XTP Pro交易服务器失败: {result}")
-                return False
-
-            # 连接行情服务器
-            if self.quote_server:
-                result = self._xtp_api.ConnectQuote(self.quote_server, self.client_id)
-                if result != 0:
-                    logger.warning(f"连接XTP Pro行情服务器失败: {result}")
-                    self._quote_connected = False
-                    self.last_connect_error = f'quote_connect_failed:{result}'
-                else:
-                    self._quote_connected = True
-
-            self._connected = True
-            # 未登录不得标实盘身份,登录成功后才置位
-            logger.info("XTP Pro服务器连接成功")
-            return True
+            # 迭代123 P0: 表面未核实前connect不得调用臆造XTPApi/Connect
+            self.last_connect_error = 'sdk_surface_unverified'
+            self._connected = False; self._logged_in = False
+            self.is_simulated = True; self.is_real_broker = False
+            self._simulation_mode = True; self._is_mock_interface = True
+            logger.error("XTP SDK表面未核实,拒绝连接实盘(模拟模式请勿配置trade_server)")
+            return False
 
         except Exception as e:
             logger.error(f"连接XTP Pro服务器失败: {e}")
-            self._connected = False
+            self._connected = False; self._logged_in = False
+            self.is_simulated=True; self.is_real_broker=False
+            self._simulation_mode=True; self._is_mock_interface=True
             return False
 
     def login(self) -> bool:
@@ -184,51 +161,63 @@ class XTPProTradingInterface(TradingInterface):
                 return True
 
             logger.info(f"登录XTP Pro账户: {self.account_id}")
-
-            # 登录交易账户
-            result = self._xtp_api.Login(
-                self.account_id,
-                self.password,
-                self.client_id
-            )
-            
-            if result != 0:
-                logger.error(f"登录XTP Pro账户失败: {result}")
-                self._logged_in = False
-                self.is_real_broker = False
+            # 迭代122: SDK表面未核实不得置实盘身份。官方TraderApi表面
+            # (CreateTraderApi/RegisterSpi/SubscribePublicTopic/SetSoftwareKey)
+            # 与本适配层臆造XTPApi/Connect/Login表面不一致;无真SDK契约
+            # 测试证据前 fail-closed,禁止live冒充真实券商。
+            # 迭代123 P0: 删除外部真值旁路;官方名存在也不证明本适配层
+            # 走官方表面。官方TraderApi适配重写+真契约前一律拒绝live。
+            _official = False
+            if not _official:
+                logger.error("XTP SDK表面未核实(非官方TraderApi表面),拒绝置实盘身份")
+                self._logged_in=False; self.is_simulated=True; self.is_real_broker=False
+                self._simulation_mode=True; self._is_mock_interface=True
+                self.last_connect_error='sdk_surface_unverified'
                 return False
-
-            self._logged_in = True
-            self._simulation_mode = False; self._is_mock_interface = False
-            self.is_simulated = False; self.is_real_broker = True
-            logger.info("XTP Pro账户登录成功")
-            return True
 
         except Exception as e:
             logger.error(f"登录XTP Pro账户失败: {e}")
             self._logged_in = False
+            self.is_simulated=True; self.is_real_broker=False
+            self._simulation_mode=True; self._is_mock_interface=True
             return False
 
     def disconnect(self) -> bool:
         """断开XTP Pro连接; 三步各自独立执行查回执, 任一失败返False且不置终态。"""
         logger.info("正在断开XTP Pro连接...")
         ok = True
+        if self._xtp_api and getattr(self, '_XTPProTradingInterface__sdk_verified', False) is not True:
+            logger.warning("XTP SDK表面未核实,断开不调用臆造方法,仅清本地会话态")
+            self._xtp_api = None
         if self._xtp_api:
             steps = []
+            _sid = getattr(self, '_session_id', None)
             if self._logged_in:
-                steps.append(('Logout', self._xtp_api.Logout))
+                steps.append(('Logout', (lambda: self._xtp_api.Logout(_sid)) if _sid else self._xtp_api.Logout))
             steps.append(('Disconnect', self._xtp_api.Disconnect))
             steps.append(('DisconnectQuote', self._xtp_api.DisconnectQuote))
             for name, fn in steps:
                 try:
-                    if fn() is False:
+                    _r = fn()
+                    if _r is False or _r == -1:
                         logger.error(f"XTP Pro {name}返回失败")
                         ok = False
                 except Exception as e:
                     logger.error(f"XTP Pro {name}异常: {e}")
                     ok = False
         if not ok:
+            # 迭代125: 半断开降健康,不报已登录真实券商
+            self._logged_in = False; self.is_real_broker = False
+            self._callbacks_ok = False
             return False
+        self._orders.clear(); self._exchange_order_map.clear()
+        self.__dict__['_pending_callbacks'] = []
+        self.__dict__['_pending_fill_bookings'] = []  # 迭代127: 旧会话成交不跨会话落账
+        if hasattr(self,'_seen_trade_ids'): self._seen_trade_ids.clear()
+        self._session_id = None; self._xtp_api = None
+        self._callbacks_ok = False; self._quote_connected = False
+        self.bound_account_id = None
+        self._session_generation = getattr(self,'_session_generation',0)+1
         self._logged_in = False
         self._connected = False
         self._simulation_mode = True
@@ -239,6 +228,20 @@ class XTPProTradingInterface(TradingInterface):
         return True
 
     def submit_order(self, order: Order) -> ExecutionResult:
+        # 迭代123 P0: 检查+占位同临界区,防并发双线程双报
+        with self._order_lock:
+            _claims = self.__dict__.setdefault('_submit_claims', set())
+            if order.order_id in getattr(self, '_orders', {}) or order.order_id in _claims:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
+            _claims.add(order.order_id)
+        try:
+            return self._submit_order_claimed(order)
+        finally:
+            with self._order_lock:
+                self.__dict__.get('_submit_claims', set()).discard(order.order_id)
+
+    def _submit_order_claimed(self, order: Order) -> ExecutionResult:
         """
         提交订单到XTP Pro
 
@@ -248,15 +251,46 @@ class XTPProTradingInterface(TradingInterface):
         Returns:
             ExecutionResult: 执行结果
         """
+        _dispatched = False
         try:
             logger.info(f"提交订单到XTP Pro: {order.order_id}")
+            # 迭代121: 接口层价量边界校验,参数非法不登记不发出
+            import math as _m
+            _px, _qty = order.order_price, order.order_quantity
+            if (isinstance(_qty, bool) or not isinstance(_qty, (int, float))
+                    or not _m.isfinite(_qty) or _qty <= 0
+                    or float(_qty) != int(_qty)):
+                return ExecutionResult(order_id=order.order_id,
+                    status=ExecutionStatus.FAILED,
+                    message=f"订单数量非法拒绝报单: {_qty!r}",
+                    error_code="INVALID_QUANTITY")
+            from core.trading.order_models import OrderCategory as _OC0
+            if order.order_category == _OC0.LIMIT and (
+                    isinstance(_px, bool) or not isinstance(_px, (int, float))
+                    or not _m.isfinite(_px) or _px <= 0):
+                return ExecutionResult(order_id=order.order_id,
+                    status=ExecutionStatus.FAILED,
+                    message=f"限价单价格非法拒绝报单: {_px!r}",
+                    error_code="INVALID_PRICE")
             _bound = getattr(self, 'bound_account_id', None)
+            _real = not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self, 'is_simulated', True), default=True)
+            if _real and (not _bound or not getattr(order, 'account_id', None) or order.account_id != _bound):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="真实接口未绑定账户或订单账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+            if _real and getattr(self, '_XTPProTradingInterface__sdk_verified', False) is not True:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="XTP SDK表面未核实,拒绝实盘报单", error_code="SDK_SURFACE_UNVERIFIED")
             if _bound and getattr(order, 'account_id', None) and order.account_id != _bound:
                 return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
                                        message="订单账户与接口绑定账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
-            if order.order_id in getattr(self, '_orders', {}):
+            _st0 = str(getattr(getattr(order,'order_status',None),'value',getattr(order,'order_status',''))).lower()
+            if _st0 in ('filled','cancelled','canceled','rejected','expired','failed','partially_cancelled'):
                 return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
-                                       message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
+                                       message="终态单不可重提复活", error_code="ORDER_COMPLETED")
+            with self._order_lock:
+                if order.order_id in getattr(self, '_orders', {}):
+                    return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                           message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
 
             if not self._logged_in:
                 logger.error("未登录XTP Pro账户")
@@ -313,7 +347,9 @@ class XTPProTradingInterface(TradingInterface):
             order_req.order_client_id = self.client_id
             order_req.ticker = order.stock_code
             order_req.market = self._get_market_type(order.stock_code)
-            order_req.price = int(order.order_price * 10000)  # XTP价格单位
+            # 迭代121: 官方文档 XTPOrderInsertInfo.price 为 double(元),
+            # 此前 int(price*10000) 会把 9.01 报成 90100
+            order_req.price = float(order.order_price)
             order_req.quantity = order.order_quantity
             order_req.order_type = self._get_order_type(order.order_category)
             order_req.side = self._get_order_side(order.order_type)
@@ -322,21 +358,38 @@ class XTPProTradingInterface(TradingInterface):
                                     if order.order_category == _OC.MARKET
                                     else xtp_api.XTP_PRICE_TYPE_LIMIT)
             
+            # 迭代120 P0: 报单前先登记本地单,防同步/快速回调时本单未登记
+            # 而唯一待认领候选是他单致串认领
+            with self._order_lock:
+                self._orders[order.order_id] = __import__('copy').deepcopy(order)
+            _dispatched = True
             result = self._xtp_api.InsertOrder(order_req)
-            if result != 0:
-                logger.error(f"提交订单到XTP Pro失败: {result}")
+            # 迭代121 P0: 官方文档(xtp.zts.com.cn XTP-Pro 5.2.20)
+            # InsertOrder 返回 order_xtp_id, 0=报单发送失败, 非0=成功。
+            # 此前语义反转: 成功单(非0)报 FAILED 诱发重复报单且丢券商号,
+            # 失败单(0)报 UNKNOWN。
+            _xtp_id = result if isinstance(result, int) \
+                and not isinstance(result, bool) and result > 0 else None
+            if _xtp_id is None:
+                if order.order_id in set(self._exchange_order_map.values()):
+                    logger.warning(f"XTP报单返回{result!r}但回报已认领,结果未知待对账: {order.order_id}")
+                    return ExecutionResult(
+                        order_id=order.order_id, status=ExecutionStatus.UNKNOWN,
+                        message="报单返回失败码但券商回报已到,结果未知待对账",
+                        error_code="SUBMIT_UNKNOWN",
+                        details={"operation": "submit", "reconciliation_required": True})
+                with self._order_lock:
+                    self._orders.pop(order.order_id, None)
+                logger.error(f"提交订单到XTP Pro失败(InsertOrder返回{result!r})")
                 return ExecutionResult(
                     order_id=order.order_id,
                     status=ExecutionStatus.FAILED,
-                    message=f"订单提交失败: {result}",
-                    error_code=str(result)
+                    message="订单提交失败(InsertOrder返回0)",
+                    error_code="INSERT_ORDER_FAILED"
                 )
 
-            # 批次4: InsertOrder 回 0 仅是成功码, 未捕获券商 order_xtp_id
-            # 前禁止本地造单号冒充 SUCCESS; 结果未知, 待回报回调确认,
-            # 禁止据此重复报单。本地仅登记订单供回报反查。
             with self._order_lock:
-                self._orders[order.order_id] = __import__('copy').deepcopy(order)
+                self._orders.setdefault(order.order_id, __import__('copy').deepcopy(order))  # 回执不覆写回调已更新量/终态
                 if len(self._orders) > 10000:
                     # 扫描淘汰全部终态/模拟单(迭代109:只看队头非终态即break,
                     # 模拟单恒SUBMITTED时超限后无界增长)
@@ -349,18 +402,39 @@ class XTPProTradingInterface(TradingInterface):
                             self._orders.pop(_k,None)
                             for _eid,_oid in list(getattr(self,'_exchange_order_map',{}).items()):
                                 if _oid==_k: self._exchange_order_map.pop(_eid,None)
-            logger.warning(
-                f"XTP Pro报单已发出但无券商单号, 结果未知: {order.order_id}")
+            # 登记券商号并重放早到回调(迭代121: 返回值即 order_xtp_id)
+            try:
+                self.register_exchange_order_id(str(_xtp_id), order.order_id)
+            except Exception as _re:
+                logger.error(f"XTP券商号登记/重放失败待对账: {_re}")
+                return ExecutionResult(
+                    order_id=order.order_id,
+                    status=ExecutionStatus.UNKNOWN,
+                    message="报单已受理但券商号登记失败,结果未知待对账",
+                    exchange_order_id=str(_xtp_id),
+                    error_code="SUBMIT_UNKNOWN",
+                    details={"operation": "submit",
+                             "reconciliation_required": True})
+            logger.info(f"XTP Pro报单已受理: {order.order_id} -> {_xtp_id}")
             return ExecutionResult(
                 order_id=order.order_id,
-                status=ExecutionStatus.UNKNOWN,
-                message="报单已发出但未取得券商单号, 结果未知, 待回报确认",
-                exchange_order_id=None,
-                error_code="NO_EXCHANGE_ORDER_ID",
+                status=ExecutionStatus.SUCCESS,
+                message="报单已受理",
+                exchange_order_id=str(_xtp_id),
                 details={"operation": "submit"},
             )
 
         except Exception as e:
+            if not _dispatched:
+                # 发出前异常(参数/映射)是本地拒绝,不得伪装待对账
+                logger.error(f"提交订单到XTP Pro发出前失败: {e}")
+                with self._order_lock:
+                    self._orders.pop(order.order_id, None)
+                return ExecutionResult(
+                    order_id=order.order_id,
+                    status=ExecutionStatus.FAILED,
+                    message=f"订单提交失败(未发出): {str(e)}",
+                    error_code="SUBMIT_REJECTED")
             logger.error(f"提交订单到XTP Pro异常结果未知待对账: {e}")
             return ExecutionResult(
                 order_id=order.order_id,
@@ -416,6 +490,12 @@ class XTPProTradingInterface(TradingInterface):
                         details={"operation": "cancel", "simulated": True},
                     )
 
+                if getattr(order, 'is_completed', False):
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                        message="订单已终态不可重复撤单", error_code="ORDER_COMPLETED")
+                if getattr(self, '_XTPProTradingInterface__sdk_verified', False) is not True or getattr(self, 'is_real_broker', False) is not True:
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                        message="XTP SDK表面未核实,拒绝实盘撤单", error_code="SDK_SURFACE_UNVERIFIED")
                 # 真实模式：使用XTP API取消订单
                 # 迭代101: Order模型无exchange_order_id字段, 此前真实撤单
                 # 必AttributeError永远撤不掉。从映射反查/metadata取券商单号。
@@ -440,21 +520,26 @@ class XTPProTradingInterface(TradingInterface):
                 
                 _dispatched = True
                 result = self._xtp_api.CancelOrder(cancel_req)
-                if result != 0:
-                    logger.error(f"取消XTP Pro订单失败: {result}")
+                # 迭代121 P0: 官方文档 5.2.22 CancelOrder 返回
+                # order_cancel_xtp_id, 0=撤单发送失败, 非0=发送成功。
+                # 此前语义反转: 成功撤单报 FAILED, 失败撤单报已受理。
+                if not (isinstance(result, int)
+                        and not isinstance(result, bool) and result > 0):
+                    logger.error(f"取消XTP Pro订单失败(CancelOrder返回{result!r})")
                     return ExecutionResult(
                         order_id=order_id,
                         status=ExecutionStatus.FAILED,
-                        message=f"订单取消失败: {result}",
-                        error_code=str(result)
+                        message="订单取消失败(CancelOrder返回0)",
+                        error_code="CANCEL_ORDER_FAILED"
                     )
 
-                logger.info(f"XTP Pro撤单请求已受理(未确认): {order_id}")
+                logger.info(f"XTP Pro撤单请求已受理(未确认): {order_id} -> {result}")
                 return ExecutionResult(
                     order_id=order_id,
                     status=ExecutionStatus.PENDING,
                     message="撤单请求已受理",
-                    details={"operation": "cancel", "cancel_confirmed": False}
+                    details={"operation": "cancel", "cancel_confirmed": False,
+                             "order_cancel_xtp_id": str(result)}
                 )
             else:
                 return ExecutionResult(
@@ -480,7 +565,7 @@ class XTPProTradingInterface(TradingInterface):
                 error_code="CANCEL_FAILED"
             )
 
-    def query_order_status(self, order_id: str) -> ExecutionResult:
+    def query_order_status(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """
         查询订单状态
 
@@ -502,13 +587,56 @@ class XTPProTradingInterface(TradingInterface):
                     error_code="NOT_LOGGED_IN"
                 )
 
+            _sim0 = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self, 'is_simulated', True), default=True)
+            _ex = exchange_order_id
+            if _ex is None:
+                _ex = next((k for k, v in self._exchange_order_map.items()
+                            if v == order_id), None)
+            if _ex is not None and self._exchange_order_map.get(str(_ex)) not in (None, order_id):
+                return ExecutionResult(order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message="券商单号与本地订单不一致拒绝串单查单", error_code="EXCHANGE_ORDER_MISMATCH",
+                    details={'operation':'query','degraded':True,'reconciliation_required':True})
+            _qfn = getattr(getattr(self, '_xtp_api', None),
+                           'QueryOrderByXTPID', None)
+            if not _sim0 and XTP_AVAILABLE and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True and callable(_qfn) and _ex is not None:
+                try:
+                    _info = _qfn(int(_ex))
+                except Exception as e:
+                    logger.warning(f"XTP券商查单异常降级本地快照: {e}")
+                    _info = None
+                if _info is not None:
+                    _raw = getattr(_info, 'order_status', None)
+                    # 迭代121: 官方 XTP_ORDER_STATUS_INIT=0 为未发出/未知,
+                    # 不得映射 submitted;异步查单 int 返回亦在此降级
+                    _map = {1: 'filled',
+                            2: 'partially_filled', 3: 'cancelled',  # 部成部撤终态与回调口径统一
+                            4: 'submitted', 5: 'cancelled',
+                            6: 'rejected'}
+                    _mapped = _map.get(_raw) if isinstance(_raw, int) \
+                        and not isinstance(_raw, bool) else None
+                    if _mapped is not None:
+                        import math as _m
+                        _fq = getattr(_info, 'qty_traded', None)
+                        _ta = getattr(_info, 'trade_amount', None)
+                        _ap = (float(_ta)/int(_fq)) if (isinstance(_fq,int) and not isinstance(_fq,bool) and _fq>0
+                               and isinstance(_ta,(int,float)) and not isinstance(_ta,bool)) else getattr(_info, 'avg_price', None)
+                        return ExecutionResult(
+                            order_id=order_id,
+                            status=ExecutionStatus.SUCCESS,
+                            message="查询成功(券商回报)",
+                            details={'order_status': _mapped,
+                                     'filled_quantity': int(_fq) if isinstance(_fq, int) and not isinstance(_fq, bool) else None,
+                                     'avg_price': float(_ap) if isinstance(_ap, (int, float)) and not isinstance(_ap, bool) and _m.isfinite(_ap) and _ap > 0 else None,
+                                     'operation': 'query',
+                                     'source': 'broker_xtp', 'stale': False})
+                    logger.warning(f"XTP券商查单未知状态码降级: {_raw!r}")
             if order_id in self._orders:
                 order = self._orders[order_id]
-                _sim = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self, 'is_simulated', True), default=True)
+                _sim = _sim0
                 return ExecutionResult(
                     order_id=order_id,
                     status=(ExecutionStatus.SIMULATED if _sim
-                            else ExecutionStatus.SUCCESS),
+                            else ExecutionStatus.UNKNOWN),
                     message=("模拟查询（本地记录, 非券商回报）" if _sim
                              else "本地记录（非券商回报,可能陈旧）"),
                     simulated=_sim,
@@ -518,14 +646,18 @@ class XTPProTradingInterface(TradingInterface):
                         "avg_price": getattr(order, 'filled_price', None),
                         "remaining_quantity": order.remaining_quantity,
                         "operation": "query", "simulated": _sim, "source": "local", "stale": True,
+                        "degraded": True, "reconciliation_required": True,
                     }
                 )
             else:
+                # 本地无单(重启/已清理)不等于券商无单: UNKNOWN待对账
                 return ExecutionResult(
                     order_id=order_id,
-                    status=ExecutionStatus.FAILED,
-                    message="订单不存在",
-                    error_code="ORDER_NOT_FOUND"
+                    status=ExecutionStatus.UNKNOWN,
+                    message="本地无订单记录,券商状态未知待对账",
+                    error_code="ORDER_UNKNOWN",
+                    details={"operation": "query", "degraded": True,
+                             "reconciliation_required": True}
                 )
 
         except Exception as e:
@@ -538,8 +670,11 @@ class XTPProTradingInterface(TradingInterface):
             )
 
     def query_fund_info(self, account_id: str):
-        if getattr(self, 'account_id', None) and account_id != self.account_id:
-            logger.warning("查询账户与登录账户不一致,拒绝冒充")
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return None
+        if _bound and account_id != _bound:
+            logger.warning("查询账户与绑定账户不一致,拒绝串号")
             return None
         try:
             logger.debug(f"查询XTP Pro账户资金信息: {account_id}")
@@ -548,8 +683,12 @@ class XTPProTradingInterface(TradingInterface):
                 logger.warning("未登录XTP Pro账户")
                 return None
 
-            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None:
+            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None and not getattr(self,'is_simulated',True) and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True:
                 asset = self._xtp_api.QueryAsset()
+                if isinstance(asset, (int, bool)):
+                    # 官方异步查询返回 int,数据走回调;不得当资金对象
+                    logger.warning("XTP QueryAsset 异步返回,无同步资金数据")
+                    return None
                 if asset:
                     from core.trading.account_models import FundInfo
                     return FundInfo(
@@ -607,9 +746,9 @@ class XTPProTradingInterface(TradingInterface):
             except Exception as e:
                 logger.warning(f"通过AccountManager获取资金信息失败: {e}")
 
-            if XTP_AVAILABLE:
+            if XTP_AVAILABLE and not getattr(self,'is_simulated',True) and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True:
                 asset = self._xtp_api.QueryAsset()
-                if asset:
+                if asset and not isinstance(asset, (int, bool)):
                     from core.trading.account_models import FundInfo
                     fund_info = FundInfo(
                         account_id=account_id,
@@ -636,8 +775,11 @@ class XTPProTradingInterface(TradingInterface):
             return None
 
     def query_positions(self, account_id: str):
-        if getattr(self, 'account_id', None) and account_id != self.account_id:
-            logger.warning("查询账户与登录账户不一致,拒绝冒充")
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return None
+        if _bound and account_id != _bound:
+            logger.warning("查询账户与绑定账户不一致,拒绝串号")
             return None
         try:
             logger.debug(f"查询XTP Pro账户持仓信息: {account_id}")
@@ -646,14 +788,17 @@ class XTPProTradingInterface(TradingInterface):
                 logger.warning("未登录XTP Pro账户")
                 return None  # None=查询失败, []=真空仓
 
-            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None:
+            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None and not getattr(self,'is_simulated',True) and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True:
                 pass  # 券商优先,下方 QueryPosition;本地持仓不得冒充券商真仓
             else:
                 # 无券商API时本地持仓不是券商真仓,返回None保留本地不假同步
                 logger.warning("XTP API不可用,持仓查询返回None不冒充真仓")
                 return None
-            if XTP_AVAILABLE:
+            if XTP_AVAILABLE and not getattr(self,'is_simulated',True) and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True:
                 positions_data = self._xtp_api.QueryPosition()
+                if isinstance(positions_data, (int, bool)):
+                    logger.warning("XTP QueryPosition 异步返回,无同步持仓数据")
+                    return None
                 positions = []
 
                 if positions_data is not None:
@@ -662,6 +807,14 @@ class XTPProTradingInterface(TradingInterface):
                     from core.plugin_types import AssetType
 
                     for pos in positions_data:
+                        import math as _mp
+                        _vals = [getattr(pos,_k,None) for _k in ('quantity','can_use_quantity','open_price','last_price','market_value','unrealized_pnl')]
+                        if any(isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _mp.isfinite(_v) for _v in _vals):
+                            logger.error("XTP持仓行非有限整批拒绝不假同步"); return None
+                        if pos.quantity == 0:
+                            continue  # 零量不判SHORT假仓
+                        if pos.can_use_quantity < 0 or abs(pos.can_use_quantity) > abs(pos.quantity) or pos.open_price <= 0 or pos.last_price <= 0:
+                            logger.error("XTP持仓行量价非法整批拒绝"); return None
                         position = Position(
                             position_id=f"{account_id}_{pos.ticker}",
                             account_id=account_id,
@@ -669,15 +822,15 @@ class XTPProTradingInterface(TradingInterface):
                             stock_code=pos.ticker,
                             stock_name=pos.ticker,
                             side=PositionSide.LONG if pos.quantity > 0 else PositionSide.SHORT,
-                            quantity=abs(pos.quantity),
-                            available_quantity=abs(pos.can_use_quantity),
+                            quantity=int(abs(pos.quantity)),
+                            available_quantity=int(abs(pos.can_use_quantity)),
                             open_price=pos.open_price,
                             current_price=pos.last_price,
                             market_value=pos.market_value,
                             cost_price=pos.open_price,
                             cost_value=pos.open_price * abs(pos.quantity),
                             profit_loss=pos.unrealized_pnl,
-                            profit_loss_ratio=pos.unrealized_pnl / pos.open_price if pos.open_price > 0 else 0,
+                            profit_loss_ratio=(pos.unrealized_pnl / (pos.open_price*abs(pos.quantity)) if pos.open_price > 0 and pos.quantity else 0),
                             open_time=datetime.now(),
                             update_time=datetime.now()
                         )
@@ -696,8 +849,9 @@ class XTPProTradingInterface(TradingInterface):
     def _setup_callbacks(self) -> bool:
         """设置XTP回调函数; 任一注册失败返False, 调用方不得报连接成功"""
         try:
-            if not XTP_AVAILABLE:
+            if not XTP_AVAILABLE or getattr(self, '_XTPProTradingInterface__sdk_verified', False) is not True:
                 self._callbacks_ok = False
+                self.last_connect_error = 'sdk_surface_unverified'
                 return False
 
             # 订单状态回调
@@ -719,7 +873,52 @@ class XTPProTradingInterface(TradingInterface):
             self.last_connect_error = f'callback_setup_failed:{e}'
             return False
 
-    def _on_order_event(self, order_info):
+    def _queue_pending_callback(self, kind, fields):
+        """未匹配回调入有界待对账队列(迭代118 P0): 此前直接丢弃,
+        成交/终态永不入账。map 建立后 register_exchange_order_id 重放。"""
+        q = self.__dict__.setdefault('_pending_callbacks', [])
+        q.append((kind, dict(fields)))
+        while len(q) > 10000:
+            _dropped = q.pop(0)
+            self._pending_callback_dropped = getattr(self,'_pending_callback_dropped',0)+1
+            _dids = self.__dict__.setdefault('_pending_callback_dropped_ids', [])
+            _dids.append(str((_dropped[1] or {}).get('order_id')))
+            del _dids[:-1000]
+            self.last_error = f'待对账回调丢弃待人工对账:{_dids[-1]}'
+            logger.error(f"待对账回调队列超限丢弃最旧,累计{self._pending_callback_dropped}")
+        self.last_error = f'未匹配回调待对账:{kind}:{fields.get("order_xtp_id")}'
+
+    def register_exchange_order_id(self, exchange_order_id, order_id):
+        with self._order_lock:
+            _prev = self._exchange_order_map.get(str(exchange_order_id))
+            if _prev is not None and _prev != order_id:
+                logger.error(f"exchange_id已映射{_prev}拒绝改指{order_id}防回报串单")
+                return 0
+            self._exchange_order_map[str(exchange_order_id)] = order_id
+            q = self.__dict__.setdefault('_pending_callbacks', [])
+            replay = [x for x in q if str(x[1].get('order_xtp_id')) == str(exchange_order_id)]
+            self._pending_callbacks = [x for x in q if x not in replay]
+        from types import SimpleNamespace as _NS
+        _done=0
+        for kind, fields in replay:
+            try:
+                if kind == 'order':
+                    self._on_order_event(_NS(**fields))
+                else:
+                    self._on_trade_event(_NS(**fields))
+                _done+=1
+            except Exception as e:
+                logger.error(f"待对账回调重放失败保留: {e}")
+                with self._order_lock:
+                    self.__dict__.setdefault('_pending_callbacks',[]).append((kind,fields))
+        return _done
+
+    def _on_order_event(self, order_info, _generation=None):
+        # 迭代129: 旧会话迟到回调不落账;未登录/已断开不处理
+        if _generation is not None and _generation != getattr(self,'_session_generation',0):
+            logger.warning("XTP旧会话订单回调丢弃"); return
+        if not getattr(self,'_logged_in',False) and not getattr(self,'is_simulated',True):
+            logger.warning("XTP未登录订单回调丢弃"); return
         with self._order_lock:
             return self._on_order_event_locked(order_info)
 
@@ -738,52 +937,51 @@ class XTPProTradingInterface(TradingInterface):
             exchange_order_id = str(order_info.order_xtp_id)
             order_id = self._exchange_order_map.get(exchange_order_id)
             
-            if not order_id:
-                logger.warning(f"未找到对应的本地订单: {exchange_order_id}")
-                return
-            
-            if order_id not in self._orders:
-                logger.warning(f"本地订单不存在: {order_id}")
-                return
-            
+            if not order_id or order_id not in self._orders:
+                # InsertOrder不回券商号: 仅当恰一笔待认领本地单时认领,多笔歧义不猜
+                _mapped=set(self._exchange_order_map.values())
+                _cand=[_k for _k,_v in self._orders.items() if _k not in _mapped
+                       and str(getattr(getattr(_v,'order_status',None),'value',getattr(_v,'order_status',''))).lower() in ('pending','submitted','partially_filled')]
+                # 认领须标的/数量与回报一致(字段存在时),不一致不猜防串单
+                _ticker=getattr(order_info,'ticker',None)
+                _qty=getattr(order_info,'quantity',None)
+                if _ticker:
+                    _cand=[_k for _k in _cand if str(getattr(self._orders[_k],'stock_code',''))==str(_ticker)]
+                if isinstance(_qty,int) and not isinstance(_qty,bool) and _qty>0:
+                    _cand=[_k for _k in _cand if int(getattr(self._orders[_k],'order_quantity',0) or 0)==_qty]
+                if len(_cand)==1 and _ticker and isinstance(_qty,int) and not isinstance(_qty,bool) and _qty>0:
+                    order_id=_cand[0]
+                    logger.warning(f"XTP回报认领唯一待对账本地单: {exchange_order_id}->{order_id}")
+                    # 经register重放先到成交队列,防成交入队永不重放
+                    self.register_exchange_order_id(exchange_order_id, order_id)
+                else:
+                    logger.warning(f"未找到对应的本地订单入待对账队列: {exchange_order_id}")
+                    self._queue_pending_callback('order', {
+                        'order_xtp_id': getattr(order_info, 'order_xtp_id', exchange_order_id),
+                        'order_status': getattr(order_info, 'order_status', None),
+                        'filled_quantity': getattr(order_info, 'filled_quantity', getattr(order_info,'qty_traded',None)),
+                        'qty_traded': getattr(order_info, 'qty_traded', None),
+                        'trade_amount': getattr(order_info, 'trade_amount', None),
+                        'ticker': getattr(order_info, 'ticker', None),
+                        'quantity': getattr(order_info, 'quantity', None),
+                        'avg_price': getattr(order_info, 'avg_price', None)})
+                    return
             order = self._orders[order_id]
             old_status = order.order_status
             
             # 映射XTP订单状态到系统订单状态
             xtp_status = order_info.order_status
             
-            if XTP_AVAILABLE:
-                if xtp_status == xtp_api.XTP_ORDER_STATUS_SUBMITTED:
-                    new_status = OrderStatus.SUBMITTED
-                elif xtp_status == xtp_api.XTP_ORDER_STATUS_CANCELLED:
-                    new_status = OrderStatus.CANCELLED
-                elif xtp_status == xtp_api.XTP_ORDER_STATUS_PARTIALFILLED:
-                    new_status = OrderStatus.PARTIALLY_FILLED
-                elif xtp_status == xtp_api.XTP_ORDER_STATUS_FILLED:
-                    new_status = OrderStatus.FILLED
-                elif xtp_status == xtp_api.XTP_ORDER_STATUS_REJECTED:
-                    new_status = OrderStatus.REJECTED
-                elif xtp_status == xtp_api.XTP_ORDER_STATUS_UNKNOWN:
-                    new_status = None  # 未知保留原状态待对账
-                else:
-                    new_status = None  # 未知保留原状态待对账
-            else:
-                # 模拟模式：使用XTP状态常量值
-                if xtp_status == 49:  # XTP_ORDER_STATUS_SUBMITTED
-                    new_status = OrderStatus.SUBMITTED
-                elif xtp_status == 50:  # XTP_ORDER_STATUS_CANCELLED
-                    new_status = OrderStatus.CANCELLED
-                elif xtp_status == 51:  # XTP_ORDER_STATUS_PARTIALFILLED
-                    new_status = OrderStatus.PARTIALLY_FILLED
-                elif xtp_status == 52:  # XTP_ORDER_STATUS_FILLED
-                    new_status = OrderStatus.FILLED
-                elif xtp_status == 53:  # XTP_ORDER_STATUS_REJECTED
-                    new_status = OrderStatus.REJECTED
-                elif xtp_status == 54:  # XTP_ORDER_STATUS_UNKNOWN
-                    new_status = None  # 未知保留原状态待对账
-                else:
-                    new_status = None  # 未知保留原状态待对账
-            
+            # 迭代122: 官方状态0-7(INIT/ALLTRADED/PARTTRADEDQUEUEING/
+            # PARTTRADEDNOTQUEUEING/NOTRADEQUEUEING/CANCELED/REJECTED/UNKNOWN)
+            # 3=部成不再排队为终态;模拟49-54保留兼容本地模拟
+            _official_map={0:None,1:OrderStatus.FILLED,2:OrderStatus.PARTIALLY_FILLED,
+                           3:OrderStatus.CANCELLED,4:OrderStatus.SUBMITTED,
+                           5:OrderStatus.CANCELLED,6:OrderStatus.REJECTED,7:None,
+                           49:OrderStatus.SUBMITTED,50:OrderStatus.CANCELLED,
+                           51:OrderStatus.PARTIALLY_FILLED,52:OrderStatus.FILLED,
+                           53:OrderStatus.REJECTED,54:None}
+            new_status=_official_map.get(xtp_status) if isinstance(xtp_status,int) and not isinstance(xtp_status,bool) else None
             if new_status is None:
                 order.metadata['reconciliation_required'] = True
                 order.metadata['last_unknown_xtp_status'] = str(xtp_status)
@@ -803,6 +1001,11 @@ class XTPProTradingInterface(TradingInterface):
             _qty_increased = False
             # 记账单源:成交回调增量;订单累计量非终态只对账防双计,终态落定
             _broker_cum = _prev_qty
+            if not hasattr(order_info, 'filled_quantity') and isinstance(getattr(order_info,'qty_traded',None), int):
+                order_info.filled_quantity = order_info.qty_traded
+                _ta=getattr(order_info,'trade_amount',None)
+                if isinstance(_ta,(int,float)) and not isinstance(_ta,bool) and order_info.qty_traded>0:
+                    order_info.avg_price = float(_ta)/order_info.qty_traded
             if hasattr(order_info, 'filled_quantity') and isinstance(order_info.filled_quantity, int) and not isinstance(order_info.filled_quantity, bool):
                 _broker_cum = min(order_info.filled_quantity, order.order_quantity)
                 if order_info.filled_quantity < _prev_qty:
@@ -851,11 +1054,22 @@ class XTPProTradingInterface(TradingInterface):
                     )
                 except Exception as e:
                     logger.error(f"发布订单状态变更事件失败: {e}")
-            
+            _scb = getattr(self, 'status_callback', None)
+            if callable(_scb) and old_status != new_status:
+                try:
+                    _scb(order_id, new_status.value, exchange_order_id,
+                         order.filled_quantity)
+                except Exception as e:
+                    order.metadata['reconciliation_required'] = True
+                    logger.error(f"XTP状态落账回调失败待对账: {e}")
         except Exception as e:
             logger.error(f"处理XTP Pro订单状态回调失败: {e}")
 
-    def _on_trade_event(self, trade_info):
+    def _on_trade_event(self, trade_info, _generation=None):
+        if _generation is not None and _generation != getattr(self,'_session_generation',0):
+            logger.warning("XTP旧会话成交回调丢弃"); return
+        if not getattr(self,'_logged_in',False) and not getattr(self,'is_simulated',True):
+            logger.warning("XTP未登录成交回调丢弃"); return
         with self._order_lock:
             return self._on_trade_event_locked(trade_info)
 
@@ -874,14 +1088,18 @@ class XTPProTradingInterface(TradingInterface):
             exchange_order_id = str(trade_info.order_xtp_id)
             order_id = self._exchange_order_map.get(exchange_order_id)
             
-            if not order_id:
-                logger.warning(f"未找到对应的本地订单: {exchange_order_id}")
+            if not order_id or order_id not in self._orders:
+                logger.warning(f"未找到对应的本地订单入待对账队列: {exchange_order_id}")
+                self._queue_pending_callback('trade', {
+                    'order_xtp_id': getattr(trade_info, 'order_xtp_id', exchange_order_id),
+                    'price': getattr(trade_info, 'price', None),
+                    'quantity': getattr(trade_info, 'quantity', None),
+                    'ticker': getattr(trade_info, 'ticker', None),
+                    'report_index': getattr(trade_info, 'report_index', None),
+                    'market': getattr(trade_info, 'market', None),
+                    'trade_id': getattr(trade_info, 'trade_id', None),
+                    'exec_id': getattr(trade_info, 'exec_id', None)})
                 return
-            
-            if order_id not in self._orders:
-                logger.warning(f"本地订单不存在: {order_id}")
-                return
-            
             order = self._orders[order_id]
 
             # 终态不复活:已撤/已拒/已成后迟到成交回报只登记对账
@@ -890,7 +1108,9 @@ class XTPProTradingInterface(TradingInterface):
                 logger.warning(f"XTP终态订单迟到成交不复活: {order_id} {order.order_status.value}")
                 return
             # 成交去重:重连重报同一trade_id不双计
-            _tid = getattr(trade_info, 'trade_id', None) or getattr(trade_info, 'exec_id', None)
+            _ri = getattr(trade_info, 'report_index', None)
+            _tid = (f"{getattr(trade_info,'market','')}:{_ri}" if _ri not in (None,'')
+                    else (getattr(trade_info, 'trade_id', None) or getattr(trade_info, 'exec_id', None) or None))
             if _tid is not None:
                 _seen = getattr(self, '_seen_trade_ids', None)
                 if _seen is None:
@@ -923,7 +1143,9 @@ class XTPProTradingInterface(TradingInterface):
                 while len(_seen) > 200000:
                     _seen.popitem(last=False)  # 有界去重防长驻内存无界
             # 更新成交信息
-            trade_price = _raw_price / 10000.0  # XTP价格单位转换
+            # 迭代121: 官方 XTPTradeReport.price 为 double(元),
+            # 此前 /10000 把 9.01 成交记成 0.000901
+            trade_price = float(_raw_price)
             trade_volume = int(_raw_qty)
             if order.filled_quantity + trade_volume > order.order_quantity:
                 order.metadata['reconciliation_required'] = True
@@ -976,9 +1198,50 @@ class XTPProTradingInterface(TradingInterface):
                     )
                 except Exception as e:
                     logger.error(f"发布成交事件失败: {e}")
-            
+            _fcb = getattr(self, 'fill_callback', None)
+            if callable(_fcb):
+                try:
+                    _ok = _fcb(order_id, trade_price, trade_volume,
+                               str(_tid) if _tid is not None else None,
+                               exchange_order_id)
+                    if _ok is False:
+                        # DB未记账但本地已计+去重已登记:保留可重试落账记录,
+                        # 同fill_id重试由executor去重防双计(迭代120 P1)
+                        order.metadata['reconciliation_required'] = True
+                        _pend = self.__dict__.setdefault('_pending_fill_bookings', [])
+                        _pend.append((order_id, trade_price, trade_volume,
+                                      str(_tid) if _tid is not None else None,
+                                      exchange_order_id))
+                        while len(_pend) > 10000:
+                            _pend.pop(0)
+                            logger.error("XTP待重试成交落账队列超限丢弃最旧")
+                        logger.warning(f"XTP成交DB未记账待重试: {order_id} {_tid}")
+                except Exception as e:
+                    order.metadata['reconciliation_required'] = True
+                    _pend = self.__dict__.setdefault('_pending_fill_bookings', [])
+                    _pend.append((order_id, trade_price, trade_volume,
+                                  str(_tid) if _tid is not None else None,
+                                  exchange_order_id))
+                    while len(_pend) > 10000:
+                        _pend.pop(0); logger.error("XTP待重试成交落账队列超限丢弃最旧")
+                    logger.error(f"XTP成交落账回调失败待对账: {e}")
         except Exception as e:
             logger.error(f"处理XTP Pro成交回报回调失败: {e}")
+
+    def retry_pending_fill_bookings(self) -> int:
+        """重试DB未记账成交落账(同fill_id,executor去重防双计)。"""
+        _fcb = getattr(self, 'fill_callback', None)
+        _pend = self.__dict__.setdefault('_pending_fill_bookings', [])
+        if not callable(_fcb) or not _pend:
+            return 0
+        _done = 0
+        for _item in list(_pend):
+            try:
+                if _fcb(*_item) is not False:
+                    _pend.remove(_item); _done += 1
+            except Exception as e:
+                logger.warning(f"XTP成交落账重试失败保留: {_item[0]} {e}")
+        return _done
 
     def _on_error_event(self, error_info):
         """
@@ -1048,10 +1311,11 @@ class XTPProTradingInterface(TradingInterface):
         if stock_code.startswith(('920', '4', '8')):
             raise ValueError(f"XTP不支持/未核实北交所代码市场映射: {stock_code}")
         if not XTP_AVAILABLE:
+            # 迭代121: 官方 XTP_MKT_SZ_A=1 / XTP_MKT_SH_A=2(此前反了)
             if stock_code.startswith('6'):
-                return 1  # 上海市场
+                return 2  # 上海市场
             elif stock_code.startswith('0') or stock_code.startswith('3'):
-                return 2  # 深圳市场
+                return 1  # 深圳市场
             raise ValueError(f"无法识别股票代码市场: {stock_code}")
         if stock_code.startswith('6'):
             return xtp_api.XTP_MARKET_TYPE_SH
@@ -1063,35 +1327,28 @@ class XTPProTradingInterface(TradingInterface):
         """获取订单类型"""
         from core.trading.order_models import OrderCategory
         
+        if order_category not in (OrderCategory.LIMIT, OrderCategory.MARKET):
+            # 迭代121: XTP 无止损/止损限价价格类型,未知类别不得默认限价
+            raise ValueError(f"XTP不支持的订单类别: {order_category!r}")
         if not XTP_AVAILABLE:
-            # 模拟模式与真实枚举同序区分,禁止市价冒充限价
-            return {OrderCategory.LIMIT: 1, OrderCategory.MARKET: 2,
-                    OrderCategory.STOP: 3, OrderCategory.STOP_LIMIT: 4}.get(order_category, 1)
+            return {OrderCategory.LIMIT: 1, OrderCategory.MARKET: 2}[order_category]
         
         if order_category == OrderCategory.MARKET:
             return xtp_api.XTP_ORDER_TYPE_MARKET
-        elif order_category == OrderCategory.STOP:
-            return xtp_api.XTP_ORDER_TYPE_STOP
-        elif order_category == OrderCategory.STOP_LIMIT:
-            return xtp_api.XTP_ORDER_TYPE_STOP_LIMIT
-        else:
-            return xtp_api.XTP_ORDER_TYPE_LIMIT
+        return xtp_api.XTP_ORDER_TYPE_LIMIT
 
     def _get_order_side(self, order_type) -> int:
         """获取订单方向"""
         from core.trading.order_models import OrderType
         
+        # 迭代121: 未知方向不得默认卖出(SHORT/COVER 等压成普通卖出)
+        if order_type not in (OrderType.BUY, OrderType.SELL):
+            raise ValueError(f"XTP不支持的订单方向: {order_type!r}")
         if not XTP_AVAILABLE:
-            # 模拟模式：根据订单类型判断方向
-            if order_type == OrderType.BUY:
-                return 1  # 买入
-            else:
-                return 2  # 卖出
-        
+            return 1 if order_type == OrderType.BUY else 2
         if order_type == OrderType.BUY:
             return xtp_api.XTP_SIDE_BUY
-        else:
-            return xtp_api.XTP_SIDE_SELL
+        return xtp_api.XTP_SIDE_SELL
 
     def _generate_exchange_order_id(self, order: Order) -> str:
         """

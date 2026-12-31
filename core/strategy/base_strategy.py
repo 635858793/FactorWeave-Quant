@@ -216,6 +216,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
         bus = self._get_event_bus() if EVENT_BUS_AVAILABLE else None
         if bus is None:
             raise RuntimeError('事件总线不可用,订阅未建立,不冒充订阅成功')
+        _existing = self._event_handlers.get(event_type, [])
+        if any(_h is handler for _sid, _h in _existing):
+            raise RuntimeError('同handler重复订阅拒绝,防事件双发')
+        if sum(len(v) for v in self._event_handlers.values()) >= 1000:
+            raise RuntimeError('事件订阅超上限拒绝')
         bus.subscribe(f"strategy.{event_type}", handler)
         if event_type not in self._event_handlers:
             self._event_handlers[event_type] = []

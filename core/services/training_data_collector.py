@@ -245,12 +245,12 @@ class TrainingDataCollector:
             features=features,
             label=label,
             timestamp=(price_data.index[-21].to_pydatetime() if hasattr(price_data.index[-21], 'to_pydatetime') else None),
-            return_5d=float(returns_5d.iloc[-21]) if len(returns_5d) >= 21 and pd.notna(returns_5d.iloc[-21]) else 0.0,
+            return_5d=float(returns_5d.iloc[-21]) if len(returns_5d) >= 21 and pd.notna(returns_5d.iloc[-21]) else float('nan'),
             return_20d=float(current_return_20d),
-            market_cap=fundamental_data.get('market_cap', 0.0),
-            pe_ratio=fundamental_data.get('pe_ratio', 0.0),
-            pb_ratio=fundamental_data.get('pb_ratio', 0.0),
-            roe=fundamental_data.get('roe', 0.0),
+            market_cap=(float(fundamental_data['market_cap']) if fundamental_data.get('market_cap') is not None else float('nan')),
+            pe_ratio=(float(fundamental_data['pe_ratio']) if fundamental_data.get('pe_ratio') is not None else float('nan')),
+            pb_ratio=(float(fundamental_data['pb_ratio']) if fundamental_data.get('pb_ratio') is not None else float('nan')),
+            roe=(float(fundamental_data['roe']) if fundamental_data.get('roe') is not None else float('nan')),
             label_end_timestamp=(price_data.index[-1].to_pydatetime() if hasattr(price_data.index[-1], 'to_pydatetime') else None)
         )
 
@@ -457,7 +457,7 @@ class TrainingDataCollector:
         _entry = self._dataset_cache.get(dataset_id)
         if _entry is not None:
             _ds, _at = _entry if isinstance(_entry, tuple) else (_entry, None)
-            if _at is not None and datetime.now() - _at <= self._cache_ttl:
+            if _at is not None and __import__('core.cache_freshness',fromlist=['is_fresh_dt']).is_fresh_dt(_at, self._cache_ttl):
                 return __import__('copy').deepcopy(_ds)
             del self._dataset_cache[dataset_id]
         
@@ -477,7 +477,7 @@ class TrainingDataCollector:
                 logger.warning(f"数据集文件不存在: {dataset_id}")
                 return None
             
-            df = pd.read_csv(file_path, encoding='utf-8-sig')
+            df = await asyncio.to_thread(pd.read_csv, file_path, encoding='utf-8-sig')  # 迭代129
             
             # 转换为样本（使用to_dict('records')替代iterrows()，性能提升2-3倍）
             samples = []

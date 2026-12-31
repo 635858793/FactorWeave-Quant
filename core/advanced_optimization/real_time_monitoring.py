@@ -669,7 +669,7 @@ class DeepOptimizationMonitor:
     def get_metrics_history(self, count: int = 100) -> List[OptimizationMetrics]:
         """获取历史指标"""
         with self._lock:
-            return list(self.metrics_history)[-count:]
+            return list(self.metrics_history)[-count:] if isinstance(count,int) and not isinstance(count,bool) and count>0 else []
     
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

@@ -23,6 +23,9 @@ import json
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional, Union
 import pandas as pd
+
+def _empty_marked(reason="empty"):
+    _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
 from loguru import logger
 
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult, ConnectionInfo
@@ -280,7 +283,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         except Exception as e:
             self.logger.error(f"获取实时行情失败: {e}")
 
-        return pd.DataFrame()
+        return _empty_marked()
 
     def _get_level2_data(self, symbols: List[str], asset_type: AssetType) -> List[Dict]:
         """获取Level-2数据"""
@@ -562,7 +565,9 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 '60min': '60'
             }
 
-            klt = period_map.get(period, '101')
+            if period not in period_map:
+                return _empty_marked('unknown_period')
+            klt = period_map[period]
 
             params = {
                 'secid': self._format_symbol(symbol, asset_type),
@@ -585,7 +590,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
 
-        return pd.DataFrame()
+        return _empty_marked()
 
     def _parse_kline_data(self, klines: List[str], symbol: str, start_date: datetime, end_date: datetime) -> pd.DataFrame:
         """解析K线数据"""

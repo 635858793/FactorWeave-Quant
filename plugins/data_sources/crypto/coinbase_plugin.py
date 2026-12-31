@@ -43,6 +43,15 @@ from core.cache_freshness import is_fresh_ts
 logger = logger.bind(module=__name__)
 
 
+
+def _empty_error_df(obj=None, msg=None):
+    """空表带错误标记:故障/无数据不冒充正常空结果。"""
+    df = pd.DataFrame()
+    _e = msg or getattr(obj, 'last_error', None) or 'empty_or_unavailable'
+    df.attrs.update({'error': str(_e), 'degraded': True, 'stale': True})
+    return df
+
+
 class CoinbasePlugin(HTTPAPIPluginTemplate):
     """
     Coinbase加密货币数据源插件（生产级）
@@ -260,7 +269,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             products_info = self.get_products_info()
 
             if not products_info:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             symbols_data = [
                 {
@@ -283,7 +292,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_kdata(
         self,
@@ -309,7 +318,9 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
-            granularity = interval_mapping.get(interval, 86400)  # 默认日线
+            granularity = interval_mapping.get(interval)
+            if granularity is None:
+                raise ValueError(f'unsupported_interval:{interval}')
 
             # 构建请求参数
             endpoint = self.config['api_endpoints']['candles'].format(product_id=symbol.upper())
@@ -353,7 +364,9 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             df = df.sort_index()
 
             # 限制条数
-            if len(df) > limit:
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                df = df.iloc[0:0]
+            elif len(df) > limit:
                 df = df.tail(limit)
 
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
@@ -361,7 +374,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_24hr_stats(self, symbol: str) -> Dict[str, Any]:
         """
@@ -380,11 +393,11 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if response:
                 return __import__('copy').deepcopy(response)  # 首返与缓存隔离
 
-            return {}
+            return {'error': 'empty_response', 'degraded': True}
 
         except Exception as e:
             self.logger.error(f"获取24小时统计数据失败 {symbol}: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def get_real_time_price(self, symbols: Optional[List[str]] = None) -> pd.DataFrame:
         """
@@ -425,7 +438,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, level: int = 2) -> Dict[str, Any]:
         """
@@ -445,7 +458,8 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response:
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
 
             depth_data = {
                 'symbol': symbol,
@@ -456,16 +470,18 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
                     not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
-                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']) or (depth_data['bids'] and depth_data['asks'] and depth_data['bids'][0][0] >= depth_data['asks'][0][0]):
                 self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
                 self.last_error = 'empty_or_nonfinite_depth'
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
-            return {}
+            self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+            return {'error': self.last_error, 'degraded': True}
 
     def get_recent_trades(self, symbol: str, limit: int = 100) -> pd.DataFrame:
         """
@@ -483,7 +499,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint)
 
             if not response or not isinstance(response, list):
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(response[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
 
@@ -503,7 +519,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取最近成交失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def fetch_data(
         self,

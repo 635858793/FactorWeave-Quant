@@ -231,7 +231,7 @@ def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
     r = clean_returns(returns)
     var95, cvar95 = var_cvar(r, 0.95)
     var99, cvar99 = var_cvar(r, 0.99)
-    return {
+    _out = {
         "total_return": total_return(r),
         "annualized_return": annualized_return(r, periods_per_year),
         "volatility": volatility(r, periods_per_year),
@@ -247,3 +247,9 @@ def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
         "var_99": var99, "cvar_99": cvar99,
         "omega_ratio": omega_ratio(r),
     }
+    # 非有限(全盈利Sortino/Calmar/Omega=inf)与样本不足不冒充已评估指标
+    _out = {k: (float(v) if isinstance(v,(int,float)) and math.isfinite(float(v)) else None)
+            for k, v in _out.items()}
+    _out["assessed"] = bool(r.size >= 2)
+    _out["sample_size"] = int(r.size)
+    return _out

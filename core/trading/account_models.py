@@ -138,6 +138,7 @@ class Account:
     ctp_app_id: str = ""
     ctp_auth_code: str = ""
     ctp_product_info: str = ""
+    ctp_use_simulation: object = None  # None=未知,须按broker/front核实,不得默认模拟冒充
     
     # XTP交易接口配置（已废弃，建议使用 metadata）
     xtp_account_id: str = ""
@@ -208,6 +209,8 @@ class Account:
     miniqmt_password: str = ""
     miniqmt_ip: str = "127.0.0.1"
     miniqmt_port: int = 58610
+    miniqmt_userdata_path: str = ""
+    miniqmt_session_id: int = 0
     
     # 交易接口（已废弃，使用 trading_interface_type 替代）
     trading_interface: str = ""
@@ -300,6 +303,8 @@ class Account:
             'miniqmt_password': self.miniqmt_password,
             'miniqmt_ip': self.miniqmt_ip,
             'miniqmt_port': self.miniqmt_port,
+            'miniqmt_userdata_path': self.miniqmt_userdata_path,
+            'miniqmt_session_id': self.miniqmt_session_id,
             'trading_interface': self.trading_interface
         }
 
@@ -402,6 +407,8 @@ class Account:
             miniqmt_password=data.get('miniqmt_password', ''),
             miniqmt_ip=data.get('miniqmt_ip', ''),  # 缺地址不编造本机端点,连接层诚实失败
             miniqmt_port=data.get('miniqmt_port', 0),
+            miniqmt_userdata_path=data.get('miniqmt_userdata_path', ''),
+            miniqmt_session_id=data.get('miniqmt_session_id', 0) or 0,
             trading_interface=data.get('trading_interface', '')
         )
 

@@ -305,7 +305,9 @@ class UnifiedDataManager:
         # 请求管理
         self._pending_requests: Dict[str, DataRequest] = {}
         self._active_requests: Dict[str, DataRequest] = {}
-        self._completed_requests: Dict[str, DataRequest] = {}
+        from collections import OrderedDict as _OD
+        self._completed_requests = _OD()  # 有界终态表
+        self._cancelled_request_ids = _OD()  # 取消墓碑,完成路径不得复活
         self._request_lock = threading.Lock()
 
         self._cache_ttl = 300  # 5分钟缓存TTL
@@ -748,6 +750,11 @@ class UnifiedDataManager:
         with lock:
             if cache_key in cache:
                 cached_data = cache[cache_key]
+                import math as _m
+                _sc = cached_data.get('score')
+                if _sc is None or isinstance(_sc, bool) or not _m.isfinite(float(_sc)) or not (0 <= float(_sc) <= 100):
+                    del cache[cache_key]
+                    return None
                 if -60 <= (datetime.now() - cached_data['timestamp']).total_seconds() < ttl:
                     logger.debug(f"[质量评分缓存] 命中缓存: {cache_key}")
                     # 分龄:把评估日期一并透出,读门据此判陈旧
@@ -758,6 +765,9 @@ class UnifiedDataManager:
                     return cached_data['score']
                 else:
                     del cache[cache_key]
+                    _dates = getattr(self, '_quality_score_dates', None)
+                    if isinstance(_dates, dict):
+                        _dates.pop(cache_key, None)
                     logger.debug(f"[质量评分缓存] 缓存过期: {cache_key}")
 
         return None
@@ -784,15 +794,34 @@ class UnifiedDataManager:
         lock = getattr(self, '_quality_cache_lock', None)
         if lock is None:
             return
+        import math as _m
+        if score is None or isinstance(score, bool):
+            return
+        try:
+            _v = float(score)
+        except (TypeError, ValueError):
+            return
+        if not _m.isfinite(_v) or not (0 <= _v <= 100):
+            return
+        if check_date:
+            try:
+                if pd.to_datetime(check_date) > pd.Timestamp.now() + pd.Timedelta(days=1):
+                    return
+            except Exception:
+                return
+        score = _v
         cache_key = self._quality_cache_key(symbol, frequency, asset_type)
-
         with lock:
             cache[cache_key] = {
                 'score': score,
                 'timestamp': datetime.now(),
                 'check_date': check_date or None,
             }
-            if len(cache)>5000: cache.pop(next(iter(cache)))
+            while len(cache) > 5000:
+                _old = next(iter(cache)); cache.pop(_old)
+                _dates = getattr(self, '_quality_score_dates', None)
+                if isinstance(_dates, dict):
+                    _dates.pop(_old, None)
             logger.debug(f"[质量评分缓存] 存入缓存: {cache_key}, score: {score}")
 
     def _create_uni_plugin_manager_if_needed(self):
@@ -963,7 +992,7 @@ class UnifiedDataManager:
 
     @staticmethod
     def _stamp_kdata_attrs(df, count, period='D'):
-        _prev_partial = bool(df.attrs.get('partial') or df.attrs.get('complete') is False)
+        _prev_partial = bool(df.attrs.get('partial') or (df.attrs.get('complete') is False or str(df.attrs.get('complete')).strip().lower() in ('false','0')))
         try:
             _col = 'datetime' if 'datetime' in df.columns else ('date' if 'date' in df.columns else None)
             if _col:
@@ -993,6 +1022,7 @@ class UnifiedDataManager:
 
     def get_kdata(self, stock_code: str, period: str = 'D', count: int = 365,
                   asset_type: AssetType = AssetType.STOCK_A, adjustment: str = None) -> pd.DataFrame:
+        count = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(count, max_limit=200000, allow_zero=False, name='count')
         """
         获取K线数据 - 统一接口（DB优先架构：DuckDB优先 → 插件补齐 → 落库 → 返回）
 
@@ -1014,7 +1044,7 @@ class UnifiedDataManager:
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
                 _ca = getattr(cached_data,'attrs',{}) or {}
-                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or _ca.get('complete') is False:
+                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0')):
                     logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
                 elif self._quality_ok_df(cached_data, stock_code):
                     cached_data = cached_data.copy()
@@ -1075,7 +1105,8 @@ class UnifiedDataManager:
                         else:
                             # 落库失败须区分:质量门拒绝的低质数据不得照样交付
                             q = self._assess_kline_quality(df)
-                            if q is None or q < self._DB_QUALITY_MIN_SCORE:
+                            import math as _mq
+                            if q is None or not _mq.isfinite(q) or q < self._DB_QUALITY_MIN_SCORE:
                                 logger.warning(f"插件补齐数据质量门未过(score={q}),不交付: {stock_code}")
                                 _e=pd.DataFrame(); _e.attrs.update(error='quality_gate_rejected',stale=True); return _e
                             logger.warning(f"插件补齐成功但未落库: {stock_code}, 来源={plugin_id}, 记录数={len(df)} (不缓存, 下次重拉)")
@@ -1602,7 +1633,7 @@ class UnifiedDataManager:
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
                 _ca = getattr(cached_data,'attrs',{}) or {}
-                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or _ca.get('complete') is False:
+                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0')):
                     logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
                 elif self._quality_ok_df(cached_data, stock_code):
                     logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
@@ -1822,7 +1853,7 @@ class UnifiedDataManager:
         _attrs=getattr(data,'attrs',{}) or {}
         if (data is None or (hasattr(data,'empty') and data.empty)
                 or _attrs.get('partial') or _attrs.get('degraded') or _attrs.get('is_degraded')
-                or _attrs.get('stale') or _attrs.get('error') or _attrs.get('complete') is False
+                or _attrs.get('stale') or _attrs.get('error') or (_attrs.get('complete') is False or str(_attrs.get('complete')).strip().lower() in ('false','0'))
                 or _attrs.get('status') in ('degraded','error','partial','stale')):
             return
         try:
@@ -2105,7 +2136,11 @@ class UnifiedDataManager:
                 mgr = DataQualityRiskManager(); self._read_quality_manager = mgr
             report = mgr.assess_quality(df, 'kline', {'source': 'db_read_gate', 'backfill': True})
             score = report.get('quality_score')
-            return float(score) if score is not None else None
+            if score is None or isinstance(score, bool):
+                return None
+            import math as _m
+            _v = float(score)
+            return _v if _m.isfinite(_v) and 0 <= _v <= 100 else None
         except Exception as e:
             logger.warning(f"K线现场质量评估失败(fail-closed): {e}")
             return None
@@ -2158,7 +2193,8 @@ class UnifiedDataManager:
                 logger.warning(f"DB直读 {symbol} 无质量分且现场评估失败,不放行回源")
                 return False
             logger.info(f"DB直读 {symbol} 无历史质量分,现场评估 {db_score:.1f}")
-        if db_score < self._DB_QUALITY_MIN_SCORE:
+        import math as _mq
+        if not _mq.isfinite(db_score) or db_score < self._DB_QUALITY_MIN_SCORE:
             logger.warning(f"DB直读 {symbol} 质量分 {db_score:.1f} < {self._DB_QUALITY_MIN_SCORE},不放行回源")
             return False
         return True
@@ -2190,7 +2226,8 @@ class UnifiedDataManager:
         groups = [grp for _, grp in df.groupby(keys, dropna=False)] if keys else [df]
         for grp in groups:
             q = self._assess_kline_quality(grp)
-            if q is None or q < self._DB_QUALITY_MIN_SCORE:
+            import math as _mq
+            if q is None or not _mq.isfinite(q) or q < self._DB_QUALITY_MIN_SCORE:
                 logger.warning(f"质量门未过(分组min score={q}),不交付: {symbol}")
                 return False
         return True
@@ -2237,7 +2274,7 @@ class UnifiedDataManager:
                 query="""
                     SELECT quality_score, check_date FROM data_quality_monitor
                     WHERE symbol = ? AND frequency = ?
-                      AND check_date >= CURRENT_DATE - INTERVAL 30 DAY
+                      AND check_date >= CURRENT_DATE - INTERVAL 30 DAY AND check_date <= CURRENT_DATE + INTERVAL 1 DAY
                     ORDER BY check_date DESC
                     LIMIT 1
                 """,
@@ -2274,6 +2311,8 @@ class UnifiedDataManager:
                 dates = getattr(self, '_quality_score_dates', None)
                 if dates is None:
                     dates = self._quality_score_dates = {}
+                while len(dates) >= 5000:
+                    dates.pop(next(iter(dates)), None)
                 dates[self._quality_cache_key(symbol, frequency, asset_type)] = cd or None
             return score
         except Exception as e:
@@ -2359,7 +2398,7 @@ class UnifiedDataManager:
                         hkd.symbol = dqm.symbol
                         AND hkd.data_source = dqm.data_source
                         AND hkd.frequency = dqm.frequency
-                        AND dqm.check_date >= CURRENT_DATE - INTERVAL 30 DAY
+                        AND dqm.check_date >= CURRENT_DATE - INTERVAL 30 DAY AND dqm.check_date <= CURRENT_DATE + INTERVAL 1 DAY AND check_date <= CURRENT_DATE + INTERVAL 1 DAY
                     )
                     -- R292 修复：日线查询隔离分钟垃圾行。
                     -- 根因：import_execution_engine 曾将分钟K线以 frequency='1d' 落库
@@ -3341,7 +3380,7 @@ class UnifiedDataManager:
                 )
 
                 result = self.tet_pipeline.process(query)
-                if result is not None and getattr(result,'success',True) is False:
+                if result is not None and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result,'success',None)):
                     self.last_asset_data_error = str(getattr(result,'error',None) or 'tet_failed')
                     _e = pd.DataFrame(); _e.attrs.update(error=self.last_asset_data_error, stale=True)
                     return _e
@@ -3472,7 +3511,7 @@ class UnifiedDataManager:
             result = self.tet_pipeline.process(query)
             data = getattr(result, 'data', None)
             if isinstance(data, pd.DataFrame) and not data.empty:
-                if getattr(result, 'success', True) is False:
+                if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result,'success',None)):
                     data = data.copy()
                     data.attrs.update(partial=True,
                                       error=str(getattr(result, 'error_message', None) or 'tet_failed'))
@@ -3511,14 +3550,12 @@ class UnifiedDataManager:
             return []
 
         cols = ['symbol', 'name', 'asset_type', 'market']
-        df = asset_data[cols].copy()
+        df = asset_data.copy()
         for c in cols:
             if c not in df.columns:
                 df[c] = ''
-        if 'status' not in asset_data.columns:
-            df['status'] = 'active'
-        else:
-            df['status'] = asset_data['status']
+        df = df[cols].copy()
+        df['status'] = asset_data['status'] if 'status' in asset_data.columns else 'unknown' 
         result = df.fillna('').to_dict('records')
 
         return result
@@ -4288,7 +4325,7 @@ class UnifiedDataManager:
                     )
 
                     result = self.tet_pipeline.process(query)
-                    if result and getattr(result, 'success', True) is False:
+                    if result and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result,'success',None)):
                         self.last_financial_error = str(getattr(result, 'error_message', None) or 'tet_failed')
                     elif result and result.data:
                         # 存储到DuckDB
@@ -4538,7 +4575,7 @@ class UnifiedDataManager:
                     )
 
                     result = self.tet_pipeline.process(query)
-                    if result and getattr(result, 'success', True) is False:
+                    if result and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result,'success',None)):
                         self.last_macro_error = str(getattr(result, 'error_message', None) or 'tet_failed')
                     elif result and result.data is not None:
                         if isinstance(result.data, pd.DataFrame) and not result.data.empty:
@@ -4576,6 +4613,13 @@ class UnifiedDataManager:
 
     def _get_macro_from_akshare(self, indicator: str, count: int, as_of=None) -> pd.DataFrame:
         """AkShare 宏观层兜底：抓取落库后按参考期返回最近 count 条"""
+        try:
+            from core.limit_validation import validate_limit as _vl
+            count = _vl(count, max_limit=10000, allow_zero=False, name='count')
+        except ValueError as _ve:
+            self.last_macro_error = str(_ve)
+            _e = pd.DataFrame(); _e.attrs.update(error=self.last_macro_error, stale=True)
+            return _e
         mapping = {
             'CPI': 'cpi', 'PPI': 'ppi', 'PMI': 'pmi', 'GDP': 'gdp',
             'M2': 'money_supply', 'MONEY_SUPPLY': 'money_supply',
@@ -4878,7 +4922,7 @@ class UnifiedDataManager:
                                 hkd.symbol = dqm.symbol
                                 AND hkd.data_source = dqm.data_source
                                 AND hkd.frequency = dqm.frequency
-                                AND dqm.check_date >= CURRENT_DATE - INTERVAL 30 DAY
+                                AND dqm.check_date >= CURRENT_DATE - INTERVAL 30 DAY AND dqm.check_date <= CURRENT_DATE + INTERVAL 1 DAY AND check_date <= CURRENT_DATE + INTERVAL 1 DAY
                             )
                             WHERE hkd.frequency = ?
                               AND COALESCE(hkd.adj_type,'none') = (
@@ -5484,6 +5528,9 @@ class UnifiedDataManager:
                 request = self._pending_requests[request_id]
                 request.status = DataRequestStatus.CANCELLED
                 del self._pending_requests[request_id]
+                self._cancelled_request_ids[request_id] = True
+                while len(self._cancelled_request_ids) > 1000:
+                    self._cancelled_request_ids.popitem(last=False)
                 logger.debug(f"Cancelled pending request {request_id}")
                 return True
 
@@ -5498,6 +5545,9 @@ class UnifiedDataManager:
                     return True
                 request.status = DataRequestStatus.CANCELLED
                 del self._active_requests[request_id]
+                self._cancelled_request_ids[request_id] = True
+                while len(self._cancelled_request_ids) > 1000:
+                    self._cancelled_request_ids.popitem(last=False)
                 logger.debug(f"Cancelled active request {request_id}")
                 return True
 
@@ -5748,6 +5798,14 @@ class UnifiedDataManager:
             request_group = self._request_dedup.pop(request_key, set())
 
         for req in request_group:
+            with self._request_lock:
+                _cancelled = req.request_id in getattr(self, '_cancelled_request_ids', {})
+                self._pending_requests.pop(req.request_id, None)
+                self._active_requests.pop(req.request_id, None)
+            if _cancelled:
+                req.status = DataRequestStatus.CANCELLED
+                req.future = None
+                continue  # 取消终态不复活为completed
             if req.future and not req.future.done():
                 if error:
                     exception = Exception(error)
@@ -5758,7 +5816,11 @@ class UnifiedDataManager:
 
             with self._request_lock:
                 self._completed_requests[req.request_id] = req
+                self._completed_requests.move_to_end(req.request_id)
+                while len(self._completed_requests) > 1000:
+                    self._completed_requests.popitem(last=False)
                 req.status = DataRequestStatus.COMPLETED if not error else DataRequestStatus.FAILED
+                req.future = None  # 释放结果DataFrame引用
 
         if not error:
             self._stats['requests_completed'] += len(request_group)
@@ -6180,13 +6242,13 @@ class UnifiedDataManager:
         try:
             router = self.data_source_router
             if router is not None and getattr(router, 'asset_priorities', None):
-                merged = dict(self._data_source_priorities)
+                merged = {k: list(v) for k, v in self._data_source_priorities.items()}
                 for at, priorities in router.asset_priorities.items():
                     merged[at.value if hasattr(at, 'value') else str(at)] = list(priorities)
                 return merged
         except Exception as e:
             logger.error(f"获取数据源优先级失败: {e}")
-        return dict(self._data_source_priorities)
+        return {k: list(v) for k, v in self._data_source_priorities.items()}
 
     def set_data_source_priority(self, asset_type: Union[str, AssetType], priorities: List[str]) -> bool:
         """
@@ -6370,7 +6432,7 @@ class UnifiedDataManager:
                 success = self.duckdb_operations.insert_stock_info(stock_data)
                 if success:
                     logger.info(f"股票信息已添加到DuckDB: {stock_code}")
-                    self._cache_data(cache_key, stock_data)
+                    self._cache_data(cache_key, dict(stock_data))
                     self.invalidate_stock_info_cache()  # 读路径全表缓存同步失效,新股可查
                     return True
                 else:
@@ -6380,16 +6442,15 @@ class UnifiedDataManager:
                 with self._db_lock:
                     with self.db_access.get_connection() as conn:
                         cursor = conn.cursor()
-                        cursor.execute('''
+                        # 缺失字段不编造:新行 status 缺失存 unknown;
+                        # 冲突时仅显式提供列覆盖,保留旧状态/旧字段防复活退市股
+                        _cols = ['name','market','industry','list_date','delist_date','status']
+                        _provided = [c for c in _cols if stock_data.get(c) is not None]
+                        _set = ', '.join(f"{c} = excluded.{c}" for c in _provided) or 'code = excluded.code'
+                        cursor.execute(f'''
                             INSERT INTO stocks (code, name, market, industry, list_date, delist_date, status)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(code) DO UPDATE SET
-                                name = excluded.name,
-                                market = excluded.market,
-                                industry = excluded.industry,
-                                list_date = excluded.list_date,
-                                delist_date = excluded.delist_date,
-                                status = excluded.status
+                            ON CONFLICT(code) DO UPDATE SET {_set}
                         ''', (
                             stock_data.get('code'),
                             stock_data.get('name'),
@@ -6397,11 +6458,11 @@ class UnifiedDataManager:
                             stock_data.get('industry'),
                             stock_data.get('list_date'),
                             stock_data.get('delist_date'),
-                            stock_data.get('status', 'active')
+                            stock_data.get('status') or 'unknown'
                         ))
 
                 logger.info(f"股票信息已添加到SQLite: {stock_code}")
-                self._cache_data(cache_key, stock_data)
+                self._cache_data(cache_key, dict(stock_data))
                 self.invalidate_stock_info_cache()
                 return True
 

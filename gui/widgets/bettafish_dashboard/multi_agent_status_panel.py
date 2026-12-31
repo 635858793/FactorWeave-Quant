@@ -616,7 +616,7 @@ class MultiAgentStatusPanel(QWidget):
         # 添加数据
         for row, log in enumerate(logs):
             # 时间
-            time_item = QTableWidgetItem(log.get('timestamp', datetime.now()).strftime('%H:%M:%S'))
+            _lt = log.get('timestamp'); time_item = QTableWidgetItem(_lt.strftime('%H:%M:%S') if hasattr(_lt,'strftime') else '--')
             self.agent_logs_table.setItem(row, 0, time_item)
             
             # Agent

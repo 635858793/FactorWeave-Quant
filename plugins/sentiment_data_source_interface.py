@@ -292,8 +292,9 @@ class BaseSentimentPlugin(ISentimentDataSource):
         self._last_fetch_time: Optional[datetime] = None
 
     def initialize(self, config: dict = None) -> bool:
-        """初始化插件"""
-        return True
+        from core.bool_parsing import strict_bool
+        self._enabled = strict_bool((config or {}).get('enabled', True), default=True) if config else True
+        return self._enabled
 
     def cleanup(self) -> None:
         """清理插件资源"""
@@ -306,6 +307,9 @@ class BaseSentimentPlugin(ISentimentDataSource):
         Returns:
             SentimentResponse: 情绪数据响应
         """
+        if not getattr(self, '_enabled', True):
+            self._cache.clear()
+            return SentimentResponse(success=False, error_message='plugin_disabled')
         try:
             # 检查缓存是否有效
             if self._is_cache_valid():

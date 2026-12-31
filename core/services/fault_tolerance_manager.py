@@ -87,21 +87,28 @@ class HealthMonitor:
         if callback not in self.health_callbacks and len(self.health_callbacks) < 128:
             self.health_callbacks.append(callback)
     
-    def start_monitoring(self):
-        """开始健康监控"""
-        if self.monitoring_active:
-            return
-            
-        self.monitoring_active = True
+    def start_monitoring(self) -> bool:
+        """开始健康监控;dispose后拒绝复活,线程真启动才报活跃。"""
+        if getattr(self, '_disposed', False):
+            logger.error("HealthMonitor已dispose,拒绝重新启动"); return False
+        if self.monitoring_active and self.monitor_thread is not None \
+                and self.monitor_thread.is_alive():
+            return True
         self.stop_event.clear()
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
-        self.monitor_thread.start()
-        logger.info("健康监控已启动")
+        try:
+            self.monitor_thread.start()
+        except Exception as e:
+            self.monitoring_active = False; self.monitor_thread = None
+            logger.error(f"健康监控线程启动失败: {e}"); return False
+        self.monitoring_active = True
+        logger.info("健康监控已启动"); return True
     
     def stop_monitoring(self) -> bool:
         """停止健康监控;未真停返False。"""
         if not self.monitoring_active:
             return True
+        self.monitoring_active = False  # 先置状态,stop期间start不被吞/竞态
         self.stop_event.set()
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_thread.join(timeout=5.0)
@@ -160,6 +167,8 @@ class HealthMonitor:
         """更新节点健康指标"""
         try:
             # 记录历史数据
+            if node_id not in self.health_history and len(self.health_history) >= 1000:
+                self.health_history.pop(next(iter(self.health_history)), None)
             self.health_history[node_id].append(metrics)
             
             # 评估健康状态
@@ -188,7 +197,10 @@ class HealthMonitor:
             # 检查各项指标 (None=未测量, 不以0冒充最健康)
             for metric_name, thresholds in self.health_thresholds.items():
                 value = getattr(metrics, metric_name, None)
-                if value is None:
+                import math as _m
+                if value is None or isinstance(value, bool) \
+                        or not isinstance(value, (int, float)) \
+                        or not _m.isfinite(float(value)):
                     unknown_count += 1
                     continue
                 assessed_count += 1
@@ -216,21 +228,26 @@ class HealthMonitor:
     def get_node_health_trend(self, node_id: str, duration_minutes: int = 30) -> Dict[str, Any]:
         """获取节点健康趋势"""
         try:
-            history = list(self.health_history[node_id])
+            history = list(self.health_history.get(node_id, ()))
             if not history:
                 return {'status': 'no_data'}
             
             # 过滤指定时间范围内的数据
             cutoff_time = datetime.now() - timedelta(minutes=duration_minutes)
-            recent_metrics = [m for m in history if m.timestamp >= cutoff_time]
+            _now = datetime.now()
+            recent_metrics = [m for m in history
+                              if cutoff_time <= m.timestamp <= _now]
             
             if not recent_metrics:
                 return {'status': 'insufficient_data'}
             
             # 计算趋势
             def _avg(attr):
+                import math as _m
                 vals = [getattr(m, attr) for m in recent_metrics
-                        if getattr(m, attr) is not None]
+                        if isinstance(getattr(m, attr), (int, float))
+                        and not isinstance(getattr(m, attr), bool)
+                        and _m.isfinite(float(getattr(m, attr)))]
                 return sum(vals) / len(vals) if vals else None
             trend_data = {
                 'total_samples': len(recent_metrics),
@@ -243,7 +260,7 @@ class HealthMonitor:
             }
             
             # 判断趋势状态
-            latest_metrics = recent_metrics[-1]
+            latest_metrics = max(recent_metrics, key=lambda m: m.timestamp)
             current_status = self._evaluate_health_status(latest_metrics)
             trend_data['current_status'] = current_status.value
             trend_data['status'] = current_status.value
@@ -298,13 +315,15 @@ class FailureDetector:
                         f"响应时间过慢: {metrics.response_time:.0f}ms", metrics
                     ))
                 
-                # 资源耗尽检测
-                if metrics.cpu_usage is None:
+                # 资源耗尽检测(NaN=未知不报平安)
+                import math as _m
+                def _fin(v): return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(float(v))
+                if not _fin(metrics.cpu_usage):
                     unknown.append('cpu_usage')
-                if metrics.memory_usage is None:
+                if not _fin(metrics.memory_usage):
                     unknown.append('memory_usage')
-                if ((metrics.cpu_usage or 0) > self.failure_patterns['resource_exhaustion']['cpu'] or
-                    (metrics.memory_usage or 0) > self.failure_patterns['resource_exhaustion']['memory']):
+                if ((_fin(metrics.cpu_usage) and metrics.cpu_usage > self.failure_patterns['resource_exhaustion']['cpu']) or
+                    (_fin(metrics.memory_usage) and metrics.memory_usage > self.failure_patterns['resource_exhaustion']['memory'])):
                     failures.append(self._create_failure_event(
                         node_id, 'resource_exhaustion', 'critical',
                         f"资源耗尽: CPU {metrics.cpu_usage}%, 内存 {metrics.memory_usage}%", metrics
@@ -316,6 +335,16 @@ class FailureDetector:
                     if failure_key not in self.active_failures[node_id]:
                         self.active_failures[node_id].add(failure_key)
                         self.detection_history[node_id].append(failure)
+
+                        del self.detection_history[node_id][:-500]
+
+                        while len(self.detection_history) > 1000:
+
+                            _old = next((k for k in self.detection_history if k != node_id), None)
+
+                            if _old is None: break
+
+                            self.detection_history.pop(_old, None); self.active_failures.pop(_old, None)
                         detected_failures.append(failure)
 
                 self.last_detection_error = None
@@ -545,10 +574,14 @@ class FaultToleranceManager:
         logger.info("故障容错管理器已初始化")
     
     def start(self):
-        """启动故障容错管理"""
+        """启动故障容错管理;dispose后拒绝复活。"""
+        if getattr(self, '_disposed', False):
+            logger.error("FaultToleranceManager已dispose,拒绝重新启动"); return
         try:
+            if self.health_monitor.start_monitoring() is not True:
+                self.enabled = False
+                logger.error("健康监控未真启动,故障容错不报已启动"); return
             self.enabled = True
-            self.health_monitor.start_monitoring()
             logger.info("故障容错管理已启动")
             
         except Exception as e:
@@ -575,6 +608,7 @@ class FaultToleranceManager:
             return True
         try:
             if self.stop() is False: return False
+            if self.health_monitor.dispose() is False: return False
             self.enabled = False
             self._disposed = True
             logger.info("FaultToleranceManager disposed")
