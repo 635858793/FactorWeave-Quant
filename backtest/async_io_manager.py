@@ -93,6 +93,11 @@ class AsyncIOManager:
     """异步I/O管理器"""
 
     def __init__(self, max_workers: int = 4, cache_size: int = 1000):
+        if isinstance(cache_size,bool) or not isinstance(cache_size,int) or cache_size <= 0:
+            raise ValueError(f"cache_size须正整数: {cache_size!r}")
+        if isinstance(max_workers,bool) or not isinstance(max_workers,int) or max_workers <= 0:
+            raise ValueError(f"max_workers须正整数: {max_workers!r}")
+        self._disposed = False
         self.max_workers = max_workers
         self.cache_size = cache_size
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -100,7 +105,14 @@ class AsyncIOManager:
         # 缓存系统
         self.cache = {}
         self.cache_access_times = {}
+        self._cache_stored_at = {}
+        self._cache_ttl_seconds = 3600
         self.cache_lock = threading.Lock()
+        self._cache_bytes = 0
+        self._cache_entry_bytes = {}
+        self._cache_max_bytes = 256 * 1024 * 1024
+        self._hdf5_locks = {}
+        self._hdf5_locks_guard = threading.Lock()
 
         # 异步队列
         self.io_queue = asyncio.Queue()
@@ -123,9 +135,10 @@ class AsyncIOManager:
         """异步读取文件"""
         file_path = Path(file_path)
 
-        # 生成缓存键
-        if cache_key is None:
-            cache_key = self._generate_cache_key(str(file_path))
+        if getattr(self,'_disposed',False):
+            raise RuntimeError("AsyncIOManager已cleanup拒绝复活")
+        # 显式键也绑文件身份,防跨文件串号
+        cache_key = self._generate_cache_key(f"{cache_key or ''}:{self._file_identity(file_path)}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -161,27 +174,42 @@ class AsyncIOManager:
 
         self.stats['async_operations'] += 1
 
+        if getattr(self,'_disposed',False):
+            raise RuntimeError("AsyncIOManager已cleanup拒绝复活")
+        import uuid as _uuid
+        _tmp = file_path.with_name(f"{file_path.name}.{_uuid.uuid4().hex}.tmp")
         try:
             if AIOFILES_AVAILABLE:
-                async with aiofiles.open(file_path, 'wb') as f:
+                async with aiofiles.open(_tmp, 'wb') as f:
                     await f.write(data)
             else:
-                # 降级到同步I/O
-                with open(file_path, 'wb') as f:
+                with open(_tmp, 'wb') as f:
                     f.write(data)
-
-            # 更新缓存
-            if cache_key:
-                self._put_to_cache(cache_key, data)
+            import os as _os
+            _lk=str(file_path.resolve())
+            with self._hdf5_locks_guard:
+                if len(self._hdf5_locks)>=4096 and _lk not in self._hdf5_locks:
+                    for _k,_l in list(self._hdf5_locks.items()):
+                        if not _l.locked(): del self._hdf5_locks[_k]; break
+                    else: raise RuntimeError('文件锁表满且全被持有')
+                _flock=self._hdf5_locks.setdefault(_lk,threading.Lock())
+            with _flock:
+                _os.replace(_tmp, file_path)
+                self._put_to_cache(self._generate_cache_key(f"{cache_key or ''}:{self._file_identity(file_path)}"), data)
 
         except Exception as e:
+            try:
+                _tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
             logger.error(f"异步写入文件失败 {file_path}: {e}")
             raise
 
     def read_hdf5_async(self, file_path: Union[str, Path],
                         dataset_name: str) -> np.ndarray:
         """异步读取HDF5文件"""
-        cache_key = self._generate_cache_key(f"{file_path}:{dataset_name}")
+        if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
+        cache_key = self._generate_cache_key(f"{self._file_identity(file_path)}:{dataset_name}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -210,33 +238,47 @@ class AsyncIOManager:
     def write_hdf5_async(self, file_path: Union[str, Path],
                          dataset_name: str, data: np.ndarray):
         """异步写入HDF5文件"""
+        if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
         file_path = Path(file_path)
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
+        import copy as _copy
+        _data_snapshot = _copy.deepcopy(data)  # 调用方后续改data不写新值
+        _lk=str(file_path.resolve())
+        with self._hdf5_locks_guard:
+            if len(self._hdf5_locks)>=4096 and _lk not in self._hdf5_locks:
+                for _k,_l in list(self._hdf5_locks.items()):
+                    if not _l.locked(): del self._hdf5_locks[_k]; break
+                else: raise RuntimeError('文件锁表满且全被持有')
+            _flock = self._hdf5_locks.setdefault(_lk, threading.Lock())
         def _write_hdf5():
             try:
-                with h5py.File(file_path, 'a') as f:
+                with _flock, h5py.File(file_path, 'a') as f:
                     if dataset_name in f:
                         del f[dataset_name]
-                    f.create_dataset(dataset_name, data=data, compression='gzip')
+                    f.create_dataset(dataset_name, data=_data_snapshot, compression='gzip')
             except Exception as e:
                 logger.error(f"写入HDF5文件失败 {file_path}:{dataset_name}: {e}")
                 raise
 
         future = self.executor.submit(_write_hdf5)
 
-        # 更新缓存
-        cache_key = self._generate_cache_key(f"{file_path}:{dataset_name}")
-        self._put_to_cache(cache_key, data)
+        # 写成功后才入缓存,失败不毒化;键含写后文件身份
+        def _cache_on_success(fut, _fp=file_path, _ds=dataset_name, _data=_data_snapshot):
+            if fut.exception() is None:
+                self._put_to_cache(
+                    self._generate_cache_key(f"{self._file_identity(_fp)}:{_ds}"), _data)
+        future.add_done_callback(_cache_on_success)
 
         return future
 
     def read_zarr_async(self, file_path: Union[str, Path]):
         """异步读取Zarr文件"""
+        if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
         if not ZARR_AVAILABLE:
             raise ImportError("zarr 库未安装，无法使用 Zarr 功能")
 
-        cache_key = self._generate_cache_key(f"zarr:{file_path}")
+        cache_key = self._generate_cache_key(f"zarr:{self._file_identity(file_path)}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -263,12 +305,13 @@ class AsyncIOManager:
 
     def batch_read_files(self, file_paths: List[Union[str, Path]]) -> Dict[str, bytes]:
         """批量读取文件"""
+        if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
         results = {}
         futures = {}
 
-        for file_path in file_paths:
+        for file_path in dict.fromkeys(str(x) for x in file_paths):
             file_path = Path(file_path)
-            cache_key = self._generate_cache_key(str(file_path))
+            cache_key = self._generate_cache_key(self._file_identity(file_path))
 
             # 检查缓存
             cached_data = self._get_from_cache(cache_key)
@@ -289,8 +332,7 @@ class AsyncIOManager:
                 self._put_to_cache(cache_key, data)
             except Exception as e:
                 logger.error(f"批量读取文件失败 {file_path}: {e}")
-                results[file_path] = None
-
+                raise RuntimeError(f"批量读取失败 {file_path}: {e}") from e
         return results
 
     def _read_file_sync(self, file_path: Path) -> bytes:
@@ -302,6 +344,18 @@ class AsyncIOManager:
             logger.error(f"同步读取文件失败 {file_path}: {e}")
             raise
 
+    @staticmethod
+    def _file_identity(file_path) -> str:
+        try:
+            _p=Path(file_path); st=_p.stat()
+            _h=hashlib.sha256()
+            with open(_p,'rb') as _f:
+                for _chunk in iter(lambda:_f.read(1024*1024),b''):
+                    _h.update(_chunk)
+            return f"{file_path}:{st.st_mtime_ns}:{st.st_size}:{_h.hexdigest()}"
+        except OSError:
+            return f"{file_path}:missing"
+
     def _generate_cache_key(self, identifier: str) -> str:
         """生成缓存键"""
         return hashlib.md5(identifier.encode(), usedforsecurity=False).hexdigest()
@@ -311,9 +365,14 @@ class AsyncIOManager:
         start_time = time.time()
         with self.cache_lock:
             if key in self.cache:
+                from core.cache_freshness import is_fresh_ts
+                if not is_fresh_ts(self._cache_stored_at.get(key, 0), self._cache_ttl_seconds):
+                    del self.cache[key]; self.cache_access_times.pop(key, None); self._cache_stored_at.pop(key, None); self._cache_bytes -= self._cache_entry_bytes.pop(key, 0)
+                    return None
                 self.stats['io_operations'] += 1
                 self.cache_access_times[key] = time.time()
-                result = self.cache[key]
+                import copy as _copy
+                result = _copy.deepcopy(self.cache[key])
             else:
                 result = None
         
@@ -326,18 +385,44 @@ class AsyncIOManager:
         
         return result
 
+    @staticmethod
+    def _entry_bytes(data) -> int:
+        if isinstance(data, (bytes, bytearray)):
+            return len(data)
+        _nb = getattr(data, 'nbytes', None)
+        if isinstance(_nb, int):
+            return _nb
+        try:
+            import pickle as _pk
+            return len(_pk.dumps(data, protocol=4))
+        except Exception:
+            import sys as _sys
+            return _sys.getsizeof(data)
+
     def _put_to_cache(self, key: str, data: Any):
-        """存入缓存"""
+        """存入缓存:条数+字节双上限,单条超预算不入缓存"""
+        if getattr(self,'_disposed',False): return
+        _size = self._entry_bytes(data)
+        if _size > self._cache_max_bytes:
+            return
         with self.cache_lock:
-            # 如果缓存已满，删除最久未访问的项
-            if len(self.cache) >= self.cache_size:
+            if key in self.cache:
+                self._cache_bytes -= self._cache_entry_bytes.pop(key, 0)
+                del self.cache[key]
+            while self.cache and (len(self.cache) >= self.cache_size
+                                  or self._cache_bytes + _size > self._cache_max_bytes):
                 oldest_key = min(self.cache_access_times,
                                  key=self.cache_access_times.get)
+                self._cache_bytes -= self._cache_entry_bytes.pop(oldest_key, 0)
                 del self.cache[oldest_key]
                 del self.cache_access_times[oldest_key]
-
-            self.cache[key] = data
+                self._cache_stored_at.pop(oldest_key, None)
+            import copy as _copy
+            self.cache[key] = _copy.deepcopy(data)
+            self._cache_entry_bytes[key] = _size
+            self._cache_bytes += _size
             self.cache_access_times[key] = time.time()
+            self._cache_stored_at[key] = time.time()
             self.stats['io_operations'] += 1
 
     def clear_cache(self):
@@ -345,19 +430,21 @@ class AsyncIOManager:
         with self.cache_lock:
             self.cache.clear()
             self.cache_access_times.clear()
+            self._cache_stored_at.clear()
+            self._cache_entry_bytes.clear(); self._cache_bytes = 0
             self.stats['io_operations'] = 0
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""
         with self.cache_lock:
-            hit_rate = 0
+            hit_rate = None
             total_requests = self.stats['cache_hits'] + self.stats['cache_misses']
             if total_requests > 0:
                 hit_rate = self.stats['cache_hits'] / total_requests
 
             # 计算响应时间统计
-            avg_response_time = 0
-            max_response_time = 0
+            avg_response_time = None
+            max_response_time = None
             if self.response_times:
                 avg_response_time = np.mean(self.response_times)
                 max_response_time = max(self.response_times)
@@ -377,6 +464,7 @@ class AsyncIOManager:
 
     def cleanup(self):
         """清理资源"""
+        self._disposed = True
         try:
             self.executor.shutdown(wait=True)
             self.clear_cache()
@@ -385,7 +473,7 @@ class AsyncIOManager:
             logger.error(f"异步I/O管理器清理失败: {e}")
 
     def __enter__(self):
-        """上下文管理器入口"""
+        if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝复用')
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -396,6 +484,9 @@ class SmartDataCache:
     """智能数据缓存"""
 
     def __init__(self, max_memory_mb: int = 1000):
+        import math
+        if isinstance(max_memory_mb,bool) or not isinstance(max_memory_mb,(int,float)) or not math.isfinite(max_memory_mb) or max_memory_mb<=0:
+            raise ValueError('max_memory_mb须有限正数')
         self.max_memory_bytes = max_memory_mb * 1024 * 1024
         self.cache = {}
         self.cache_info = {}  # 存储大小、访问时间等信息
@@ -405,20 +496,23 @@ class SmartDataCache:
     def put(self, key: str, data: Any, ttl: Optional[int] = None):
         """存入缓存"""
         with self.lock:
-            # 计算数据大小
+            if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl != ttl or ttl in (float('inf'), float('-inf')) or ttl < 0):
+                return False
             data_size = self._calculate_size(data)
-
-            # 检查是否需要清理空间
+            if data_size < 0 or data_size > self.max_memory_bytes:
+                return False
+            if key in self.cache_info:  # 校验全过后才扣旧账
+                self.current_memory_usage -= self.cache_info[key]['size']
+                del self.cache[key]; del self.cache_info[key]
             while (self.current_memory_usage + data_size > self.max_memory_bytes
                    and len(self.cache) > 0):
                 self._evict_lru()
-
-            # 存入数据
             expire_time = None
-            if ttl:
-                expire_time = time.time() + ttl
+            if ttl is not None:
+                expire_time = time.time() + ttl  # ttl=0立即过期,不得变永生
 
-            self.cache[key] = data
+            import copy as _copy
+            self.cache[key] = _copy.deepcopy(data)
             self.cache_info[key] = {
                 'size': data_size,
                 'access_time': time.time(),
@@ -426,6 +520,7 @@ class SmartDataCache:
                 'access_count': 1
             }
             self.current_memory_usage += data_size
+            return True
 
     def get(self, key: str) -> Optional[Any]:
         """从缓存获取数据"""
@@ -435,7 +530,7 @@ class SmartDataCache:
 
             # 检查是否过期
             info = self.cache_info[key]
-            if info['expire_time'] and time.time() > info['expire_time']:
+            if info['expire_time'] is not None and time.time() >= info['expire_time']:
                 self._remove_key(key)
                 return None
 
@@ -443,7 +538,8 @@ class SmartDataCache:
             info['access_time'] = time.time()
             info['access_count'] += 1
 
-            return self.cache[key]
+            import copy as _copy
+            return _copy.deepcopy(self.cache[key])
 
     def _calculate_size(self, data: Any) -> int:
         """计算数据大小"""
@@ -455,7 +551,7 @@ class SmartDataCache:
             else:
                 return len(pickle.dumps(data))
         except Exception:
-            return 1024  # 默认大小
+            return -1  # 大小未知拒绝入缓存,防绕过内存上限
 
     def _evict_lru(self):
         """淘汰最久未使用的数据"""
@@ -515,6 +611,8 @@ def _get_unified_async_io_adapter():
 # 原始类实例（用于向后兼容和独立使用）
 _async_io_manager_instance = None
 _smart_cache_instance = None
+import threading as _threading
+_singleton_lock = _threading.Lock()
 
 def get_async_io_manager() -> 'AsyncIOManager':
     """
@@ -523,11 +621,10 @@ def get_async_io_manager() -> 'AsyncIOManager':
     优先使用统一缓存服务，如果不可用则使用本地实例
     """
     global _async_io_manager_instance
-    
-    if _async_io_manager_instance is None:
-        _async_io_manager_instance = AsyncIOManager()
-    
-    return _async_io_manager_instance
+    with _singleton_lock:
+        if _async_io_manager_instance is None or getattr(_async_io_manager_instance,'_disposed',False):
+            _async_io_manager_instance = AsyncIOManager()
+        return _async_io_manager_instance
 
 def get_smart_data_cache() -> 'SmartDataCache':
     """
@@ -536,11 +633,10 @@ def get_smart_data_cache() -> 'SmartDataCache':
     优先使用统一缓存服务，如果不可用则使用本地实例
     """
     global _smart_cache_instance
-    
-    if _smart_cache_instance is None:
-        _smart_cache_instance = SmartDataCache()
-    
-    return _smart_cache_instance
+    with _singleton_lock:
+        if _smart_cache_instance is None or getattr(_smart_cache_instance,'_disposed',False):
+            _smart_cache_instance = SmartDataCache()
+        return _smart_cache_instance
 
 # 向后兼容的全局实例访问
 class _AsyncIOManagerProxy:
@@ -550,9 +646,7 @@ class _AsyncIOManagerProxy:
         self._instance = None
     
     def _get_instance(self):
-        if self._instance is None:
-            self._instance = AsyncIOManager()
-        return self._instance
+        return get_async_io_manager()  # 与单例同一缓存,不双份
     
     def __getattr__(self, name):
         return getattr(self._get_instance(), name)
@@ -565,9 +659,7 @@ class _SmartCacheProxy:
         self._instance = None
     
     def _get_instance(self):
-        if self._instance is None:
-            self._instance = SmartDataCache()
-        return self._instance
+        return get_smart_data_cache()  # 与单例同一缓存,不双份
     
     def __getattr__(self, name):
         return getattr(self._get_instance(), name)

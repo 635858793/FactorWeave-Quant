@@ -3,6 +3,7 @@ AI模型持续学习机制
 实现AI模型的在线学习和持续优化，支持模型性能监控和自动更新
 """
 
+from core.bool_parsing import strict_bool
 from loguru import logger
 import json
 import pickle
@@ -22,6 +23,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, Future
 import queue
+from core.cache_freshness import is_fresh_dt
 
 class LearningMode(Enum):
     """学习模式"""
@@ -361,7 +363,8 @@ class ModelVersionManager:
         self.storage_path = storage_path or self._get_default_storage_path()
         self.versions = {}  # model_id -> List[ModelVersion]
         self.active_versions = {}  # model_id -> version
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._load_degraded = False
         self._load_versions()
 
     def _get_default_storage_path(self) -> str:
@@ -399,7 +402,7 @@ class ModelVersionManager:
                             training_time=metrics_data.get('training_time'),
                             inference_time=metrics_data.get('inference_time'),
                             evaluation_source=metrics_data.get('evaluation_source', ''),
-                            assessed=bool(metrics_data.get('assessed', False))
+                            assessed=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(metrics_data.get('assessed', False))
                         )
 
                         version = ModelVersion(
@@ -410,10 +413,15 @@ class ModelVersionManager:
                             config=v_data.get('config', {}),
                             metadata=v_data.get('metadata', {}),
                             created_at=datetime.fromisoformat(v_data['created_at']),
-                            is_active=v_data.get('is_active', False),
-                            is_baseline=v_data.get('is_baseline', False)
+                            is_active=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(v_data.get('is_active', False)),
+                            is_baseline=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(v_data.get('is_baseline', False))
                         )
 
+                        if not self._metrics_valid(version):
+                            # 毒化条目隔离:NaN/超界/负样本不入册冒充可用
+                            self._load_degraded = True
+                            logger.error(f"版本加载校验失败隔离: {model_id} v{version.version}")
+                            continue
                         self.versions[model_id].append(version)
 
                         if version.is_active:
@@ -423,6 +431,8 @@ class ModelVersionManager:
 
         except Exception as e:
             logger.error(f"加载版本信息失败: {e}")
+            self._load_degraded = True
+            self.last_load_error = str(e)
 
     def _save_versions(self):
         """保存版本信息"""
@@ -464,8 +474,13 @@ class ModelVersionManager:
                     }
                     data[model_id].append(version_data)
 
-            with open(versions_file, 'w', encoding='utf-8') as f:
+            if getattr(self, '_load_degraded', False):
+                logger.error("版本表加载已降级,拒绝回写覆盖残缺状态")
+                return False
+            _tmp = versions_file.with_suffix(f'.json.{__import__("os").getpid()}.tmp')
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            _tmp.replace(versions_file)
             return True
         except Exception as e:
             logger.error(f"保存版本信息失败: {e}")
@@ -528,7 +543,7 @@ class ModelVersionManager:
 
         for version in self.versions[model_id]:
             if version.version == active_version_id:
-                return version
+                import copy as _c; return _c.deepcopy(version)
 
         return None
 
@@ -544,15 +559,17 @@ class ModelVersionManager:
 
         # 根据指定指标选择最佳版本
         if metric == 'accuracy':
-            return max(versions, key=lambda v: v.metrics.accuracy)
+            import copy as _c; return _c.deepcopy(max(versions, key=lambda v: v.metrics.accuracy))
         elif metric == 'f1_score':
-            return max(versions, key=lambda v: v.metrics.f1_score)
+            import copy as _c; return _c.deepcopy(max(versions, key=lambda v: v.metrics.f1_score))
         elif metric == 'precision':
-            return max(versions, key=lambda v: v.metrics.precision)
+            import copy as _c; return _c.deepcopy(max(versions, key=lambda v: v.metrics.precision))
         elif metric == 'recall':
-            return max(versions, key=lambda v: v.metrics.recall)
+            import copy as _c; return _c.deepcopy(max(versions, key=lambda v: v.metrics.recall))
         else:
-            return versions[-1]  # 返回最新版本
+            # 未知指标不静默选最新版冒充最佳,也不返活引用
+            logger.warning(f"get_best_version未知指标拒绝: {metric!r}")
+            return None
 
     def activate_version(self, model_id: str, version_id: str) -> bool:
         """激活指定版本"""
@@ -605,54 +622,48 @@ class ModelVersionManager:
 
     def get_version_history(self, model_id: str) -> List[ModelVersion]:
         """获取版本历史"""
-        return self.versions.get(model_id, [])
+        return __import__('copy').deepcopy(self.versions.get(model_id, []))
 
     def cleanup_old_versions(self, model_id: str, keep_count: int = 5) -> int:
-        """清理旧版本"""
-        try:
-            if model_id not in self.versions:
-                return 0
-
-            versions = self.versions[model_id]
-            if len(versions) <= keep_count:
-                return 0
-
-            # 按创建时间排序，保留最新的版本
-            versions.sort(key=lambda v: v.created_at, reverse=True)
-
-            # 保留活跃版本和基线版本
-            to_keep = []
-            to_remove = []
-
-            _prev_active = None
-            for _v in versions:
-                if _v.is_active:
-                    _prev_active = (_v.metadata.get('activation') or {}).get('previous_version')
-            for version in versions:
-                if version.is_active or version.is_baseline or version.version == _prev_active or len(to_keep) < keep_count:
-                    to_keep.append(version)
-                else:
-                    to_remove.append(version)
-
-            # 删除文件
-            removed_count = 0
-            for version in to_remove:
-                try:
-                    if os.path.exists(version.file_path):
-                        os.remove(version.file_path)
-                    removed_count += 1
-                except Exception as e:
-                    logger.error(f"删除模型文件失败 {version.file_path}: {e}")
-
-            # 更新版本列表
-            self.versions[model_id] = to_keep
-            self._save_versions()
-
-            return removed_count
-
-        except Exception as e:
-            logger.error(f"清理旧版本失败: {e}")
-            return 0
+        """清理旧版本;落盘失败返回-1并保留登记待对账,不报成功。"""
+        with self._lock:
+            try:
+                if model_id not in self.versions:
+                    return 0
+                versions = self.versions[model_id]
+                if len(versions) <= keep_count:
+                    return 0
+                versions = sorted(versions, key=lambda v: v.created_at, reverse=True)
+                to_keep, to_remove = [], []
+                _prev_active = None
+                for _v in versions:
+                    if _v.is_active:
+                        _prev_active = (_v.metadata.get('activation') or {}).get('previous_version')
+                for version in versions:
+                    if version.is_active or version.is_baseline or version.version == _prev_active or len(to_keep) < keep_count:
+                        to_keep.append(version)
+                    else:
+                        to_remove.append(version)
+                removed, failed = [], []
+                for version in to_remove:
+                    try:
+                        if os.path.exists(version.file_path):
+                            os.remove(version.file_path)
+                        removed.append(version)
+                    except Exception as e:
+                        logger.error(f"删除模型文件失败 {version.file_path}: {e}")
+                        failed.append(version)
+                _old = self.versions[model_id]
+                self.versions[model_id] = to_keep + failed
+                if not self._save_versions():
+                    # 文件已删但登记未落盘:保留登记(指向已删文件)待对账,明示失败
+                    self.versions[model_id] = _old
+                    logger.error("cleanup版本落盘失败,登记保留待对账")
+                    return -1
+                return len(removed)
+            except Exception as e:
+                logger.error(f"清理旧版本失败: {e}")
+                return -1
 
 
 class ContinuousLearningManager:
@@ -663,6 +674,8 @@ class ContinuousLearningManager:
 
         # 核心组件
         self.drift_detector = DataDriftDetector()
+        self._drift_detectors={}
+        self._task_seq=0
         self.performance_monitor = PerformanceMonitor()
         self.version_manager = ModelVersionManager(self.storage_path)
 
@@ -712,29 +725,25 @@ class ContinuousLearningManager:
         except Exception as e:
             logger.error(f"启动持续学习服务失败: {e}")
 
-    def stop(self):
-        """停止持续学习服务"""
+    def stop(self) -> bool:
+        """停止持续学习服务;调度线程未真停不关执行器返False。"""
         try:
             self.is_running = False
-
             if self.scheduler_thread:
                 self.scheduler_thread.join(timeout=5)
-
-            # 停止任务执行器
+            if self.scheduler_thread and self.scheduler_thread.is_alive():
+                logger.error("持续学习调度线程未真停"); return False
             self.task_executor.shutdown(wait=True)
-
-            logger.info("持续学习服务已停止")
-
+            logger.info("持续学习服务已停止"); return True
         except Exception as e:
-            logger.error(f"停止持续学习服务失败: {e}")
+            logger.error(f"停止持续学习服务失败: {e}"); return False
 
     def add_training_sample(self, model_id: str, sample: Dict[str, Any], is_reference: bool = False):
         """添加训练样本"""
         try:
-            if is_reference:
-                self.drift_detector.add_reference_sample(sample)
-            else:
-                self.drift_detector.add_current_sample(sample)
+            _det=self._drift_detectors.setdefault(model_id, DataDriftDetector())
+            if is_reference: _det.add_reference_sample(__import__('copy').deepcopy(sample))
+            else: _det.add_current_sample(__import__('copy').deepcopy(sample))
 
             # 检查是否需要触发学习
             self._check_learning_triggers(model_id)
@@ -782,7 +791,7 @@ class ContinuousLearningManager:
             )
 
             # 添加到任务队列（优先级队列，数字越小优先级越高）
-            self.learning_tasks.put((6 - priority, task))
+            self._task_seq+=1; self.learning_tasks.put((6 - priority, self._task_seq, task))
 
             logger.info(f"已触发学习任务: {task_id} (模型: {model_id}, 触发器: {trigger.value})")
 
@@ -802,7 +811,7 @@ class ContinuousLearningManager:
             performance_trend = self.performance_monitor.get_performance_trend(model_id)
 
             # 检查数据漂移
-            drift_result = self.drift_detector.detect_drift()
+            drift_result = self._drift_detectors.get(model_id, self.drift_detector).detect_drift() if model_id in self._drift_detectors else {'drift_detected':None,'assessed':False}
 
             # 检查性能退化
             degradation_result = self.performance_monitor.check_performance_degradation(model_id)
@@ -853,7 +862,7 @@ class ContinuousLearningManager:
             # 从队列获取任务
             if not self.learning_tasks.empty():
                 try:
-                    priority, task = self.learning_tasks.get_nowait()
+                    priority, _seq, task = self.learning_tasks.get_nowait()
 
                     # 提交任务执行
                     future = self.task_executor.submit(self._execute_learning_task, task)
@@ -882,7 +891,8 @@ class ContinuousLearningManager:
 
             task.completed_at = datetime.now()
             task.status = "completed" if result.get('success', False) else "failed"
-            task.progress = 1.0
+            if result.get('success', False):
+                task.progress = 1.0
             task.result = result
 
             # 如果训练成功，创建新版本
@@ -916,7 +926,6 @@ class ContinuousLearningManager:
                     f"模型 {task.model_id} 没有现有版本，且无训练数据可用，无法创建新版本。"
                 )
 
-            task.progress = 1.0
             return {
                 'success': False,
                 'error': '缺少真实训练数据源，无法执行模型训练',
@@ -938,13 +947,19 @@ class ContinuousLearningManager:
             model_dir.mkdir(parents=True, exist_ok=True)
             model_file = model_dir / f"model_{metrics.version}.pkl"
 
+            _model_obj=result.get('model') or result.get('model_obj')
             model_data = {
                 'model_id': task.model_id,
                 'version': metrics.version,
                 'training_config': task.config,
                 'metrics': asdict(metrics),
+                'model': _model_obj,
+                'feature_schema': result.get('feature_schema') or result.get('feature_columns'),
+                'metadata_only': _model_obj is None,
                 'created_at': datetime.now().isoformat()
             }
+            if _model_obj is None:
+                logger.warning(f"持续学习版本无模型本体,仅元数据不可激活: {task.model_id}")
 
             with open(model_file, 'wb') as f:
                 pickle.dump(model_data, f)
@@ -972,7 +987,7 @@ class ContinuousLearningManager:
 
             # 自动激活门:默认开去留待主人决策,但激活前必须过证据门——
             # 无样本/指标非法/仅 accuracy 单指标胜出不得自动换模型。
-            if self.config.get('auto_activation', True):
+            if _model_obj is not None and strict_bool(self.config.get('auto_activation', True)):
                 current_active = self.version_manager.get_active_version(task.model_id)
                 min_samples = int(self.config.get('auto_activation_min_samples', 30))
                 import math as _math
@@ -1056,12 +1071,12 @@ class ContinuousLearningManager:
         """检查学习触发条件"""
         try:
             # 检查数据漂移
-            drift_result = self.drift_detector.detect_drift()
+            drift_result = self._drift_detectors.get(model_id, self.drift_detector).detect_drift() if model_id in self._drift_detectors else {'drift_detected':None,'assessed':False}
             if drift_result.get('drift_detected', False):
                 # 去重/冷却:同模型1小时内不重复入队,防任务洪泛
                 _now = datetime.now()
                 _last = self._last_trigger_at.get(model_id)
-                if _last and (_now - _last).total_seconds() < 3600:
+                if _last and is_fresh_dt(_last, 3600, now=_now):
                     return
                 if any(t.model_id == model_id for t in self.active_tasks.values()):
                     return

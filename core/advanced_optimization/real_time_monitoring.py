@@ -664,7 +664,7 @@ class DeepOptimizationMonitor:
     def get_current_metrics(self) -> OptimizationMetrics:
         """获取当前指标"""
         with self._lock:
-            return self.current_metrics
+            return __import__('copy').deepcopy(self.current_metrics)
 
     def get_metrics_history(self, count: int = 100) -> List[OptimizationMetrics]:
         """获取历史指标"""

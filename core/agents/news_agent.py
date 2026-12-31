@@ -52,7 +52,7 @@ class NewsAnalysisResult:
     stock_code: str
     analysis_time: datetime
     news_count: int
-    sentiment_score: float = None  # -1 to 1; None=无数据未评估
+    sentiment_score: object  # -1 to 1; None=无数据未评估
     impact_analysis: Dict[str, float]
     key_themes: List[str]
     recommendations: List[str]
@@ -135,11 +135,14 @@ class NewsAnalysisAgent(BaseService):
             logger.debug(f"开始新闻分析: {stock_code}")
             
             # 检查缓存
-            cache_key = f"news_analysis_{stock_code}_{int(time.time() // self._cache_ttl)}"
+            import hashlib as _hl
+            _ctx = _hl.sha256(repr(sorted(context.items(), key=lambda x: str(x[0]))).encode()).hexdigest()[:12]
+            cache_key = f"news_analysis_{stock_code}_{_ctx}_{int(time.time() // self._cache_ttl)}"
             if cache_key in self._news_cache:
                 self._stats["cache_hits"] += 1
                 logger.debug(f"新闻分析缓存命中: {stock_code}")
-                return self._news_cache[cache_key]
+                import copy as _copy
+                return _copy.deepcopy(self._news_cache[cache_key])
             
             # 收集新闻数据
             news_items = await self._collect_news_data(stock_code, context)
@@ -161,8 +164,9 @@ class NewsAnalysisAgent(BaseService):
             analysis_result = await self._analyze_news_content(news_items, stock_code)
             analysis_result["has_real_data"] = has_real_data
             
-            # 缓存结果
-            self._news_cache[cache_key] = analysis_result
+            # 缓存结果:降级(情绪未知/价格代理)不入缓存毒化TTL窗口
+            if not analysis_result.get('degraded'):
+                self._news_cache[cache_key] = analysis_result
             self._stats["total_analyses"] += 1
             
             processing_time = time.time() - start_time
@@ -322,8 +326,13 @@ class NewsAnalysisAgent(BaseService):
 
     def _calculate_time_weight(self, publish_time: datetime) -> float:
         """计算时间权重"""
-        now = datetime.now()
-        hours_ago = (now - publish_time).total_seconds() / 3600
+        try:
+            now = datetime.now(publish_time.tzinfo) if getattr(publish_time, 'tzinfo', None) else datetime.now()
+            hours_ago = (now - publish_time).total_seconds() / 3600
+        except Exception:
+            return 0.0
+        if hours_ago < -1/60:  # 未来新闻不给最高权重
+            return 0.0
         
         # 时间衰减函数
         if hours_ago <= 1:

@@ -72,6 +72,19 @@ class AutoJIT:
             category: 函数分类
         """
         with self._lock:
+            if name not in self._jit_functions and len(self._jit_functions)>=512:
+                raise ValueError('AutoJIT注册表超512上限拒绝注册')
+            # 裸名串扰防护: 同名不同函数不得覆盖注册表,
+            # 否则先注册函数的 wrapper 会执行后注册者的函数体
+            _existing = self._jit_functions.get(name)
+            if _existing is not None and _existing.get('original') is not original_func:
+                _qual = f"{getattr(original_func, '__module__', '?')}.{getattr(original_func, '__qualname__', name)}"
+                name = f"{name}@{_qual}"
+                _n = 2
+                while name in self._jit_functions and self._jit_functions[name].get('original') is not original_func:
+                    name = f"{name}#{_n}"
+                    _n += 1
+                logger.warning(f"AutoJIT名称冲突,已消歧注册为: {name}")
             self._jit_functions[name] = {
                 'original': original_func,
                 'jit': jit_func,
@@ -95,7 +108,13 @@ class AutoJIT:
                 }
             
             logger.info(f"已注册JIT函数: {name} ({category})")
+            return name
     
+    def unregister_function(self,name):
+        with self._lock:
+            existed=name in self._jit_functions
+            self._jit_functions.pop(name,None); self._performance_stats.pop(name,None)
+            return existed
     def get_function(self, name: str) -> Optional[Callable]:
         """获取函数（自动选择JIT或原始版本）
         
@@ -117,12 +136,12 @@ class AutoJIT:
     def get_all_functions(self) -> Dict[str, Dict]:
         """获取所有注册的函数"""
         with self._lock:
-            return self._jit_functions.copy()
+            return __import__('copy').deepcopy(self._jit_functions)  # 内层dict隔离防换函数引用
     
     def get_performance_stats(self) -> Dict[str, Dict]:
         """获取性能统计信息"""
         with self._lock:
-            return self._performance_stats.copy()
+            return __import__('copy').deepcopy(self._performance_stats)
     
     def record_call(self, name: str, is_jit: bool, execution_time: float):
         """记录函数调用
@@ -203,7 +222,7 @@ def auto_jit(
     """
     def decorator(func: Callable) -> Callable:
         # 获取函数名称
-        func_name = name if name is not None else func.__name__
+        func_name = name if name is not None else f"{func.__module__}.{func.__qualname__}"
         
         # 创建JIT版本
         try:
@@ -215,7 +234,7 @@ def auto_jit(
             jit_created = False
         
         # 注册函数
-        auto_jit_instance.register_function(
+        func_name = auto_jit_instance.register_function(
             name=func_name,
             original_func=func,
             jit_func=jit_func,
@@ -346,6 +365,7 @@ def discover_and_register(module_name: str, pattern: str = "calculate_") -> List
         
         # 遍历模块中的所有函数
         for name, obj in inspect.getmembers(module, inspect.isfunction):
+            if getattr(obj,'__module__',None)!=module_name: continue
             # 检查函数名是否匹配模式
             if pattern in name.lower():
                 # 检查函数是否已经有auto_jit装饰器
@@ -356,7 +376,7 @@ def discover_and_register(module_name: str, pattern: str = "calculate_") -> List
                 # 尝试创建JIT版本
                 try:
                     # 自动添加装饰器
-                    decorated_func = auto_jit(name=name, category="auto_discovered")(obj)
+                    decorated_func = auto_jit(name=f"{module_name}.{name}", category="auto_discovered")(obj)
                     
                     # 替换模块中的函数
                     setattr(module, name, decorated_func)

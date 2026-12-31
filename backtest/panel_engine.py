@@ -72,12 +72,23 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     research that must not use any same-day information can pass
     use_volume_gate=False and rely on tradestatus alone.
     """
+    from core.bool_parsing import strict_bool as _sb
+    use_volume_gate = _sb(use_volume_gate)
+    prev_is_shifted_close = _sb(prev_is_shifted_close)
     price = np.asarray(exec_price, dtype=np.float64)
     if price.ndim != 2:
         raise ValueError("exec_price must be a (T, N) panel")
     t_bars, n = price.shape
     if len(codes) != n:
         raise ValueError("codes length must match panel columns")
+    for _nm, _arr in (("prev_close",prev_close),("volume",volume),
+                      ("tradestatus",tradestatus),("is_st",is_st),("no_limit",no_limit)):
+        if _arr is not None and np.shape(_arr) != price.shape:
+            raise ValueError(f"{_nm} panel shape must match exec_price")
+    if is_st is not None and np.asarray(is_st).dtype != bool:
+        _st_raw = np.asarray(is_st)
+        if not np.isin(_st_raw, (0,1,True,False)).all():
+            raise ValueError("is_st must be boolean/0/1, string 'false' rejected")
 
     pct = np.full(n, np.nan)
     known = np.zeros(n, dtype=bool)
@@ -156,8 +167,8 @@ def _masks_njit(price, prev, vol, ts, st, pct, pct_st, known, has_vol, has_ts, h
             if not (p == p and p > 0.0 and p != np.inf):
                 continue
             tsv = ts[i, j] if has_ts else np.nan
-            if tsv == tsv and tsv == 0.0:
-                continue
+            if has_ts and not (tsv == 1.0):
+                continue  # NaN/负/非1状态未知或停牌,fail-closed
             if has_vol[j]:
                 vv = vol[i, j]
                 if not (vv == vv and vv > 0.0 and vv != np.inf):
@@ -182,6 +193,7 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
         pos = 0.0
         buy_bar = -1
         pending = 0.0
+        pending_age = 0
         trades = 0
         fees = 0.0
         divs = 0.0
@@ -220,12 +232,18 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
                 if br != 0.0:
                     pos = pos * (1.0 + br)
             signal = signals[i - 1, j] if i > 0 else 0.0
+            _from_pending = False
             if signal == 0.0 and pending != 0.0:
-                signal = pending
+                pending_age += 1
+                if pending_age > 20:
+                    pending = 0.0; pending_age = 0  # 陈旧信号过期不执行
+                else:
+                    signal = pending; _from_pending = True
             elif signal != 0.0:
-                pending = 0.0
+                pending = 0.0; pending_age = 0
             price = exec_price[i, j]
             unaffordable = False
+            _pos_before = pos
             # Slippage crossing the limit price = no fill (queue at
             # limit), NOT a clamped fill at the limit price: clamping
             # erased slippage and fabricated limit-price fills.
@@ -258,7 +276,7 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
                         fees += fee
                         buy_bar = i
                         trades += 1
-            elif signal == -1.0 and pos > 0.0 and can_sell[i, j] and i > buy_bar:
+            elif signal == -1.0 and pos > 0.0 and can_sell[i, j] and ((date_ord[i] > date_ord[buy_bar]) if (buy_bar>=0 and date_ord[i]>0 and date_ord[buy_bar]>0) else i > buy_bar):
                 ep = price * (1.0 - slippage_pct)
                 ld = limit_down[i, j]
                 if ld == ld and ep < ld:
@@ -300,7 +318,7 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
                     fees += fee
                     buy_bar = i
                     trades += 1
-            elif signal == 1.0 and pos < 0.0 and can_buy[i, j] and i > buy_bar:
+            elif signal == 1.0 and pos < 0.0 and can_buy[i, j] and ((date_ord[i] > date_ord[buy_bar]) if (buy_bar>=0 and date_ord[i]>0 and date_ord[buy_bar]>0) else i > buy_bar):
                 ep = price * (1.0 + slippage_pct)
                 lu = limit_up[i, j]
                 if lu == lu and ep > lu:
@@ -313,15 +331,19 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
                     fees += fee
                     pos = 0.0
                     trades += 1
-            if signal != 0.0 and ((pos > 0.0 and signal == -1.0)
+            _closed_this_bar = (_pos_before != 0.0 and pos == 0.0)
+            if signal != 0.0 and not _closed_this_bar and ((pos > 0.0 and signal == -1.0)
                                   or (pos < 0.0 and signal == 1.0)
                                   or (pos == 0.0 and signal != 0.0)):
                 if not unaffordable and not (pos == 0.0 and signal == -1.0
                                              and not allow_short):
+                    # 重试被挡不续期,否则20bar过期永不触发
                     pending = signal
+                    if not _from_pending:
+                        pending_age = 0
             positions[i, j] = pos
             mp = mark_price[i, j]
-            if mp == mp and mp > 0.0:
+            if mp == mp and mp > 0.0 and mp != np.inf:
                 last_mark = mp
             # R8: 停牌/缺失 bar 估值沿用上一有效价,不把持仓估成 0
             equity[i, j] = cash + pos * last_mark
@@ -349,13 +371,14 @@ class PanelResult:
     cost_model: object = None
     stamp_rate_last: float = None     # stamp rate on final bar
     warnings: tuple = ()
+    last_mark_age_bars: np.ndarray = None  # 末bar距最后有效mark的bar数,陈旧估值披露
 
     @property
     def final_equity(self) -> np.ndarray:
         """Mark-to-market final equity (open positions at last close,
         BEFORE terminal liquidation costs). Use performance() for the
         liquidation-adjusted figure."""
-        return self.equity[-1] if len(self.equity) else np.zeros(len(self.codes))
+        return self.equity[-1].copy() if len(self.equity) else np.zeros(len(self.codes))  # 副本防视图毒化
 
     def liquidation_equity(self) -> np.ndarray:
         """Final equity after force-liquidating open positions at the
@@ -373,7 +396,7 @@ class PanelResult:
                  else self.stamp_rate_last)
         for j in range(len(pos)):
             if pos[j] == 0 or not (self.last_mark[j] > 0):
-                out[j] = mark_eq[j] if pos[j] != 0 else out[j]
+                out[j] = float('nan') if pos[j] != 0 else out[j]  # 无mark未评估不冒充现金权益
                 continue
             if pos[j] > 0:  # sell: slippage down + stamp
                 ep = self.last_mark[j] * (1.0 - cm.slippage_pct)
@@ -394,6 +417,8 @@ class PanelResult:
         adjusted; mark_total_return keeps the old mark-only figure.
         Drawdown peak is seeded with initial_capital (seeding with
         eq[0] hid any first-bar loss below initial capital)."""
+        if isinstance(initial_capital, bool) or not np.isfinite(initial_capital) or initial_capital <= 0:
+            raise ValueError(f"initial_capital须有限为正: {initial_capital!r}")
         eq = self.equity
         if eq.size == 0:
             return {"final_equity": np.zeros(len(self.codes)),
@@ -405,6 +430,7 @@ class PanelResult:
         max_dd = np.zeros(eq.shape[1])
         _max_drawdown_njit(np.ascontiguousarray(eq), max_dd,
                            float(initial_capital))
+        max_dd = np.where(np.isfinite(eq).all(axis=0), max_dd, np.nan)  # NaN权益回撤未评估不假0
         liq = self.liquidation_equity()
         return {
             "final_equity": eq[-1].copy(),
@@ -420,6 +446,8 @@ class PanelResult:
                           else self.div_gross.copy()),
             "div_tax_paid": (None if self.div_tax_paid is None
                              else self.div_tax_paid.copy()),
+            "last_mark_age_bars": (None if self.last_mark_age_bars is None else self.last_mark_age_bars.copy()),
+            "position_semantics": "all_in_all_out",  # 无部分平仓/加仓,分批策略勿用此引擎冒充
         }
 
 
@@ -456,9 +484,14 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         raise ValueError("open/close/signals panels must share shape")
     if open_price.ndim != 2 or len(codes) != open_price.shape[1]:
         raise ValueError("codes length must match panel columns")
-    if not (initial_capital > 0):
-        raise ValueError("initial_capital must be positive")
-    if not (0 < position_size <= 1.0):
+    if len(set(map(str,codes))) != len(codes):
+        raise ValueError("codes重复列拒绝重复计资本")
+    if open_price.shape[0] == 0 or open_price.shape[1] == 0:
+        raise ValueError("empty panel (T=0 or N=0) not evaluable")
+    import math as _m
+    if isinstance(initial_capital,bool) or not _m.isfinite(float(initial_capital)) or not (initial_capital > 0):
+        raise ValueError("initial_capital must be finite positive")
+    if isinstance(position_size,bool) or not _m.isfinite(float(position_size)) or not (0 < position_size <= 1.0):
         raise ValueError("position_size must be in (0, 1]; leverage unsupported")
     for _name, _arr in (("prev_close", prev_close), ("volume", volume),
                         ("tradestatus", tradestatus), ("is_st", is_st),
@@ -478,9 +511,13 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
             _a = np.asarray(_arr, dtype=np.float64)
             if not np.isfinite(_a).all():
                 raise ValueError(f"{_name} must be finite (no NaN/inf)")
-            if _name == "bonus_ratio" and (_a <= -1.0).any():
-                raise ValueError("bonus_ratio must be > -1 (position sign flip)")
+            if _name == "bonus_ratio" and ((_a <= -1.0) | (_a > 10.0)).any():
+                raise ValueError("bonus_ratio must be in (-1,10]")
+            if _name == "cash_div" and (_a < 0).any():
+                raise ValueError("cash_div must be >= 0")
     t_bars, n = open_price.shape
+    if t_bars * n > 200_000_000:
+        raise ValueError(f"panel T*N={t_bars*n}超2亿格字节预算,分块codes再跑")
     shifted = prev_close is None
     masks = build_gate_masks(codes, open_price,
                              prev_close=close_price if shifted else prev_close,
@@ -500,8 +537,10 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     div_received = np.zeros(n)
     cash_end = np.zeros(n); last_mark = np.zeros(n)
     div_gross = np.zeros(n); div_tax_paid = np.zeros(n)
-    if dates is not None and len(list(dates)) != t_bars:
-        raise ValueError("dates length must match panel rows")
+    if dates is not None:
+        dates = list(dates)
+        if len(dates) != t_bars:
+            raise ValueError("dates length must match panel rows")
     _stamp_rates = stamp_tax_rates_for_dates(dates, cm.stamp_tax_pct)
     if _stamp_rates is None:
         _stamp_rates = np.full(t_bars, cm.stamp_tax_pct)
@@ -510,7 +549,7 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     # ex-date (<=30d 20%, <=365d 10%, >365d 0%; unknown = 20%).
     _div_tax_override = -1.0 if dividend_tax_pct is None \
         else float(dividend_tax_pct)
-    if dividend_tax_pct is not None and not (0.0 <= _div_tax_override <= 1.0):
+    if dividend_tax_pct is not None and (isinstance(dividend_tax_pct,bool) or not (0.0 <= _div_tax_override <= 1.0)):
         raise ValueError("dividend_tax_pct must be in [0, 1]")
     _date_ord = np.zeros(t_bars, dtype=np.int64)
     if dates is not None:
@@ -526,13 +565,21 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
                     if len(_ss) == 8 and _ss.isdigit():
                         _ss = f"{_ss[:4]}-{_ss[4:6]}-{_ss[6:]}"
                     _date_ord[_i] = _dt.date.fromisoformat(_ss[:10]).toordinal()
-            except Exception:
-                _date_ord[_i] = 0
+            except Exception as _e:
+                raise ValueError(f"panel dates[{_i}] unparseable: {_d!r}") from _e
+    if dates is not None and len(_date_ord)>1 and (np.diff(_date_ord) <= 0).any():
+        raise ValueError('panel dates must be strictly increasing (duplicate dates double-count)')
     _warnings = []
+    _unknown = [c for c in codes if infer_market(c) is None]
+    if _unknown:
+        _warnings.append(f"unknown_market_codes_no_trade: {_unknown[:20]}")
     if volume is not None and use_volume_gate:
         _warnings.append(
             "volume gate uses full-day volume (EOD-known); it only "
             "blocks fills, pass use_volume_gate=False for strict PIT")
+    _warnings.append(
+        "pending_semantics: gate-blocked signal carried up to 20 bars "
+        "then expires (vectorized/standard engines do not expire)")
     if dates is None:
         _warnings.append(
             "no dates: stamp tax not historically segmented, "
@@ -551,7 +598,16 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         np.ascontiguousarray(_stamp_rates),
         np.ascontiguousarray(_date_ord), float(_div_tax_override),
         cash_end, last_mark, div_gross, div_tax_paid)
-    return PanelResult(equity=equity, positions=positions,
+    _valid_mark = np.isfinite(close_price) & (close_price > 0)
+    _age = np.full(n, t_bars, dtype=np.int64)
+    for _j in range(n):
+        _idx = np.flatnonzero(_valid_mark[:, _j])
+        if len(_idx):
+            _age[_j] = (t_bars - 1) - int(_idx[-1])
+    _stale = [str(codes[_j]) for _j in range(n) if _age[_j] > 20 and positions[-1, _j] != 0]
+    if _stale:
+        _warnings.append(f"stale_mark_over_20_bars_open_positions: {_stale[:20]}")
+    return PanelResult(equity=equity, positions=positions, last_mark_age_bars=_age,
                        trade_count=trade_count, fees_paid=fees_paid,
                        div_received=div_received, codes=list(codes),
                        cash_end=cash_end, last_mark=last_mark,
@@ -573,9 +629,10 @@ def _ema_cross_signals(close, fast, slow, signals):
         es = 0.0
         seeded = False
         prev_diff = 0.0
+        valid_count = 0
         for i in range(t_bars):
             c = close[i, j]
-            if c == c and c > 0.0:
+            if c == c and c > 0.0 and c < 1.7976931348623157e308:
                 if not seeded:
                     # R8: 首行 NaN(上市前填充)不能毒化 EMA 状态
                     ef = c
@@ -585,7 +642,8 @@ def _ema_cross_signals(close, fast, slow, signals):
                     ef = af * c + (1.0 - af) * ef
                     es = asl * c + (1.0 - asl) * es
                 diff = ef - es
-                if i >= slow:
+                valid_count += 1
+                if valid_count > slow:
                     if prev_diff <= 0.0 and diff > 0.0:
                         signals[i, j] = 1.0
                     elif prev_diff >= 0.0 and diff < 0.0:
@@ -600,6 +658,8 @@ def ema_cross_signals(close: np.ndarray, fast: int = 12,
     Warmup: no signals before bar `slow`. NaN closes carry the EMA
     state forward without emitting a signal that bar.
     """
+    if isinstance(fast,bool) or isinstance(slow,bool) or int(fast)!=fast or int(slow)!=slow or fast <= 0 or slow <= 0 or fast >= slow:
+        raise ValueError("EMA fast/slow must be positive ints with fast<slow")
     close = np.ascontiguousarray(close, dtype=np.float64)
     signals = np.zeros_like(close)
     if close.size:
@@ -628,6 +688,8 @@ def dividend_cross_check(codes, open_price, close_price, signals,
                              initial_capital=initial_capital,
                              cost_model=cost_model, dividend_tax_pct=0.0)
     f = np.asarray(adj_factor, dtype=np.float64)
+    if f.shape != np.asarray(open_price).shape or not np.all(np.isfinite(f)) or np.any(f <= 0):
+        raise ValueError("adj_factor须与价格同形且有限为正")
     adj = run_panel_backtest(codes, open_price * f, close_price * f, signals,
                              initial_capital=initial_capital,
                              cost_model=cost_model)
@@ -636,12 +698,12 @@ def dividend_cross_check(codes, open_price, close_price, signals,
                        (adj.final_equity - raw.final_equity)
                        / np.abs(raw.final_equity), np.nan)
     return {
-        "raw_final_equity": raw.final_equity,
-        "adj_final_equity": adj.final_equity,
+        "raw_final_equity": raw.final_equity.copy(),
+        "adj_final_equity": adj.final_equity.copy(),
         "rel_diff": rel,
-        "raw_trade_count": raw.trade_count,
-        "adj_trade_count": adj.trade_count,
-        "div_received": raw.div_received,
+        "raw_trade_count": raw.trade_count.copy(),
+        "adj_trade_count": adj.trade_count.copy(),
+        "div_received": raw.div_received.copy(),
         "note": "adjusted run lot/min-commission are approximate; "
                 "diff is a reconciliation tolerance, not proof of error",
     }

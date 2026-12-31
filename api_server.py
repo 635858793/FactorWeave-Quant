@@ -70,9 +70,15 @@ def _json_safe(o):
 class _LazyDataManager:
     """Import/init DB on first use, not at module import (Docker health)."""
     _real = None
+    _init_error = None
     def _get(self):
         if _LazyDataManager._real is None:
-            _LazyDataManager._real = get_unified_data_manager()
+            try:
+                _LazyDataManager._real = get_unified_data_manager()
+                _LazyDataManager._init_error = None
+            except Exception as e:
+                _LazyDataManager._init_error = str(e)
+                raise
         return _LazyDataManager._real
     def __getattr__(self, name):
         return getattr(self._get(), name)
@@ -182,6 +188,10 @@ def rate_limit_check(client_ip: str, max_requests: int = 60, window: int = 60) -
             for ip in [k for k, v in _rate_limit_store.items()
                        if not v or now - v[-1] >= window]:
                 del _rate_limit_store[ip]
+            while len(_rate_limit_store) >= 10000 and client_ip not in _rate_limit_store:
+                _oldest = min(_rate_limit_store,
+                              key=lambda k: _rate_limit_store[k][-1] if _rate_limit_store[k] else 0)
+                del _rate_limit_store[_oldest]  # 硬顶淘汰最旧,活跃churn不无界
         _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < window]
         if len(_rate_limit_store[client_ip]) >= max_requests:
             return False
@@ -284,6 +294,8 @@ def health_check():
         degraded.append("backtest_engine_unavailable")
     if AnalysisService is None:
         degraded.append("analysis_service_unavailable")
+    if _LazyDataManager._init_error:
+        degraded.append("data_manager_init_failed")
     # do not leak key-config state to unauthenticated health probes
     return {"status": "degraded" if degraded else "healthy",
             "service": "FactorWeave-Quant UI API", "degraded": degraded}
@@ -298,6 +310,10 @@ def readiness_check():
         degraded.append("backtest_engine_unavailable")
     if AnalysisService is None:
         degraded.append("analysis_service_unavailable")
+    try:
+        data_manager._get()
+    except Exception:
+        degraded.append("data_manager_init_failed")
     if degraded:
         raise HTTPException(status_code=503, detail={"status": "not_ready", "degraded": degraded})
     return {"status": "ready", "degraded": []}
@@ -360,7 +376,7 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
         #             'portfolio_data': {code: List[Dict] 或 {data: List[Dict]}},
         #             'portfolio_weights': {code: weight}, 'rebalance_frequency': 'M',
         #             'initial_capital': 1000000, 'backtest_level': 'professional' }
-        if params.get('portfolio_mode') and params.get('portfolio_data'):
+        if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('portfolio_mode')) and params.get('portfolio_data'):
             return _run_portfolio_backtest(params, request)
 
         stock_data = params.get('data', [])
@@ -379,6 +395,9 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
 
         signal_col = params.get('signal_col', 'signal')
         if signal_col not in df.columns:
+            # 缺信号列静默全填0会把传错列名伪装成零交易策略成功
+            if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('allow_no_signal')):
+                raise HTTPException(status_code=400, detail=f"缺少信号列: {signal_col}")
             df[signal_col] = 0.0
 
         price_col = params.get('price_col', 'close')
@@ -394,8 +413,8 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
 
         engine = UnifiedBacktestEngine(
             backtest_level=BacktestLevel.PROFESSIONAL if BacktestLevel else None,
-            use_vectorized_engine=params.get('use_vectorized_engine', True),
-            auto_select_engine=params.get('auto_select_engine', True)
+            use_vectorized_engine=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_vectorized_engine', True), default=True),
+            auto_select_engine=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('auto_select_engine', True), default=True)
         )
 
         _mark_compute_started(request)
@@ -575,7 +594,7 @@ def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> 
                     trading_volumes=first_volumes
                 )
 
-        return {"result": "success", "metrics": metrics}
+        return {"result": "success", "metrics": _json_safe(metrics)}
 
     except HTTPException:
         raise
@@ -621,8 +640,8 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
             if container:
                 analysis_service = container.get_service('AnalysisService')
                 if analysis_service:
-                    if kline_data:
-                        _mark_compute_started(request)
+                    # 迭代101: 服务端取数路径同样标记计算开始, 防失败退款绕过计量
+                    _mark_compute_started(request)
                     return await analysis_service.analyze_stock(
                         stock_code=stock_code,
                         analysis_type=analysis_type,
@@ -686,11 +705,16 @@ def ai_select_stocks(params: Dict[str, Any], request: Request = None):
     if df is None or df.empty:
         raise HTTPException(status_code=400, detail="数据全部无效或缺失关键字段")
     selector = AIStockSelector(model_type=model_type)
-    selected = selector.select_stocks(df, criteria)
+    try:
+        selected = selector.select_stocks(df, criteria)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=_safe_err(e))
+    _expl_codes = list(selected)[:500]  # 解释逐股计算上限(迭代102)
     explanations = {code: selector.explain_selection(
-        code) for code in selected}
+        code) for code in _expl_codes}
     # 本接口从不训练/加载模型: 明示仅因子过滤, 不冒充 AI 预测
     return {"selected": selected, "explanations": explanations,
+            "explanations_truncated": len(selected) > len(_expl_codes),
             "degraded": True, "model_trained": False,
             "note": "未训练模型, 仅按 criteria 因子过滤"}
 
@@ -728,6 +752,10 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
             raise HTTPException(status_code=422, detail="candidate_strategies 须为字符串列表")
         if params.get('risk_preference', 'moderate') not in ('conservative','moderate','aggressive'):
             raise HTTPException(status_code=422, detail="risk_preference 非法")
+        if params.get('market_condition', 'unknown') not in ('bull','bear','sideways','unknown'):
+            raise HTTPException(status_code=422, detail="market_condition 非法")
+        if params.get('time_horizon', 'medium') not in ('short','medium','long'):
+            raise HTTPException(status_code=422, detail="time_horizon 非法")
         strategy_service = get_strategy_service()
         if not strategy_service:
             raise HTTPException(status_code=503, detail={
@@ -737,8 +765,13 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
         
         # 获取候选策略列表
         candidate_strategies = params.get('candidate_strategies')
+        _cand_truncated = False
         if candidate_strategies:
-            candidate_strategies = list(dict.fromkeys(candidate_strategies))[:50]
+            if isinstance(candidate_strategies, (str, bytes)) or not isinstance(candidate_strategies, (list, tuple)):
+                raise HTTPException(status_code=422, detail="candidate_strategies须为策略ID列表")
+            _dedup = list(dict.fromkeys(str(c) for c in candidate_strategies))
+            _cand_truncated = len(_dedup) > 50
+            candidate_strategies = _dedup[:50]
         if not candidate_strategies:
             # 如果没有指定候选策略，获取所有可用策略
             all_strategies = []
@@ -785,8 +818,10 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
                     avg_drawdown = perf_stats.get('avg_max_drawdown')
                     consistency = evaluation.get('consistency_score')
                     risk_adj_return = evaluation.get('risk_adjusted_return')
-                    if any(v is None for v in (avg_return, avg_sharpe, avg_drawdown,
-                                               consistency, risk_adj_return)):
+                    if any(v is None or isinstance(v, bool) or not isinstance(v, (int, float))
+                           or not np.isfinite(float(v))
+                           for v in (avg_return, avg_sharpe, avg_drawdown,
+                                     consistency, risk_adj_return)):
                         strategy_scores[strategy_id] = {
                             'score': None, 'data_quality': 'insufficient_data',
                             'valid_counts': evaluation.get('valid_counts'),
@@ -911,7 +946,7 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
             'condition': market_condition,
             'source': 'user_input', 'verified': False,
             'timestamp': datetime.now().isoformat(),
-            'note': '市场条件为用户输入，未经系统分析验证'
+            'used_in_scoring': False, 'note': '市场条件为用户输入，未经验证且不参与评分'
         }
         
         # 风险指标
@@ -925,8 +960,12 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
                 'consistency': eval_data.get('consistency_score')
             }
         
+        _failed_n = len(strategy_scores) - len(_scored)
         return {
-            "status": "ok",
+            "status": "partial" if _failed_n else "ok",
+            "degraded": bool(_failed_n),
+            "scored_count": len(_scored), "failed_count": _failed_n,
+            "candidates_truncated": _cand_truncated,
             "recommended": recommended,
             "confidence": None, "confidence_calibrated": False,
             "relative_score": (round(relative_score, 2) if relative_score is not None else None),
@@ -1041,10 +1080,9 @@ def ai_optimize_params(params: Dict[str, Any], request: Request = None):
                 if not isinstance(result, dict) or result.get('error'):
                     raise ValueError("回测无有效结果")
                 score = result.get('sharpe_ratio')
-                if score is None or not np.isfinite(float(score)):
-                    score = result.get('total_return')
-                if score is None or not np.isfinite(float(score)):
-                    raise ValueError("回测分数缺失/非有限,缺分不填0选最优")
+                if score is None or isinstance(score, bool) or not np.isfinite(float(score)):
+                    # 不回退total_return与他人sharpe跨口径比大小;缺分组合剔除
+                    raise ValueError("回测sharpe缺失/非有限,缺分不换指标选最优")
 
                 logger.debug(f"  组合 {idx+1}/{total_combinations}: {current_params} → score={score:.4f}")
 
@@ -1070,11 +1108,17 @@ def ai_optimize_params(params: Dict[str, Any], request: Request = None):
                 detail="所有参数组合回测均失败，请检查数据和策略配置")
 
         logger.info(f"AI参数优化完成: 策略={strategy}, 最优参数={best_params}, 最优分数={best_score:.4f}")
+        _failed = sum(1 for h in optimization_history if h['score'] is None)
         return _json_safe({
-            "result": "success",
+            "result": "success" if _failed == 0 else "partial",
+            "degraded": bool(_failed),
+            "total_combinations": total_combinations,
+            "failed_count": _failed,
             "best_params": best_params,
             "best_score": float(best_score),
-            "history": optimization_history[:10]
+            "score_metric": "sharpe_ratio",
+            "history": optimization_history[:10],
+            "history_truncated": len(optimization_history) > 10,
         })
 
     except HTTPException:
@@ -1094,20 +1138,35 @@ def _generate_strategy_signals(
     df = df.copy()
     df['signal'] = 0
 
+    def _pos_int(name, default):
+        v = params.get(name, default)
+        if isinstance(v, bool) or int(v) != v or int(v) <= 0:
+            raise ValueError(f"参数 {name} 须为正整数: {v!r}")
+        return int(v)
+    def _finite(name, default):
+        v = float(params.get(name, default))
+        if not np.isfinite(v):
+            raise ValueError(f"参数 {name} 须为有限数")
+        return v
+
     strategy_lower = strategy.lower()
 
     if 'ma' in strategy_lower or '均线' in strategy:
-        fast = params.get('fast', 5)
-        slow = params.get('slow', 20)
+        fast = _pos_int('fast', 5)
+        slow = _pos_int('slow', 20)
+        if fast >= slow:
+            raise ValueError("fast 须小于 slow")
         df['ma_fast'] = df['close'].rolling(window=fast).mean()
         df['ma_slow'] = df['close'].rolling(window=slow).mean()
         df.loc[df['ma_fast'] > df['ma_slow'], 'signal'] = 1
         df.loc[df['ma_fast'] < df['ma_slow'], 'signal'] = -1
 
     elif 'macd' in strategy_lower:
-        fast = params.get('fast', 12)
-        slow = params.get('slow', 26)
-        signal_period = params.get('signal', 9)
+        fast = _pos_int('fast', 12)
+        slow = _pos_int('slow', 26)
+        if fast >= slow:
+            raise ValueError("fast 须小于 slow")
+        signal_period = _pos_int('signal', 9)
         ema_fast = df['close'].ewm(span=fast, adjust=False).mean()
         ema_slow = df['close'].ewm(span=slow, adjust=False).mean()
         df['macd_line'] = ema_fast - ema_slow
@@ -1116,9 +1175,11 @@ def _generate_strategy_signals(
         df.loc[df['macd_line'] < df['macd_signal'], 'signal'] = -1
 
     elif 'rsi' in strategy_lower:
-        period = params.get('period', 14)
-        oversold = params.get('oversold', 30)
-        overbought = params.get('overbought', 70)
+        period = _pos_int('period', 14)
+        oversold = _finite('oversold', 30)
+        overbought = _finite('overbought', 70)
+        if not (0 <= oversold < overbought <= 100):
+            raise ValueError("须 0<=oversold<overbought<=100")
         delta = df['close'].diff()
         gain = delta.where(delta > 0, 0.0)
         loss = -delta.where(delta < 0, 0.0)
@@ -1130,8 +1191,10 @@ def _generate_strategy_signals(
         df.loc[df['rsi'] > overbought, 'signal'] = -1
 
     elif 'bb' in strategy_lower or '布林' in strategy:
-        period = params.get('period', 20)
-        std_dev = params.get('std_dev', 2)
+        period = _pos_int('period', 20)
+        std_dev = _finite('std_dev', 2)
+        if std_dev <= 0:
+            raise ValueError("std_dev 须为正")
         df['bb_mid'] = df['close'].rolling(window=period).mean()
         bb_std = df['close'].rolling(window=period).std()
         df['bb_upper'] = df['bb_mid'] + std_dev * bb_std
@@ -1140,12 +1203,8 @@ def _generate_strategy_signals(
         df.loc[df['close'] > df['bb_upper'], 'signal'] = -1
 
     else:
-        fast = params.get('fast', 5)
-        slow = params.get('slow', 20)
-        df['ma_fast'] = df['close'].rolling(window=fast).mean()
-        df['ma_slow'] = df['close'].rolling(window=slow).mean()
-        df.loc[df['ma_fast'] > df['ma_slow'], 'signal'] = 1
-        df.loc[df['ma_fast'] < df['ma_slow'], 'signal'] = -1
+        # 未知策略不得静默冒充双均线优化出最优参数
+        raise ValueError(f"未知策略: {strategy}")
 
     df['signal'] = df['signal'].fillna(0)
     return df
@@ -1181,6 +1240,12 @@ def ai_diagnosis(params: Dict[str, Any]):
             v = result.get(k)
             return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(float(v)) else None
         total_return, sharpe_ratio, max_drawdown, win_rate, volatility = (_num(k) for k in _known)
+        # 单位统一为百分数:小数口径(abs<=2)乘100;win_rate百分数(>1)除100,超界未评估
+        def _pct(v):
+            return None if v is None else (v * 100 if abs(v) <= 2 else v)
+        total_return, max_drawdown, volatility = _pct(total_return), _pct(max_drawdown), _pct(volatility)
+        if win_rate is not None:
+            win_rate = win_rate / 100 if 1 < win_rate <= 100 else (win_rate if 0 <= win_rate <= 1 else None)
         _missing = [k for k in _known if _num(k) is None]
 
         if total_return is not None and total_return < 0:
@@ -1262,8 +1327,6 @@ def get_strategy_performance_metrics():
         return {'status': 'degraded' if metrics.get('degraded') else 'success', 'data': metrics}
     except HTTPException:
         raise
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"获取性能指标失败: {e}")
         raise HTTPException(status_code=500, detail="获取性能指标失败")
@@ -1293,8 +1356,6 @@ def get_strategy_performance_report():
         if not isinstance(report, dict) or report.get('error'):
             raise HTTPException(status_code=503, detail="性能报告不可用")
         return {'status': 'degraded' if report.get('degraded') else 'success', 'data': report}
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -1334,8 +1395,6 @@ def get_strategy_health_status():
             'alerts': threshold_checks.get('alerts', []),
             'timestamp': datetime.now().isoformat()
         }
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -1409,8 +1468,6 @@ def get_strategy_templates(
         }
     except HTTPException:
         raise
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"获取策略模板失败: {e}")
         raise HTTPException(status_code=500, detail="获取策略模板失败")
@@ -1455,8 +1512,6 @@ def get_strategy_template(template_id: str, request: Request):
                 'updated_at': template.updated_at.isoformat()
             }
         }
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -1595,8 +1650,6 @@ def update_strategy_template(template_id: str, params: Dict[str, Any], request: 
             }
     except HTTPException:
         raise
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"更新策略模板失败: {e}")
         raise HTTPException(status_code=500, detail="更新策略模板失败")
@@ -1671,7 +1724,8 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any], request: R
         if config:
             # 保存策略配置
             success = strategy_service.create_strategy_config(
-                config.strategy_id, config.plugin_type, config.parameters, config.metadata)
+                config.strategy_id, config.plugin_type, config.parameters, config.metadata,
+                owner_id=_owner_id(request))
             # R5: apply只构造不注册;撞已有ID不得假成功(他人配置冒充)
             
             if success:
@@ -1746,8 +1800,6 @@ def get_strategy_groups(request: Request, limit: int = Query(default=100, ge=1, 
         }
     except HTTPException:
         raise
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"获取策略分组失败: {e}")
         raise HTTPException(status_code=500, detail="获取策略分组失败")
@@ -1788,8 +1840,6 @@ def get_strategy_group(group_id: str, request: Request):
                 'created_at': group.created_at.isoformat()
             }
         }
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -1961,8 +2011,6 @@ def update_strategy_group(group_id: str, params: Dict[str, Any], request: Reques
                 'status': 'error',
                 'message': '分组更新失败，可能是内置分组'
             }
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -2196,6 +2244,8 @@ def add_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Request
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         tags = params.get('tags', [])
+        if not tags:
+            raise HTTPException(status_code=400, detail="tags不能为空")
         success = strategy_service.add_strategy_tags(strategy_id, tags, owner_id=_owner_id(request))
         
         if success:
@@ -2242,6 +2292,8 @@ def remove_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Requ
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         tags = params.get('tags', [])
+        if not tags:
+            raise HTTPException(status_code=400, detail="tags不能为空")
         success = strategy_service.remove_strategy_tags(strategy_id, tags, owner_id=_owner_id(request))
         
         if success:
@@ -2295,17 +2347,22 @@ def batch_update_strategy_group(params: Dict[str, Any], request: Request):
         
         updated_count = strategy_service.batch_update_strategy_group(strategy_ids, group_id, owner_id=_owner_id(request))
         if updated_count < 0:
-            return {'status': 'error',
-                    'message': '批量更新分组失败(参数超限或持久化失败)',
-                    'updated_count': 0}
+            raise HTTPException(status_code=500, detail={
+                'status': 'error', 'message': '批量更新分组失败(参数超限或持久化失败)',
+                'updated_count': 0})
         _req = len(set(strategy_ids))
-        return {
+        if updated_count == 0:
+            raise HTTPException(status_code=409, detail={
+                'status': 'error', 'message': '批量更新分组零成功',
+                'updated_count': 0, 'requested_count': _req})
+        _body = {
             'status': 'success' if updated_count >= _req else 'partial',
             'degraded': updated_count < _req,
             'message': f'已更新 {updated_count}/{_req} 个策略的分组',
             'updated_count': updated_count, 'requested_count': _req,
             'not_updated_count': max(0, _req - updated_count)
         }
+        return JSONResponse(status_code=200 if updated_count >= _req else 207, content=_body)
     except HTTPException:
         raise
     except Exception as e:
@@ -2346,11 +2403,15 @@ def batch_add_strategy_tags(params: Dict[str, Any], request: Request):
         
         updated_count = strategy_service.batch_add_strategy_tags(strategy_ids, tags, owner_id=_owner_id(request))
         if updated_count < 0:
-            return {'status': 'error',
-                    'message': '批量添加标签失败(参数超限或持久化失败)',
-                    'updated_count': 0, 'tags': tags}
+            raise HTTPException(status_code=500, detail={
+                'status': 'error', 'message': '批量添加标签失败(参数超限或持久化失败)',
+                'updated_count': 0, 'tags': tags})
         _req = len(set(strategy_ids))
-        return {
+        if updated_count == 0:
+            raise HTTPException(status_code=409, detail={
+                'status': 'error', 'message': '批量添加标签零成功',
+                'updated_count': 0, 'requested_count': _req, 'tags': tags})
+        _body = {
             'status': 'success' if updated_count >= _req else 'partial',
             'degraded': updated_count < _req,
             'message': f'已为 {updated_count}/{_req} 个策略添加标签',
@@ -2358,6 +2419,7 @@ def batch_add_strategy_tags(params: Dict[str, Any], request: Request):
             'not_updated_count': max(0, _req - updated_count),
             'tags': tags
         }
+        return JSONResponse(status_code=200 if updated_count >= _req else 207, content=_body)
     except HTTPException:
         raise
     except Exception as e:
@@ -2388,25 +2450,30 @@ def get_sector_fund_flow_ranking(
     示例：
         GET /api/sector/fund-flow/ranking?date_range=today&sort_by=main_net_inflow
     """
+    if date_range not in ('today', '3d', '5d', '10d', '30d'):
+        raise HTTPException(status_code=400, detail="date_range非法")
+    if sort_by not in ('main_net_inflow', 'super_large_inflow', 'large_inflow',
+                       'medium_inflow', 'small_inflow', 'change_pct', 'turnover_rate'):
+        raise HTTPException(status_code=400, detail="sort_by非法")
     try:
-        # 通过UnifiedDataManager获取板块数据服务
         sector_service = data_manager.get_sector_fund_flow_service()
         if sector_service is None:
             raise HTTPException(status_code=503, detail="板块数据服务不可用")
-
-        # 获取排行榜数据
         df = sector_service.get_sector_fund_flow_ranking(date_range=date_range, sort_by=sort_by)
+        if df is None:
+            raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
         if df is not None and df.attrs.get('error'):
             raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
 
         if df is not None and not df.empty:
             # 转换为API响应格式
-            result = df.to_dict(orient="records")
+            result = df.head(500).to_dict(orient="records")
             return {
                 "status": "success",
                 "data": result,
                 "count": len(result),
-                "params": {"date_range": date_range, "sort_by": sort_by}
+                "total": len(df), "truncated": len(df) > 500,
+                "degraded": bool(df.attrs.get('degraded') or df.attrs.get('partial')), "stale": bool(df.attrs.get('stale')), "as_of": df.attrs.get('as_of'), "params": {"date_range": date_range, "sort_by": sort_by}
             }
         else:
             return {
@@ -2450,17 +2517,20 @@ def get_sector_historical_trend(
 
         # 获取历史趋势数据
         df = sector_service.get_sector_historical_trend(sector_id=sector_id, period=period)
+        if df is None:
+            raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
         if df is not None and df.attrs.get('error'):
             raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
 
         if df is not None and not df.empty:
             # 转换为API响应格式
-            result = df.to_dict(orient="records")
+            result = df.head(500).to_dict(orient="records")
             return {
                 "status": "success",
                 "data": result,
                 "count": len(result),
-                "params": {"sector_id": sector_id, "period": period}
+                "total": len(df), "truncated": len(df) > 500,
+                "degraded": bool(df.attrs.get('degraded') or df.attrs.get('partial')), "stale": bool(df.attrs.get('stale')), "as_of": df.attrs.get('as_of'), "params": {"sector_id": sector_id, "period": period}
             }
         else:
             return {
@@ -2514,17 +2584,20 @@ def get_sector_intraday_flow(
 
         # 获取分时资金流数据
         df = sector_service.get_sector_intraday_flow(sector_id=sector_id, date=date)
+        if df is None:
+            raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
         if df is not None and df.attrs.get('error'):
             raise HTTPException(status_code=503, detail='板块数据查询失败,不冒充暂无数据')
 
         if df is not None and not df.empty:
             # 转换为API响应格式
-            result = df.to_dict(orient="records")
+            result = df.head(500).to_dict(orient="records")
             return {
                 "status": "success",
                 "data": result,
                 "count": len(result),
-                "params": {"sector_id": sector_id, "date": date}
+                "total": len(df), "truncated": len(df) > 500,
+                "degraded": bool(df.attrs.get('degraded') or df.attrs.get('partial')), "stale": bool(df.attrs.get('stale')), "as_of": df.attrs.get('as_of'), "params": {"sector_id": sector_id, "date": date}
             }
         else:
             return {
@@ -2535,8 +2608,6 @@ def get_sector_intraday_flow(
                 "message": f"板块 {sector_id} 在 {date} 暂无分时数据"
             }
 
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -2612,8 +2683,6 @@ def import_sector_historical_data(params: Dict[str, Any]):
 
     except HTTPException:
         raise
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"导入板块历史数据失败: {e}")
         raise HTTPException(status_code=500, detail="导入板块历史数据失败")
@@ -2647,9 +2716,11 @@ def get_sector_service_status():
         except Exception:
             _st = {}
         # 真实字段 initialized/tet_pipeline_available;available_sources_count不存在不编造0
-        _init = bool(_st.get('initialized', _st.get('is_initialized')))
+        _init = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_st.get('initialized', _st.get('is_initialized')))  # 字符串false不冒充已初始化
         _tet = _st.get('tet_pipeline_available')
-        _avail = _init and _tet is not False
+        from core.bool_parsing import strict_bool as _sb2
+        _tet_ok = _sb2(_tet) if _tet is not None else None
+        _avail = _init and _tet_ok is True
         status_info = {
             "status": "available" if _avail else "degraded",
             "message": "板块数据服务运行正常" if _avail else "板块数据服务未初始化或管道不可用",
@@ -2720,6 +2791,29 @@ async def get_hybrid_recommendation(params: Dict[str, Any], request: Request):
         raise HTTPException(status_code=400,
                             detail="stock_codes 须为 <=500 个代码字符串")
     stock_codes = list(stock_codes)
+    # context大小/深度上限(迭代102: 巨型context进缓存键哈希与融合)
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        raise HTTPException(status_code=400, detail="context 须为对象")
+    try:
+        import json as _json_ctx
+        if len(_json_ctx.dumps(context, default=str)) > 65536:
+            raise HTTPException(status_code=413, detail="context 过大")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="context 不可序列化")
+    def _depth(_o, _d=0):
+        if _d > 8:
+            return _d
+        if isinstance(_o, dict):
+            return max([_depth(v, _d + 1) for v in _o.values()] or [_d])
+        if isinstance(_o, (list, tuple)):
+            return max([_depth(v, _d + 1) for v in _o] or [_d])
+        return _d
+    if _depth(context) > 8:
+        raise HTTPException(status_code=400, detail="context 嵌套过深")
     tenant = getattr(request.state, "tenant", None)
     tenant_id = getattr(tenant, "tenant_id", None) or "__unauthenticated__"
     # 批次4 冒号碰撞: tenant_id 含 ':' 时 f"{tenant}:{user}" 可与另一
@@ -2867,17 +2961,28 @@ async def warm_hybrid_cache(params: Dict[str, Any]):
         
     try:
         _res = await engine.warm_cache(user_ids, stock_codes)
-        if _res is False or (isinstance(_res, dict) and _res.get('success') is False):
+        if not isinstance(_res, dict):
+            raise HTTPException(status_code=503, detail="缓存预热无实测计数,未评估")
+        if _res is False or (isinstance(_res, dict) and _res.get('success') is False
+                             and not _res.get('partial')):
             raise HTTPException(status_code=500, detail="缓存预热失败")
         _d = _res if isinstance(_res, dict) else {}
-        return {
-            'status': 'success',
-            'message': '缓存预热成功',
-            'warmed_users': int(_d.get('warmed_users') or 0),
-            'failed_users': int(_d.get('failed_users') or 0),
+        _wu, _fu = int(_d.get('warmed_users') or 0), int(_d.get('failed_users') or 0)
+        if _fu and not _wu:
+            raise HTTPException(status_code=500, detail="缓存预热全部失败")
+        _partial = bool(_fu or _d.get('partial'))
+        _body = {
+            'status': 'partial' if _partial else 'success',
+            'degraded': _partial,
+            'message': '缓存预热部分完成/截断' if _partial else '缓存预热成功',
+            'warmed_users': _wu, 'failed_users': _fu,
             'warmed_stocks': int(_d.get('warmed_stocks') or 0),
+            'requested_users': _d.get('requested_users'),
+            'truncated_users': _d.get('truncated_users', 0),
+            'truncated_stocks': _d.get('truncated_stocks', 0),
             'timestamp': datetime.now().isoformat()
         }
+        return JSONResponse(status_code=207 if _partial else 200, content=_body)
     except HTTPException:
         raise
     except Exception as e:
@@ -2899,7 +3004,8 @@ async def clear_hybrid_cache():
         
     # 清空缓存
     try:
-        if await engine.clear_cache() is False:
+        _cleared = await engine.clear_cache()
+        if _cleared is not True:
             raise HTTPException(status_code=503, detail="缓存清空部分失败")
         return {
             'status': 'success',

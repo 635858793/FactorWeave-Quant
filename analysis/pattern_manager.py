@@ -1,4 +1,5 @@
 from loguru import logger
+from core.cache_freshness import is_fresh_ts
 """
 形态管理器模块
 负责管理K线形态的配置和识别
@@ -7,6 +8,7 @@ from loguru import logger
 import sqlite3
 import os
 import json
+import copy
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -57,6 +59,8 @@ class PatternManager:
 
         self.pattern_recognizer = PatternRecognizer()
         self._patterns_cache: Optional[List[PatternConfig]] = None
+        self._patterns_cache_time: float = 0.0
+        self._patterns_load_skipped: int = 0
         self._pattern_by_name_cache: Dict[str, PatternConfig] = {}
         self._pattern_by_type_cache: Dict[str, PatternConfig] = {}
         self._effectiveness_cache: Dict[str, Tuple[List[Dict], float]] = {}
@@ -191,7 +195,7 @@ class PatternManager:
 
         with self._cache_lock:
             logger.debug(f"_patterns_cache 是 None? {self._patterns_cache is None}")
-            if self._patterns_cache is None:
+            if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
                 logger.debug("调用 _load_all_patterns_from_db()...")
                 start = time.time()
                 self._load_all_patterns_from_db()
@@ -214,7 +218,7 @@ class PatternManager:
                 filtered_patterns = [
                     p for p in filtered_patterns if p.signal_type.value == signal_type]
 
-            return filtered_patterns
+            return copy.deepcopy(list(filtered_patterns))  # 活引用隔离:外部改不毒化缓存
 
     def _load_all_patterns_from_db(self):
         """从数据库加载所有形态并缓存（注意：此方法由get_pattern_configs调用，已持有锁）"""
@@ -233,6 +237,7 @@ class PatternManager:
             logger.debug(f"SQL查询完成，耗时: {time.time() - start:.2f}秒，返回 {len(rows)} 条")
 
             patterns = []
+            _skipped = 0
             logger.info(f"[_load_all_patterns_from_db] 从数据库加载了 {len(rows)} 条形态配置。")
 
             for row in rows:
@@ -269,9 +274,14 @@ class PatternManager:
                         risk_level=row[15] if len(row) > 15 and row[15] is not None else 'medium'
                     ))
                 except Exception as e:
+                    _skipped += 1
                     logger.warning(f"解析形态配置失败: {e}")
                     continue
+        self._patterns_load_skipped = _skipped
+        # 空结果/部分解析失败不作永久负缓存:只给短TTL,下轮可自愈
+        import time as _time
         self._patterns_cache = patterns
+        self._patterns_cache_time = _time.time() if (patterns and not _skipped) else _time.time() - 290
         logger.info(f"[_load_all_patterns_from_db] 成功解析并缓存了 {len(patterns)} 条形态配置。")
 
     def get_pattern_by_name(self, name: str) -> Optional[PatternConfig]:
@@ -284,17 +294,18 @@ class PatternManager:
         Returns:
             形态配置或None
         """
-        if name in self._pattern_by_name_cache:
-            return self._pattern_by_name_cache[name]
-            
-        if self._patterns_cache is None:
+        if (name in self._pattern_by_name_cache and self._patterns_cache is not None
+                and (time.time() - getattr(self, '_patterns_cache_time', 0) < 300)):
+            return copy.deepcopy(self._pattern_by_name_cache[name])
+
+        if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
             self._load_all_patterns_from_db()
 
         if self._patterns_cache:
             for config in self._patterns_cache:
                 if config.name == name or config.english_name == name:
                     self._pattern_by_name_cache[name] = config
-                    return config
+                    return copy.deepcopy(config)
         return None
 
     def get_pattern_config(self, pattern_type: str) -> Optional[PatternConfig]:
@@ -307,11 +318,13 @@ class PatternManager:
         Returns:
             如果找到，则返回PatternConfig对象，否则返回None。
         """
-        if pattern_type in self._pattern_by_type_cache:
-            return self._pattern_by_type_cache[pattern_type]
-            
+        if (pattern_type in self._pattern_by_type_cache and self._patterns_cache is not None
+                and (time.time() - getattr(self, '_patterns_cache_time', 0) < 300)):
+            _hit = self._pattern_by_type_cache[pattern_type]
+            return copy.deepcopy(_hit) if _hit is not None else None
+
         with self._cache_lock:
-            if self._patterns_cache is None:
+            if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
                 self._load_all_patterns_from_db()
 
             normalized_type = pattern_type.strip().lower().replace('_', ' ')
@@ -319,10 +332,10 @@ class PatternManager:
             for config in self._patterns_cache:
                 if config.english_name and config.english_name.lower().replace('_', ' ') == normalized_type:
                     self._pattern_by_type_cache[pattern_type] = config
-                    return config
+                    return copy.deepcopy(config)
                 if config.name.lower() == normalized_type:
                     self._pattern_by_type_cache[pattern_type] = config
-                    return config
+                    return copy.deepcopy(config)
 
             self._pattern_by_type_cache[pattern_type] = None
             return None
@@ -338,7 +351,7 @@ class PatternManager:
             形态配置列表
         """
         with self._cache_lock:
-            if self._patterns_cache is None:
+            if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
                 self._load_all_patterns_from_db()
 
             return [
@@ -349,7 +362,7 @@ class PatternManager:
     def get_categories(self) -> List[str]:
         """获取所有形态类别"""
         with self._cache_lock:
-            if self._patterns_cache is None:
+            if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
                 self._load_all_patterns_from_db()
 
             if self._patterns_cache:
@@ -359,7 +372,7 @@ class PatternManager:
     def get_signal_types(self) -> List[str]:
         """获取所有信号类型"""
         with self._cache_lock:
-            if self._patterns_cache is None:
+            if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
                 self._load_all_patterns_from_db()
 
             if self._patterns_cache:
@@ -653,7 +666,7 @@ for i in range(len(kdata)):
         Returns:
             统计信息字典
         """
-        if self._patterns_cache is None:
+        if self._patterns_cache is None or (time.time() - getattr(self, '_patterns_cache_time', 0) >= 300):
             self._load_all_patterns_from_db()
 
         try:
@@ -704,12 +717,12 @@ for i in range(len(kdata)):
             return stats
 
         except Exception as e:
-            logger.info(f"获取形态统计失败: {e}")
+            logger.error(f"获取形态统计失败: {e}")
             return {
-                'total_patterns': 0,
+                'total_patterns': None, 'assessed': False, 'error': str(e),
                 'by_category': {},
                 'by_signal': {},
-                'confidence_distribution': {'high': 0, 'medium': 0, 'low': 0}
+                'confidence_distribution': {'high': None, 'medium': None, 'low': None}
             }
 
     def get_pattern_effectiveness(self, pattern_type: str, days: int = 90) -> Dict:
@@ -726,7 +739,7 @@ for i in range(len(kdata)):
         cache_key = f"{pattern_type}_{days}"
         if cache_key in self._effectiveness_cache:
             cached_data, cached_time = self._effectiveness_cache[cache_key]
-            if time.time() - cached_time < 300:
+            if is_fresh_ts(cached_time, 300):
                 return cached_data
         
         try:
@@ -764,18 +777,14 @@ for i in range(len(kdata)):
                         'source': 'no_data'
                     }
                 
-                self._effectiveness_cache[cache_key] = (result, time.time())
+                if result.get('total_signals'):
+                    self._effectiveness_cache[cache_key] = (result, time.time())
                 return result
 
         except sqlite3.Error as e:
             logger.info(f"获取形态有效性失败: {e}")
-            return {
-                'total_signals': 0,
-                'success_rate': None,
-                'average_return': None,
-                'average_confidence': None,
-                'source': 'no_data'
-            }
+            return {'total_signals': None, 'success_rate': None, 'average_return': None,
+                    'average_confidence': None, 'source': 'error', 'error': str(e)}
 
     def record_pattern_result(self, pattern_type: str, stock_code: str,
                               signal_type: str, confidence: float,
@@ -1186,14 +1195,13 @@ for i in range(len(kdata)):
         except sqlite3.Error as e:
             logger.error(f"获取训练数据摘要失败: {e}")
             return {
-                'total_records': 0,
-                'valid_records': 0,
-                'pending_records': 0,
+                'total_records': None, 'valid_records': None, 'pending_records': None,
+                'assessed': False, 'error': str(e),
                 'pattern_distribution': [],
-                'average_confidence': 0,
+                'average_confidence': None,
                 'signal_distribution': {},
                 'return_distribution': {},
-                'valid_for_training': 0
+                'valid_for_training': None
             }
 
     def get_pattern_effectiveness_trend(self, pattern_type: str, months: int = 6) -> List[Dict]:

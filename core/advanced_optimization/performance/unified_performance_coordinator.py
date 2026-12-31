@@ -10,6 +10,7 @@
 版本: 1.0
 """
 
+import copy
 import time
 import threading
 from typing import Dict, List, Any, Optional, Callable, Union
@@ -20,6 +21,7 @@ from collections import deque, defaultdict
 import json
 
 from loguru import logger
+from core.cache_freshness import is_fresh_ts
 
 # 导入监控模块（已移除GPU监控）
 try:
@@ -175,16 +177,15 @@ class UnifiedPerformanceCoordinator:
             
             # 移除GPU监控回调函数
             
-            if self.memory_monitor:
-                self.memory_monitor.add_metrics_callback(self._on_memory_metrics)
-                self.memory_monitor.add_alert_callback(self._on_memory_alert)
-            
-            if self.thread_monitor:
-                self.thread_monitor.add_metrics_callback(self._on_thread_metrics)
-                self.thread_monitor.add_alert_callback(self._on_thread_alert)
-            
-            # 添加统一回调
-            self.add_metrics_callback(self._update_unified_metrics)
+            if not getattr(self,'_callbacks_registered',False):
+                if self.memory_monitor:
+                    self.memory_monitor.add_metrics_callback(self._on_memory_metrics)
+                    self.memory_monitor.add_alert_callback(self._on_memory_alert)
+                if self.thread_monitor:
+                    self.thread_monitor.add_metrics_callback(self._on_thread_metrics)
+                    self.thread_monitor.add_alert_callback(self._on_thread_alert)
+                self.add_metrics_callback(self._update_unified_metrics)
+                self._callbacks_registered=True
             
             logger.info(f"性能监控组件初始化完成，结果: {'成功' if success else '失败'}")
             return success
@@ -239,7 +240,7 @@ class UnifiedPerformanceCoordinator:
         # 检查告警冷却时间
         recent_alert = self.active_alerts.get(alert.alert_id.split('_')[0])
         if (recent_alert and 
-            time.time() - recent_alert.timestamp < self.alert_cooldown):
+            is_fresh_ts(recent_alert.timestamp, self.alert_cooldown)):
             return
         
         # 添加到活跃告警
@@ -275,6 +276,8 @@ class UnifiedPerformanceCoordinator:
             if scores:
                 unified_metrics.overall_performance_score = sum(scores) / len(scores)
                 self.stats['last_system_health_score'] = unified_metrics.overall_performance_score
+            else:
+                unified_metrics.overall_performance_score = None  # 无实测维度未评估,不保留旧分
             
             # 计算优化潜力
             optimization_potential = 0.0
@@ -286,7 +289,7 @@ class UnifiedPerformanceCoordinator:
                     optimization_potential += 0.2
             
             if unified_metrics.thread_metrics:
-                if unified_metrics.thread_metrics.deadlock_risk_level > 0.5:
+                if (unified_metrics.thread_metrics.deadlock_risk_level or 0) > 0.5:
                     optimization_potential += 0.2
                 _lb = unified_metrics.thread_metrics.load_balancing_efficiency
                 if _lb is not None and _lb < 0.8:
@@ -327,19 +330,20 @@ class UnifiedPerformanceCoordinator:
     
     def start_monitoring(self, interval: float = 1.0) -> bool:
         """开始统一监控"""
-        if self.monitoring_active:
-            logger.warning("统一性能监控已在运行")
-            return True
+        if self.monitoring_active and getattr(self,'monitor_thread',None) and self.monitor_thread.is_alive():
+            logger.warning("统一性能监控已在运行"); return True
+        self.monitoring_active=False
         
         try:
             self.monitoring_interval = interval
             
             # 启动各个监控器（GPU监控已移除）
-            if self.memory_monitor and not self.memory_monitor.monitoring_active:
-                self.memory_monitor.start_monitoring(interval)
-            
-            if self.thread_monitor and not self.thread_monitor.monitoring_active:
-                self.thread_monitor.start_monitoring(interval)
+            if not self.memory_monitor and not self.thread_monitor:
+                logger.error("无子监控,拒绝假启动"); return False
+            if self.memory_monitor and self.memory_monitor.start_monitoring(interval) is False:
+                logger.error("内存子监控启动失败"); return False
+            if self.thread_monitor and self.thread_monitor.start_monitoring(interval) is False:
+                logger.error("线程子监控启动失败"); return False
             
             # 启动统一监控循环
             logger.info(f"开始统一性能监控，间隔: {interval}秒")
@@ -357,7 +361,7 @@ class UnifiedPerformanceCoordinator:
                         self._collect_all_metrics()
                         
                         # 保存历史记录
-                        self.metrics_history.append(self.unified_metrics)
+                        self.metrics_history.append(copy.deepcopy(self.unified_metrics))
                         
                         # 清理过期的告警
                         self._cleanup_expired_alerts()
@@ -414,9 +418,9 @@ class UnifiedPerformanceCoordinator:
         for alert_id in expired_alerts:
             alert = self.active_alerts.pop(alert_id, None)
             if alert and not alert.resolved:
-                alert.resolved = True
-                alert.resolution_time = current_time
-                self.stats['alerts_resolved'] += 1
+                # 超时未处理 != 已解决: 标expired未解决,不计alerts_resolved
+                alert.expired_unresolved = True
+                self.stats['alerts_expired_unresolved'] = self.stats.get('alerts_expired_unresolved', 0) + 1
                 
                 # 从统一指标中移除
                 if alert_id in self.unified_metrics.active_alerts:
@@ -425,35 +429,26 @@ class UnifiedPerformanceCoordinator:
                 # 添加到历史记录
                 self.alert_history.append(alert)
                 
-                logger.info(f"告警已自动解决: {alert.title}")
+                logger.warning(f"告警超时未解决已过期: {alert.title}")
     
-    def stop_monitoring(self):
-        """停止统一监控"""
+    def stop_monitoring(self) -> bool:
+        """停止统一监控;任一子监控/线程未真停返False。"""
         if not self.monitoring_active:
-            logger.warning("统一性能监控未运行")
-            return
-        
+            logger.warning("统一性能监控未运行"); return True
         try:
-            logger.info("停止统一性能监控...")
-            
-            self.monitoring_active = False
             self.stop_event.set()
-            
-            # 停止各个监控器（GPU监控已移除）
-            if self.memory_monitor:
-                self.memory_monitor.stop_monitoring()
-            
-            if self.thread_monitor:
-                self.thread_monitor.stop_monitoring()
-            
-            # 停止监控线程
+            _ok = True
+            if self.memory_monitor and self.memory_monitor.stop_monitoring() is False: _ok=False
+            if self.thread_monitor and self.thread_monitor.stop_monitoring() is False: _ok=False
             if self.monitor_thread and self.monitor_thread.is_alive():
                 self.monitor_thread.join(timeout=3.0)
-            
-            logger.info("统一性能监控已停止")
-            
+            if self.monitor_thread and self.monitor_thread.is_alive(): _ok=False
+            if not _ok:
+                logger.error("统一性能监控停止未确认"); return False
+            self.monitoring_active = False
+            logger.info("统一性能监控已停止"); return True
         except Exception as e:
-            logger.error(f"停止统一性能监控失败: {e}")
+            logger.error(f"停止统一性能监控失败: {e}"); return False
     
     def is_monitoring(self) -> bool:
         """检查监控是否正在运行"""
@@ -461,7 +456,7 @@ class UnifiedPerformanceCoordinator:
     
     def get_current_metrics(self) -> UnifiedPerformanceMetrics:
         """获取当前统一指标"""
-        return self.unified_metrics
+        return __import__('copy').deepcopy(self.unified_metrics)
     
     def get_metrics_history(self, count: int = 100) -> List[UnifiedPerformanceMetrics]:
         """获取历史统一指标"""
@@ -498,10 +493,8 @@ class UnifiedPerformanceCoordinator:
                     avg_performance_score += metrics.overall_performance_score
                     perf_count += 1
             
-            if memory_count > 0:
-                avg_memory_usage /= memory_count
-            if thread_count > 0:
-                avg_cpu_util /= thread_count
+            avg_memory_usage = avg_memory_usage/memory_count if memory_count else None
+            avg_cpu_util = avg_cpu_util/thread_count if thread_count else None
             
             avg_performance_score = (avg_performance_score / perf_count) if perf_count else None
             
@@ -523,10 +516,7 @@ class UnifiedPerformanceCoordinator:
                     'cpu_utilization': avg_cpu_util
                 },
                 'alerts': dict(alert_stats),
-                'performance_trends': {
-                    'performance_score_trend': 'stable',  # 简化实现
-                    'resource_usage_trend': 'normal'
-                },
+                'performance_trends': {'performance_score_trend': None, 'resource_usage_trend': None},  # 未计算趋势不编stable
                 'optimization_suggestions': self._generate_optimization_suggestions()
             }
             
@@ -541,23 +531,24 @@ class UnifiedPerformanceCoordinator:
         try:
             # 基于当前指标生成建议
             if self.unified_metrics.memory_metrics:
-                if self.unified_metrics.memory_metrics.memory_fragmentation_rate > 0.2:
+                if (self.unified_metrics.memory_metrics.memory_fragmentation_rate or 0) > 0.2:
                     suggestions.append("考虑进行内存碎片整理以提高性能")
                 
-                if self.unified_metrics.memory_metrics.memory_leak_detection > 0.1:
+                if (self.unified_metrics.memory_metrics.memory_leak_detection or 0) > 0.1:
                     suggestions.append("检测到内存泄漏，建议检查代码中的资源管理")
             
             if self.unified_metrics.thread_metrics:
-                if self.unified_metrics.thread_metrics.deadlock_risk_level > 0.5:
+                if (self.unified_metrics.thread_metrics.deadlock_risk_level or 0) > 0.5:
                     suggestions.append("存在死锁风险，建议检查线程同步机制")
                 
-                if self.unified_metrics.thread_metrics.thread_starvation_level > 0.6:
+                if (self.unified_metrics.thread_metrics.thread_starvation_level or 0) > 0.6:
                     suggestions.append("线程饥饿，建议增加线程池大小或优化任务分配")
             
 
             
             if not suggestions:
-                suggestions.append("系统运行良好，当前无需特殊优化")
+                _measured = self.unified_metrics.overall_performance_score is not None and not getattr(self.unified_metrics.memory_metrics,'collection_error',None) and not getattr(self.unified_metrics.thread_metrics,'collection_error',None)
+                suggestions.append("系统运行良好，当前无需特殊优化" if _measured else "监控数据未评估,无法判断系统健康")
             
         except Exception as e:
             logger.error(f"生成优化建议失败: {e}")
@@ -571,7 +562,7 @@ class UnifiedPerformanceCoordinator:
             return {
                 'active_alerts': len(self.active_alerts),
                 'recent_alerts': len([a for a in self.alert_history 
-                                    if time.time() - a.timestamp < 3600]),
+                                    if is_fresh_ts(a.timestamp, 3600)]),
                 'by_category': {cat.value: len([a for a in self.active_alerts.values() 
                                              if a.category == cat]) 
                                for cat in PerformanceCategory},

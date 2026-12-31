@@ -55,8 +55,16 @@ class ProfessionalBacktestValidator:
             validation_level: 验证级别
         """
         # 纯Loguru架构，移除log_manager依赖
+        if isinstance(validation_level,str):
+            try: validation_level=BacktestValidationLevel(validation_level.lower())
+            except Exception: raise ValueError(f'validation_level无效:{validation_level!r}')
+        if not isinstance(validation_level,BacktestValidationLevel): raise ValueError('validation_level须枚举')
         self.validation_level = validation_level
         self.validation_rules = self._initialize_validation_rules()
+        _lvl={BacktestValidationLevel.BASIC:(20,0.2,1),BacktestValidationLevel.STANDARD:(60,0.1,5),BacktestValidationLevel.STRICT:(126,0.05,10),BacktestValidationLevel.PROFESSIONAL:(252,0.05,10)}[validation_level]
+        self.validation_rules['data_requirements']['min_records']=_lvl[0]
+        self.validation_rules['data_requirements']['max_missing_ratio']=_lvl[1]
+        self.validation_rules['performance_requirements']['min_trades']=_lvl[2]
 
     def _initialize_validation_rules(self) -> Dict[str, Dict]:
         """初始化验证规则"""
@@ -135,10 +143,11 @@ class ProfessionalBacktestValidator:
             metrics["market_score"] = market_score
 
             # 计算总体质量分数
-            quality_score = np.mean([
-                structure_score, quality_score, signal_score,
-                timeseries_score, market_score
-            ])
+            _subs=[structure_score, quality_score, signal_score, timeseries_score, market_score]
+            metrics['data_quality_subscore']=quality_score
+            quality_score = float(np.mean(_subs))
+            if errors or min(_subs) <= 0:
+                quality_score = min(quality_score, 40.0)  # 硬错误不被均值稀释成FAIR
 
             # 确定质量等级
             quality_level = self._determine_quality_level(quality_score)
@@ -194,7 +203,15 @@ class ProfessionalBacktestValidator:
 
         try:
             rules = self.validation_rules["parameter_requirements"]
-
+            if not params:
+                errors.append("回测参数为空,未评估不得满分")
+            for _req in ("initial_capital",):
+                if _req not in params:
+                    errors.append(f"缺少必需参数: {_req}")
+            for _k, _v in params.items():
+                if _k not in rules: errors.append(f"未知参数: {_k}")
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)): errors.append(f"参数 {_k} 须数值")
+                elif not np.isfinite(_v): errors.append(f"参数 {_k} 非有限值")
             # 验证各个参数
             for param_name, param_value in params.items():
                 if param_name in rules:
@@ -269,10 +286,12 @@ class ProfessionalBacktestValidator:
         # 检查数据长度
         min_records = rules["min_records"]
         if len(data) < min_records:
-            warnings.append(f"数据长度不足，建议至少 {min_records} 条记录，当前 {len(data)} 条")
+            _msg=f"数据长度不足未评估，至少 {min_records} 条，当前 {len(data)} 条"
+            if self.validation_level in (BacktestValidationLevel.STRICT,BacktestValidationLevel.PROFESSIONAL): errors.append(_msg)
+            else: warnings.append(_msg)
+            score=min(score,50.0) if 'score' in locals() else 50.0
 
-        # 检查数据类型
-        score = 100.0
+        score = locals().get('score',100.0)
         for col in required_columns:
             if col in data.columns:
                 if not pd.api.types.is_numeric_dtype(data[col]):
@@ -290,10 +309,19 @@ class ProfessionalBacktestValidator:
         rules = self.validation_rules["data_requirements"]
         score = 100.0
 
-        # 检查缺失值
-        total_cells = data.size
-        missing_cells = data.isnull().sum().sum()
-        missing_ratio = missing_cells / total_cells
+        # 检查缺失值:必需列逐列算,无关列不得稀释必需列缺失
+        _req = [c for c in ["open","high","low","close","volume"] if c in data.columns]
+        if _req:
+            missing_ratio = float(data[_req].isnull().mean().max())
+            for _c in _req:
+                _nan = int(data[_c].isnull().sum())
+                if _nan:
+                    errors.append(f"必需列 {_c} 含 {_nan} 个缺失/NaN值")
+                    score -= 30
+        else:
+            total_cells = data.size
+            missing_cells = data.isnull().sum().sum()
+            missing_ratio = missing_cells / total_cells if total_cells else 1.0
 
         if missing_ratio > rules["max_missing_ratio"]:
             errors.append(f"数据缺失比例过高: {missing_ratio:.2%}")
@@ -301,6 +329,15 @@ class ProfessionalBacktestValidator:
         elif missing_ratio > 0:
             warnings.append(f"存在缺失数据: {missing_ratio:.2%}")
             score -= 10
+
+        # 非有限全检:Inf不算缺失/非正,旧版全Inf满分EXCELLENT
+        import numpy as _np
+        for col in ["open", "high", "low", "close", "volume"]:
+            if col in data.columns and pd.api.types.is_numeric_dtype(data[col]):
+                _inf = int(_np.isinf(data[col].astype(float)).sum())
+                if _inf:
+                    errors.append(f"发现 {_inf} 个Inf非有限值在列 {col}")
+                    score -= 30
 
         # 检查异常值
         price_columns = ["open", "high", "low", "close"]
@@ -337,14 +374,17 @@ class ProfessionalBacktestValidator:
 
         # 检查信号值的有效性
         valid_values = rules["valid_signal_values"]
-        invalid_signals = ~signals.isin(valid_values + [np.nan])
+        if signals.isna().any():
+            errors.append(f"发现 {int(signals.isna().sum())} 个NaN信号,不得计为信号")
+            score -= 30
+        invalid_signals = ~signals.isin(valid_values) & signals.notna()
         if invalid_signals.any():
             invalid_count = invalid_signals.sum()
             errors.append(f"发现 {invalid_count} 个无效信号值")
             score -= 30
 
         # 检查信号频率
-        non_zero_signals = (signals != 0).sum()
+        non_zero_signals = ((signals != 0) & signals.notna()).sum()
         signal_frequency = non_zero_signals / len(signals)
 
         if signal_frequency < rules["min_signal_frequency"]:
@@ -394,6 +434,19 @@ class ProfessionalBacktestValidator:
             errors.append("时间序列不是递增的")
             score -= 30
 
+        # 未来日期不得冒充合格历史数据(容忍1天时区/盘后口径)
+        try:
+            _idx=pd.DatetimeIndex(time_series)
+            _now=pd.Timestamp.now(tz=_idx.tz) if _idx.tz is not None else pd.Timestamp.now()
+            _future = int((_idx > _now + pd.Timedelta(days=1)).sum())
+        except Exception as e:
+            errors.append(f"未来时间检查失败: {e}")
+            score -= 40
+            _future = 0
+        if _future:
+            errors.append(f"发现 {_future} 个未来时间点")
+            score -= 40
+
         # 检查重复时间
         duplicates = time_series.duplicated().sum()
         if duplicates > 0:
@@ -418,6 +471,18 @@ class ProfessionalBacktestValidator:
                               errors: List[str], warnings: List[str]) -> float:
         """验证市场数据合理性"""
         score = 100.0
+
+        import numpy as _np
+        for col in ["open", "high", "low", "close", "volume"]:
+            if col in data.columns and pd.api.types.is_numeric_dtype(data[col]):
+                _inf = int(_np.isinf(data[col].astype(float)).sum())
+                if _inf:
+                    errors.append(f"市场数据列 {col} 含 {_inf} 个Inf非有限值")
+                    score -= 30
+                _nan = int(data[col].isnull().sum())
+                if _nan:
+                    errors.append(f"市场数据列 {col} 含 {_nan} 个NaN缺失值")
+                    score -= 30
 
         # OHLC关系验证
         if all(col in data.columns for col in ["open", "high", "low", "close"]):
@@ -567,11 +632,21 @@ class ProfessionalBacktestValidator:
             # 验证交易次数
             trade_count = len(trades)
             if trade_count < rules["min_trades"]:
-                warnings.append(
-                    f"交易次数过少: {trade_count}, 建议至少 {rules['min_trades']} 次")
+                errors.append(
+                    f"交易次数不足未评估: {trade_count} < {rules['min_trades']}")
+            if results is not None and len(results) < 2:
+                errors.append("权益样本不足2行未评估")
 
+            if results is None or len(results) == 0:
+                errors.append("回测结果为空,未评估不得满分")
+            elif 'equity' not in results.columns:
+                errors.append("回测结果缺equity列")
+            elif not np.isfinite(pd.to_numeric(results['equity'], errors='coerce')).all():
+                errors.append("equity含非有限值")
+            elif (pd.to_numeric(results['equity'], errors='coerce') <= 0).any():
+                errors.append("equity含非正值(爆仓/数据错误)")
             # 验证回测结果的合理性
-            if 'equity' in results.columns:
+            if results is not None and 'equity' in results.columns:
                 equity_series = results['equity']
 
                 # 计算最大回撤
@@ -579,8 +654,15 @@ class ProfessionalBacktestValidator:
                 drawdown = (equity_series - running_max) / running_max
                 max_drawdown = abs(drawdown.min())
 
+                metrics['max_drawdown']=float(max_drawdown)
                 if max_drawdown > rules["max_drawdown_threshold"]:
-                    warnings.append(f"最大回撤过大: {max_drawdown:.2%}")
+                    (errors if self.validation_level in (BacktestValidationLevel.STRICT,BacktestValidationLevel.PROFESSIONAL) else warnings).append(f"最大回撤过大: {max_drawdown:.2%}")
+                if len(equity_series)>2:
+                    _r=equity_series.pct_change().dropna(); _sd=float(_r.std()) if len(_r)>1 else 0
+                    _sharpe=float(_r.mean()/_sd*np.sqrt(252)) if _sd>0 else None
+                    metrics['sharpe_ratio']=_sharpe
+                    if _sharpe is None: errors.append('夏普未评估(收益方差为0)')
+                    elif _sharpe < rules['min_sharpe_threshold']: errors.append(f"夏普过低: {_sharpe:.2f}")
 
                 # 计算收益率波动
                 if len(equity_series) > 1:

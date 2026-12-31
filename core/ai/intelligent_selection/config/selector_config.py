@@ -57,8 +57,8 @@ class PerformanceEvaluationConfig:
                 'precision': 0.2,
                 'recall': 0.2,
                 'f1_score': 0.15,
-                'mse': 0.1,
-                'mae': 0.05
+                'mape': 0.1,
+                'sharpe_ratio': 0.05
             }
         
         if self.database is None:
@@ -166,6 +166,17 @@ class IntelligentSelectorConfig:
                 'throughput_min': 10  # 每秒预测次数
             }
         
+        for _f,_cls in (('market_detection',MarketDetectionConfig),('performance_evaluation',PerformanceEvaluationConfig),('selection_strategy',SelectionStrategyConfig),('fusion',FusionConfig)):
+            _v=getattr(self,_f)
+            if isinstance(_v,dict):
+                _unknown=set(_v)-set(_cls.__dataclass_fields__)
+                if _unknown: raise ValueError(f'{_f}未知键: {_unknown}')
+                setattr(self,_f,_cls(**_v))
+        from core.bool_parsing import strict_bool as _sb
+        for _f in ('enable_cache','enable_fusion'):
+            setattr(self,_f,_sb(getattr(self,_f)))
+        if isinstance(self.fusion,FusionConfig):
+            self.fusion.enable_adaptive_weights=_sb(self.fusion.enable_adaptive_weights)
         # 初始化各组件配置
         if self.market_detection is None:
             self.market_detection = MarketDetectionConfig()
@@ -185,25 +196,38 @@ class IntelligentSelectorConfig:
         try:
             with open(config_path, 'r', encoding='utf-8') as f:
                 config_data = json.load(f)
+            from core.bool_parsing import strict_bool as _sb
+            for _k in list(config_data):
+                if isinstance(getattr(cls, _k, None), bool) or _k.startswith(('enable_','use_','is_')):
+                    config_data[_k] = _sb(config_data[_k], default=getattr(cls, _k, False) if isinstance(getattr(cls,_k,None),bool) else False)
             return cls(**config_data)
         except Exception as e:
-            print(f"加载配置文件失败: {e}")
-            return cls()
+            raise ValueError(f"加载配置文件失败: {e}") from e
     
     def save_to_file(self, config_path: str):
         """保存配置到文件"""
         try:
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            with open(config_path, 'w', encoding='utf-8') as f:
-                json.dump(asdict(self), f, indent=2, ensure_ascii=False)
+            _dir = os.path.dirname(config_path)
+            if _dir:
+                os.makedirs(_dir, exist_ok=True)
+            _tmp = config_path + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
+                json.dump(asdict(self), f, indent=2, ensure_ascii=False, allow_nan=False)
+            os.replace(_tmp, config_path)
+            return True
         except Exception as e:
             print(f"保存配置文件失败: {e}")
+            return False
     
     def update(self, **kwargs):
-        """更新配置参数"""
+        """更新配置参数(先校验后原子提交,未知键报错)"""
+        import copy as _c
+        _cand=_c.deepcopy(self)
         for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
+            if not hasattr(_cand, key): raise ValueError(f'未知配置键: {key}')
+            setattr(_cand, key, value)
+        _cand.__post_init__()
+        self.__dict__.update(_cand.__dict__)
     
     def get_config_dict(self) -> Dict[str, Any]:
         """获取配置字典"""

@@ -233,7 +233,7 @@ class FlowDataCalculationWorker(QThread):
             top10 = df.head(10)
 
             names = top10[name_col].tolist()
-            net_flows_raw = pd.to_numeric(top10[net_inflow_col], errors='coerce').fillna(0)
+            net_flows_raw = pd.to_numeric(top10[net_inflow_col], errors='coerce')  # NaN保留不填0冒充零流入
 
             inflows_raw = pd.to_numeric(top10[inflow_col], errors='coerce') if inflow_col else pd.Series([float('nan')]*len(top10),index=top10.index)
             outflows_raw = pd.to_numeric(top10[outflow_col], errors='coerce') if outflow_col else pd.Series([float('nan')]*len(top10),index=top10.index)
@@ -242,7 +242,8 @@ class FlowDataCalculationWorker(QThread):
             inflows_arr = np.array(inflows_raw) if hasattr(inflows_raw, 'values') else np.array(inflows_raw)
             outflows_arr = np.array(outflows_raw) if hasattr(outflows_raw, 'values') else np.array(outflows_raw)
 
-            max_abs_flow = max(abs(net_flows_arr).max(), 1.0)
+            _finite = net_flows_arr[np.isfinite(net_flows_arr)] if len(net_flows_arr) else net_flows_arr
+            max_abs_flow = max(abs(_finite).max(), 1.0) if len(_finite) else 1.0
             strengths_arr = np.abs(net_flows_arr) / max_abs_flow * 100
 
             sorted_indices = np.argsort(-net_flows_arr)
@@ -280,7 +281,7 @@ class FlowDataCalculationWorker(QThread):
                     main_df = fund_flow_data['main_fund_flow']
                     if 'date' in main_df.columns and 'net_inflow' in main_df.columns:
                         dates = pd.to_datetime(main_df['date'])
-                        flow = pd.to_numeric(main_df['net_inflow'], errors='coerce').fillna(0).values
+                        flow = pd.to_numeric(main_df['net_inflow'], errors='coerce').values
                         sizes = []
                         values = np.array([])
                         return {
@@ -321,8 +322,8 @@ class FlowDataCalculationWorker(QThread):
                     outflow_col = 'outflow' if 'outflow' in north_df.columns else None
                     if date_col is not None and inflow_col is not None and outflow_col is not None:
                         dates = pd.to_datetime(north_df[date_col])
-                        inflows = pd.to_numeric(north_df[inflow_col], errors='coerce').fillna(0).values
-                        outflows = pd.to_numeric(north_df[outflow_col], errors='coerce').fillna(0).values
+                        inflows = pd.to_numeric(north_df[inflow_col], errors='coerce').values
+                        outflows = pd.to_numeric(north_df[outflow_col], errors='coerce').values
                         return {
                             'dates': dates,
                             'inflows': inflows,

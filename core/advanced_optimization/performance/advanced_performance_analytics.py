@@ -128,10 +128,14 @@ class TrendPredictor:
         """预测趋势"""
         if len(values) < 10:
             return None
+        if isinstance(horizon,bool) or not isinstance(horizon,(int,float)) or not math.isfinite(float(horizon)) or float(horizon)<=0:
+            return None  # horizon无效不编造预测范围
         
         try:
             # 数据预处理
             clean_values = self._preprocess_data(values)
+            if len(clean_values) < 10:
+                return None  # 非有限/异常剔除后样本不足,不编造预测(NaN钳制满分)
             clean_timestamps = timestamps[-len(clean_values):]
             
             # 选择合适的预测模型
@@ -152,9 +156,35 @@ class TrendPredictor:
             logger.error(f"趋势预测失败 {metric_name}: {e}")
             return None
     
+    @staticmethod
+    def _forecast_steps(timestamps: List[float], horizon: float) -> int:
+        """horizon(秒)按采样间隔换算步数;间隔未知回退10步(与旧行为一致)。
+        此前恒预测10步却报forecast_horizon=horizon,范围冒充。"""
+        try:
+            ts=[float(t) for t in timestamps if isinstance(t,(int,float)) and not isinstance(t,bool) and math.isfinite(float(t))]
+            diffs=sorted(b-a for a,b in zip(ts,ts[1:]) if b>a)
+            if diffs:
+                dt=diffs[len(diffs)//2]
+                return max(1,min(1000,int(round(float(horizon)/dt))))
+        except Exception:
+            pass
+        return 10
+
+    @staticmethod
+    def _finite01(v) -> float:
+        """拟合优度等[0,1]量:非有限(常数序列r=NaN)记0未实测,不钳成满分/不透传NaN。"""
+        try:
+            f=float(v)
+        except (TypeError,ValueError):
+            return 0.0
+        return max(0.0,min(1.0,f)) if math.isfinite(f) else 0.0
+
     def _preprocess_data(self, values: List[float]) -> List[float]:
         """数据预处理"""
-        # 移除异常值
+        # 移除非有限值与异常值(NaN使percentile全NaN、钳制成满分)
+        values = [float(v) for v in values if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(float(v))]
+        if not values:
+            return []
         values_array = np.array(values)
         q75, q25 = np.percentile(values_array, [75, 25])
         iqr = q75 - q25
@@ -168,8 +198,8 @@ class TrendPredictor:
     
     def _select_prediction_model(self, values: List[float]) -> str:
         """选择预测模型"""
-        if len(values) < 20:
-            return "moving_average"
+        if len(values) < 20 or float(np.std(values)) == 0.0:
+            return "moving_average"  # 常数序列linregress r=NaN,不得走指数/多项式冒充满分拟合
         
         # 检测趋势强度
         x = np.arange(len(values))
@@ -208,7 +238,8 @@ class TrendPredictor:
         slope, intercept, r_value, p_value, std_err = stats.linregress(x, y)
         
         # 预测值
-        forecast_x = np.arange(len(values), len(values) + 10)
+        steps = self._forecast_steps(timestamps, horizon)
+        forecast_x = np.arange(len(values), len(values) + steps)
         predicted_values = slope * forecast_x + intercept
         
         # 置信区间
@@ -229,9 +260,9 @@ class TrendPredictor:
             predicted_values=predicted_values.tolist(),
             confidence_intervals=confidence_intervals,
             trend_direction=trend_dir,
-            change_probability=abs(r_value),
-            risk_level=abs(slope) / (np.mean(values) + 1e-8),
-            forecast_accuracy=r_value ** 2
+            change_probability=self._finite01(abs(r_value)),
+            risk_level=float(abs(slope) / (abs(np.mean(values)) + 1e-8)),
+            forecast_accuracy=self._finite01(r_value ** 2)
         )
     
     def _polynomial_prediction(self, metric_name: str, values: List[float], 
@@ -244,11 +275,13 @@ class TrendPredictor:
         coeffs = np.polyfit(x, y, 2)
         
         # 预测值
-        forecast_x = np.arange(len(values), len(values) + 10)
+        steps = self._forecast_steps(timestamps, horizon)
+        forecast_x = np.arange(len(values), len(values) + steps)
         predicted_values = np.polyval(coeffs, forecast_x)
         
         # 置信区间
         residual = np.sum((y - np.polyval(coeffs, x)) ** 2)
+        _ss_tot = float(np.sum((y - np.mean(y)) ** 2))
         mse = residual / (len(y) - 3)
         prediction_std = np.sqrt(mse)
         
@@ -267,15 +300,18 @@ class TrendPredictor:
             predicted_values=predicted_values.tolist(),
             confidence_intervals=confidence_intervals,
             trend_direction=trend_dir,
-            # 拟合优度R2(样本内),非预测准确率实测
-            change_probability=float(max(0.0, min(1.0, 1 - residual / (np.sum((y - np.mean(y)) ** 2) + 1e-8)))),
-            risk_level=abs(trend_slope) / (np.mean(values) + 1e-8),
-            forecast_accuracy=float(max(0.0, min(1.0, 1 - residual / (np.sum((y - np.mean(y)) ** 2) + 1e-8))))
+            # 拟合优度R2(样本内),非预测准确率实测;常数序列总方差0无可解释方差记0,不靠+1e-8冒充满分1.0
+            change_probability=self._finite01(1 - residual / _ss_tot) if _ss_tot > 1e-12 else 0.0,
+            risk_level=float(abs(trend_slope) / (abs(np.mean(values)) + 1e-8)),
+            forecast_accuracy=self._finite01(1 - residual / _ss_tot) if _ss_tot > 1e-12 else 0.0
         )
     
     def _exponential_prediction(self, metric_name: str, values: List[float], 
                                timestamps: List[float], horizon: int) -> PerformanceForecast:
         """指数预测"""
+        if min(values) <= 0:
+            # log(负值)=NaN会整表毒化预测;非正序列改线性,不编造
+            return self._linear_prediction(metric_name, values, timestamps, horizon)
         # 转换为对数空间进行线性拟合
         log_values = np.log(np.array(values) + 1e-8)
         x = np.array(range(len(log_values)))
@@ -283,9 +319,12 @@ class TrendPredictor:
         slope, intercept, r_value, p_value, std_err = stats.linregress(x, log_values)
         
         # 预测值（转换回原空间）
-        forecast_x = np.arange(len(values), len(values) + 10)
+        steps = self._forecast_steps(timestamps, horizon)
+        forecast_x = np.arange(len(values), len(values) + steps)
         log_predictions = slope * forecast_x + intercept
-        predicted_values = np.exp(log_predictions)
+        predicted_values = np.exp(np.clip(log_predictions, -700, 700))
+        if not np.all(np.isfinite(predicted_values)):
+            raise ValueError('exponential forecast non-finite')
         
         # 置信区间
         prediction_std = np.std(values) * 0.3
@@ -302,9 +341,9 @@ class TrendPredictor:
             predicted_values=predicted_values.tolist(),
             confidence_intervals=confidence_intervals,
             trend_direction=trend_dir,
-            change_probability=abs(r_value),
-            risk_level=abs(slope),
-            forecast_accuracy=r_value ** 2
+            change_probability=self._finite01(abs(r_value)),
+            risk_level=float(abs(slope)),
+            forecast_accuracy=self._finite01(r_value ** 2)
         )
     
     def _seasonal_prediction(self, metric_name: str, values: List[float], 
@@ -321,7 +360,7 @@ class TrendPredictor:
         predicted_values = []
         confidence_intervals = []
         
-        for i in range(10):
+        for i in range(self._forecast_steps(timestamps, horizon)):
             future_step = len(values) + i
             trend_pred = trend[-1] + (future_step - len(trend)) * (trend[-1] - trend[0]) / len(trend)
             
@@ -359,13 +398,13 @@ class TrendPredictor:
         
         # 移动平均
         recent_avg = np.mean(values[-window_size:])
-        predicted_values = [recent_avg] * 10
+        predicted_values = [float(recent_avg)] * self._forecast_steps(timestamps, horizon)
         
         # 置信区间
         std_dev = np.std(values[-window_size:])
         confidence_intervals = [
             (recent_avg - stats.norm.ppf(0.975) * std_dev, recent_avg + stats.norm.ppf(0.975) * std_dev)
-            for _ in range(10)
+            for _ in range(len(predicted_values))
         ]
         
         return PerformanceForecast(
@@ -756,7 +795,7 @@ class BottleneckAnalyzer:
                                    specific_bottlenecks: List[BottleneckAnalysis]) -> Optional[BottleneckAnalysis]:
         """分析整体瓶颈"""
         # 计算整体性能指标
-        performance_scores = [m.overall_performance_score for m in metrics_history]
+        performance_scores = [m.overall_performance_score for m in metrics_history if m.overall_performance_score is not None]
         
         if not performance_scores:
             return None

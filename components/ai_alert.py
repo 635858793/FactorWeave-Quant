@@ -101,15 +101,15 @@ class AIAlert:
             stock_code = condition.get('stock_code', '')
 
             if not indicator:
-                return {'triggered': False, 'message': '条件不完整'}
+                return {'triggered': False, 'assessed': False, 'message': '条件不完整'}
 
             current_value = self._fetch_indicator_value(indicator, stock_code)
             import math as _math
             if current_value is not None and not _math.isfinite(float(current_value)):
                 current_value = None
             if current_value is None:
-                return {'triggered': False, 'message': f'{indicator} 数据不可用，未判定',
-                        'value': None}
+                return {'triggered': False, 'assessed': False,
+                        'message': f'{indicator} 数据不可用，未判定', 'value': None}
 
             if operator == '>':
                 triggered = current_value > threshold
@@ -126,12 +126,14 @@ class AIAlert:
 
             return {
                 'triggered': triggered,
+                'assessed': True,
                 'message': f"{indicator} {operator} {threshold}, 当前值: {current_value:.2f}",
                 'value': current_value
             }
         except Exception as e:
             logger.error(f"条件检查失败: {e}")
-            return {'triggered': False, 'message': f'检查失败: {e}'}
+            return {'triggered': False, 'assessed': False, 'error': str(e),
+                    'message': f'检查失败: {e}'}
 
     def _fetch_indicator_value(self, indicator: str, stock_code: str = ''):
         """
@@ -226,4 +228,5 @@ class AIAlert:
         return {"status": "预警已停止"}
 
     def get_history(self):
-        return self.alert_history
+        import copy as _copy
+        return _copy.deepcopy(list(self.alert_history))  # 活引用隔离

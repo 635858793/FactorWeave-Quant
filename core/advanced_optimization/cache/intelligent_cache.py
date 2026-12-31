@@ -27,6 +27,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 import weakref
+from core.cache_freshness import is_fresh_ts
 
 class CacheLevel(Enum):
     """缓存层级"""
@@ -218,7 +219,7 @@ class L1MemoryCache:
                 _entry = self.cache[key]
                 value, timestamp = _entry[0], _entry[1]
                 _ttl = _entry[2] if len(_entry) > 2 else self.ttl_seconds
-                if _ttl is not None and time.time() - timestamp < _ttl:
+                if _ttl is not None and is_fresh_ts(timestamp, _ttl):
                     if value is None:
                         # 空占位不是命中
                         del self.cache[key]
@@ -321,7 +322,7 @@ class L2DiskCache:
                     # 检查TTL
                     timestamp = self.index[key].get('timestamp', 0)
                     _ttl = self.index[key].get('ttl', 3600)
-                    if time.time() - timestamp < _ttl:
+                    if is_fresh_ts(timestamp, _ttl):
                         if _is_empty_value(data.get('value')):
                             self._remove_key(key)
                         else:
@@ -530,11 +531,9 @@ class IntelligentCache:
         if _is_empty_value(value): return False
         data_size = len(pickle.dumps(value))
         
-        # 设置到L1缓存
-        self.l1_cache.set(key, value, ttl_seconds)
-        
-        # 设置到L2缓存
-        self.l2_cache.set(key, value, ttl_seconds or 3600)
+        _ok1 = bool(self.l1_cache.set(key, value, ttl_seconds))
+        _ok2 = bool(self.l2_cache.set(key, value, ttl_seconds or 3600))
+        self.last_set_degraded = not (_ok1 and _ok2)
         
         # 更新ML模型
         if self.ml_predictor:
@@ -549,6 +548,7 @@ class IntelligentCache:
         if preload_hints and self.preload_enabled:
             for hint_key in preload_hints:
                 self._add_preload_hint(key, hint_key)
+        return _ok1 and _ok2
     
     def _record_access(self, key: str, access_type: str, access_time_ms: float):
         """记录访问"""

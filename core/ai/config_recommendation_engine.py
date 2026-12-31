@@ -34,6 +34,7 @@ warnings.filterwarnings('ignore')
 
 from ..importdata.import_config_manager import ImportTaskConfig, DataFrequency, ImportMode
 from ..services.ai_prediction_service import AIPredictionService
+from core.cache_freshness import is_fresh_dt
 
 class RecommendationStrategy(Enum):
     """推荐策略类型"""
@@ -258,8 +259,11 @@ class ConfigRecommendationEngine:
             # 数值特征
             numeric_features = ['max_workers', 'batch_size', 'symbols_count']
             for feature in numeric_features:
-                _col = data[feature] if feature in data.columns else pd.Series([0]*len(data))
-                features.append(pd.to_numeric(_col, errors='coerce').fillna(0).values.reshape(-1, 1))
+                _col = data[feature] if feature in data.columns else pd.Series([float('nan')]*len(data))
+                _num = pd.to_numeric(_col, errors='coerce')
+                self.last_missing_feature_cells = getattr(self,'last_missing_feature_cells',0) + int(_num.isna().sum())
+                _med = _num.median()
+                features.append(_num.fillna(_med if _med == _med else 0).values.reshape(-1, 1))  # 缺失用中位数不用不可能的0配置
                 feature_names.append(feature)
             
             # 分类特征编码
@@ -345,7 +349,7 @@ class ConfigRecommendationEngine:
                         continue
                     
                     try:
-                        y = self.historical_data[target].fillna(0).values
+                        y = pd.to_numeric(self.historical_data[target], errors='coerce').values.astype(float)  # NaN目标不得填0冒充失败/完美
                         
                         # 过滤异常值
                         valid_indices = ~np.isnan(y) & ~np.isinf(y)
@@ -431,19 +435,19 @@ class ConfigRecommendationEngine:
             if not model_file.exists():
                 return False
             
+            # 仅加载自有缓存目录文件(sklearn joblib无法safe_pickle,路径即信任边界)
+            if model_file.resolve().parent != self.model_cache_dir.resolve(): return False
             model_data = joblib.load(model_file)
-            
+            trained_at = model_data.get('trained_at')
+            if not trained_at:
+                logger.info("模型缺trained_at拒绝永久接受"); return False
+            trained_time = datetime.fromisoformat(trained_at)
+            if not (-1 <= (datetime.now() - trained_time).days <= 7):
+                logger.info("模型已过期，将重新训练"); return False
             self.models = model_data.get('models', {})
             self.scalers = model_data.get('scalers', {})
             self.label_encoders = model_data.get('label_encoders', {})
             self.feature_importance = model_data.get('feature_importance', {})
-            
-            trained_at = model_data.get('trained_at')
-            if trained_at:
-                trained_time = datetime.fromisoformat(trained_at)
-                if (datetime.now() - trained_time).days > 7:  # 模型超过7天，需要重新训练
-                    logger.info("模型已过期，将重新训练")
-                    return False
             
             logger.info(f"加载已训练的模型: {len(self.models)} 个")
             return True
@@ -477,17 +481,18 @@ class ConfigRecommendationEngine:
                 if cache_key in self.recommendation_cache:
                     cached_rec = self.recommendation_cache[cache_key]
                     cache_time = datetime.fromisoformat(cached_rec.created_at)
-                    if (datetime.now() - cache_time).total_seconds() < self.cache_ttl:
+                    if is_fresh_dt(cache_time, self.cache_ttl):
                         logger.info("返回缓存的配置推荐")
-                        cached_rec.cached = True
-                        return cached_rec
+                        import copy as _c; _r = _c.deepcopy(cached_rec); _r.cached = True; return _r
             
             # 生成推荐
             recommendation = self._generate_recommendation(base_config, strategy, objective, constraints)
             
-            # 缓存结果
-            with self._cache_lock:
-                self.recommendation_cache[cache_key] = recommendation
+            if not (getattr(recommendation,'degraded',False) or getattr(recommendation,'is_default',False)):
+                with self._cache_lock:
+                    import copy as _c; self.recommendation_cache[cache_key] = _c.deepcopy(recommendation)
+                    while len(self.recommendation_cache) > 128:
+                        self.recommendation_cache.pop(next(iter(self.recommendation_cache)))
             
             logger.info(f"生成配置推荐完成，置信度: {recommendation.confidence_score:.3f}")
             return recommendation
@@ -662,7 +667,9 @@ class ConfigRecommendationEngine:
                     if target in self.scalers and hasattr(model, 'predict') and model is not None:
                         X_scaled = self.scalers[target].transform(X)
                         pred = model.predict(X_scaled)[0]
-                        
+                        if not np.isfinite(pred):
+                            predictions[target] = None; _missing.append(target); continue  # NaN不clamp满分
+
                         # 后处理预测结果
                         if target == 'success_rate':
                             pred = max(0.0, min(1.0, pred))
@@ -722,15 +729,23 @@ class ConfigRecommendationEngine:
             elif objective == OptimizationObjective.MAXIMIZE_SUCCESS_RATE:
                 score = perf.get('success_rate') if perf.get('success_rate') is not None else -1e18
             elif objective == OptimizationObjective.MINIMIZE_RESOURCE_USAGE:
-                cpu_util = perf.get('cpu_utilization', 0.5)
-                mem_util = perf.get('memory_utilization', 0.4)
-                score = -(cpu_util + mem_util) / 2  # 负值，越小越好
+                # 缺失指标按最差惩罚, 未测不得凭中性默认值胜过实测
+                cpu_util = perf.get('cpu_utilization')
+                mem_util = perf.get('memory_utilization')
+                if cpu_util is None or mem_util is None:
+                    score = -1e18
+                else:
+                    score = -(cpu_util + mem_util) / 2
             else:
-                # 默认综合评分
-                success_rate = perf.get('success_rate', 0.0)
-                error_rate = perf.get('error_rate', 0.1)
-                exec_time = perf.get('execution_time', 60.0)
-                throughput = perf.get('throughput', 0.0)
+                # 默认综合评分: 任一指标缺失按最差, 不填中性默认值参与选优
+                if any(perf.get(k) is None for k in
+                       ('success_rate', 'error_rate', 'execution_time', 'throughput')):
+                    scores.append((0 if perf.get('is_default') else 1, -1e18))
+                    continue
+                success_rate = perf['success_rate']
+                error_rate = perf['error_rate']
+                exec_time = perf['execution_time']
+                throughput = perf['throughput']
                 
                 # 归一化并加权
                 score = (success_rate * 0.3 + 
@@ -740,6 +755,8 @@ class ConfigRecommendationEngine:
             
             # is_default默认预测(success_rate0.9等先验)不得凭编造值胜出:
             # 真实预测恒排默认之前,全默认时才在默认间选
+            if isinstance(score,bool) or not isinstance(score,(int,float)) or score!=score or abs(score)==float('inf'):
+                score=-1e18  # NaN/Inf性能不得选优胜出
             scores.append((0 if perf.get('is_default') else 1, score))
 
         best_idx = max(range(len(scores)), key=lambda i: scores[i])
@@ -762,7 +779,9 @@ class ConfigRecommendationEngine:
             # 基于模型性能的置信度
             model_confidence = 0.0  # 无模型分数不编造默认置信
             if hasattr(self, 'model_scores'):
-                avg_score = np.mean(list(self.model_scores.values()))
+                _ms=[float(v) for v in self.model_scores.values()
+                     if not isinstance(v,bool) and isinstance(v,(int,float)) and v==v and abs(v)!=float('inf')]
+                avg_score = float(np.mean(_ms)) if _ms else 0.0
                 model_confidence = max(0.0, min(1.0, avg_score))
             confidence_factors.append(model_confidence)
             
@@ -775,7 +794,10 @@ class ConfigRecommendationEngine:
             confidence_factors.append(prediction_confidence)
             
             # 综合置信度
-            overall_confidence = np.mean(confidence_factors)
+            _cf=[float(v) for v in confidence_factors if v is not None and v==v and abs(v)!=float('inf')]
+            if not _cf:
+                return 0.0
+            overall_confidence = float(np.mean(_cf))
             return max(0.0, min(1.0, overall_confidence))
             
         except Exception as e:
@@ -789,6 +811,9 @@ class ConfigRecommendationEngine:
             
             max_workers = config.get('max_workers', 4)
             batch_size = config.get('batch_size', 1000)
+            for _v in (max_workers, batch_size):
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or _v!=_v or abs(_v)==float('inf'):
+                    return 0.0
             
             # 工作线程数合理性
             if max_workers < 1 or max_workers > 32:
@@ -821,6 +846,9 @@ class ConfigRecommendationEngine:
             error_rate = performance.get('error_rate', 0.1)
             execution_time = performance.get('execution_time', 60.0)
             throughput = performance.get('throughput', 0.0)
+            for _v in (success_rate, error_rate, execution_time, throughput):
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or _v!=_v or abs(_v)==float('inf'):
+                    return 0.0
             
             # 成功率和错误率的一致性
             if abs((success_rate + error_rate) - 1.0) > 0.2:
@@ -913,6 +941,15 @@ class ConfigRecommendationEngine:
             batch_size = config.get('batch_size', 1000)
             success_rate = performance.get('success_rate', 0.0)
             error_rate = performance.get('error_rate', 0.1)
+            import math as _m
+            if not (isinstance(success_rate,(int,float)) and _m.isfinite(success_rate)):
+                success_rate = 0.0
+            if not (isinstance(error_rate,(int,float)) and _m.isfinite(error_rate)):
+                error_rate = 1.0
+            if not (isinstance(max_workers,(int,float)) and _m.isfinite(max_workers)):
+                max_workers = 99
+            if not (isinstance(batch_size,(int,float)) and _m.isfinite(batch_size)):
+                batch_size = 99999
             
             # 资源过载风险
             if max_workers > 8:
@@ -948,7 +985,7 @@ class ConfigRecommendationEngine:
             
         except Exception as e:
             logger.error(f"评估配置风险失败: {e}")
-            return {'unknown_risk': 0.3}
+            return {'unknown_risk': 1.0}  # 未知风险按最高, 不报低风险0.3
 
     def _generate_alternatives(self,
                               candidate_configs: List[Dict[str, Any]],
@@ -1081,6 +1118,8 @@ class ConfigRecommendationEngine:
             'max_workers': getattr(base_config, 'max_workers', None),
             'batch_size': getattr(base_config, 'batch_size', None),
             'history_rows': 0 if self.historical_data is None else len(self.historical_data),
+            'history_hash': ('' if self.historical_data is None or self.historical_data.empty else
+                hashlib.md5(pd.util.hash_pandas_object(self.historical_data, index=True).values.tobytes(), usedforsecurity=False).hexdigest()),
             'trained_targets': sorted(self.trained_targets),
             'strategy': strategy.value,
             'objective': objective.value,
@@ -1092,7 +1131,7 @@ class ConfigRecommendationEngine:
 
     def get_feature_importance(self, target: str = 'success_rate') -> Dict[str, float]:
         """获取特征重要性"""
-        return self.feature_importance.get(target, {})
+        return __import__('copy').deepcopy(self.feature_importance.get(target, {}))
 
     def get_model_performance(self) -> Dict[str, Dict[str, float]]:
         """获取模型性能指标"""
@@ -1107,7 +1146,7 @@ class ConfigRecommendationEngine:
                     if target not in self.historical_data.columns:
                         continue
                     
-                    y = self.historical_data[target].fillna(0).values
+                    y = pd.to_numeric(self.historical_data[target], errors='coerce').values.astype(float)  # NaN目标不得填0冒充失败/完美
                     valid_indices = ~np.isnan(y) & ~np.isinf(y)
                     
                     if np.sum(valid_indices) < 5:
@@ -1123,11 +1162,10 @@ class ConfigRecommendationEngine:
                         mse = mean_squared_error(y_valid, y_pred)
                         r2 = r2_score(y_valid, y_pred)
                         
-                        performance[target] = {
-                            'mse': float(mse),
-                            'r2': float(r2),
-                            'samples': len(y_valid)
-                        }
+                        if np.isfinite(mse) and np.isfinite(r2):
+                            performance[target] = {
+                                'mse': float(mse), 'r2': float(r2),
+                                'samples': int(len(y_valid))}
             except Exception as e:
                 logger.error(f"计算模型性能失败: {e}")
         

@@ -557,7 +557,8 @@ class UltraPerformanceOptimizer:
                     logger.info("使用缓存的回测数据")
                     return cached_result
 
-                temp_file = Path("temp/backtest_data.h5")
+                import uuid as _uuid
+                temp_file = Path(f"temp/backtest_data_{_uuid.uuid4().hex}.h5")
                 temp_file.parent.mkdir(exist_ok=True)
 
                 resource_manager.register_temp_file(temp_file)
@@ -731,12 +732,28 @@ class UltraPerformanceOptimizer:
                 if _c in processed.columns and processed[_c].nunique(dropna=True)>1:
                     raise ValueError('ultra backtest: multi-symbol panel not supported')
             if 'signal' in processed.columns:
-                _sig=set(processed['signal'].dropna().unique())
+                if processed['signal'].isna().any():
+                    raise ValueError('ultra backtest: NaN signal (fault/warmup) must not fill 0 as hold')
+                _sig=set(processed['signal'].unique())
                 if not _sig.issubset({-1,0,1,-1.0,0.0,1.0}):
                     raise ValueError(f'ultra backtest: signal outside {{-1,0,1}}: {_sig}')
-                processed['signal']=processed['signal'].fillna(0)
-            if 'close' in processed.columns and processed['close'].isna().any():
-                raise ValueError('ultra backtest: NaN close bars (would compress time); clean upstream')
+            if 'close' in processed.columns:
+                import numpy as _np
+                _cl = processed['close'].astype(float)
+                if _cl.isna().any() or not _np.isfinite(_cl).all() or (_cl <= 0).any():
+                    raise ValueError('ultra backtest: close须有限正数(NaN/Inf/零/负拒绝进无门控内核)')
+            for _tc in ('datetime','date','timestamp','time'):
+                if _tc in processed.columns:
+                    _times = pd.to_datetime(processed[_tc], errors='coerce')
+                    if _times.isna().any() or _times.duplicated().any() or not _times.is_monotonic_increasing:
+                        raise ValueError('ultra backtest: 时间须可解析/唯一/单调递增')
+                    break
+            else:
+                if isinstance(processed.index, pd.DatetimeIndex) and (processed.index.duplicated().any() or not processed.index.is_monotonic_increasing):
+                    raise ValueError('ultra backtest: 时间索引须唯一单调')
+            for _c in ('symbol','code','stock_code','ts_code'):
+                if _c in processed.columns and processed[_c].isna().all():
+                    raise ValueError('ultra backtest: symbol全NaN不得证明单标的')
 
             # 缓存结果
             with self._cache_lock:
@@ -771,8 +788,9 @@ class UltraPerformanceOptimizer:
 
             return min(efficiency, 1.0)  # 效率不能超过100%
 
-        except Exception:
-            return 0.0
+        except Exception as e:
+            self.last_efficiency_error = str(e)
+            return None  # 故障与效率0区分
 
     def benchmark_performance(self, data_sizes: List[int] = None) -> Dict[str, Any]:
         """性能基准测试"""
@@ -817,12 +835,12 @@ class UltraPerformanceOptimizer:
                     finally:
                         self.compute_backend = original_backend
 
-            logger.error("性能基准测试完成")
+            logger.info("性能基准测试完成")
             return benchmark_results
 
         except Exception as e:
-            logger.info(f"性能基准测试失败: {e}")
-            return {}
+            logger.error(f"性能基准测试失败: {e}")
+            return {'error': str(e), 'assessed': False}
 
     def cleanup(self):
         """清理资源"""

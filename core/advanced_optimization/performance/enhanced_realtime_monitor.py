@@ -23,6 +23,7 @@ warnings.filterwarnings('ignore')
 
 from loguru import logger
 
+from core.cache_freshness import is_fresh_ts
 from .unified_performance_coordinator import (
     UnifiedPerformanceCoordinator, UnifiedPerformanceMetrics, 
     PerformanceAlert, AlertSeverity, PerformanceCategory
@@ -440,17 +441,18 @@ class EnhancedRealtimeMonitor:
     
     def start_enhanced_monitoring(self, interval: float = 0.5) -> bool:
         """开始增强监控"""
-        if self.monitoring_active:
-            logger.warning("增强监控已在运行")
-            return True
+        if self.monitoring_active and self.monitor_thread and self.monitor_thread.is_alive():
+            logger.warning("增强监控已在运行"); return True
+        self.monitoring_active=False
         
         try:
             self.monitoring_interval = interval
             
             # 确保协调器初始化
             if not self.coordinator.initialize_monitors():
-                logger.error("监控协调器初始化失败")
-                return False
+                logger.error("监控协调器初始化失败"); return False
+            if self.coordinator.start_monitoring(interval) is False:
+                logger.error("监控协调器启动失败"); return False
             
             self.monitoring_active = True
             self.stop_event.clear()
@@ -482,12 +484,6 @@ class EnhancedRealtimeMonitor:
         # 获取当前统一指标
         current_metrics = self.coordinator.get_current_metrics()
         current_time = time.time()
-        
-        # 处理GPU指标
-        if current_metrics.gpu_metrics:
-            self._process_metric_group(
-                "gpu", current_metrics.gpu_metrics.__dict__, current_time
-            )
         
         # 处理内存指标
         if current_metrics.memory_metrics:
@@ -622,7 +618,7 @@ class EnhancedRealtimeMonitor:
     def _perform_comprehensive_analysis(self, current_metrics: UnifiedPerformanceMetrics, timestamp: float):
         """执行综合分析"""
         # 整体性能评分变化
-        if hasattr(self, '_last_overall_score'):
+        if hasattr(self, '_last_overall_score') and current_metrics.overall_performance_score is not None and self._last_overall_score is not None:
             score_change = current_metrics.overall_performance_score - self._last_overall_score
             
             if abs(score_change) > 0.1:  # 显著变化
@@ -637,25 +633,18 @@ class EnhancedRealtimeMonitor:
         """评估系统健康状态"""
         health_indicators = []
         
-        # GPU健康检查
-        if metrics.gpu_metrics:
-            if metrics.gpu_metrics.gpu_status.value == "error":
-                health_indicators.append("GPU错误")
-            elif metrics.gpu_metrics.gpu_memory_utilization > 0.95:
-                health_indicators.append("GPU内存不足")
-        
         # 内存健康检查
         if metrics.memory_metrics:
             if metrics.memory_metrics.memory_status.value == "critical":
                 health_indicators.append("内存严重不足")
-            elif metrics.memory_metrics.memory_leak_detection > 0.2:
+            elif (metrics.memory_metrics.memory_leak_detection or 0) > 0.2:
                 health_indicators.append("疑似内存泄漏")
         
         # 线程健康检查
         if metrics.thread_metrics:
             if metrics.thread_metrics.thread_status.value == "deadlocked":
                 health_indicators.append("线程死锁")
-            elif metrics.thread_metrics.deadlock_risk_level > 0.7:
+            elif (metrics.thread_metrics.deadlock_risk_level or 0) > 0.7:
                 health_indicators.append("死锁风险高")
         
         if health_indicators:
@@ -673,30 +662,25 @@ class EnhancedRealtimeMonitor:
             'anomaly_statistics': dict(self.anomaly_stats),
             'alert_statistics': dict(self.alert_stats),
             'recent_anomalies': len([a for a in self.coordinator.active_alerts.values() 
-                                   if time.time() - a.timestamp < 300]),
+                                   if is_fresh_ts(a.timestamp, 300)]),
             'system_health_score': getattr(self, '_last_overall_score', None),  # 未测不假设满分
-            'health_status': 'measured' if hasattr(self, '_last_overall_score') else 'unverified'
+            'health_status': 'measured' if getattr(self,'_last_overall_score',None) is not None else 'unverified'
         }
     
-    def stop_enhanced_monitoring(self):
-        """停止增强监控"""
+    def stop_enhanced_monitoring(self) -> bool:
+        """停止增强监控;未真停返False保留状态。"""
         if not self.monitoring_active:
-            logger.warning("增强监控未运行")
-            return
-        
+            logger.warning("增强监控未运行"); return True
         try:
-            logger.info("停止增强版实时监控...")
-            
-            self.monitoring_active = False
             self.stop_event.set()
-            
             if self.monitor_thread and self.monitor_thread.is_alive():
                 self.monitor_thread.join(timeout=3.0)
-            
-            logger.info("增强版实时监控已停止")
-            
+            if self.monitor_thread and self.monitor_thread.is_alive():
+                logger.error("增强版实时监控线程未真停"); return False
+            self.monitoring_active = False
+            logger.info("增强版实时监控已停止"); return True
         except Exception as e:
-            logger.error(f"停止增强监控失败: {e}")
+            logger.error(f"停止增强监控失败: {e}"); return False
 
 # 全局增强监控实例
 _global_enhanced_monitor = None

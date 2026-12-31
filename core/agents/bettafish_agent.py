@@ -4,6 +4,7 @@ BettaFish核心Agent
 """
 
 import asyncio
+from core.cache_freshness import is_fresh_ts
 import time
 from typing import Dict, List, Any, Optional, Union
 from datetime import datetime, timedelta
@@ -247,6 +248,9 @@ class BettaFishAgent(BaseService):
                     results[_n] = _r
                     if isinstance(_r, dict) and _r.get('status') not in (None, 'success'):
                         failed_agents.append(_n)
+            # 子Agent success+degraded(partial派生)不得洗成非降级综合信号入缓存
+            degraded_agents = [_n for _n, _r in results.items()
+                               if isinstance(_r, dict) and _r.get('degraded')]
             
             # 使用融合引擎生成交易信号（context 不是 strategy，勿位置传参）
             fusion = await self.fusion_engine.fuse_signals(stock_code, results)
@@ -257,7 +261,9 @@ class BettaFishAgent(BaseService):
                 'analysis_results': results,
                 'signal': signal,
                 'failed_agents': failed_agents,
-                'degraded': bool(failed_agents) or signal is None,
+                'degraded_agents': degraded_agents,
+                'degraded': bool(failed_agents) or bool(degraded_agents)
+                or signal is None,
                 'timestamp': datetime.now()
             }
             
@@ -363,14 +369,15 @@ class BettaFishAgent(BaseService):
         """生成缓存键"""
         # 简化版缓存键生成，实际项目中可使用更复杂的逻辑
         stocks_str = ','.join(sorted(stock_codes))
-        context_str = str(sorted(context.items()))
-        return f"{stocks_str}:{hash(context_str)}"
+        context_str = repr(sorted((context or {}).items(), key=lambda x: str(x[0])))
+        import hashlib as _hl
+        return f"{stocks_str}:{_hl.sha256(context_str.encode()).hexdigest()[:16]}"
 
     def _get_cached_analysis(self, cache_key: str) -> Optional[Dict[str, Any]]:
         """获取缓存的分析结果"""
         if cache_key in self._analysis_cache:
             cached_item = self._analysis_cache[cache_key]
-            if time.time() - cached_item['timestamp'] < self._cache_ttl:
+            if is_fresh_ts(cached_item['timestamp'], self._cache_ttl):
                 import copy as _copy
                 return _copy.deepcopy(cached_item['data'])  # 防调用方改动污染缓存
             else:

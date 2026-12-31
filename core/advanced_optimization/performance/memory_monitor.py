@@ -33,6 +33,7 @@ class MemoryStatus(Enum):
     WARNING = "warning"
     CRITICAL = "critical"
     OUT_OF_MEMORY = "out_of_memory"
+    UNKNOWN = "unknown"
 
 @dataclass
 class MemoryMetrics:
@@ -70,7 +71,7 @@ class MemoryMetrics:
     memory_pool_allocations: int = 0
     memory_pool_releases: int = 0
     memory_pool_reuse_rate: float = 0.0
-    memory_pool_efficiency: float = 1.0
+    memory_pool_efficiency: float = None  # 未采集未评估
     
     # 错误统计
     memory_errors_count: int = 0
@@ -78,7 +79,8 @@ class MemoryMetrics:
     last_memory_error_time: float = 0.0
     
     # 状态信息
-    memory_status: MemoryStatus = MemoryStatus.NORMAL
+    memory_status: MemoryStatus = MemoryStatus.UNKNOWN  # 未采集不报正常
+    collection_error: str = None
     memory_alerts_active: List[str] = field(default_factory=list)
     
     # 时间戳
@@ -175,7 +177,7 @@ class MemoryMonitor:
         except Exception as e:
             logger.error(f"收集系统内存指标失败: {e}")
             self.stats['error_count'] += 1
-            return {}
+            return {'collection_error': str(e)}
     
 
     
@@ -196,8 +198,10 @@ class MemoryMonitor:
                     x = np.arange(len(memory_values))
                     memory_growth_rate = np.polyfit(x, memory_values, 1)[0]  # 斜率
             
-            # 计算内存压力水平
             current_metrics = self.memory_metrics
+            if getattr(current_metrics,'collection_error',None) or not current_metrics.system_memory_total_mb:
+                return {'memory_efficiency':None,'garbage_collection_frequency':None,'memory_leak_detection':None,'memory_pressure_level':None}
+            # 计算内存压力水平
             memory_pressure = max(
                 current_metrics.system_memory_usage_percent,
                 current_metrics.process_memory_percent * 0.8  # 进程内存权重稍低
@@ -224,18 +228,21 @@ class MemoryMonitor:
     def update_memory_status(self):
         """更新内存状态"""
         metrics = self.memory_metrics
-        
+        if getattr(metrics,'collection_error',None) or not metrics.system_memory_total_mb:
+            metrics.memory_status = MemoryStatus.UNKNOWN
+            metrics.memory_alerts_active = ['collection_failed']
+            return
         # 确定内存状态
         if (metrics.system_memory_usage_percent > 0.95 or 
             metrics.process_memory_percent > 0.95):
             metrics.memory_status = MemoryStatus.OUT_OF_MEMORY
         elif (metrics.system_memory_usage_percent > 0.85 or 
               metrics.process_memory_percent > 0.85 or
-              metrics.memory_pressure_level > 0.85):
+              (metrics.memory_pressure_level or 0) > 0.85):
             metrics.memory_status = MemoryStatus.CRITICAL
         elif (metrics.system_memory_usage_percent > 0.70 or 
               metrics.process_memory_percent > 0.75 or
-              metrics.memory_pressure_level > 0.65):
+              (metrics.memory_pressure_level or 0) > 0.65):
             metrics.memory_status = MemoryStatus.WARNING
         else:
             metrics.memory_status = MemoryStatus.NORMAL
@@ -251,10 +258,10 @@ class MemoryMonitor:
         
 
         
-        if metrics.memory_leak_detection > self.alert_thresholds['memory_leak_threshold']:
+        if (metrics.memory_leak_detection or 0) > self.alert_thresholds['memory_leak_threshold']:
             active_alerts.append("memory_leak_detected")
         
-        if metrics.memory_pressure_level > self.alert_thresholds['memory_pressure_max']:
+        if (metrics.memory_pressure_level or 0) > self.alert_thresholds['memory_pressure_max']:
             active_alerts.append("high_memory_pressure")
         
         metrics.memory_alerts_active = active_alerts
@@ -287,6 +294,7 @@ class MemoryMonitor:
             # WebGPU内存监控已移除
             
             # 迭代71: 先应用本轮系统指标再算效率,此前首轮满分/滞后一轮
+            if 'collection_error' not in system_metrics: self.memory_metrics.collection_error=None
             for key, value in system_metrics.items():
                 setattr(self.memory_metrics, key, value)
             efficiency_metrics = self.collect_memory_efficiency_metrics()
@@ -297,22 +305,27 @@ class MemoryMonitor:
             self.update_memory_status()
             
             # 保存历史记录
+            try: self.memory_metrics.collection_error = None
+            except Exception: pass
             self.metrics_history.append(copy.deepcopy(self.memory_metrics))
             
             # 触发指标回调
             for callback in self.metrics_callbacks:
                 try:
-                    callback(self.memory_metrics)
+                    callback(copy.deepcopy(self.memory_metrics))
                 except Exception as e:
                     logger.error(f"内存指标回调执行失败: {e}")
             
             logger.debug(f"内存指标收集完成: 使用率 {self.memory_metrics.system_memory_usage_percent:.2%}")
-            return self.memory_metrics
+            return __import__('copy').deepcopy(self.memory_metrics)
             
         except Exception as e:
             logger.error(f"收集内存指标失败: {e}")
             self.stats['error_count'] += 1
-            return self.memory_metrics
+            # 采集失败置collection_error,陈旧指标不冒充新鲜(迭代109)
+            try: self.memory_metrics.collection_error = str(e)
+            except Exception: pass
+            return copy.deepcopy(self.memory_metrics)
     
     def start_monitoring(self, interval: float = 1.0) -> bool:
         """开始内存监控"""
@@ -348,33 +361,37 @@ class MemoryMonitor:
             self.monitoring_active = False
             return False
     
-    def stop_monitoring(self):
-        """停止内存监控"""
+    def stop_monitoring(self) -> bool:
+        """停止内存监控;线程未真停返False保留状态。"""
         if not self.monitoring_active:
             logger.warning("内存监控未运行")
-            return
+            return True
         
         try:
             logger.info("停止内存监控...")
             
-            self.monitoring_active = False
             self.stop_event.set()
-            
             if self.monitor_thread and self.monitor_thread.is_alive():
                 self.monitor_thread.join(timeout=2.0)
-            
+            if self.monitor_thread and self.monitor_thread.is_alive():
+                logger.error("内存监控线程未真停")
+                return False
+            self.monitoring_active = False
             logger.info("内存监控已停止")
-            
+            return True
         except Exception as e:
             logger.error(f"停止内存监控失败: {e}")
+            return False
     
     def get_current_metrics(self) -> MemoryMetrics:
         """获取当前内存指标"""
-        return self.memory_metrics
+        return copy.deepcopy(self.memory_metrics)
     
     def get_metrics_history(self, count: int = 100) -> List[MemoryMetrics]:
         """获取历史内存指标"""
-        return list(self.metrics_history)[-count:]
+        if isinstance(count,bool) or not isinstance(count,int) or count<=0:
+            return []
+        return [copy.deepcopy(m) for m in list(self.metrics_history)[-count:]]
     
     def get_memory_usage_trend(self, count: int = 60) -> Dict[str, List[float]]:
         """获取内存使用趋势"""
