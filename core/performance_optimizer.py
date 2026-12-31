@@ -8,6 +8,8 @@ from enum import Enum
 from typing import Dict, Any, Optional
 from loguru import logger
 import psutil
+import time
+from types import SimpleNamespace
 
 
 class OptimizationLevel(Enum):
@@ -99,12 +101,70 @@ class ProfessionalPerformanceOptimizer:
         except Exception as e:
             self.logger.error(f"性能监控失败: {e}")
             return {
-                'cpu_percent': 0.0,
-                'memory_percent': 0.0,
-                'cpu_available': 100.0,
-                'memory_available': 100.0
+                'cpu_percent': None, 'memory_percent': None,
+                'cpu_available': None, 'memory_available': None,
+                'error': str(e), 'assessed': False
             }
     
+    def start_monitoring(self) -> None:
+        """记录起始时刻与进程RSS,stop_monitoring据此实测。"""
+        self._monitor_start = time.perf_counter()
+        try:
+            self._monitor_rss0 = psutil.Process().memory_info().rss
+        except Exception:
+            self._monitor_rss0 = None
+        try:
+            psutil.cpu_percent(interval=None)  # prime
+        except Exception:
+            pass
+
+    def stop_monitoring(self):
+        """返回实测执行时长/内存增量MB/CPU%;未start则时长None不编造。"""
+        _t0 = getattr(self, '_monitor_start', None)
+        _elapsed = (time.perf_counter() - _t0) if _t0 is not None else None
+        self._monitor_start = None
+        _mem = None
+        try:
+            _rss = psutil.Process().memory_info().rss
+            if getattr(self, '_monitor_rss0', None) is not None:
+                _mem = (_rss - self._monitor_rss0) / (1024 * 1024)
+        except Exception:
+            _mem = None
+        try:
+            _cpu = float(psutil.cpu_percent(interval=None))
+        except Exception:
+            _cpu = None
+        return SimpleNamespace(execution_time=_elapsed,
+                               memory_usage=_mem, cpu_usage=_cpu)
+
+    def optimize_dataframe(self, data):
+        """数值列安全降精度(float64->float32仅当往返误差可忽略)与
+        object数值列转数值;不改行序/索引/非数值列,返回新帧。"""
+        import numpy as np
+        import pandas as pd
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError('optimize_dataframe须DataFrame')
+        out = data.copy()
+        for col in out.columns:
+            s = out[col]
+            if s.dtype == object or str(s.dtype) in ('str', 'string'):
+                _num = pd.to_numeric(s, errors='coerce')
+                if _num.notna().sum() == s.notna().sum() and s.notna().any():
+                    out[col] = _num
+                    s = out[col]
+            if s.dtype == np.float64:
+                _f32 = s.astype(np.float32)
+                _finite = np.isfinite(s.values.astype(float))
+                if _finite.all() and np.allclose(
+                        s.values.astype(float), _f32.values.astype(float),
+                        rtol=1e-6, atol=1e-9):
+                    out[col] = _f32
+            elif s.dtype == np.int64:
+                _min, _max = s.min(), s.max()
+                if len(s) and _min >= -2**31 and _max < 2**31:
+                    out[col] = s.astype(np.int32)
+        return out
+
     def check_resource_availability(self) -> bool:
         """
         检查资源是否充足
@@ -112,6 +172,9 @@ class ProfessionalPerformanceOptimizer:
             True表示资源充足，False表示资源紧张
         """
         metrics = self.monitor_performance()
+        if metrics.get('cpu_percent') is None or metrics.get('memory_percent') is None:
+            self.logger.warning("性能监控不可用,资源充足性未评估")
+            return False
         cpu_ok = metrics['cpu_percent'] < self.thresholds['max_cpu']
         memory_ok = metrics['memory_percent'] < self.thresholds['max_memory']
         if not cpu_ok:

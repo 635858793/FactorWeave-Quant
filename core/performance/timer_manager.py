@@ -280,7 +280,11 @@ class UnifiedTimerManager:
             task.update_next_run_time()
 
             with self._heap_lock:
-                heapq.heappush(self._task_heap, task)
+                # pause不删堆条目,resume再push会双份到期双执行;已在堆则不重复入堆
+                if task not in self._task_heap:
+                    heapq.heappush(self._task_heap, task)
+                else:
+                    heapq.heapify(self._task_heap)
 
             self._stats['active_tasks'] += 1
             self._stats['paused_tasks'] -= 1
@@ -305,19 +309,17 @@ class UnifiedTimerManager:
 
         logger.info("定时器管理器已启动")
 
-    def stop(self):
-        """停止定时器管理器"""
+    def stop(self) -> bool:
+        """停止定时器管理器;未真停返False。"""
         if not self._running:
-            logger.warning("定时器管理器未运行")
-            return
-
+            logger.warning("定时器管理器未运行"); return True
         self._running = False
         self._stop_event.set()
-
         if self._worker_thread:
             self._worker_thread.join(timeout=5.0)
-
-        logger.info("定时器管理器已停止")
+        if self._worker_thread and self._worker_thread.is_alive():
+            logger.error("定时器管理器线程未真停"); return False
+        logger.info("定时器管理器已停止"); return True
 
     def _run_loop(self):
         """运行循环"""

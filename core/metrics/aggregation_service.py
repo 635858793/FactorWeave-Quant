@@ -1,5 +1,6 @@
 # core/metrics/aggregation_service.py
 import time
+from core.cache_freshness import is_fresh_ts
 import threading
 from typing import Dict, Any, List, Optional, Callable
 from datetime import datetime, timedelta
@@ -83,14 +84,15 @@ class MetricsAggregationService:
         self._aggregation_thread.start()
         logger.info("指标聚合服务已启动")
 
-    def stop(self) -> None:
-        """停止聚合服务"""
+    def stop(self) -> bool:
+        """停止聚合服务;未真停返False。"""
         if self._aggregation_thread is None or not self._aggregation_thread.is_alive():
-            return
-
+            return True
         self._stop_event.set()
         self._aggregation_thread.join(timeout=5.0)
-        logger.info("指标聚合服务已停止")
+        if self._aggregation_thread.is_alive():
+            logger.error("指标聚合线程未真停"); return False
+        logger.info("指标聚合服务已停止"); return True
 
     def _handle_resource_update(self, event: SystemResourceUpdated) -> None:
         """
@@ -408,7 +410,7 @@ class MetricsAggregationService:
             _now = time.time()
             _oldest = None
             for resource_type, metrics in self.resource_metrics.items():
-                if metrics and _now - metrics[-1]["timestamp"] <= 600:
+                if metrics and is_fresh_ts(metrics[-1]["timestamp"], 601, now=_now):
                     recent_resources[resource_type] = metrics[-1]["value"]
                     _oldest = metrics[-1]["timestamp"] if _oldest is None else min(_oldest, metrics[-1]["timestamp"])
 

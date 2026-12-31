@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from threading import Lock
 import traceback
+from core.cache_freshness import is_fresh_dt
 
 # 尝试导入PyQt5，如果失败则使用普通类
 try:
@@ -286,7 +287,7 @@ class IndustryManager(QObject):
         except Exception as e:
             logger.error(f"安排后台更新任务失败: {e}")
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (HVD-241-P0-B, R241)
 
         Why: industry_service.py:478 hasattr(self._industry_manager, 'dispose') 恒 False
@@ -294,18 +295,21 @@ class IndustryManager(QObject):
         Fix: stop_event 通知 + join 等待线程退出 + 幂等短路 (R78 铁律 #6) + 失败不抛 (R8 #7)
         """
         if self._disposed:
-            return
+            return True
         try:
-            self._disposed = True
-            self._bg_stop_event.set()  # 通知后台线程退出
+            self._bg_stop_event.set()
             with self._bg_lock:
                 thread = self._bg_thread
-                self._bg_thread = None
             if thread and thread.is_alive():
-                thread.join(timeout=5)  # 等待线程退出 (最长 5 秒)
-            logger.info("IndustryManager disposed")
+                thread.join(timeout=5)
+            if thread and thread.is_alive():
+                logger.error("IndustryManager后台线程未真停"); return False
+            with self._bg_lock:
+                self._bg_thread = None
+            self._disposed = True
+            logger.info("IndustryManager disposed"); return True
         except Exception as e:
-            logger.warning(f"IndustryManager dispose 失败: {e}")
+            logger.warning(f"IndustryManager dispose 失败: {e}"); return False
 
     def _get_eastmoney_industry_data(self) -> Dict:
         """获取东方财富行业分类和板块数据
@@ -483,7 +487,7 @@ class IndustryManager(QObject):
         try:
             # 检查是否需要更新
             if not force and self.last_update_time:
-                if datetime.now() - self.last_update_time < self.update_interval:
+                if is_fresh_dt(self.last_update_time, self.update_interval):
                     return True
 
             # 优先从东方财富获取数据
@@ -700,7 +704,11 @@ class IndustryManager(QObject):
             行业列表
         """
         try:
-            # 从行业数据中提取行业列表
+            if source not in ('eastmoney','cache','local'):
+                self.last_fetch_error = f'unsupported_source:{source}'
+                return []
+            if self.last_update_time and (datetime.now()-self.last_update_time).days > 30:
+                self.last_fetch_error = 'stale_industry_cache'
             industries = []
             processed_codes = set()
 
@@ -715,7 +723,7 @@ class IndustryManager(QObject):
                             'name': name,
                             'type': info.get('type', 'theme'),
                             'market': info.get('market', 'THEME'),
-                            'source': source
+                            'source': info.get('source','cache'), 'requested_source': source
                         })
                         processed_codes.add(code)
 
@@ -739,9 +747,10 @@ class IndustryManager(QObject):
             行业股票列表
         """
         try:
+            if source not in ('eastmoney','cache','local'):
+                self.last_fetch_error = f'unsupported_source:{source}'
+                return []
             stocks = []
-
-            # 查找属于该行业的股票
             for stock_code, info in self.industry_data.items():
                 # 检查是否属于指定行业
                 if (info.get('code') == industry_code or
@@ -753,7 +762,7 @@ class IndustryManager(QObject):
                         'name': info.get('name', ''),
                         'industry': industry_code,
                         'market': info.get('market', ''),
-                        'source': source
+                        'source': info.get('source','cache'), 'requested_source': source
                     })
 
             # R7: no fabricated example stocks. An unknown industry
@@ -792,7 +801,7 @@ class IndustryManager(QObject):
                             'name': info.get('name', ''),
                             'industry': industry_code,
                             'market': info.get('market', ''),
-                            'source': source
+                            'source': info.get('source','cache'), 'requested_source': source
                         })
                         break  # 股票只属于一个行业，找到匹配后跳出
                     

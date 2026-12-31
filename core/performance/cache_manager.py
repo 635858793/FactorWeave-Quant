@@ -2,6 +2,7 @@
 多级缓存管理器
 """
 
+import copy
 import time
 import threading
 from typing import Any, Optional, Dict
@@ -9,6 +10,18 @@ from collections import OrderedDict
 from loguru import logger
 from ..interfaces.cache import CacheLevel
 
+
+
+def _isolated(v):
+    """存取隔离副本:调用方原地改不毒化缓存,生产者事后改不污染已存值。"""
+    if v is None or isinstance(v, (str, bytes, int, float, bool)):
+        return v
+    try:
+        if type(v).__name__ in ('DataFrame', 'Series'):
+            return v.copy(deep=True)
+        return copy.deepcopy(v)
+    except Exception:
+        return v
 
 class MultiLevelCacheManager:
     """多级缓存管理器"""
@@ -33,8 +46,8 @@ class MultiLevelCacheManager:
 
             # 移动到末尾（LRU）
             value = self._cache.pop(key)
-            self._cache[key] = value
-            return value
+            self._cache[key] = _isolated(value)
+            return _isolated(value)
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None) -> bool:
         """设置缓存值，返回是否成功"""
@@ -46,11 +59,11 @@ class MultiLevelCacheManager:
                 oldest_key = next(iter(self._cache))
                 self._remove(oldest_key)
 
-            self._cache[key] = value
+            self._cache[key] = _isolated(value)
 
             ttl_value = ttl if ttl is not None else self.ttl
             # NaN/inf/bool TTL 会永不过期冒充新鲜:拒绝存入
-            if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)) or ttl_value != ttl_value or ttl_value in (float('inf'), float('-inf')):
+            if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)) or ttl_value != ttl_value or ttl_value in (float('inf'), float('-inf')) or ttl_value <= 0:
                 logger.warning(f"Invalid TTL: {ttl_value!r}, not cached")
                 self._remove(key)
                 return False
@@ -81,7 +94,7 @@ class MultiLevelCacheManager:
             # 确保expiry_time是数值类型
             if not isinstance(expiry_time, (int, float)):
                 return True
-            return time.time() > expiry_time
+            return time.time() >= expiry_time or expiry_time - time.time() > 30 * 86400
         except (TypeError, ValueError):
             return True
 

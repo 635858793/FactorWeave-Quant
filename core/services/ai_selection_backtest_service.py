@@ -73,7 +73,8 @@ class AISelectionBacktestConfig:
                  enable_monte_carlo: bool = False,
                  monte_carlo_simulations: int = 1000,
                  enable_stress_test: bool = True,
-                 report_type: BacktestReportType = BacktestReportType.PROFESSIONAL):
+                 report_type: BacktestReportType = BacktestReportType.PROFESSIONAL,
+                 start_date=None, end_date=None):
         """
         初始化AI选股回测配置
         
@@ -97,6 +98,24 @@ class AISelectionBacktestConfig:
             enable_stress_test: 是否启用压力测试
             report_type: 报告类型
         """
+        from core.bool_parsing import strict_bool as _sb
+        import math as _m
+        for _n,_v in [('initial_capital',initial_capital),('position_size',position_size),
+                      ('commission_pct',commission_pct),('slippage_pct',slippage_pct),
+                      ('min_commission',min_commission),('risk_free_rate',risk_free_rate),
+                      ('confidence_level',confidence_level)]:
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v):
+                raise ValueError(f'{_n}须有限数值')
+        if initial_capital <= 0 or not (0 < position_size <= 1) or commission_pct < 0 or slippage_pct < 0 or min_commission < 0 or not (0 < confidence_level < 1):
+            raise ValueError('回测配置数值范围非法')
+        for _n,_v in [('stop_loss_pct',stop_loss_pct),('take_profit_pct',take_profit_pct)]:
+            if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0 < _v <= 1)):
+                raise ValueError(f'{_n}须(0,1]')
+        if max_holding_periods is not None and (isinstance(max_holding_periods,bool) or not isinstance(max_holding_periods,int) or max_holding_periods <= 0):
+            raise ValueError('max_holding_periods须正整数')
+        if isinstance(monte_carlo_simulations,bool) or not isinstance(monte_carlo_simulations,int) or monte_carlo_simulations <= 0:
+            raise ValueError('monte_carlo_simulations须正整数')
+        enable_compound=_sb(enable_compound); enable_monte_carlo=_sb(enable_monte_carlo); enable_stress_test=_sb(enable_stress_test)
         self.backtest_level = backtest_level
         self.initial_capital = initial_capital
         self.position_size = position_size
@@ -119,6 +138,8 @@ class AISelectionBacktestConfig:
         self.monte_carlo_simulations = monte_carlo_simulations
         self.enable_stress_test = enable_stress_test
         self.report_type = report_type
+        self.start_date = start_date
+        self.end_date = end_date
 
 
 @dataclass
@@ -236,6 +257,11 @@ class AISelectionBacktestService:
         
         # 缓存管理
         self._cache_lock = threading.Lock()
+        self._tls = threading.local()  # universe_metadata按线程隔离,批量并行不串户
+        self._batch_lock = threading.RLock()  # 批量状态串行化
+        self._last_batch_failures = []
+        self.last_batch_failures = []
+        self.last_batch_status = 'never_run'
         self._backtest_cache = {}
         self._performance_cache = {}
         
@@ -259,7 +285,22 @@ class AISelectionBacktestService:
             raise ValueError(f"未知再平衡频率: {rebalancing_frequency!r}")
         cap = float(initial_capital)
         panel = pd.concat(equities, axis=1).sort_index()
+        _raw = panel.copy()
+        _fill_stats = {}
+        for _c in _raw.columns:
+            _s = _raw[_c]
+            _first = _s.first_valid_index()
+            _after = _s.loc[_first:] if _first is not None else _s
+            _filled = int(_after.isna().sum())
+            _tail = 0
+            for _v in reversed(_after.tolist()):
+                if pd.isna(_v): _tail += 1
+                else: break
+            _fill_stats[str(_c)] = {'filled_days': _filled, 'tail_filled_days': _tail,
+                                    'total_days': int(len(_s)),
+                                    'filled_ratio': (_filled / len(_s)) if len(_s) else 0.0}
         panel = panel.ffill().fillna(cap)
+        panel.attrs['sleeve_fill_stats'] = _fill_stats
         n = panel.shape[1]
         if rebalancing_frequency == 'none':
             combined = panel.mean(axis=1)
@@ -359,9 +400,16 @@ class AISelectionBacktestService:
                          else gross_win / gross_loss if gross_loss else 0.0)
         data = dict(sleeve_results[-1]) if sleeve_results else {}
         # 相对指标默认清零防抄最后袖套; 有基准曲线则对组合收益重算
-        rel = {'beta': 0.0, 'alpha': 0.0, 'tracking_error': 0.0,
-               'information_ratio': 0.0, 'treynor_ratio': 0.0,
-               'upside_capture': 0.0, 'downside_capture': 0.0}
+        rel = {'beta': None, 'alpha': None, 'tracking_error': None,
+               'information_ratio': None, 'treynor_ratio': None,
+               'upside_capture': None, 'downside_capture': None,
+               'benchmark_return': None, 'excess_return': None}
+        _fill_stats = getattr(panel, 'attrs', {}).get('sleeve_fill_stats', {})
+        _max_fill_ratio = max((v['filled_ratio'] for v in _fill_stats.values()), default=0.0)
+        _tail_fill = max((v['tail_filled_days'] for v in _fill_stats.values()), default=0)
+        if _max_fill_ratio > 0:
+            warnings.append(f'袖套权益前向填充披露: 最大填充占比{_max_fill_ratio:.1%},尾部连续填充{_tail_fill}日,填充期收益恒0权重冻结,回撤/波动可能低估')
+        _sleeve_degraded = bool(_max_fill_ratio > 0.2 or _tail_fill > 0)
         try:
             if bench is not None and len(bench) and 'close' in bench.columns:
                 b = bench.copy()
@@ -369,13 +417,36 @@ class AISelectionBacktestService:
                     b = b.set_index(pd.to_datetime(b['date']))
                 bench_close = b['close'].astype(float).sort_index()
                 bench_close = bench_close[~bench_close.index.duplicated(
-                    keep='last')].reindex(combined.index).ffill()
+                    keep='last')].reindex(combined.index)
+                _bench_filled = int(bench_close.isna().sum())
+                _leading = 0
+                for _v in bench_close.tolist():
+                    if pd.isna(_v): _leading += 1
+                    else: break
+                rel['benchmark_coverage_days'] = int(bench_close.notna().sum())
+                rel['benchmark_filled_days'] = _bench_filled
+                rel['benchmark_leading_missing_days'] = _leading
+                if _bench_filled:
+                    warnings.append(
+                        f'基准缺失{_bench_filled}日(前导缺失{_leading}日无法前向填充将丢弃,其余前向填充收益恒0),'
+                        'beta/alpha/TE/IR系统性扭曲')
+                bench_close = bench_close.ffill()
+                if len(combined) and _bench_filled > 0.2 * len(combined):
+                    # 填充超20%:相对指标不可信,置None不产出
+                    rel = {k: (v if k.startswith('benchmark_') and k != 'benchmark_return' else None) for k, v in rel.items()}
+                    raise ValueError('基准填充占比超20%,相对指标未评估')
                 bench_rets = bench_close.pct_change()
-                if len(bench_close):
-                    bench_rets.iloc[0] = 0.0
                 aligned = pd.concat(
                     [rets.rename('r'), bench_rets.rename('b')],
                     axis=1).dropna()
+                # 首行双方同口径丢弃:组合首bar含相对初始资金收益,基准无前收不可比
+                if len(aligned) and len(combined) and aligned.index[0] == combined.index[0]:
+                    aligned = aligned.iloc[1:]
+                _valid_bench = bench_close.dropna()
+                if len(_valid_bench) >= 2 and float(_valid_bench.iloc[0]) > 0:
+                    rel['benchmark_return'] = float(_valid_bench.iloc[-1] / _valid_bench.iloc[0] - 1.0)
+                    _tot = float(combined.iloc[-1] / cap - 1.0) if len(combined) else None
+                    rel['excess_return'] = (_tot - rel['benchmark_return']) if _tot is not None else None
                 if len(aligned) > 2 and aligned['b'].std() > 0:
                     beta, alpha = _rm.beta_alpha(
                         aligned['r'].values, aligned['b'].values)
@@ -385,10 +456,10 @@ class AISelectionBacktestService:
                         'beta': float(beta), 'alpha': float(alpha),
                         'tracking_error': te,
                         'information_ratio': float(
-                            active.mean() * 252 / te) if te > 0 else 0.0,
+                            active.mean() * 252 / te) if te > 0 else None,
                     })
         except Exception as e:
-            logger.warning(f"组合相对指标重算失败, 置零标注: {e}")
+            logger.warning(f"组合相对指标重算失败/未评估: {e}")
         data.update({
             'equity_curve': combined,
             'sleeve_panel': panel,
@@ -422,10 +493,28 @@ class AISelectionBacktestService:
             'trades': all_trades,
             'total_trades': len(all_trades),
             'warnings': warnings,
+            'sleeve_fill_stats': _fill_stats,
+            'sleeve_max_filled_ratio': _max_fill_ratio,
+            'sleeve_tail_filled_days': _tail_fill,
+            'sleeve_fill_degraded': _sleeve_degraded,
             'metrics_source': f'combined_{rebalancing_frequency}_rebalance_unified_calendar',
             **rel,
         })
         return data
+
+    @property
+    def _last_universe_metadata(self):
+        tls = self.__dict__.get('_tls')
+        if tls is None:
+            tls = threading.local(); self.__dict__['_tls'] = tls
+        return getattr(tls, 'universe_metadata', None)
+
+    @_last_universe_metadata.setter
+    def _last_universe_metadata(self, value):
+        tls = self.__dict__.get('_tls')
+        if tls is None:
+            tls = threading.local(); self.__dict__['_tls'] = tls
+        tls.universe_metadata = value
 
     def run_backtest(self,
                      user_id: str,
@@ -450,6 +539,8 @@ class AISelectionBacktestService:
         Returns:
             AI选股回测结果
         """
+        from core.bool_parsing import strict_bool as _sb
+        personalized = _sb(personalized)
         try:
             start_time = datetime.now()
             logger.info(f"开始AI选股回测 - 用户: {user_id}, 策略: {selection_strategy.value}")
@@ -457,18 +548,22 @@ class AISelectionBacktestService:
             # 1. 准备回测配置
             if backtest_config is None:
                 backtest_config = AISelectionBacktestConfig()
+            if getattr(backtest_config, 'start_date', None) is None:
+                backtest_config.start_date = start_date
+            if getattr(backtest_config, 'end_date', None) is None:
+                backtest_config.end_date = end_date
             
             # 2. 获取个性化选股标准（如果启用个性化）
+            _personalized_degraded = bool(personalized and not self.personalization_engine)
             if personalized and self.personalization_engine:
+                import uuid as _uuid
                 personalized_criteria = self.personalization_engine.create_personalized_criteria(
-                    user_id=user_id,
-                    base_criteria=stock_selection_criteria,
-                    session_id=f"backtest_{int(start_time.timestamp())}"
-                )
+                    user_id=user_id, base_criteria=stock_selection_criteria,
+                    session_id=f"backtest_{_uuid.uuid4().hex[:16]}")
                 logger.info(f"使用个性化选股标准，用户: {user_id}")
             else:
                 personalized_criteria = stock_selection_criteria
-                logger.info("使用基础选股标准")
+                logger.info("使用基础选股标准" + ("(个性化引擎缺失已降级)" if _personalized_degraded else ""))
             
             # 3. 获取回测数据
             historical_data = self._get_historical_data(
@@ -534,8 +629,19 @@ class AISelectionBacktestService:
                     pool_source='hardcoded_fixed_pool',
                     selection_date=start_date, hardcoded_pool=True)
             if isinstance(ai_selection_metrics, dict):
-                ai_selection_metrics['degraded'] = bool(getattr(ai_signals, 'attrs', {}).get('degraded')) or bool(getattr(personalized_criteria,'degraded',False))
-                ai_selection_metrics['degraded_reason'] = getattr(ai_signals, 'attrs', {}).get('degraded_reason')
+                ai_selection_metrics['degraded'] = bool(getattr(ai_signals, 'attrs', {}).get('degraded')) or bool(getattr(personalized_criteria,'degraded',False)) or _personalized_degraded
+                _reasons = []
+                if _personalized_degraded:
+                    _reasons.append('personalization_engine_missing')
+                _sr = getattr(ai_signals, 'attrs', {}).get('degraded_reason')
+                if _sr:
+                    _reasons.append(str(_sr))
+                if backtest_result_data.get('sleeve_fill_degraded'):
+                    _reasons.append('sleeve_equity_forward_fill')
+                    ai_selection_metrics['degraded'] = True
+                ai_selection_metrics['degraded_reason'] = ';'.join(_reasons) or None
+                ai_selection_metrics['sleeve_fill_stats'] = backtest_result_data.get('sleeve_fill_stats')
+                ai_selection_metrics['trade_records'] = backtest_result_data.get('trades') or []
                 ai_selection_metrics['pit_flags'] = getattr(ai_signals, 'attrs', {}).get('pit_flags')
                 ai_selection_metrics['sleeves_requested'] = len(symbols)
                 ai_selection_metrics['sleeves_included'] = len(equities)
@@ -624,6 +730,21 @@ class AISelectionBacktestService:
         metrics_kwargs = {k: v for k, v in result_dict.items() if k in field_names}
         return UnifiedRiskMetrics(**metrics_kwargs)
     
+    def _record_universe_coverage(self, df, requested_symbols):
+        try:
+            _actual = sorted(str(x) for x in df['symbol'].dropna().unique()) if 'symbol' in df.columns else []
+            _dates = pd.to_datetime(df['date'], errors='coerce') if 'date' in df.columns else pd.Series([], dtype='datetime64[ns]')
+            self._last_universe_metadata.update({
+                'requested_symbols': list(requested_symbols),
+                'actual_symbols': _actual,
+                'actual_symbol_count': len(_actual),
+                'missing_symbols': [s for s in requested_symbols if s not in _actual],
+                'actual_start_date': _dates.min().isoformat() if len(_dates.dropna()) else None,
+                'actual_end_date': _dates.max().isoformat() if len(_dates.dropna()) else None,
+            })
+        except Exception as e:
+            self._last_universe_metadata['coverage_error'] = str(e)
+
     def _get_historical_data(self, 
                            start_date: datetime, 
                            end_date: datetime, 
@@ -665,6 +786,7 @@ class AISelectionBacktestService:
                     )
                     if results:
                         historical_data = pd.DataFrame(results)
+                        self._record_universe_coverage(historical_data, symbols)
                         logger.info(f"从数据库获取历史数据完成 - {len(historical_data)}条记录")
                         return historical_data
                 except Exception as db_err:
@@ -690,6 +812,7 @@ class AISelectionBacktestService:
                                     data_list.append(kdata_filtered)
                         if data_list:
                             historical_data = pd.concat(data_list, ignore_index=True)
+                            self._record_universe_coverage(historical_data, symbols)
                             logger.info(f"从StockService获取历史数据完成 - {len(historical_data)}条记录")
                             return historical_data
             except Exception as stock_err:
@@ -810,6 +933,10 @@ class AISelectionBacktestService:
                                     score: float = 0.0) -> int:
         """为单只股票生成信号"""
         try:
+            import math as _m
+            if score is None or not _m.isfinite(float(score)):
+                self.last_signal_error = f"score非法: {score!r}"
+                return 0
             if score > 0.6:
                 return 1
             elif 0 < score < 0.3:  # score=0/missing = no signal, not sell
@@ -819,6 +946,7 @@ class AISelectionBacktestService:
 
         except Exception as e:
             logger.error(f"生成单股票信号失败: {e}")
+            self.last_signal_error = str(e)
             return 0
     
     def _calculate_ai_selection_metrics(self,
@@ -1031,7 +1159,7 @@ class AISelectionBacktestService:
             return monte_carlo_results
         except Exception as e:
             logger.error(f"蒙特卡洛模拟失败: {e}")
-            return {}
+            return {'available': False, 'error': str(e)}
 
     def _run_simplified_backtest(self,
                                ai_signals: pd.DataFrame,
@@ -1187,45 +1315,53 @@ class AISelectionBacktestService:
             systemic_risk_scenario = self._simulate_systemic_risk(backtest_result)
             stress_results['systemic_risk_scenario'] = systemic_risk_scenario
             
-            logger.info("压力测试完成")
+            _unavail = [k for k, v in stress_results.items()
+                        if not (isinstance(v, dict) and v.get('available'))]
+            stress_results['available'] = not _unavail
+            stress_results['degraded'] = bool(_unavail)
+            if _unavail:
+                stress_results['unavailable_scenarios'] = _unavail
+                logger.warning(f"压力测试场景未实现/不可用: {_unavail}")
+            else:
+                logger.info("压力测试完成")
             return stress_results
-            
+
         except Exception as e:
             logger.error(f"压力测试失败: {e}")
-            return {}
+            return {'available': False, 'degraded': True, 'error': str(e)}
     
     def _simulate_market_crash(self, backtest_result: pd.DataFrame) -> Dict[str, Any]:
         try:
             logger.warning("市场崩盘模拟依赖真实压力测试引擎，当前无法执行真实模拟。返回空结果。")
-            return {}
+            return {'available': False, 'reason': 'not_implemented'}
         except Exception as e:
             logger.error(f"市场崩盘模拟失败: {e}")
-            return {}
+            return {'available': False, 'error': str(e)}
     
     def _simulate_high_volatility(self, backtest_result: pd.DataFrame) -> Dict[str, Any]:
         """模拟高波动率场景"""
         try:
             logger.warning("高波动率模拟依赖真实压力测试引擎，当前无法执行真实模拟。返回空结果。")
-            return {}
+            return {'available': False, 'reason': 'not_implemented'}
         except Exception as e:
             logger.error(f"高波动率模拟失败: {e}")
-            return {}
+            return {'available': False, 'error': str(e)}
     
     def _simulate_liquidity_crisis(self, backtest_result: pd.DataFrame) -> Dict[str, Any]:
         try:
             logger.warning("流动性危机模拟依赖真实压力测试引擎，当前无法执行真实模拟。返回空结果。")
-            return {}
+            return {'available': False, 'reason': 'not_implemented'}
         except Exception as e:
             logger.error(f"流动性危机模拟失败: {e}")
-            return {}
+            return {'available': False, 'error': str(e)}
     
     def _simulate_systemic_risk(self, backtest_result: pd.DataFrame) -> Dict[str, Any]:
         try:
             logger.warning("系统性风险模拟依赖真实压力测试引擎，当前无法执行真实模拟。返回空结果。")
-            return {}
+            return {'available': False, 'reason': 'not_implemented'}
         except Exception as e:
             logger.error(f"系统性风险模拟失败: {e}")
-            return {}
+            return {'available': False, 'error': str(e)}
 
     def _calculate_factor_attribution(self,
                                     backtest_result: pd.DataFrame,
@@ -1375,6 +1511,22 @@ class AISelectionBacktestService:
             logger.error(f"计算推荐质量失败: {e}")
             return {}
     
+    @staticmethod
+    def _monthly_returns(df):
+        try:
+            if df is None or 'returns' not in df or not len(df):
+                return []
+            _s = df['returns'].astype(float)
+            _idx = pd.to_datetime(df.index, errors='coerce')
+            if _idx.isna().all():
+                return []
+            _s.index = _idx
+            _m = _s.dropna().groupby(_s.dropna().index.to_period('M')).apply(lambda x: float((1 + x).prod() - 1))
+            return [{'month': str(k), 'return': float(v)} for k, v in _m.items()]
+        except Exception as e:
+            logger.error(f"月收益计算失败(空结果非无数据): {e}")
+            return []
+
     def _save_backtest_result(self, user_id: str, result: AISelectionBacktestResult):
         """保存回测结果到数据库"""
         try:
@@ -1401,14 +1553,14 @@ class AISelectionBacktestService:
                 'alpha': result.unified_risk_metrics.alpha,
                 'information_ratio': result.unified_risk_metrics.information_ratio,
                 'tracking_error': result.unified_risk_metrics.tracking_error,
-                'benchmark_return': result.unified_risk_metrics.benchmark_return,
-                'excess_return': result.unified_risk_metrics.excess_return,
-                'turnover_rate': getattr(result.unified_risk_metrics, 'turnover_rate', 0.0),
-                'backtest_data': json.dumps(_cfg, default=str),
-                'daily_returns': json.dumps(result.backtest_result['returns'].tolist()),
-                'monthly_returns': json.dumps([]),
-                'trade_records': json.dumps([]),
-                'ai_selection_metrics': json.dumps(result.ai_selection_metrics or {}),
+                'benchmark_return': getattr(result.unified_risk_metrics, 'benchmark_return', None),
+                'excess_return': getattr(result.unified_risk_metrics, 'excess_return', None),
+                'turnover_rate': getattr(result.unified_risk_metrics, 'turnover_rate', None),
+                'backtest_data': json.dumps({'config': _cfg, 'universe_metadata': getattr(result, 'universe_metadata', None)}, default=str),
+                'daily_returns': json.dumps(result.backtest_result['returns'].tolist() if 'returns' in result.backtest_result else []),
+                'monthly_returns': json.dumps(self._monthly_returns(result.backtest_result)),
+                'trade_records': json.dumps((result.ai_selection_metrics or {}).get('trade_records') or [], default=str),
+                'ai_selection_metrics': json.dumps(result.ai_selection_metrics or {}, default=str),
                 'personalization_impact': json.dumps(result.personalization_impact or {}),
                 'monte_carlo_results': json.dumps(result.monte_carlo_results or {}),
                 'stress_test_results': json.dumps(result.stress_test_results or {}),
@@ -1444,6 +1596,8 @@ class AISelectionBacktestService:
             格式化的报告字符串
         """
         try:
+            def _f(v, fmt):
+                return format(v, fmt) if isinstance(v,(int,float)) and not isinstance(v,bool) and v==v and abs(v)!=float('inf') else '未评估'
             timestamp = result.calculation_timestamp.strftime('%Y-%m-%d %H:%M:%S')
             
             # 基础信息
@@ -1456,7 +1610,7 @@ AI选股策略回测报告
    报告生成时间: {timestamp}
    回测级别: {result.backtest_config.backtest_level.value}
    初始资金: {result.backtest_config.initial_capital:,.2f}
-   回测周期: {result.backtest_config.start_date} 至 {result.backtest_config.end_date}
+   回测周期: {getattr(result.backtest_config,'start_date',None) or (getattr(result,'universe_metadata',{}) or {}).get('backtest_start_date','未知')} 至 {getattr(result.backtest_config,'end_date',None) or (getattr(result,'universe_metadata',{}) or {}).get('backtest_end_date','未知')}
    执行时间: {result.execution_time:.2f}秒
 """
             
@@ -1474,33 +1628,33 @@ AI选股策略回测报告
             metrics = result.unified_risk_metrics
             report += f"""
 📈 核心绩效指标
-   总收益率: {metrics.total_return:+.2%}
-   年化收益率: {metrics.annualized_return:+.2%}
-   波动率: {metrics.volatility:.2%}
-   夏普比率: {metrics.sharpe_ratio:.3f}
-   最大回撤: {metrics.max_drawdown:.2%}
-   卡玛比率: {metrics.calmar_ratio:.3f}
-   索提诺比率: {metrics.sortino_ratio:.3f}
+   总收益率: {_f(metrics.total_return,'+.2%')}
+   年化收益率: {_f(metrics.annualized_return,'+.2%')}
+   波动率: {_f(metrics.volatility,'.2%')}
+   夏普比率: {_f(metrics.sharpe_ratio,'.3f')}
+   最大回撤: {_f(metrics.max_drawdown,'.2%')}
+   卡玛比率: {_f(metrics.calmar_ratio,'.3f')}
+   索提诺比率: {_f(metrics.sortino_ratio,'.3f')}
 """
             
             # 风险指标
             report += f"""
 📉 风险指标
-   VaR (95%): {metrics.var_95:.2%}
-   CVaR (95%): {metrics.cvar_95:.2%}
-   下行偏差: {metrics.downside_deviation:.2%}
-   尾部比率: {metrics.tail_ratio:.3f}
-   偏度: {metrics.skewness:.3f}
-   峰度: {metrics.kurtosis:.3f}
+   VaR (95%): {_f(metrics.var_95,'.2%')}
+   CVaR (95%): {_f(metrics.cvar_95,'.2%')}
+   下行偏差: {_f(metrics.downside_deviation,'.2%')}
+   尾部比率: {_f(getattr(metrics,'tail_ratio',None),'.3f')}
+   偏度: {_f(getattr(metrics,'skewness',None),'.3f')}
+   峰度: {_f(getattr(metrics,'kurtosis',None),'.3f')}
 """
             
             # 交易统计
             report += f"""
 交易统计
    总交易次数: {getattr(metrics, 'total_trades', 0)}次
-   胜率: {metrics.win_rate:.1%}
-   盈亏比: {metrics.profit_factor:.2f}:1
-   恢复因子: {metrics.recovery_factor:.3f}
+   胜率: {_f(metrics.win_rate,'.1%')}
+   盈亏比: {_f(metrics.profit_factor,'.2f')}:1
+   恢复因子: {_f(getattr(metrics,'recovery_factor',None),'.3f')}
 """
             
             # 相对指标
@@ -1510,7 +1664,7 @@ AI选股策略回测报告
    Alpha收益: {f'{metrics.alpha:+.2%}' if metrics.alpha is not None else 'N/A(无基准)'}
    信息比率: {f'{metrics.information_ratio:.3f}' if metrics.information_ratio is not None else 'N/A(无基准)'}
    跟踪误差: {f'{metrics.tracking_error:.2%}' if metrics.tracking_error is not None else 'N/A(无基准)'}
-   超额收益: {metrics.excess_return:+.2%}
+   超额收益: {_f(getattr(metrics,'excess_return',None),'+.2%')}
 """
             
             # AI选股特有指标
@@ -1633,7 +1787,11 @@ AI选股策略回测报告
             logger.error(f"生成回测报告失败: {e}")
             return f"报告生成失败: {str(e)}"
     
-    def batch_backtest(self,
+    def batch_backtest(self, *args, **kwargs):
+        with self._batch_lock:
+            return self._batch_backtest_impl(*args, **kwargs)
+
+    def _batch_backtest_impl(self,
                       user_id: str,
                       criteria_list: List[StockSelectionCriteria],
                       strategy_list: List[SelectionStrategy],
@@ -1657,7 +1815,11 @@ AI选股策略回测报告
             回测结果列表
         """
         results = []
-        self._last_batch_failures = []
+        _failures = []
+        self._last_batch_failures = _failures
+        # 失败须可见: 公开属性+状态,partial 不得冒充 complete
+        self.last_batch_failures = []
+        self.last_batch_status = 'running'
         try:
             logger.info(f"开始批量回测 - 用户: {user_id}, 组合数: {len(criteria_list) * len(strategy_list)}")
             
@@ -1692,16 +1854,23 @@ AI选股策略回测报告
                         logger.info(f"组合回测完成: {combination[1].value}")
                     except Exception as e:
                         logger.error(f"组合回测失败 {combination}: {e}")
-                        self._last_batch_failures.append(
+                        _failures.append(
                             {'strategy': str(getattr(combination[1], 'value', combination[1])),
                              'error': str(e)})
             
-            logger.info(f"批量回测完成 - 成功: {len(results)}, 失败: {len(test_combinations) - len(results)}")
+            _failed = len(test_combinations) - len(results)
+            self.last_batch_status = ('no_data' if not test_combinations
+                                      else 'failed' if _failed == len(test_combinations)
+                                      else 'partial' if _failed else 'completed')
+            self.last_batch_failures = list(_failures)
+            logger.info(f"批量回测完成 - 成功: {len(results)}, 失败: {_failed}")
             return results
             
         except Exception as e:
             logger.error(f"批量回测失败: {e}")
-            self._last_batch_failures.append({'error': str(e)})
+            _failures.append({'error': str(e)})
+            self.last_batch_failures = list(_failures)
+            self.last_batch_status = 'partial' if results else 'failed'
             return results
     
     def compare_backtest_results(self,
@@ -1734,7 +1903,7 @@ AI选股策略回测报告
                 values = []
                 for i, result in enumerate(results):
                     _v = getattr(result.unified_risk_metrics, metric, None)
-                    values.append(float(_v) if _v is not None else None)  # 缺指标不填0
+                    values.append(float(_v) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else None)  # 缺失/非有限不填0不污染
                 _present = [(i, v) for i, v in enumerate(values) if v is not None]
                 if not _present:
                     comparison[metric] = {'values': values, 'available': False,
@@ -1803,7 +1972,14 @@ AI选股策略回测报告
         Returns:
             优化结果
         """
+        _minimize = {'max_drawdown','max_drawdown_duration','volatility','var_95','cvar_95','downside_deviation'}
         try:
+            if isinstance(cv_folds,bool) or not isinstance(cv_folds,int) or cv_folds < 1:
+                raise ValueError('cv_folds须正整数')
+            _known = set(vars(AISelectionBacktestConfig()).keys())
+            _unknown = [k for k in parameter_grid if k not in _known]
+            if _unknown:
+                raise ValueError(f'未知优化参数拒绝静默忽略: {_unknown}')
             logger.info(f"开始参数优化 - 指标: {optimization_metric}, 网格大小: {len(parameter_grid)}")
             
             # 生成参数组合
@@ -1811,60 +1987,66 @@ AI选股策略回测报告
             
             param_names = list(parameter_grid.keys())
             param_values = list(parameter_grid.values())
-            param_combinations = [
-                dict(zip(param_names, combo))
-                for combo in product(*param_values)
-            ]
+            if len(param_names)>32 or any(not isinstance(v,(list,tuple)) or not v or len(v)>1000 for v in param_values):
+                raise ValueError('参数网格维度/候选无效或超上限')
+            _total=1
+            for _v in param_values:
+                _total*=len(_v)
+                if _total>1000: raise ValueError('参数组合总数超1000上限,拒绝全物化')
+            param_combinations = (dict(zip(param_names, combo)) for combo in product(*param_values))
             
             optimization_results = []
-            
-            # 为每个参数组合运行回测
+            _failed = []
             for params in param_combinations:
-                # 创建回测配置
-                backtest_config = AISelectionBacktestConfig()
+              try:
+                    # 经构造校验重建,网格值不绕过值域/strict_bool
+                    backtest_config = AISelectionBacktestConfig(**params)
                 
-                # 应用参数
-                for param_name, param_value in params.items():
-                    if hasattr(backtest_config, param_name):
-                        setattr(backtest_config, param_name, param_value)
+                    # 运行回测
+                    result = self.run_backtest(
+                        user_id=user_id,
+                        stock_selection_criteria=base_criteria,
+                        selection_strategy=strategy,
+                        start_date=start_date,
+                        end_date=end_date,
+                        personalized=True,
+                        backtest_config=backtest_config
+                    )
                 
-                # 运行回测
-                result = self.run_backtest(
-                    user_id=user_id,
-                    stock_selection_criteria=base_criteria,
-                    selection_strategy=strategy,
-                    start_date=start_date,
-                    end_date=end_date,
-                    personalized=True,
-                    backtest_config=backtest_config
-                )
-                
-                # 记录优化指标
-                optimization_value = getattr(result.unified_risk_metrics, optimization_metric, None)
-                optimization_results.append({
-                    'parameters': params,
-                    'result': result,
-                    'optimization_value': optimization_value
-                })
+                    # 记录优化指标
+                    optimization_value = getattr(result.unified_risk_metrics, optimization_metric, None)
+                    optimization_results.append({
+                        'parameters': params,
+                        'optimization_value': optimization_value
+                    })
             
+              except Exception as _e:
+                  _failed.append({'parameters': params, 'error': str(_e)})
+                  logger.error(f'参数组合失败隔离: {params} {_e}')
+
             # 排序并返回最佳参数
-            _valid = [r for r in optimization_results if r['optimization_value'] is not None]
+            import math as _m
+            _valid = [r for r in optimization_results if isinstance(r['optimization_value'],(int,float)) and not isinstance(r['optimization_value'],bool) and _m.isfinite(r['optimization_value'])]
             if not _valid:
                 logger.error("参数优化全部缺优化指标,不填0选最优")
                 return {'best_parameters': None, 'best_value': None,
                         'all_results': optimization_results,
                         'optimization_metric': optimization_metric,
-                        'total_combinations': len(param_combinations),
-                        'failed_combinations': len(optimization_results)}
-            optimization_results.sort(key=lambda x: x['optimization_value'] if x['optimization_value'] is not None else float('-inf'), reverse=True)
-            best_result = _valid[0] if False else optimization_results[0]
+                        'total_combinations': _total,
+                        'failed_combinations': len(_failed), 'failed': _failed,
+                        'cv_folds_requested': cv_folds, 'cv_applied': False}
+            _valid.sort(key=lambda x: x['optimization_value'], reverse=(optimization_metric not in _minimize))
+            best_result = _valid[0]
             
             optimization_summary = {
                 'best_parameters': best_result['parameters'],
                 'best_value': best_result['optimization_value'],
                 'all_results': optimization_results,
                 'optimization_metric': optimization_metric,
-                'total_combinations': len(param_combinations)
+                'total_combinations': _total,
+                'failed_combinations': len(_failed), 'failed': _failed,
+                'cv_folds_requested': cv_folds, 'cv_applied': False,
+                'optimization_direction': 'minimize' if optimization_metric in _minimize else 'maximize'
             }
             
             logger.info(f"参数优化完成 - 最佳{optimization_metric}: {best_result['optimization_value']:.4f}")
@@ -1872,7 +2054,8 @@ AI选股策略回测报告
             
         except Exception as e:
             logger.error(f"参数优化失败: {e}")
-            return {}
+            return {'best_parameters': None, 'best_value': None, 'error': str(e),
+                    'optimization_metric': optimization_metric}
     
     def clear_cache(self):
         """清除缓存"""

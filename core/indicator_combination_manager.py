@@ -269,6 +269,8 @@ class IndicatorCombinationManager:
                         continue
                     self._combinations[name] = combo
                     imported += 1
+                self.last_import_result = {'imported': imported, 'skipped': skipped,
+                                           'partial': bool(skipped and imported)}
                 if imported == 0:
                     logger.warning(f"导入指标组合:全部{skipped}个同名跳过(未覆盖)")
                     return False
@@ -292,6 +294,10 @@ class IndicatorCombinationManager:
         """
         try:
             data = {name: combo.to_dict() for name, combo in self._combinations.items()}
+            if not data:
+                logger.error("无指标组合,拒绝空导出报成功")
+                self.last_export_result = {'success': False, 'exported': 0}
+                return False
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             

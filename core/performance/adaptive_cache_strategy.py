@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from contextlib import contextmanager
 from enum import Enum
 from loguru import logger
+from core.cache_freshness import is_fresh_dt
 
 # 导入AI预测服务
 try:
@@ -281,6 +282,8 @@ class MLCachePredictor:
             
             # 预测
             prediction = self.models['performance_predictor'].predict(X_scaled)[0]
+            if prediction != prediction or abs(prediction) == float('inf'):
+                return None  # NaN不得钳制成满分1.0
             return max(0.0, min(1.0, prediction))  # 限制在[0,1]范围内
             
         except Exception as e:
@@ -478,7 +481,9 @@ class AdaptiveCacheStrategy:
                 # 等待学习线程结束
                 if self._learning_thread and self._learning_thread.is_alive():
                     self._learning_thread.join(timeout=5)
-                
+                    if self._learning_thread.is_alive():
+                        logger.error(f"自适应缓存策略停止未确认: {self.cache_name}")
+                        return False
                 logger.info(f"自适应缓存策略已停止: {self.cache_name}")
                 return True
                 
@@ -495,7 +500,7 @@ class AdaptiveCacheStrategy:
             # 计算请求频率
             recent_requests = len([
                 access for access in access_pattern.access_history
-                if (now - access['timestamp']).total_seconds() <= 60  # 最近1分钟
+                if is_fresh_dt(access['timestamp'], 61, now=now)  # 最近1分钟
             ])
             request_rate = recent_requests / 60.0  # 请求/秒
             
@@ -563,7 +568,7 @@ class AdaptiveCacheStrategy:
     def _is_in_cooldown(self) -> bool:
         """检查是否在冷却期"""
         cooldown_duration = timedelta(minutes=self.config.strategy_switch_cooldown_minutes)
-        return datetime.now() - self.last_strategy_switch < cooldown_duration
+        return is_fresh_dt(self.last_strategy_switch, cooldown_duration)
     
     def _get_learning_strategy(self) -> CacheStrategy:
         """获取学习阶段策略"""
@@ -899,7 +904,8 @@ def remove_adaptive_strategy(cache_name: str) -> bool:
     
     with _strategies_lock:
         if cache_name in _adaptive_strategies:
-            _adaptive_strategies[cache_name].stop()
+            if not _adaptive_strategies[cache_name].stop():
+                return False  # 未确认停止保留句柄,不假移除
             del _adaptive_strategies[cache_name]
             return True
         return False

@@ -1,4 +1,5 @@
 from loguru import logger
+from core.cache_freshness import is_fresh_ts
 """
 统一性能监控系统 - 整合所有性能监控功能
 版本：2.0
@@ -319,8 +320,8 @@ class SystemMonitor:
                 metrics['disk_usage'] = disk.percent
                 metrics['disk_free'] = disk.free / (1024**3)  # GB
             except Exception:
-                metrics['disk_usage'] = 0
-                metrics['disk_free'] = 0
+                metrics['disk_usage'] = None
+                metrics['disk_free'] = None
 
             # 网络IO和其他系统指标
             net_io = psutil.net_io_counters()
@@ -345,12 +346,12 @@ class SystemMonitor:
                     handle_count = current_process.num_handles()
                     metrics['句柄数量'] = handle_count
                 else:
-                    metrics['句柄数量'] = 0
+                    metrics['句柄数量'] = None
 
             except Exception:
-                metrics['进程数量'] = 0
-                metrics['线程数量'] = 0
-                metrics['句柄数量'] = 0
+                metrics['进程数量'] = None
+                metrics['线程数量'] = None
+                metrics['句柄数量'] = None
 
             metrics['响应时间'] = None  # R5: 无测量源不编造
 
@@ -362,7 +363,7 @@ class SystemMonitor:
             # 保存历史数据
             self.history['cpu'].append(cpu_percent)
             self.history['memory'].append(memory.percent)
-            self.history['disk'].append(metrics.get('disk_usage', 0))
+            self.history['disk'].append(metrics['disk_usage']) if metrics.get('disk_usage') is not None else None
             self.history['timestamps'].append(timestamp)
 
             # 强制确保关键指标存在
@@ -687,7 +688,7 @@ class PerformanceAutoTuner:
             recent_improvements = []
             current_time = time.time()
             for record in self.tuning_history[-10:]:  # 最近10次调优
-                if current_time - record['timestamp'] < 300:  # 5分钟内
+                if is_fresh_ts(record['timestamp'], 300, now=current_time):  # 5分钟内
                     improvement = abs(record['new_value'] - record['old_value']) / record['old_value'] * 100
                     recent_improvements.append(improvement)
 
@@ -777,12 +778,14 @@ class UnifiedPerformanceMonitor:
         self.monitor_thread.start()
         logger.info("性能监控已启动")
 
-    def stop(self):
-        """停止监控"""
+    def stop(self) -> bool:
+        """停止监控;未真停返False保留线程引用。"""
         self.is_running = False
         if self.monitor_thread:
             self.monitor_thread.join(timeout=5)
-        logger.info("性能监控已停止")
+        if self.monitor_thread and self.monitor_thread.is_alive():
+            logger.error("性能监控线程未真停"); return False
+        logger.info("性能监控已停止"); return True
 
     def reset_for_new_stock(self, stock_code: str):
         """
@@ -1182,7 +1185,7 @@ class UnifiedPerformanceMonitor:
             avg_win = returns[returns > 0].mean() if len(returns[returns > 0]) > 0 else 0
             avg_loss = abs(returns[returns < 0].mean()) if len(returns[returns < 0]) > 0 else 0.001
             kelly_ratio = (win_rate * avg_win - loss_rate * avg_loss) / avg_win if avg_win > 0 else 0
-            metrics['kelly_ratio'] = max(0, min(1, kelly_ratio))  # 限制在0-1之间
+            metrics['kelly_ratio'] = max(0, min(1, kelly_ratio)) if kelly_ratio==kelly_ratio and abs(kelly_ratio)!=float('inf') else None  # NaN不得钳制成满仓1.0
 
         # 记录所有指标
         for name, value in metrics.items():
@@ -1486,7 +1489,10 @@ class UnifiedPerformanceMonitor:
             logger.info(f"性能报告已导出: {filepath}")
         except Exception as e:
             logger.error(f"导出报告失败: {e}")
-
+            report['_exported'] = False
+            report['_export_error'] = str(e)
+            return report
+        report['_exported'] = True
         return report
 
     def clear_data(self):

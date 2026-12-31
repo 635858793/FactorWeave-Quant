@@ -10,6 +10,7 @@
 """
 
 import threading
+from core.cache_freshness import is_fresh_dt
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
@@ -611,7 +612,7 @@ class PluginCenter:
 
         health = self.plugin_health.get(plugin_id)
         if health and health.is_healthy:
-            if (datetime.now() - health.timestamp).total_seconds() > self.health_check_interval:
+            if not is_fresh_dt(health.timestamp, self.health_check_interval):
                 plugin = self.data_source_plugins.get(plugin_id)
                 if plugin is not None and hasattr(plugin, 'test_connection'):
                     try:
@@ -627,7 +628,7 @@ class PluginCenter:
         if health and not health.is_healthy:
             # 如果健康检查较久，可能需要重新检查
             time_since_check = datetime.now() - health.timestamp
-            if time_since_check.total_seconds() > self.health_check_interval:
+            if not is_fresh_age(time_since_check.total_seconds(), self.health_check_interval):
                 # 过期不健康先复检,复检不过仍不可用,不直接放行
                 plugin = self.data_source_plugins.get(plugin_id)
                 if plugin is not None and hasattr(plugin, 'test_connection'):
@@ -691,8 +692,11 @@ class PluginCenter:
                     metrics.avg_response_time = (current_avg * (total_requests - 1) + response_time) / total_requests
 
                 if quality_score is not None:
-                    alpha = 0.1
-                    metrics.quality_score = alpha * quality_score + (1 - alpha) * metrics.quality_score
+                    import math as _m
+                    if _m.isfinite(quality_score):
+                        alpha = 0.1
+                        _old = metrics.quality_score if _m.isfinite(metrics.quality_score) else 0.0
+                        metrics.quality_score = alpha * min(1.0,max(0.0,quality_score)) + (1 - alpha) * _old
 
                 # 更新可用性分数
                 if metrics.total_requests > 0:
@@ -714,7 +718,9 @@ class PluginCenter:
         Returns:
             Optional[PluginMetrics]: 插件指标
         """
-        return self.plugin_metrics.get(plugin_id)
+        import copy as _c
+        _m = self.plugin_metrics.get(plugin_id)
+        return _c.deepcopy(_m) if _m is not None else None
 
     def get_all_plugin_metrics(self) -> Dict[str, PluginMetrics]:
         """
@@ -723,7 +729,8 @@ class PluginCenter:
         Returns:
             Dict[str, PluginMetrics]: 所有插件指标
         """
-        return self.plugin_metrics.copy()
+        import copy as _c
+        return _c.deepcopy(self.plugin_metrics)
 
     def perform_health_check(self, plugin_id: Optional[str] = None) -> Dict[str, HealthCheckResult]:
         """

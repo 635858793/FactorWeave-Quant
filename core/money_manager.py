@@ -78,6 +78,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
         # R237 HVD-237-B-002: dispose 幂等标志 (R78 铁律 #6)
         self._disposed = False
+        self._state_unknown = False
 
     def update_portfolio_state(self, equity=None, positions=None,
                                risk_budget_used=None, peak_equity=None):
@@ -89,8 +90,14 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
         market_value} 或 list[dict]; equity: 当前总权益。
         敞口 = |持仓市值| 合计 / equity (equity 缺失时用市值合计
         作分母下限, 敞口=1 保守)。返回状态快照。"""
-        if peak_equity is not None and peak_equity > 0:
+        import math as _m
+        def _fin(v):
+            return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
+        if peak_equity is not None and _fin(peak_equity) and peak_equity > 0:
             self.peak_equity = max(float(peak_equity), self.peak_equity)
+        if equity is not None and not _fin(equity):
+            equity = None
+            self._state_unknown = True
         if equity is not None and equity > 0:
             equity = float(equity)
             self.peak_equity = max(self.peak_equity, equity)
@@ -115,6 +122,9 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                     mv = float(mv)
                 else:
                     mv = float(pos or 0)
+                if not _m.isfinite(mv):
+                    self._state_unknown = True
+                    mv = 0.0
                 if mv != 0:
                     self.positions[code] = mv
                     total_mv += abs(mv)
@@ -123,7 +133,10 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             self.current_risk_exposure = (
                 total_mv / denom if denom > 0 else 0.0)
         if risk_budget_used is not None:
-            self.risk_budget_used = max(0.0, float(risk_budget_used))
+            if _fin(risk_budget_used):
+                self.risk_budget_used = max(0.0, float(risk_budget_used))
+            else:
+                self._state_unknown = True
         return {
             'peak_equity': self.peak_equity,
             'current_drawdown': self.current_drawdown,
@@ -146,8 +159,12 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                     risk_budget_used=position_info.get('risk_budget_used'),
                     peak_equity=position_info.get('peak_equity'))
                 if position_info.get('current_drawdown') is not None:
-                    self.current_drawdown = float(
-                        position_info['current_drawdown'])
+                    import math as _m
+                    _dd = position_info['current_drawdown']
+                    if isinstance(_dd,(int,float)) and not isinstance(_dd,bool) and _m.isfinite(_dd):
+                        self.current_drawdown = float(_dd)
+                    else:
+                        self._state_unknown = True
             # Q31: guards + cash cap. A tight stop made risk-based size
             # arbitrarily large (risk_per_share -> 0) with no relation
             # to available cash / max_position.
@@ -167,8 +184,14 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             position_scale = self._calculate_position_scale()
             float_size = (risk_amount / risk_per_share) * position_scale
             # 现金上限: 不超过 available_cash * max_position 的市值
+            import math as _m
             _max_pos = self.get_param("max_position", 1.0)
-            _max_pos = 1.0 if _max_pos is None else min(max(float(_max_pos), 0.0), 1.0)
+            if isinstance(_max_pos,bool) or not isinstance(_max_pos,(int,float)) or not _m.isfinite(_max_pos):
+                return 0
+            _max_pos = min(max(float(_max_pos), 0.0), 1.0)
+            _rpt = self.get_param("risk_per_trade")
+            if isinstance(_rpt,bool) or not isinstance(_rpt,(int,float)) or not _m.isfinite(_rpt) or _rpt <= 0:
+                return 0
             float_size = min(float_size,
                              available_cash * _max_pos / current_price)
 
@@ -182,12 +205,21 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
         except Exception as e:
             logger.error(f"头寸大小计算错误: {str(e)}")
-            return 0
+            self.last_position_size_error = str(e)
+            return 0  # 0仓 fail-closed,故障见 last_position_size_error
 
     def _calculate_position_scale(self) -> float:
         """计算仓位缩放因子"""
         try:
-            # 1. 基础缩放因子
+            import math as _m
+            if getattr(self, '_state_unknown', False):
+                return 0.0
+            for _v in (self.current_drawdown, self.current_risk_exposure,
+                       self.risk_budget_used, self.get_param("max_drawdown"),
+                       self.get_param("max_risk_exposure"), self.get_param("risk_budget"),
+                       self.get_param("risk_per_trade"), self.get_param("max_positions")):
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v):
+                    return 0.0
             scale = 1.0
 
             # 2. 根据回撤调整
@@ -258,10 +290,10 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
     # 业务影响: 3+ 业务方 (R128-P1-3 订阅 AccountSwitchedEvent, 0 unsubscribe 链)
     # 业务资源: positions / peak_equity / correlation_matrix / risk_budget_used
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-002: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.shutdown()
             self.close()
@@ -271,8 +303,9 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 f"EnhancedMoneyManager.dispose 异常: {e}",
                 exc_info=True,
             )
-        finally:
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-002: shutdown - 业务数据清空 (positions / peak_equity / correlation_matrix)"""
@@ -298,6 +331,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 f"EnhancedMoneyManager.shutdown 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def close(self) -> None:
         """R237 HVD-237-B-002: close - 业务事件 unsubscribe (R128-P1-3 AccountSwitchedEvent 链)"""
@@ -312,6 +346,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 f"EnhancedMoneyManager.close 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-002: cleanup - 参数引用置 None"""
@@ -330,6 +365,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 f"EnhancedMoneyManager.cleanup 异常: {e}",
                 exc_info=True,
             )
+            raise
 
 
 # 兼容性别名 - 为了保持向后兼容

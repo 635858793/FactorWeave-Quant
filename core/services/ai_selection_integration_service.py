@@ -670,6 +670,8 @@ class AISelectionIntegrationService:
         fd = (data or {}).get('fundamental_data') or {}
         for n in names:
             v = fd.get(n)
+            if isinstance(v, bool):
+                continue
             if v is not None:
                 try:
                     import math as _m
@@ -1120,8 +1122,8 @@ class AISelectionIntegrationService:
                     criteria=criteria
                 )
             
-            # 去重
-            candidate_stocks = list(set(candidate_stocks))
+            # 去重保序(set顺序不确定致截断/并列选择不稳定)
+            candidate_stocks = list(dict.fromkeys(candidate_stocks))
             
             logger.info(f"获取候选股票 {len(candidate_stocks)} 只")
             return candidate_stocks
@@ -1204,6 +1206,15 @@ class AISelectionIntegrationService:
                 self._last_candidate_pool_source = 'stock_list_current'
                 stock_list = self._data_manager.get_stock_list()
                 if stock_list is not None and not stock_list.empty:
+                    _a = getattr(stock_list, 'attrs', {}) or {}
+                    if _a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('error') or _a.get('complete') is False:
+                        error_collector.add_error(error_type=ErrorType.DATA_FETCH,
+                            error_message="候选股票池不完整(partial/degraded)",
+                            error_detail=str(_a.get('error') or 'partial_pool'),
+                            severity=ErrorSeverity.MEDIUM)
+                        self._last_candidate_pool_partial = True
+                    else:
+                        self._last_candidate_pool_partial = False
                     return stock_list['code'].tolist() if 'code' in stock_list.columns else []
             
             logger.warning("无法获取主要股票池")
@@ -1252,6 +1263,7 @@ class AISelectionIntegrationService:
             'pb_ratio_min': criteria.pb_ratio_min,
             'pb_ratio_max': criteria.pb_ratio_max,
             'roe_min': criteria.roe_min,
+            'roe_max': criteria.roe_max,
             'debt_ratio_max': criteria.debt_ratio_max,
             'industries': list(criteria.industries) if criteria.industries else None,
             'themes': list(criteria.themes) if criteria.themes else None,
@@ -1322,7 +1334,13 @@ class AISelectionIntegrationService:
                         # 获取最新市值数据
                         latest_data = price_data.iloc[-1]
                         # 修复：使用字典访问方式，而不是 Series.get()
-                        market_cap = latest_data.get('total_market_cap', 0) if isinstance(latest_data, dict) else (latest_data['total_market_cap'] if 'total_market_cap' in latest_data.index else 0)
+                        market_cap = latest_data.get('total_market_cap', None) if isinstance(latest_data, dict) else (latest_data['total_market_cap'] if 'total_market_cap' in latest_data.index else None)
+                        if isinstance(market_cap, bool) or market_cap is None:
+                            continue  # 市值缺失不得以0通过max约束
+                        try: market_cap=float(market_cap)
+                        except (TypeError,ValueError): continue
+                        if market_cap!=market_cap or abs(market_cap)==float('inf') or market_cap<=0:
+                            continue
                         
                         # 检查是否符合市值范围
                         if market_cap_min and market_cap < market_cap_min:
@@ -1342,7 +1360,7 @@ class AISelectionIntegrationService:
                 error_detail=str(e),
                 severity=ErrorSeverity.MEDIUM
             )
-            return stocks  # 筛选失败时返回原列表
+            return []  # 筛选失败fail-closed,不得未筛选冒充已筛选
     
     async def _get_stock_data_batch(
         self,
@@ -1561,25 +1579,36 @@ class AISelectionIntegrationService:
                 if price_data.empty or len(price_data) < 30:
                     skipped_count += 1
                     continue
+                _close = pd.to_numeric(price_data.get('close'), errors='coerce') if 'close' in price_data else None
+                _vol = pd.to_numeric(price_data.get('volume'), errors='coerce') if 'volume' in price_data else None
+                if _close is None or not _close.map(lambda x: x == x and abs(x) != float('inf') and x > 0).all() or (_vol is not None and not _vol.map(lambda x: x == x and abs(x) != float('inf') and x >= 0).all()):
+                    skipped_count += 1
+                    continue
                     
                 data_count += 1
                 score = 0.0
                 
-                # 技术指标评分
                 tech_score = self._calculate_technical_score(price_data, criteria)
-                score += tech_score * tech_weight
-                
-                # 动量指标评分
                 momentum_score = self._calculate_momentum_score(price_data)
-                score += momentum_score * momentum_weight
-                
-                # 波动性评分
                 volatility_score = self._calculate_volatility_score(price_data)
-                score += volatility_score * volatility_weight
-                
-                # 流动性评分
                 liquidity_score = self._calculate_liquidity_score(price_data)
-                score += liquidity_score * liquidity_weight
+                _subs = [('technical', tech_score, tech_weight),
+                         ('momentum', momentum_score, momentum_weight),
+                         ('volatility', volatility_score, volatility_weight),
+                         ('liquidity', liquidity_score, liquidity_weight)]
+                _assessed = [(n, float(v), w) for n, v, w in _subs
+                             if isinstance(v, (int, float)) and not isinstance(v, bool)
+                             and v == v and abs(v) != float('inf')]
+                _unassessed = [n for n, v, w in _subs if n not in {a[0] for a in _assessed}]
+                if not _assessed:
+                    skipped_count += 1
+                    continue
+                _wsum = sum(w for _, _, w in _assessed)
+                if _wsum <= 0:
+                    skipped_count += 1
+                    continue
+                # 未评估子项不记0分:按已评估权重归一并披露覆盖
+                score = sum(v * w for _, v, w in _assessed) / _wsum
                 
                 # 风险调整
                 if criteria.risk_level == RiskLevel.CONSERVATIVE:
@@ -1587,7 +1616,10 @@ class AISelectionIntegrationService:
                 elif criteria.risk_level == RiskLevel.AGGRESSIVE:
                     score *= 1.1  # 激进型提升评分
                 
-                final_score = min(score, 100.0)  # 限制在0-100之间
+                if score!=score or abs(score)==float('inf'):
+                    skipped_count += 1
+                    continue
+                final_score = min(max(score, 0.0), 100.0)
                 stock_scores[stock_code] = final_score
                 
                 # 保存详细评分
@@ -1596,7 +1628,10 @@ class AISelectionIntegrationService:
                     "momentum_score": momentum_score,
                     "volatility_score": volatility_score,
                     "liquidity_score": liquidity_score,
-                    "risk_adjusted_score": final_score
+                    "risk_adjusted_score": final_score,
+                    "unassessed": _unassessed,
+                    "degraded": bool(_unassessed),
+                    "score_coverage": len(_assessed) / 4.0
                 }
                 
             except Exception as e:
@@ -1612,7 +1647,7 @@ class AISelectionIntegrationService:
         # 根据用户配置的数量选择股票
         top_n = min(criteria.max_stocks, len(sorted_stocks))
         
-        selected_stocks = [stock for stock, _ in sorted_stocks[:top_n]]
+        selected_stocks = [stock for stock, _sc in sorted_stocks[:top_n] if _sc > 0]
         selected_scores = {stock: stock_scores[stock] for stock in selected_stocks}
         
         logger.info(f"选择评分最高的 {len(selected_stocks)} 只股票 (max_stocks={criteria.max_stocks})")
@@ -1626,7 +1661,7 @@ class AISelectionIntegrationService:
         """计算技术指标评分"""
         try:
             if price_data.empty or len(price_data) < criteria.sma_period:
-                return 0.0
+                return None
                 
             # 计算移动平均线
             sma_20 = price_data['close'].rolling(window=20).mean()
@@ -1655,12 +1690,12 @@ class AISelectionIntegrationService:
             # RSI指标
             if len(price_data) >= 14:
                 rsi = self._calculate_rsi(price_data['close'], 14)
-                rsi_current = rsi.iloc[-1] if not rsi.empty else 50
+                rsi_current = rsi.iloc[-1] if not rsi.empty else None
                 
-                # RSI在合理范围内
-                if 30 <= rsi_current <= 70:
+                # RSI缺失不补中性给分
+                if rsi_current is not None and rsi_current == rsi_current and 30 <= rsi_current <= 70:
                     score += 20
-                elif 20 <= rsi_current <= 80:
+                elif rsi_current is not None and rsi_current == rsi_current and 20 <= rsi_current <= 80:
                     score += 10
             
             # MACD信号
@@ -1672,18 +1707,20 @@ class AISelectionIntegrationService:
             
         except Exception as e:
             logger.warning(f"计算技术评分失败: {e}")
-            return 0.0
+            return None
     
     def _calculate_momentum_score(self, price_data: pd.DataFrame) -> float:
         """计算动量评分"""
         try:
             if price_data.empty or len(price_data) < 20:
-                return 0.0
+                return None
                 
             # 计算不同周期的收益率
             returns_5d = price_data['close'].pct_change(5).iloc[-1]
             returns_20d = price_data['close'].pct_change(20).iloc[-1]
             returns_60d = price_data['close'].pct_change(60).iloc[-1]
+            if any(v != v or abs(v) == float('inf') for v in (returns_5d, returns_20d, returns_60d)):
+                return None
             
             score = 0.0
             
@@ -1703,17 +1740,19 @@ class AISelectionIntegrationService:
             
         except Exception as e:
             logger.warning(f"计算动量评分失败: {e}")
-            return 0.0
+            return None
     
     def _calculate_volatility_score(self, price_data: pd.DataFrame) -> float:
         """计算波动性评分"""
         try:
             if price_data.empty or len(price_data) < 20:
-                return 0.0
+                return None
                 
             # 计算收益率波动性
             returns = price_data['close'].pct_change().dropna()
-            volatility = returns.std() * np.sqrt(252)  # 年化波动率
+            volatility = returns.std() * np.sqrt(252)
+            if volatility != volatility or abs(volatility) == float('inf'):
+                return None
             
             score = 0.0
             
@@ -1731,16 +1770,18 @@ class AISelectionIntegrationService:
             
         except Exception as e:
             logger.warning(f"计算波动性评分失败: {e}")
-            return 0.0
+            return None
     
     def _calculate_liquidity_score(self, price_data: pd.DataFrame) -> float:
         """计算流动性评分"""
         try:
             if price_data.empty or 'volume' not in price_data.columns:
-                return 0.0  # 无量数据未评估记0,不冒充中等流动性
+                return None  # 无量数据未评估,不冒充中等流动性
                 
             # 计算平均成交量
             avg_volume = price_data['volume'].tail(20).mean()
+            if avg_volume != avg_volume or abs(avg_volume) == float('inf'):
+                return None
             
             # 根据成交量大小评分（这里使用相对评分）
             if avg_volume > price_data['volume'].quantile(0.8):
@@ -1754,7 +1795,7 @@ class AISelectionIntegrationService:
                 
         except Exception as e:
             logger.warning(f"计算流动性评分失败: {e}")
-            return 0.0
+            return None
     
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
         """RSI via single Wilder source (was Cutler rolling-mean variant)."""
@@ -1801,7 +1842,8 @@ class AISelectionIntegrationService:
         
         # 只对正分归一:全零不编造等权,负分不反向加权
         _pos = {s: float(scores[s]) for s in selected_stocks
-                if isinstance(scores.get(s), (int, float)) and scores[s] > 0}
+                if isinstance(scores.get(s), (int, float)) and not isinstance(scores.get(s), bool)
+                and scores[s] == scores[s] and abs(scores[s]) != float('inf') and scores[s] > 0}
         if not _pos:
             return {}
         total_score = sum(_pos.values())
@@ -2194,6 +2236,8 @@ class AISelectionIntegrationService:
                 # 成交量比率
                 if 'volume' in price_data.columns:
                     avg_volume = price_data['volume'].tail(20).mean()
+                    if avg_volume != avg_volume or abs(avg_volume) == float('inf'):
+                        avg_volume = 0
                     current_volume = float(price_data['volume'].iloc[-1])
                     indicator_data['Volume_Ratio'] = round(current_volume / avg_volume, 2) if avg_volume > 0 else 0
                 
@@ -2217,7 +2261,7 @@ class AISelectionIntegrationService:
             
             # 构建选股数据
             selection_data = {
-                'score': result.stock_scores.get(stock_code, 0.0),
+                'score': result.stock_scores.get(stock_code),
                 'criteria': asdict(result.criteria),
                 'strategy': result.strategy_id,
                 'selection_date': result.selection_date
@@ -2291,6 +2335,8 @@ class AISelectionIntegrationService:
                 # 成交量比率
                 if 'volume' in price_data.columns:
                     avg_volume = price_data['volume'].tail(20).mean()
+                    if avg_volume != avg_volume or abs(avg_volume) == float('inf'):
+                        avg_volume = 0
                     current_volume = float(price_data['volume'].iloc[-1])
                     indicator_data['Volume_Ratio'] = round(current_volume / avg_volume, 2) if avg_volume > 0 else 0
                 
@@ -2493,6 +2539,8 @@ class AISelectionIntegrationService:
                 # 成交量比率
                 if 'volume' in price_data.columns:
                     avg_volume = price_data['volume'].tail(20).mean()
+                    if avg_volume != avg_volume or abs(avg_volume) == float('inf'):
+                        avg_volume = 0
                     current_volume = float(price_data['volume'].iloc[-1])
                     key_indicators["Volume_Ratio"] = round(current_volume / avg_volume, 2) if avg_volume > 0 else 0
                 
@@ -2670,6 +2718,16 @@ class AISelectionIntegrationService:
             raise
             raise
     
+    @staticmethod
+    def _finite_or_zero(v):
+        if isinstance(v, bool) or v is None:
+            return 0.0
+        try:
+            f=float(v)
+        except (TypeError,ValueError):
+            return 0.0
+        return f if f==f and abs(f)!=float('inf') else 0.0
+
     def _validate_selection_criteria(self, criteria: StockSelectionCriteria) -> None:
         """验证选股标准
         
@@ -2679,6 +2737,28 @@ class AISelectionIntegrationService:
         Raises:
             ValueError: 参数验证失败
         """
+        # 有限性门: NaN/Inf/bool 不得绕过范围校验(比较恒False)
+        for _f in ('max_stocks','time_period','sma_period','market_cap_min','market_cap_max',
+                   'pe_ratio_min','pe_ratio_max','pb_ratio_min','pb_ratio_max','roe_min','roe_max',
+                   'debt_ratio_max','rsi_min','rsi_max','volume_threshold'):
+            _v=getattr(criteria,_f,None)
+            if _v is None: continue
+            if isinstance(_v,bool):
+                raise ValueError(f"{_f} 不得为bool")
+            try: _fv=float(_v)
+            except (TypeError,ValueError): raise ValueError(f"{_f} 必须为数值")
+            if _fv!=_fv or abs(_fv)==float('inf'):
+                raise ValueError(f"{_f} 必须为有限数值")
+        for _d in (criteria.technical_indicators or {}, criteria.fundamental_indicators or {}):
+            if not isinstance(_d, dict):
+                raise ValueError("指标权重必须为dict")
+            for _k,_v in _d.items():
+                if isinstance(_v,bool):
+                    raise ValueError(f"权重 {_k} 不得为bool")
+                try: _fv=float(_v)
+                except (TypeError,ValueError): raise ValueError(f"权重 {_k} 必须为数值")
+                if _fv!=_fv or abs(_fv)==float('inf') or _fv<0:
+                    raise ValueError(f"权重 {_k} 必须为有限非负数值")
         # 验证选股数量
         if criteria.max_stocks < 1:
             raise ValueError("选股数量必须大于0")
@@ -3025,18 +3105,18 @@ class AISelectionIntegrationService:
                         'universe_metadata': getattr(
                             result, 'universe_metadata', {}),
                     },
-                    'score': result.stock_scores.get(stock_code, 0.0),
-                    'weight': result.weights.get(stock_code, 0.0),
-                    'confidence': 0.0,  # 可以从其他数据源获取
+                    'score': result.stock_scores.get(stock_code),
+                    'weight': result.weights.get(stock_code),
+                    'confidence': None,  # 未评估不写假0
                     'risk_level': result.criteria.risk_level.value if result.criteria.risk_level else 'moderate',
-                    'expected_return': 0.0,  # 可以从其他数据源获取
-                    'volatility': 0.0,  # 可以从其他数据源获取
-                    'sharpe_ratio': 0.0,  # 可以从其他数据源获取
-                    'max_drawdown': 0.0,  # 可以从其他数据源获取
-                    'market_cap': 0.0,  # 可以从其他数据源获取
-                    'pe_ratio': 0.0,  # 可以从其他数据源获取
-                    'pb_ratio': 0.0,  # 可以从其他数据源获取
-                    'turnover_rate': 0.0,  # 可以从其他数据源获取
+                    'expected_return': None,  # 未评估不写假0
+                    'volatility': None,  # 未评估不写假0
+                    'sharpe_ratio': None,  # 未评估不写假0
+                    'max_drawdown': None,  # 未评估不写假0
+                    'market_cap': None,  # 未评估不写假0
+                    'pe_ratio': None,  # 未评估不写假0
+                    'pb_ratio': None,  # 未评估不写假0
+                    'turnover_rate': None,  # 未评估不写假0
                     'backtested': False
                 }
                 results_to_save.append(stock_result)
@@ -3054,12 +3134,13 @@ class AISelectionIntegrationService:
             raise
     
     def _get_cached_result(self, cache_key: str) -> Optional[StockSelectionResult]:
-        """获取缓存结果"""
-        return self._cache_service.get(cache_key)
+        """获取缓存结果(副本,外部改动不毒化缓存)"""
+        _r=self._cache_service.get(cache_key)
+        return __import__('copy').deepcopy(_r) if _r is not None else None
     
     def _cache_result(self, cache_key: str, result: StockSelectionResult):
         """缓存结果"""
-        self._cache_service.set(cache_key, result, ttl=timedelta(hours=1))
+        self._cache_service.set(cache_key, __import__('copy').deepcopy(result), ttl=timedelta(hours=1))
     
     # 其他策略实现方法
     def _momentum_strategy(
@@ -3078,7 +3159,12 @@ class AISelectionIntegrationService:
                 price_data = data["price_data"]
                 if price_data.empty or len(price_data) < 30:
                     continue
-                
+                _c=pd.to_numeric(price_data.get('close'),errors='coerce') if 'close' in price_data else None
+                _v=pd.to_numeric(price_data.get('volume'),errors='coerce') if 'volume' in price_data else None
+                if _c is None or not _c.map(lambda x: x==x and abs(x)!=float('inf') and x>0).all():
+                    continue
+                if _v is not None and not _v.map(lambda x: x==x and abs(x)!=float('inf') and x>=0).all():
+                    continue
                 score = 0.0
                 
                 # 短期动量 (30%)
@@ -3137,7 +3223,7 @@ class AISelectionIntegrationService:
                     elif 40 <= rsi_current < 50:
                         score += 5
                 
-                stock_scores[stock_code] = min(score, 100.0)
+                stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
                 logger.warning(f"计算股票 {stock_code} 动量评分失败: {e}")
@@ -3149,7 +3235,7 @@ class AISelectionIntegrationService:
         # 根据用户配置的数量选择股票
         top_n = min(criteria.max_stocks, len(sorted_stocks))
         
-        selected_stocks = [stock for stock, _ in sorted_stocks[:top_n]]
+        selected_stocks = [stock for stock, _sc in sorted_stocks[:top_n] if _sc > 0]
         selected_scores = {stock: stock_scores[stock] for stock in selected_stocks}
         
         return selected_stocks, selected_scores
@@ -3192,7 +3278,7 @@ class AISelectionIntegrationService:
                 score = 0.0
                 
                 # PE 估值
-                pe_ratio = fundamental_data.get('pe_ratio', 0)
+                pe_ratio = self._finite_or_zero(fundamental_data.get('pe_ratio', 0))
                 pe_score = 0.0
                 if pe_ratio > 0:
                     # PE 越低越好，10-20 为合理区间
@@ -3209,7 +3295,7 @@ class AISelectionIntegrationService:
                 score += pe_score * pe_weight
                 
                 # PB 估值
-                pb_ratio = fundamental_data.get('pb_ratio', 0)
+                pb_ratio = self._finite_or_zero(fundamental_data.get('pb_ratio', 0))
                 pb_score = 0.0
                 if pb_ratio > 0:
                     # PB 越低越好，1-3 为合理区间
@@ -3226,7 +3312,7 @@ class AISelectionIntegrationService:
                 score += pb_score * pb_weight
                 
                 # 股息率
-                dividend_yield = fundamental_data.get('dividend_yield', 0)
+                dividend_yield = self._finite_or_zero(fundamental_data.get('dividend_yield', 0))
                 dividend_score = 0.0
                 if dividend_yield > 0:
                     # 股息率越高越好
@@ -3241,7 +3327,7 @@ class AISelectionIntegrationService:
                 score += dividend_score * dividend_weight
                 
                 # 市净率相对行业
-                industry_pb = fundamental_data.get('industry_pb', 0)
+                industry_pb = self._finite_or_zero(fundamental_data.get('industry_pb', 0))
                 industry_pb_score = 0.0
                 if industry_pb > 0 and pb_ratio > 0:
                     pb_ratio_to_industry = pb_ratio / industry_pb
@@ -3254,7 +3340,7 @@ class AISelectionIntegrationService:
                 score += industry_pb_score * industry_pb_weight
                 
                 # 自由现金流
-                fcf_yield = fundamental_data.get('fcf_yield', 0)
+                fcf_yield = self._finite_or_zero(fundamental_data.get('fcf_yield', 0))
                 fcf_score = 0.0
                 if fcf_yield > 0:
                     if fcf_yield > 0.05:  # > 5%
@@ -3265,7 +3351,7 @@ class AISelectionIntegrationService:
                         fcf_score = 50
                 score += fcf_score * fcf_weight
                 
-                stock_scores[stock_code] = min(score, 100.0)
+                stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
                 logger.warning(f"计算股票 {stock_code} 价值评分失败: {e}")
@@ -3277,7 +3363,7 @@ class AISelectionIntegrationService:
         # 根据用户配置的数量选择股票
         top_n = min(criteria.max_stocks, len(sorted_stocks))
         
-        selected_stocks = [stock for stock, _ in sorted_stocks[:top_n]]
+        selected_stocks = [stock for stock, _sc in sorted_stocks[:top_n] if _sc > 0]
         selected_scores = {stock: stock_scores[stock] for stock in selected_stocks}
         
         return selected_stocks, selected_scores
@@ -3322,7 +3408,7 @@ class AISelectionIntegrationService:
                 score = 0.0
                 
                 # 营收增长率
-                revenue_growth = fundamental_data.get('revenue_growth', 0)
+                revenue_growth = self._finite_or_zero(fundamental_data.get('revenue_growth', 0))
                 revenue_score = 0.0
                 if revenue_growth > 0:
                     if revenue_growth > 0.30:  # > 30%
@@ -3338,7 +3424,7 @@ class AISelectionIntegrationService:
                 score += revenue_score * revenue_weight
                 
                 # 净利润增长率
-                profit_growth = fundamental_data.get('profit_growth', 0)
+                profit_growth = self._finite_or_zero(fundamental_data.get('profit_growth', 0))
                 profit_score = 0.0
                 if profit_growth > 0:
                     if profit_growth > 0.30:  # > 30%
@@ -3354,7 +3440,7 @@ class AISelectionIntegrationService:
                 score += profit_score * profit_weight
                 
                 # ROE
-                roe = fundamental_data.get('roe', 0)
+                roe = self._finite_or_zero(fundamental_data.get('roe', 0))
                 roe_score = 0.0
                 if roe > 0:
                     if roe > 0.20:  # > 20%
@@ -3376,7 +3462,7 @@ class AISelectionIntegrationService:
                 score += momentum_score * momentum_weight
                 
                 # 行业成长性
-                industry_growth = fundamental_data.get('industry_growth', 0)
+                industry_growth = self._finite_or_zero(fundamental_data.get('industry_growth', 0))
                 industry_growth_score = 0.0
                 if industry_growth > 0:
                     if industry_growth > 0.20:  # > 20%
@@ -3387,7 +3473,7 @@ class AISelectionIntegrationService:
                         industry_growth_score = 50
                 score += industry_growth_score * industry_growth_weight
                 
-                stock_scores[stock_code] = min(score, 100.0)
+                stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
                 logger.warning(f"计算股票 {stock_code} 成长评分失败: {e}")
@@ -3399,7 +3485,7 @@ class AISelectionIntegrationService:
         # 根据用户配置的数量选择股票
         top_n = min(criteria.max_stocks, len(sorted_stocks))
         
-        selected_stocks = [stock for stock, _ in sorted_stocks[:top_n]]
+        selected_stocks = [stock for stock, _sc in sorted_stocks[:top_n] if _sc > 0]
         selected_scores = {stock: stock_scores[stock] for stock in selected_stocks}
         
         return selected_stocks, selected_scores
@@ -3445,7 +3531,7 @@ class AISelectionIntegrationService:
                 score = 0.0
                 
                 # ROE
-                roe = fundamental_data.get('roe', 0)
+                roe = self._finite_or_zero(fundamental_data.get('roe', 0))
                 roe_score = 0.0
                 if roe > 0:
                     if roe > 0.20:  # > 20%
@@ -3459,7 +3545,7 @@ class AISelectionIntegrationService:
                 score += roe_score * roe_weight
                 
                 # ROA
-                roa = fundamental_data.get('roa', 0)
+                roa = self._finite_or_zero(fundamental_data.get('roa', 0))
                 roa_score = 0.0
                 if roa > 0:
                     if roa > 0.10:  # > 10%
@@ -3473,7 +3559,8 @@ class AISelectionIntegrationService:
                 score += roa_score * roa_weight
                 
                 # 资产负债率
-                debt_ratio = fundamental_data.get('debt_ratio', 1.0)
+                _dr = fundamental_data.get('debt_ratio', fundamental_data.get('asset_liability_ratio', 1.0))
+                debt_ratio = _dr if (not isinstance(_dr,bool) and isinstance(_dr,(int,float)) and _dr==_dr and abs(_dr)!=float('inf')) else 1.0
                 debt_ratio_score = 0.0
                 if debt_ratio < 0.3:  # < 30%
                     debt_ratio_score = 100
@@ -3486,7 +3573,7 @@ class AISelectionIntegrationService:
                 score += debt_ratio_score * debt_ratio_weight
                 
                 # 现金流
-                operating_cash_flow = fundamental_data.get('operating_cash_flow', 0)
+                operating_cash_flow = self._finite_or_zero(fundamental_data.get('operating_cash_flow', 0))
                 cash_flow_score = 0.0
                 if operating_cash_flow > 0:
                     if operating_cash_flow > 1000000000:  # > 10亿
@@ -3498,8 +3585,8 @@ class AISelectionIntegrationService:
                 score += cash_flow_score * cash_flow_weight
                 
                 # 利润质量
-                net_profit = fundamental_data.get('net_profit', 0)
-                gross_profit = fundamental_data.get('gross_profit', 0)
+                net_profit = self._finite_or_zero(fundamental_data.get('net_profit', 0))
+                gross_profit = self._finite_or_zero(fundamental_data.get('gross_profit', 0))
                 profit_margin_score = 0.0
                 if gross_profit > 0:
                     profit_margin = net_profit / gross_profit
@@ -3512,7 +3599,7 @@ class AISelectionIntegrationService:
                 score += profit_margin_score * profit_margin_weight
                 
                 # 分红稳定性
-                dividend_growth = fundamental_data.get('dividend_growth', 0)
+                dividend_growth = self._finite_or_zero(fundamental_data.get('dividend_growth', 0))
                 dividend_stability_score = 0.0
                 if dividend_growth > 0:
                     if dividend_growth > 0.10:  # > 10%
@@ -3523,7 +3610,7 @@ class AISelectionIntegrationService:
                         dividend_stability_score = 40
                 score += dividend_stability_score * dividend_stability_weight
                 
-                stock_scores[stock_code] = min(score, 100.0)
+                stock_scores[stock_code] = min(max(score,0.0),100.0) if score==score and abs(score)!=float('inf') else 0.0
                 
             except Exception as e:
                 logger.warning(f"计算股票 {stock_code} 质量评分失败: {e}")
@@ -3535,7 +3622,7 @@ class AISelectionIntegrationService:
         # 根据用户配置的数量选择股票
         top_n = min(criteria.max_stocks, len(sorted_stocks))
         
-        selected_stocks = [stock for stock, _ in sorted_stocks[:top_n]]
+        selected_stocks = [stock for stock, _sc in sorted_stocks[:top_n] if _sc > 0]
         selected_scores = {stock: stock_scores[stock] for stock in selected_stocks}
         
         return selected_stocks, selected_scores

@@ -18,6 +18,7 @@ import time
 from core.system_adapters import get_config, get_data_validator
 from core.services.unified_data_manager import UnifiedDataManager
 from core.plugin_types import AssetType
+from core.cache_freshness import is_fresh_ts
 
 class RealDataProvider:
     """真实数据提供器 - 提供真实的市场数据"""
@@ -370,11 +371,11 @@ class RealDataProvider:
 
         except Exception as e:
             self.logger.error(f"检查数据存在性失败 {code}: {e}")
+            # 查不到 != 确认无数据: exists=None未评估,防误触发/误跳过补数
             return {
-                'exists': False,
-                'count': 0,
+                'exists': None, 'count': None, 'assessed': False, 'error': str(e),
                 'date_range': None,
-                'missing_dates': []
+                'missing_dates': None
             }
 
     def get_real_kdata(self, code: str, freq: str = 'D',
@@ -473,6 +474,9 @@ class RealDataProvider:
 
             # 确保数据完整性
             kdata = self._validate_and_clean_kdata(kdata, code)
+            if kdata is None or kdata.empty:
+                self.logger.warning(f"清洗后K线为空不缓存: {code}")
+                return pd.DataFrame()
 
             # 缓存数据
             self._set_to_cache(cache_key, kdata.copy())
@@ -778,7 +782,7 @@ class RealDataProvider:
         with self._cache_lock:
             if key in self._cache:
                 data, timestamp = self._cache[key]
-                if time.time() - timestamp < self._cache_ttl:
+                if is_fresh_ts(timestamp, self._cache_ttl):
                     return data.copy()
                 else:
                     del self._cache[key]
@@ -803,7 +807,7 @@ class RealDataProvider:
             expired_count = 0
 
             for key, (data, timestamp) in self._cache.items():
-                if current_time - timestamp < self._cache_ttl:
+                if is_fresh_ts(timestamp, self._cache_ttl, now=current_time):
                     valid_count += 1
                 else:
                     expired_count += 1
@@ -1176,10 +1180,10 @@ class RealDataProvider:
     # 业务影响: 1-2 业务方 (有 5min 清理定时器 + 数据源连接池)
     # 业务资源: _data_source_pool / _active_instances / _cache / _cleanup_thread
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-003: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.shutdown()
             self.close()
@@ -1189,8 +1193,9 @@ class RealDataProvider:
                 f"RealDataProvider.dispose 异常: {e}",
                 exc_info=True,
             )
-        finally:
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-003: shutdown - 业务数据清空 (连接池 + 缓存)"""
@@ -1209,6 +1214,7 @@ class RealDataProvider:
                 f"RealDataProvider.shutdown 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def close(self) -> None:
         """R237 HVD-237-B-003: close - 5min 定时器停止 (R235 子智能体 B 候选特征)"""
@@ -1221,6 +1227,7 @@ class RealDataProvider:
                 f"RealDataProvider.close 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-003: cleanup - 子组件引用置 None"""
@@ -1239,6 +1246,7 @@ class RealDataProvider:
                 f"RealDataProvider.cleanup 异常: {e}",
                 exc_info=True,
             )
+            raise
 
 
 # 全局真实数据提供器实例

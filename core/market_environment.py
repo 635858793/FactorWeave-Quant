@@ -359,8 +359,8 @@ class MarketEnvironment:
             return False  # 未知不放行
 
     def get_market_state(self):
-        """获取当前市场状态"""
-        return self.market_state
+        """获取当前市场状态(深拷贝)"""
+        return __import__('copy').deepcopy(self.market_state)
 
     def is_bull_market(self):
         """判断是否为牛市"""

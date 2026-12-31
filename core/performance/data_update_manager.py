@@ -5,6 +5,7 @@
 """
 
 import time
+from core.cache_freshness import is_fresh_ts
 import threading
 from typing import Dict, List, Optional, Callable, Any, Set, Tuple
 from dataclasses import dataclass, field
@@ -310,7 +311,7 @@ class PerformanceDataUpdateManager(QObject):
 
             # 检查更新间隔
             current_time = time.time()
-            if current_time - config.last_update_time < config.update_interval:
+            if is_fresh_ts(config.last_update_time, config.update_interval, now=current_time):
                 logger.debug(f"更新间隔未到，跳过数据收集: {tab_name}")
                 return None
 

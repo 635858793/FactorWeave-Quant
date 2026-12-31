@@ -246,15 +246,18 @@ class UnifiedResourceMonitor(QObject):
 
         logger.info(f"资源阈值已更新: {resource_type.name}, 警告: {warning_threshold}%, 严重: {critical_threshold}%")
 
-    def start(self):
-        """启动资源监控"""
+    def start(self) -> bool:
+        """启动资源监控; 已 dispose 不得复活假运行"""
+        if getattr(self, '_disposed', False) or getattr(self, '_stop_event', None) is None:
+            logger.warning("资源监控器已释放,拒绝启动")
+            return False
         if self._running:
             logger.warning("资源监控器已在运行")
-            return
+            return True
 
         if not PSUTIL_AVAILABLE:
             logger.warning("psutil 不可用，无法启动资源监控")
-            return
+            return False
 
         self._running = True
         self._stop_event.clear()
@@ -262,19 +265,25 @@ class UnifiedResourceMonitor(QObject):
         self._monitor_thread.start()
 
         logger.info("资源监控器已启动")
+        return True
 
-    def stop(self):
-        """停止资源监控"""
+    def stop(self) -> bool:
+        """停止资源监控; 线程未确认退出返 False"""
         if not self._running:
             logger.warning("资源监控器未运行")
-            return
+            return True
 
         self._running = False
-        self._stop_event.set()
+        if getattr(self, '_stop_event', None) is not None:
+            self._stop_event.set()
         if self._monitor_thread:
             self._monitor_thread.join(timeout=5.0)
+            if self._monitor_thread.is_alive():
+                logger.warning("资源监控器停止未确认(线程仍存活)")
+                return False
 
         logger.info("资源监控器已停止")
+        return True
 
     def _monitor_loop(self):
         """监控循环"""
@@ -529,7 +538,9 @@ class UnifiedResourceMonitor(QObject):
             return []
 
         history = list(self._usage_history[resource_type])
-        return history[-limit:] if limit > 0 else history
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(history[-limit:])
 
     def get_alert_history(self, limit: int = 100) -> List[ResourceAlert]:
         """
@@ -542,7 +553,9 @@ class UnifiedResourceMonitor(QObject):
             告警历史
         """
         history = list(self._alert_history)
-        return history[-limit:] if limit > 0 else history
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(history[-limit:])
 
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -588,10 +601,10 @@ class UnifiedResourceMonitor(QObject):
     # 业务影响: 2-3 业务方 (GracefulShutdown.py:192, SystemMonitorTab, R10 启动期线程)
     # 业务资源: _usage_history / _alert_history / _stats / _monitor_thread
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-004: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.shutdown()
             self.close()
@@ -601,8 +614,9 @@ class UnifiedResourceMonitor(QObject):
                 f"UnifiedResourceMonitor.dispose 异常: {e}",
                 exc_info=True,
             )
-        finally:
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-004: shutdown - 监控线程停止 + 业务数据清空"""
@@ -625,6 +639,7 @@ class UnifiedResourceMonitor(QObject):
                 f"UnifiedResourceMonitor.shutdown 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def close(self) -> None:
         """R237 HVD-237-B-004: close - 统计重置 + QObject 信号 disconnect"""
@@ -642,6 +657,7 @@ class UnifiedResourceMonitor(QObject):
                 f"UnifiedResourceMonitor.close 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-004: cleanup - 监控配置 + 阈值引用置 None"""
@@ -660,6 +676,7 @@ class UnifiedResourceMonitor(QObject):
                 f"UnifiedResourceMonitor.cleanup 异常: {e}",
                 exc_info=True,
             )
+            raise
 
 
 # 全局实例
@@ -670,9 +687,11 @@ def get_resource_monitor() -> UnifiedResourceMonitor:
     """获取资源监控器实例"""
     global _resource_monitor_instance
 
-    if _resource_monitor_instance is None:
+    if _resource_monitor_instance is None or getattr(_resource_monitor_instance, '_disposed', False):
         with _resource_monitor_lock:
-            if _resource_monitor_instance is None:
+            if _resource_monitor_instance is None or getattr(_resource_monitor_instance, '_disposed', False):
+                # 已 dispose 单例不得复活交付, 重建新实例
+                UnifiedResourceMonitor._instance = None
                 _resource_monitor_instance = UnifiedResourceMonitor()
 
     return _resource_monitor_instance

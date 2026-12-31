@@ -100,7 +100,10 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
             if not self.validate_criteria(criteria):
                 raise ValueError("选股标准无效")
 
-            scores = self.calculate_scores(fundamental_data_list)
+            _pool = fundamental_data_list
+            if getattr(criteria, 'custom_params', None):
+                _pool = [d for d in _pool if self.apply_custom_criteria(d, criteria.custom_params)]
+            scores = self.calculate_scores(_pool)
             filtered_scores = self.filter_by_score(scores, criteria.min_score)
             selected_assets = self.select_top_assets(filtered_scores, criteria.max_assets)
 
@@ -151,11 +154,11 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
             logger.error(f"策略类型不匹配: 期望{StrategyType.GROWTH.value}, 实际{criteria.strategy_type.value}")
             return False
 
-        if criteria.max_assets <= 0:
+        if isinstance(criteria.max_assets, bool) or not isinstance(criteria.max_assets, int) or criteria.max_assets <= 0:
             logger.error(f"最大资产数量必须大于0: {criteria.max_assets}")
             return False
 
-        if criteria.min_score < 0 or criteria.min_score > 100:
+        if isinstance(criteria.min_score, bool) or not isinstance(criteria.min_score, (int, float)) or criteria.min_score != criteria.min_score or criteria.min_score in (float('inf'), float('-inf')) or criteria.min_score < 0 or criteria.min_score > 100:
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
@@ -193,6 +196,9 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
             sentiment_weight: 情绪权重
             growth_weight: 增长权重
         """
+        _ws = [v for k, v in locals().items() if k.endswith('_weight')]
+        if any(isinstance(w, bool) or not isinstance(w, (int, float)) or w != w or w in (float('inf'), float('-inf')) or w < 0 for w in _ws) or sum(_ws) <= 0:
+            raise ValueError('权重须有限非负且总和为正,拒绝且保留原权重')
         total_weight = (
             market_weight + network_health_weight + development_weight +
             community_weight + sentiment_weight + growth_weight
@@ -250,36 +256,64 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
         """
         indicators = fundamental_data.get_key_indicators()
 
-        if 'min_market_cap' in custom_criteria and 'MARKET_CAP' in indicators:
-            if indicators['MARKET_CAP'] < custom_criteria['min_market_cap']:
+        if 'min_market_cap' in custom_criteria:
+            _v=indicators.get('MARKET_CAP')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_market_cap']:
                 return False
 
         if 'min_volume_24h' in custom_criteria and 'VOLUME_24H' in indicators:
             if indicators['VOLUME_24H'] < custom_criteria['min_volume_24h']:
                 return False
 
-        if 'min_active_addresses' in custom_criteria and 'ACTIVE_ADDRESSES' in indicators:
-            if indicators['ACTIVE_ADDRESSES'] < custom_criteria['min_active_addresses']:
+        if 'min_active_addresses' in custom_criteria:
+            _v=indicators.get('ACTIVE_ADDRESSES')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_active_addresses']:
                 return False
 
-        if 'min_transactions_per_day' in custom_criteria and 'TRANSACTIONS_PER_DAY' in indicators:
-            if indicators['TRANSACTIONS_PER_DAY'] < custom_criteria['min_transactions_per_day']:
+        if 'min_transactions_per_day' in custom_criteria:
+            _v=indicators.get('TRANSACTIONS_PER_DAY')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_transactions_per_day']:
                 return False
 
-        if 'min_developer_activity' in custom_criteria and 'DEVELOPER_ACTIVITY' in indicators:
-            if indicators['DEVELOPER_ACTIVITY'] < custom_criteria['min_developer_activity']:
+        if 'min_developer_activity' in custom_criteria:
+            _v=indicators.get('DEVELOPER_ACTIVITY')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_developer_activity']:
                 return False
 
-        if 'min_community_score' in custom_criteria and 'COMMUNITY_SCORE' in indicators:
-            if indicators['COMMUNITY_SCORE'] < custom_criteria['min_community_score']:
+        if 'min_community_score' in custom_criteria:
+            _v=indicators.get('COMMUNITY_SCORE')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_community_score']:
                 return False
 
-        if 'min_social_sentiment' in custom_criteria and 'SOCIAL_SENTIMENT' in indicators:
-            if indicators['SOCIAL_SENTIMENT'] < custom_criteria['min_social_sentiment']:
+        if 'min_social_sentiment' in custom_criteria:
+            _v=indicators.get('SOCIAL_SENTIMENT')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_social_sentiment']:
                 return False
 
-        if 'min_network_growth' in custom_criteria and 'NETWORK_GROWTH' in indicators:
-            if indicators['NETWORK_GROWTH'] < custom_criteria['min_network_growth']:
+        if 'min_network_growth' in custom_criteria:
+            _v=indicators.get('NETWORK_GROWTH')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_network_growth']:
                 return False
 
         return True

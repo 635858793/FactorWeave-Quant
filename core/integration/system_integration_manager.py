@@ -534,7 +534,8 @@ class SystemIntegrationManager:
 
             # 清理数据库连接
             if self.duckdb_manager:
-                self.duckdb_manager.close_all_connections()
+                _r=self.duckdb_manager.close_all_connections()
+                if _r is False: raise RuntimeError('DuckDB关闭未确认')
 
             # 清理缓存
             self.cache.clear()
@@ -543,9 +544,10 @@ class SystemIntegrationManager:
             self._initialized = False
 
             self.logger.info("系统资源清理完成")
-
+            return True
         except Exception as e:
             self.logger.error(f"系统资源清理失败: {e}")
+            return False
 
 
 # 全局系统集成管理器实例

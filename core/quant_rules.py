@@ -249,9 +249,14 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
             can_buy, reason = False, "limit_up"
         if down is not None and price <= down + 1e-9:
             can_sell, reason = False, "limit_down"
-    if sellable_qty is not None and sellable_qty <= 0:
-        can_sell = False
-        reason = reason or "t_plus_1"
+    if sellable_qty is not None:
+        import math as _m
+        if isinstance(sellable_qty, bool) or not _m.isfinite(float(sellable_qty)):
+            can_sell = False
+            reason = reason or "invalid_sellable_qty"
+        elif sellable_qty <= 0:
+            can_sell = False
+            reason = reason or "t_plus_1"
     return Tradeability(can_buy, can_sell, reason)
 
 
@@ -398,13 +403,18 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
     无持仓信息时默认多头方向 (default), 趋势不得翻转止损侧。
     """
     qty = None
-    if isinstance(position_info, (int, float)):
-        qty = float(position_info)
+    import math as _m
+    if isinstance(position_info, bool):
+        qty = None
+    elif isinstance(position_info, (int, float)):
+        qty = float(position_info) if _m.isfinite(float(position_info)) else None
     elif isinstance(position_info, dict):
         for k in ("position", "quantity", "qty", "shares"):
             if position_info.get(k) is not None:
                 try:
                     qty = float(position_info[k])
+                    if isinstance(position_info[k], bool) or not _m.isfinite(qty):
+                        qty = None
                 except (TypeError, ValueError):
                     qty = None
                 break

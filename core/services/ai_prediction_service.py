@@ -29,6 +29,7 @@ import threading
 
 from loguru import logger
 from core.services.tensorflow_gpu_manager import TensorFlowGPUManager
+from core.cache_freshness import is_fresh_ts
 
 DL_AVAILABLE = False
 TENSORFLOW_AVAILABLE = False
@@ -422,9 +423,9 @@ class AIPredictionService(BaseService):
         """统一的机器学习库导入方法"""
         if self._ml_libs_cache is not None:
             if self._ml_libs_cache.get('available'):
-                return self._ml_libs_cache
+                return dict(self._ml_libs_cache)  # 浅拷贝隔离键增删,模块对象不可深拷贝
             import time as _time
-            if _time.time() - self._ml_libs_cache.get('failed_at', 0) < 300:
+            if is_fresh_ts(self._ml_libs_cache.get('failed_at', 0), 300):  # 未来failed_at不得永生负缓存
                 return None  # 负缓存返None,不得以真值dict穿过守卫
             self._ml_libs_cache = None  # TTL到期允许装库后恢复
 
@@ -443,7 +444,7 @@ class AIPredictionService(BaseService):
                 'joblib': joblib,
                 'available': True
             }
-            return self._ml_libs_cache
+            return dict(self._ml_libs_cache)
         except ImportError as e:
             logger.warning(f"机器学习库导入失败: {e}")
             import time as _time
@@ -637,7 +638,7 @@ class AIPredictionService(BaseService):
                         'batch_size': optimal_batch_size,
                         'max_workers': optimal_workers
                     },
-                    'confidence': None, 'score': float(max(0.0, min(1.0, confidence))), 'confidence_calibrated': False,  # CV均分未校准,0.5地板编造已去
+                    'confidence': None, 'score': (float(max(0.0, min(1.0, confidence))) if confidence==confidence and abs(confidence)!=float('inf') else None), 'confidence_calibrated': False,  # CV均分未校准;NaN不clamp满分
                     'reasoning': f"基于{len(historical_data)}条历史记录的ML优化",
                     'method': 'machine_learning',
                     'expected_improvement': {
@@ -692,7 +693,7 @@ class AIPredictionService(BaseService):
 
         # 计算置信度
         _cv = df['score'].std() / df['score'].mean() if df['score'].mean() > 0 else None
-        confidence = float(max(0.0, min(1.0, 1 - _cv))) if _cv is not None else 0.0  # 无0.5地板
+        confidence = float(max(0.0, min(1.0, 1 - _cv))) if (_cv is not None and _cv==_cv and abs(_cv)!=float('inf')) else None  # NaN不clamp满分
 
         return {
             'success': True,
@@ -972,7 +973,7 @@ class AIPredictionService(BaseService):
                         pd.util.hash_pandas_object(kdata, index=True).values.tobytes()
                     ).hexdigest()[:32]
                 except Exception:
-                    content_info = "_default"
+                    content_info = "_hashfailed"
             else:
                 content_info = "_empty"
 
@@ -981,10 +982,13 @@ class AIPredictionService(BaseService):
             if kwargs_str:
                 kwargs_str = f"_{kwargs_str}"
 
-            # 生成最终的缓存键
-            cache_content = f"{basic_info}{time_info}{content_info}{kwargs_str}"
+            # 生成最终的缓存键(含模型配置摘要,重训/改配置不命中旧预测)
+            import hashlib as _hl
+            _cfg = _hl.sha256(repr(sorted((getattr(self, 'model_config', {}) or {}).items(), key=lambda x: str(x[0]))).encode()).hexdigest()[:16]
+            cache_content = f"{basic_info}{time_info}{content_info}{kwargs_str}_{_cfg}"
             cache_key = hashlib.md5(cache_content.encode('utf-8'), usedforsecurity=False).hexdigest()[:16]
-
+            if content_info == "_hashfailed":
+                return f"{method}_hashfailed_{cache_key}"
             return f"{method}_{cache_key}"
 
         except Exception as e:
@@ -993,7 +997,7 @@ class AIPredictionService(BaseService):
 
     def _check_cache_expiry_and_limit(self):
         """检查并清理过期缓存，强制执行缓存大小限制"""
-        if not self.cache_config.get('enable_cache', True):
+        if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.cache_config.get('enable_cache', True), default=True):
             return
 
         import time
@@ -1003,7 +1007,7 @@ class AIPredictionService(BaseService):
 
         expired_keys = []
         for key, timestamp in self._cache_timestamps.items():
-            if current_time - timestamp > cache_ttl:
+            if not is_fresh_ts(timestamp, cache_ttl, now=current_time):
                 expired_keys.append(key)
 
         for key in expired_keys:
@@ -1157,6 +1161,9 @@ class AIPredictionService(BaseService):
         candidates = list(model_dir.glob(pattern))
         if not candidates:
             return None
+        import time as _time
+        candidates=[p for p in candidates if p.stat().st_mtime <= _time.time()+60]
+        if not candidates: return None
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return candidates[0]
 
@@ -1181,10 +1188,11 @@ class AIPredictionService(BaseService):
     def _get_model_horizon(self, metadata: Optional[Dict[str, Any]]) -> int:
         if not metadata:
             return 5
-        if 'prediction_horizon' in metadata:
-            return max(1, int(metadata.get('prediction_horizon', 5)))
-        config = metadata.get('config') if isinstance(metadata, dict) else {}
-        return max(1, int(config.get('prediction_horizon', 5)))
+        _v=metadata.get('prediction_horizon') if 'prediction_horizon' in metadata else (metadata.get('config') or {}).get('prediction_horizon',5) if isinstance(metadata,dict) else 5
+        import math as _m
+        if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or int(_v)!=_v or not (1<=_v<=250):
+            logger.warning(f"prediction_horizon非法回退5标降级: {_v!r}"); self.last_horizon_degraded=True; return 5
+        return int(_v)
 
     def _build_incremental_feature_vector(self, kdata: pd.DataFrame,
                                           prediction_type: str,
@@ -1208,6 +1216,13 @@ class AIPredictionService(BaseService):
             logger.warning(f"{prediction_type} 增量特征历史不足21根({len(df)}),拒绝构造")
             return None
 
+        # 最新行核心列非有限/非正拒绝:fillna(0)会编造零波动平静行情出预测
+        _latest = df.iloc[-1]
+        for _c in ('open', 'high', 'low', 'close', 'volume'):
+            _v = _latest[_c]
+            if (isinstance(_v, bool) or not np.isfinite(float(_v)) or float(_v) <= 0):
+                logger.warning(f"{prediction_type} 增量特征最新行{_c}非法({_v!r}),拒绝构造")
+                return None
         close = df['close'].astype(float)
         volume = df['volume'].astype(float).replace(0, np.nan)
         high = df['high'].astype(float)
@@ -1238,6 +1253,15 @@ class AIPredictionService(BaseService):
 
         # 推理不截尾:截尾是训练标签对齐,推理截尾使特征时点静默滞后horizon根
 
+        # 逐列fillna后计数恒0是假标记:按原始OHLCV尾21根缺失真计数
+        _tail = df[['open','high','low','close','volume']].tail(21).astype(float)
+        _nan_ct = int((~np.isfinite(_tail.values)).sum())
+        self.last_degraded_features = _nan_ct
+        if _nan_ct > 0:
+            # 必需窗口内任何缺失拒绝构造:0/1填充把缺失行情伪造成
+            # 平静/中性特征且预测结果无degraded标记
+            logger.warning(f"{prediction_type} 增量特征尾21根缺失{_nan_ct}格,拒绝构造")
+            return None
         feature_frame = feature_frame.replace([np.inf, -np.inf], 0).fillna(0)
         if feature_frame.empty:
             return None
@@ -1303,15 +1327,17 @@ class AIPredictionService(BaseService):
             cache_key = self._generate_cache_key(kdata, "predict_patterns", patterns=hashlib.sha256(repr(patterns).encode()).hexdigest()[:16])
             import time
             self._check_cache_expiry_and_limit()
-            if cache_key in self._predictions_cache:
+            if '_hashfailed' not in cache_key and cache_key in self._predictions_cache:
                 logger.debug(f"使用缓存的形态预测结果: {cache_key}")
                 self._cache_hits += 1
-                return self._predictions_cache[cache_key]
+                import copy as _copy
+                return _copy.deepcopy(self._predictions_cache[cache_key])
 
             self._cache_misses += 1
             prediction = self._generate_pattern_prediction(kdata, patterns)
-            if not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
-                self._predictions_cache[cache_key] = prediction
+            if '_hashfailed' not in cache_key and not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
+                import copy as _copy
+                self._predictions_cache[cache_key] = _copy.deepcopy(prediction)
                 self._cache_timestamps[cache_key] = time.time()
             return prediction
 
@@ -1716,11 +1742,14 @@ class AIPredictionService(BaseService):
         """命名特征字典 (批次7: _extract_pattern_features 返回
         ndarray, 三个预测方法却按 dict .get 取键, 恒崩/恒默认)。
         由真实 K 线计算动量/量能/波动/zscore/均线信号。"""
-        if kdata is None or len(kdata) == 0 or 'close' not in kdata:
-            raise ValueError('insufficient_data: kdata empty/no close')
+        if kdata is None or len(kdata) < 20 or 'close' not in kdata:
+            raise ValueError('insufficient_data: kdata <20 bars/no close,不出中性预测')
         close = kdata['close'].astype(float).values
         if not np.isfinite(close).all() or (close <= 0).any():
             raise ValueError('insufficient_data: close non-finite/non-positive')
+        _degraded = []
+        if 'volume' not in kdata:
+            _degraded.append('volume_missing')
         volume = (kdata['volume'].astype(float).values
                   if 'volume' in kdata else np.ones(len(close)))
         if not np.isfinite(volume).all() or (volume < 0).any():
@@ -1733,7 +1762,14 @@ class AIPredictionService(BaseService):
         mean20, std20 = _ma(20), float(np.std(close[-20:])) if len(close) else 0.0
         vol_ma = float(np.mean(volume[-20:])) if len(volume) else 1.0
         momentum = float(close[-1] / close[-20] - 1) if len(close) >= 20 else 0.0
+        if not vol_ma:
+            _degraded.append('volume_strength_neutral_fill')
+        if not std20:
+            _degraded.append('pattern_strength_neutral_fill')
+        if not (len(close) and np.max(close[-20:]) > np.min(close[-20:])):
+            _degraded.append('support_resistance_neutral_fill')
         return {
+            '_degraded_features': _degraded,
             'price_momentum': float(np.clip(0.5 + momentum * 2, 0, 1)),
             'volume_strength': float(np.clip(
                 volume[-1] / vol_ma / 2 if vol_ma else 0.5, 0, 1)),
@@ -1789,7 +1825,7 @@ class AIPredictionService(BaseService):
                     if model_obj is not None and not isinstance(model_obj, str) and hasattr(model_obj, 'predict'):
                         try:
                             model_pred = np.asarray(model_obj.predict(feature_tensor)).flatten()
-                            if model_pred.size > 0:
+                            if model_pred.size > 0 and np.isfinite(model_pred).all():
                                 prediction_strength = float(np.clip(np.mean(model_pred), 0, 1))
                                 real_model_used = True
                                 logger.info("  使用已加载的真实深度学习模型进行预测")
@@ -1806,7 +1842,7 @@ class AIPredictionService(BaseService):
                                 try:
                                     _loaded_model = tf.keras.models.load_model(str(_model_path))
                                     _model_pred = np.asarray(_loaded_model.predict(feature_tensor)).flatten()
-                                    if _model_pred.size > 0:
+                                    if _model_pred.size > 0 and np.isfinite(_model_pred).all():
                                         prediction_strength = float(np.clip(np.mean(_model_pred), 0, 1))
                                         real_model_used = True
                                         logger.info(f"  加载真实模型 {_model_name} 预测成功")
@@ -1830,6 +1866,9 @@ class AIPredictionService(BaseService):
                 ])
                 adjusted_strength = np.clip(prediction_strength, 0, 1)
 
+            # 迭代101: NaN强度不得落入震荡冒充真实预测
+            if not np.isfinite(adjusted_strength):
+                return self._unknown_prediction('dl_strength_nonfinite', 'error')
             if adjusted_strength > 0.6:
                 direction = "上涨"
                 score = 0.65 + (adjusted_strength - 0.6) * 0.3
@@ -1852,7 +1891,9 @@ class AIPredictionService(BaseService):
                 'device_used': device,
                 'gpu_enabled': self._gpu_enabled,
                 'prediction_type': PredictionType.PATTERN,
-                'features_used': len(features),
+                'features_used': len([k for k in features if not k.startswith('_')]),
+                'degraded': bool(features.get('_degraded_features')),
+                'degraded_features': list(features.get('_degraded_features') or []),
                 'dl_strength': prediction_strength,
                 'random_factor': 0.0  # 已移除随机噪声（tf.random.normal），固定为 0 保持结果结构兼容
             }
@@ -1898,7 +1939,9 @@ class AIPredictionService(BaseService):
                 'prediction_type': PredictionType.PATTERN,
                 'price_zscore': price_zscore,
                 'volume_zscore': volume_zscore,
-                'features_used': len(features)
+                'features_used': len([k for k in features if not k.startswith('_')]),
+                'degraded': bool(features.get('_degraded_features')),
+                'degraded_features': list(features.get('_degraded_features') or [])
             }
 
             logger.info(f" 统计模型预测结果: {direction}, score: {confidence:.3f} (未校准)")
@@ -1958,7 +2001,9 @@ class AIPredictionService(BaseService):
                 'signals_count': len(signals),
                 'bullish_weight': bullish_weight,
                 'bearish_weight': bearish_weight,
-                'features_used': len(features)
+                'features_used': len([k for k in features if not k.startswith('_')]),
+                'degraded': bool(features.get('_degraded_features')),
+                'degraded_features': list(features.get('_degraded_features') or [])
             }
 
             logger.info(f" 规则模型预测结果: {direction}, score: {confidence:.3f} (未校准)")
@@ -2151,13 +2196,15 @@ class AIPredictionService(BaseService):
             if model.is_classifier:
                 predicted_class = int(predictions[0])
                 proba = model.predict_proba(feature_array)
-                confidence = float(np.max(proba)) if proba is not None else None  # 无概率不编造0.6
+                confidence = float(np.max(proba)) if proba is not None and np.isfinite(np.asarray(proba, dtype=float)).all() else None  # 无概率/非有限不编造
                 result = self._format_prediction_result(predicted_class, confidence, prediction_type)
                 result['model_type'] = 'incremental_ml'
                 result['feature_vector'] = feature_array.flatten().tolist()
                 return result
 
             predicted_value = float(predictions[0])
+            if not np.isfinite(predicted_value):
+                return self._unknown_prediction('incremental_nonfinite', 'error')
             direction = "上涨" if predicted_value > 0 else ("下跌" if predicted_value < 0 else "震荡")
             score = min(abs(predicted_value) * 10, 0.9)  # 启发式强度,无0.3地板
             return {
@@ -2209,6 +2256,8 @@ class AIPredictionService(BaseService):
                 # 前向计算失败:不合成中性0.5输出冒充震荡
                 return None
 
+            if not np.isfinite(output):
+                return None  # NaN输出不包装成高分预测
             # 生成预测结果
             confidence = min(abs(output - 0.5) * 2, 0.9)  # 未校准评分,无0.3地板
             predicted_class = 1 if abs(output - 0.5) < 0.1 else (2 if output > 0.5 else 0)
@@ -2671,14 +2720,15 @@ class AIPredictionService(BaseService):
             logger.error(f"重新加载配置失败: {e}")
 
     def get_current_config(self) -> Dict[str, Any]:
-        """获取当前有效配置"""
-        return {
+        """获取当前有效配置(深拷贝)"""
+        import copy as _c
+        return _c.deepcopy({
             'model_config': self.model_config,
             'validation_config': self.validation_config,
             'feature_config': self.feature_config,
             'cache_config': self.cache_config,
             'logging_config': self.logging_config
-        }
+        })
 
     def clear_cache(self):
         """清理预测缓存"""
@@ -2686,10 +2736,29 @@ class AIPredictionService(BaseService):
         self._cache_timestamps.clear()
         logger.info("预测缓存已清理")
 
-    def update_config(self, new_config: Dict[str, Any]):
-        """更新配置"""
-        self.model_config.update(new_config)
+    def update_config(self, new_config: Dict[str, Any]) -> bool:
+        """更新配置:白名单+有限性整批校验,失败抛错不半应用。"""
+        if not isinstance(new_config,dict) or not new_config:
+            raise ValueError('new_config须非空dict')
+        _unknown=set(new_config)-set(self.model_config)
+        if _unknown:
+            raise ValueError(f'未知配置键: {sorted(_unknown)}')
+        import copy as _c, math as _m
+        def _finite(v):
+            if isinstance(v,dict): return all(_finite(x) for x in v.values())
+            if isinstance(v,(list,tuple)): return all(_finite(x) for x in v)
+            return not (isinstance(v,float) and not _m.isfinite(v))
+        if not _finite(new_config):
+            raise ValueError('配置含非有限数值')
+        for _k,_v in new_config.items():
+            _cur=self.model_config.get(_k)
+            if isinstance(_cur,bool) and not isinstance(_v,bool):
+                raise ValueError(f'配置 {_k} 须bool')
+            if isinstance(_cur,(int,float)) and not isinstance(_cur,bool) and (isinstance(_v,bool) or not isinstance(_v,(int,float))):
+                raise ValueError(f'配置 {_k} 须数值')
+        self.model_config.update(_c.deepcopy(new_config))
         logger.info(f"配置已更新: {new_config}")
+        return True
 
     def get_prediction_capabilities(self) -> Dict[str, List[str]]:
         """获取预测能力列表"""
@@ -2852,7 +2921,9 @@ class AIPredictionService(BaseService):
             'model_path': 'rule_formula_with_patterns',
             'pattern_strength': combined_strength,
             'neural_factor': neural_factor,
-            'signal_bias': signal_bias
+            'signal_bias': signal_bias,
+            'degraded': bool(kdata_features.get('_degraded_features')),
+            'degraded_features': list(kdata_features.get('_degraded_features') or [])
         }
 
         logger.info(f" 规则公式形态预测结果: {direction}, score: {confidence:.3f} (未校准)")

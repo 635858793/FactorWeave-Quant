@@ -86,7 +86,10 @@ class StockValueStrategy(SelectionStrategyBase):
             if not self.validate_criteria(criteria):
                 raise ValueError("选股标准无效")
 
-            scores = self.calculate_scores(fundamental_data_list)
+            _pool = fundamental_data_list
+            if getattr(criteria, 'custom_params', None):
+                _pool = [d for d in _pool if self.apply_custom_criteria(d, criteria.custom_params)]
+            scores = self.calculate_scores(_pool)
             filtered_scores = self.filter_by_score(scores, criteria.min_score)
             selected_assets = self.select_top_assets(filtered_scores, criteria.max_assets)
 
@@ -134,11 +137,11 @@ class StockValueStrategy(SelectionStrategyBase):
             logger.error(f"策略类型不匹配: 期望{StrategyType.VALUE.value}, 实际{criteria.strategy_type.value}")
             return False
 
-        if criteria.max_assets <= 0:
+        if isinstance(criteria.max_assets, bool) or not isinstance(criteria.max_assets, int) or criteria.max_assets <= 0:
             logger.error(f"最大资产数量必须大于0: {criteria.max_assets}")
             return False
 
-        if criteria.min_score < 0 or criteria.min_score > 100:
+        if isinstance(criteria.min_score, bool) or not isinstance(criteria.min_score, (int, float)) or criteria.min_score != criteria.min_score or criteria.min_score in (float('inf'), float('-inf')) or criteria.min_score < 0 or criteria.min_score > 100:
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
@@ -167,6 +170,9 @@ class StockValueStrategy(SelectionStrategyBase):
             profitability_weight: 盈利能力权重
             growth_weight: 成长性权重
         """
+        _ws = [v for k, v in locals().items() if k.endswith('_weight')]
+        if any(isinstance(w, bool) or not isinstance(w, (int, float)) or w != w or w in (float('inf'), float('-inf')) or w < 0 for w in _ws) or sum(_ws) <= 0:
+            raise ValueError('权重须有限非负且总和为正,拒绝且保留原权重')
         total_weight = valuation_weight + profitability_weight + growth_weight
 
         if abs(total_weight - 1.0) > 0.01:
@@ -215,36 +221,68 @@ class StockValueStrategy(SelectionStrategyBase):
         """
         indicators = fundamental_data.get_key_indicators()
 
-        if 'min_pe_ratio' in custom_criteria and 'PE_RATIO' in indicators:
-            if indicators['PE_RATIO'] < custom_criteria['min_pe_ratio']:
+        if 'min_pe_ratio' in custom_criteria:
+            _v=indicators.get('PE_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_pe_ratio']:
                 return False
 
-        if 'max_pe_ratio' in custom_criteria and 'PE_RATIO' in indicators:
-            if indicators['PE_RATIO'] > custom_criteria['max_pe_ratio']:
+        if 'max_pe_ratio' in custom_criteria:
+            _v=indicators.get('PE_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_pe_ratio']:
                 return False
 
-        if 'min_pb_ratio' in custom_criteria and 'PB_RATIO' in indicators:
-            if indicators['PB_RATIO'] < custom_criteria['min_pb_ratio']:
+        if 'min_pb_ratio' in custom_criteria:
+            _v=indicators.get('PB_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_pb_ratio']:
                 return False
 
-        if 'max_pb_ratio' in custom_criteria and 'PB_RATIO' in indicators:
-            if indicators['PB_RATIO'] > custom_criteria['max_pb_ratio']:
+        if 'max_pb_ratio' in custom_criteria:
+            _v=indicators.get('PB_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_pb_ratio']:
                 return False
 
-        if 'min_roe' in custom_criteria and 'ROE' in indicators:
-            if indicators['ROE'] < custom_criteria['min_roe']:
+        if 'min_roe' in custom_criteria:
+            _v=indicators.get('ROE')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_roe']:
                 return False
 
-        if 'max_debt_ratio' in custom_criteria and 'DEBT_RATIO' in indicators:
-            if indicators['DEBT_RATIO'] > custom_criteria['max_debt_ratio']:
+        if 'max_debt_ratio' in custom_criteria:
+            _v=indicators.get('DEBT_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_debt_ratio']:
                 return False
 
-        if 'min_revenue_growth' in custom_criteria and 'REVENUE_GROWTH' in indicators:
-            if indicators['REVENUE_GROWTH'] < custom_criteria['min_revenue_growth']:
+        if 'min_revenue_growth' in custom_criteria:
+            _v=indicators.get('REVENUE_GROWTH')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_revenue_growth']:
                 return False
 
-        if 'min_profit_growth' in custom_criteria and 'PROFIT_GROWTH' in indicators:
-            if indicators['PROFIT_GROWTH'] < custom_criteria['min_profit_growth']:
+        if 'min_profit_growth' in custom_criteria:
+            _v=indicators.get('PROFIT_GROWTH')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_profit_growth']:
                 return False
 
         return True

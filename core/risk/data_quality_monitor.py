@@ -64,7 +64,7 @@ class QualityReport:
         return {
             "overall_score": self.overall_score,
             "quality_level": self.quality_level.value,
-            "metrics": self.metrics,
+            "metrics": __import__('copy').deepcopy(self.metrics),
             "issues": [
                 {
                     "metric": issue.metric.value,
@@ -77,8 +77,8 @@ class QualityReport:
                 }
                 for issue in self.issues
             ],
-            "recommendations": self.recommendations,
-            "data_info": self.data_info,
+            "recommendations": list(self.recommendations),
+            "data_info": __import__('copy').deepcopy(self.data_info),
             "timestamp": self.timestamp.isoformat()
         }
 
@@ -170,13 +170,18 @@ class DataQualityMonitor:
             data_type = _alias.get(str(data_type).lower(), str(data_type).lower())
 
             if isinstance(data, pd.DataFrame):
-                return self._evaluate_dataframe_quality(data, data_type, context)
+                _rep = self._evaluate_dataframe_quality(data, data_type, context)
             elif isinstance(data, list):
-                return self._evaluate_list_quality(data, data_type, context)
+                _rep = self._evaluate_list_quality(data, data_type, context)
             elif isinstance(data, dict):
-                return self._evaluate_dict_quality(data, data_type, context)
+                _rep = self._evaluate_dict_quality(data, data_type, context)
             else:
-                return self._evaluate_generic_quality(data, data_type, context)
+                _rep = self._evaluate_generic_quality(data, data_type, context)
+            # 空/错误报告也计统计历史(此前绕过);DataFrame正常路径已计,避免双计
+            if not (isinstance(data, pd.DataFrame) and not data.empty):
+                self._update_quality_stats(_rep.quality_level)
+                self._record_quality_history(data_type, _rep)
+            return _rep
                 
         except Exception as e:
             self.logger.error(f"数据质量评估失败: {e}")
@@ -501,8 +506,8 @@ class DataQualityMonitor:
                     latest_time = _s.max()
                     if pd.notna(latest_time):
                         time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
-                        if time_diff < -86400:
-                            return 0.0  # 未来日期数据不给时效分
+                        if time_diff < 0:
+                            return 0.0  # 未来时间不给时效分
                         # 历史回填:最新日早于当天是补齐正常状态,不能按
                         # 分钟阈值降分;但恒给0.8是编造。给了期望截止日
                         # 按实际差距评分,没给返回None未评估(不进综合分)。
@@ -511,9 +516,10 @@ class DataQualityMonitor:
                                         or context.get('end_date'))
                             if expected is None:
                                 return None
-                            gap_days = abs((pd.to_datetime(latest_time)
-                                            - pd.to_datetime(expected)).days)
-                            return max(0.0, 1.0 - gap_days / 30.0)
+                            _gap = (pd.to_datetime(expected) - pd.to_datetime(latest_time)).days
+                            if _gap < 0:
+                                return 0.0  # 超出期望截止(未来)不给分
+                            return max(0.0, 1.0 - _gap / 30.0)
                         return max(0.0, min(1.0,
                             1.0 - min(max(time_diff, 0.0) / self.thresholds.timeliness_critical, 1.0)))
             # 无时间字段未评估记0,不冒充高时效
@@ -586,7 +592,7 @@ class DataQualityMonitor:
             total_data_points = len(df)
             
             if total_data_points == 0:
-                return 0.0
+                return 1.0  # 空表未评估按最高异常率,不冒充无异常
             
             # 检测数值列的异常值
             numeric_columns = df.select_dtypes(include=[np.number]).columns
@@ -612,7 +618,7 @@ class DataQualityMonitor:
             if data_type.lower() in ["kline", "ohlc", "kdata"]:
                 total_anomalies += self._detect_kline_anomalies(df)
             
-            return total_anomalies / (total_data_points * len(numeric_columns)) if numeric_columns.any() else 0.0
+            return total_anomalies / (total_data_points * len(numeric_columns)) if numeric_columns.any() else 1.0  # 无数值列未评估
             
         except Exception as e:
             self.logger.warning(f"异常检测失败: {e}")
@@ -753,7 +759,7 @@ class DataQualityMonitor:
             "timestamp": report.timestamp,
             "score": report.overall_score,
             "level": report.quality_level.value,
-            "metrics": report.metrics
+            "metrics": __import__('copy').deepcopy(report.metrics)
         })
     
     def _evaluate_list_quality(self, data: List, data_type: str, 
@@ -780,7 +786,9 @@ class DataQualityMonitor:
                 return self._evaluate_dataframe_quality(df, data_type, context)
             else:
                 # 简单列表质量评估
-                non_none_count = sum(1 for item in data if item is not None)
+                import math as _m
+                non_none_count = sum(1 for item in data if item is not None
+                                     and not (isinstance(item,(int,float)) and not _m.isfinite(item)))
                 completeness = non_none_count / len(data)
                 
                 return QualityReport(
@@ -813,7 +821,9 @@ class DataQualityMonitor:
             )
         
         # 计算完整性
-        non_none_values = sum(1 for value in data.values() if value is not None)
+        import math as _m
+        non_none_values = sum(1 for value in data.values() if value is not None
+                              and not (isinstance(value,(int,float)) and not _m.isfinite(value)))
         completeness = non_none_values / len(data)
         
         # 简单的质量评估
@@ -886,7 +896,7 @@ class DataQualityMonitor:
         total = self.quality_stats["total_evaluations"]
         
         if total == 0:
-            return self.quality_stats
+            return __import__('copy').deepcopy(self.quality_stats)
         
         stats = self.quality_stats.copy()
         stats.update({

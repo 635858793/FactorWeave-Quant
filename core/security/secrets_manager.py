@@ -319,6 +319,8 @@ class SecretsManager:
     def get_audit_log(self, limit: int = 100) -> List[Dict[str, Any]]:
         """获取审计日志 (最近 limit 条)."""
         with self._audit_lock:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return []
             return [r.to_dict() for r in self._audit_log[-limit:]]
 
     # ===== 热加载 (R237-A 任务要求) =====

@@ -168,6 +168,8 @@ class TaskStatusManager:
 
         # 持久化配置
         self.enable_persistence = enable_persistence
+        self.persistence_degraded = False
+        self.last_shutdown_failures = []
         self.db_path = db_path or "data/task_status.sqlite"
         self._db_lock = threading.Lock()
 
@@ -228,6 +230,8 @@ class TaskStatusManager:
         except Exception as e:
             logger.error(f"初始化数据库失败: {e}")
             self.enable_persistence = False
+            self.persistence_degraded = True
+            self.last_persistence_error = str(e)
 
     def _load_tasks_from_db(self):
         """从数据库加载任务状态"""
@@ -266,7 +270,8 @@ class TaskStatusManager:
     def _save_task_to_db(self, status_info: TaskStatusInfo):
         """保存任务状态到数据库"""
         if not self.enable_persistence:
-            return
+            # 主动禁用=明确内存模式;初始化失败降级=落盘失败,create/update回滚明示
+            return not getattr(self, 'persistence_degraded', False)
 
         try:
             with self._db_lock:
@@ -329,10 +334,12 @@ class TaskStatusManager:
                 self._task_states[task_id] = status_info
                 self._stats['total_created'] += 1
 
-            # 保存到数据库
-            self._save_task_to_db(status_info)
-
-            # 通知监听器
+            if not self._save_task_to_db(status_info):
+                with self._state_lock:
+                    self._task_states.pop(task_id, None)
+                    self._stats['total_created'] = max(0, self._stats['total_created'] - 1)
+                logger.error(f"创建任务落盘失败已回滚: {task_id}")
+                return False
             self._notify_status_change(task_id, None, TaskStatus.CREATED)
 
             logger.info(f"创建任务: {task_id} (优先级: {priority.name})")
@@ -366,6 +373,9 @@ class TaskStatusManager:
 
                 status_info = self._task_states[task_id]
                 old_status = status_info.status
+                import copy as _copy
+                _snap = _copy.deepcopy(status_info)
+                _stats_snap = dict(self._stats)
 
                 # 验证状态转换
                 if not TaskStatusTransition.is_valid_transition(old_status, new_status):
@@ -381,8 +391,16 @@ class TaskStatusManager:
                     status_info.error_message = error_message
 
                 if progress is not None:
-                    status_info.progress = max(0.0, min(100.0, progress))
+                    import math as _m
+                    if isinstance(progress,bool) or not _m.isfinite(float(progress)): return False
+                    status_info.progress = max(0.0, min(100.0, float(progress)))
 
+                if new_status == TaskStatus.PENDING and old_status in (
+                        TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.ERROR):
+                    # 设计重试:清旧终态时间/进度,防execution_time残留
+                    status_info.completed_time = None
+                    status_info.started_time = None
+                    status_info.progress = 0.0
                 # 更新特殊时间戳
                 if new_status == TaskStatus.RUNNING and not status_info.started_time:
                     status_info.started_time = datetime.now()
@@ -394,9 +412,12 @@ class TaskStatusManager:
                 # 更新统计
                 self._update_stats(old_status, new_status)
 
-            # 保存到数据库: 终态落盘失败不得报成功(重启会回退)
             if not self._save_task_to_db(status_info):
-                logger.error(f"任务状态落盘失败: {task_id} -> {new_status.value}")
+                # 迭代71: 落盘失败回滚内存/统计,防内存终态DB活跃不一致
+                with self._state_lock:
+                    self._task_states[task_id] = _snap
+                    self._stats = _stats_snap
+                logger.error(f"任务状态落盘失败已回滚: {task_id} -> {new_status.value}")
                 return False
 
             # 通知监听器
@@ -410,24 +431,25 @@ class TaskStatusManager:
             return False
 
     def get_task_status(self, task_id: str) -> Optional[TaskStatusInfo]:
-        """获取任务状态信息"""
+        """获取任务状态信息(副本,防绕终态守卫改状态)"""
         with self._state_lock:
-            return self._task_states.get(task_id)
+            _i = self._task_states.get(task_id)
+            return __import__('copy').deepcopy(_i) if _i is not None else None
 
     def get_tasks_by_status(self, status: TaskStatus) -> List[TaskStatusInfo]:
         """根据状态获取任务列表"""
         with self._state_lock:
-            return [info for info in self._task_states.values() if info.status == status]
+            return __import__('copy').deepcopy([info for info in self._task_states.values() if info.status == status])
 
     def get_active_tasks(self) -> List[TaskStatusInfo]:
         """获取活跃任务列表"""
         with self._state_lock:
-            return [info for info in self._task_states.values() if info.is_active]
+            return __import__('copy').deepcopy([info for info in self._task_states.values() if info.is_active])
 
     def get_finished_tasks(self) -> List[TaskStatusInfo]:
         """获取已结束任务列表"""
         with self._state_lock:
-            return [info for info in self._task_states.values() if info.is_finished]
+            return __import__('copy').deepcopy([info for info in self._task_states.values() if info.is_finished])
 
     def get_all_tasks(self) -> List[TaskStatusInfo]:
         """获取所有任务列表"""
@@ -448,14 +470,14 @@ class TaskStatusManager:
                     logger.warning(f"不能移除活跃任务: {task_id}")
                     return False
 
-                del self._task_states[task_id]
-
-            # 从数据库删除
+            # 迭代71: DB先删成功才删内存,防重启复活
             if self.enable_persistence:
                 with self._db_lock:
                     db = UnifiedSQLiteAccess.get_instance(self.db_path)
                     with db.get_connection() as conn:
                         conn.execute("DELETE FROM task_status WHERE task_id = ?", [task_id])
+            with self._state_lock:
+                self._task_states.pop(task_id, None)
 
             logger.info(f"移除任务: {task_id}")
             return True
@@ -465,38 +487,33 @@ class TaskStatusManager:
             return False
 
     def cleanup_finished_tasks(self, older_than_hours: int = 24) -> int:
-        """清理已完成的旧任务"""
+        """清理已完成的旧任务;DB先删,失败返回-1内存保留不复活。"""
         try:
             cutoff_time = datetime.now() - timedelta(hours=older_than_hours)
-            removed_count = 0
-
             with self._state_lock:
-                tasks_to_remove = []
-                for task_id, status_info in self._task_states.items():
-                    if (status_info.is_finished and
-                        status_info.completed_time and
-                            status_info.completed_time < cutoff_time):
-                        tasks_to_remove.append(task_id)
-
-                for task_id in tasks_to_remove:
-                    del self._task_states[task_id]
-                    removed_count += 1
-
-            # 从数据库批量删除
-            if self.enable_persistence and tasks_to_remove:
+                tasks_to_remove = [tid for tid, info in self._task_states.items()
+                                   if info.is_finished and info.completed_time
+                                   and info.completed_time < cutoff_time]
+            if not tasks_to_remove:
+                return 0
+            if self.enable_persistence:
                 with self._db_lock:
                     db = UnifiedSQLiteAccess.get_instance(self.db_path)
                     with db.get_connection() as conn:
                         placeholders = ','.join(['?'] * len(tasks_to_remove))
                         conn.execute(f"DELETE FROM task_status WHERE task_id IN ({placeholders})",
                                      tasks_to_remove)
-
-            logger.info(f"清理了 {removed_count} 个旧任务")
-            return removed_count
-
+            elif getattr(self, 'persistence_degraded', False):
+                logger.error("持久化降级中,cleanup拒绝删内存防重启复活")
+                return -1
+            with self._state_lock:
+                for tid in tasks_to_remove:
+                    self._task_states.pop(tid, None)
+            logger.info(f"清理了 {len(tasks_to_remove)} 个旧任务")
+            return len(tasks_to_remove)
         except Exception as e:
             logger.error(f"清理旧任务失败: {e}")
-            return 0
+            return -1
 
     def add_status_listener(self, listener: Callable[[str, TaskStatus, TaskStatus], None]):
         """添加状态变更监听器"""
@@ -558,6 +575,7 @@ class TaskStatusManager:
                 status_counts[status.value] = len(self.get_tasks_by_status(status))
 
             stats['status_counts'] = status_counts
+            stats['persistence_degraded'] = getattr(self, 'persistence_degraded', False)
 
             return stats
 
@@ -580,25 +598,31 @@ class TaskStatusManager:
             'is_finished': status_info.is_finished
         }
 
-    def shutdown(self):
-        """关闭管理器"""
+    def shutdown(self) -> bool:
+        """关闭管理器;逐个落盘查回执,失败清单留 last_shutdown_failures 并返False。"""
+        _failures = []
         try:
             logger.info("关闭任务状态管理器...")
-
-            # 清理监听器
             with self._listener_lock:
                 self._status_listeners.clear()
-
-            # 保存所有任务状态到数据库
             if self.enable_persistence:
                 with self._state_lock:
-                    for status_info in self._task_states.values():
-                        self._save_task_to_db(status_info)
-
+                    _states = list(self._task_states.values())
+                for status_info in _states:
+                    if not self._save_task_to_db(status_info):
+                        _failures.append(status_info.task_id)
+            elif getattr(self, 'persistence_degraded', False):
+                _failures = list(self._task_states.keys())
+            self.last_shutdown_failures = _failures
+            if _failures:
+                logger.error(f"任务状态关停落盘失败: {_failures}")
+                return False
             logger.info("任务状态管理器已关闭")
-
+            return True
         except Exception as e:
             logger.error(f"关闭任务状态管理器失败: {e}")
+            self.last_shutdown_failures = _failures or list(self._task_states.keys())
+            return False
 
 
 # 全局单例实例
@@ -625,7 +649,8 @@ def initialize_task_status_manager(db_path: Optional[str] = None,
 
     with _manager_lock:
         if _task_status_manager is not None:
-            _task_status_manager.shutdown()
+            if not _task_status_manager.shutdown():
+                logger.error(f"旧任务状态管理器关停落盘失败: {_task_status_manager.last_shutdown_failures}")
 
         _task_status_manager = TaskStatusManager(db_path, enable_persistence)
 

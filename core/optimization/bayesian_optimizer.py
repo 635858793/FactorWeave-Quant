@@ -148,8 +148,11 @@ class ParameterSpec:
         elif self.type == OptParameterType.DISCRETE:
             if self.bounds is None or len(self.bounds) != 2:
                 raise ValueError(f"DISCRETE参数 '{self.name}' 必须提供 bounds=(min, max)")
+            import math as _m
+            if any(isinstance(b,bool) or not isinstance(b,(int,float)) or not _m.isfinite(b) for b in self.bounds) or self.bounds[1] < self.bounds[0]:
+                raise ValueError(f"DISCRETE参数 '{self.name}' bounds无效")
             self._int_range = range(int(self.bounds[0]), int(self.bounds[1]) + 1)
-            self._int_values = list(self._int_range)
+            self._int_values = self._int_range  # range索引访问, 大区间不物化OOM (迭代112)
         elif self.type == OptParameterType.ORDINAL:
             if self.values is None or len(self.values) == 0:
                 raise ValueError(f"ORDINAL参数 '{self.name}' 必须提供 values=列表")

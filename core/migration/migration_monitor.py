@@ -400,6 +400,10 @@ class MigrationMonitor:
             raise ValueError(f"任务不存在: {task_id}")
 
         task = self.tasks[task_id]
+        import math as _m
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)) \
+                or not _m.isfinite(progress):
+            raise ValueError(f"进度非法拒绝钳制假完成: {progress!r}")
         task.progress_percentage = max(0, min(100, progress))
 
         if message:
@@ -570,7 +574,7 @@ class MigrationMonitor:
             for task in tasks
         ]
 
-    def save_state(self, file_path: str = None):
+    def save_state(self, file_path: str = None) -> bool:
         """保存状态到文件"""
         if not file_path:
             file_path = self.log_dir / f"{self.migration_id}_state.json"
@@ -590,15 +594,17 @@ class MigrationMonitor:
                     return obj.value
                 raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
-            with open(file_path, 'w', encoding='utf-8') as f:
+            _tmp = str(file_path) + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(state, f, indent=2, ensure_ascii=False, default=json_serializer)
-
+            import os as _os; _os.replace(_tmp, file_path)
             self.logger.debug(f"状态保存完成: {file_path}")
-
+            return True
         except Exception as e:
             self.logger.error(f"保存状态失败: {e}")
+            return False
 
-    def load_state(self, file_path: str):
+    def load_state(self, file_path: str) -> bool:
         """从文件加载状态"""
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
@@ -620,26 +626,22 @@ class MigrationMonitor:
                 self.tasks[task.task_id] = task
 
             self.logger.info(f"状态加载完成: {file_path}")
-
+            return True
         except Exception as e:
             self.logger.error(f"加载状态失败: {e}")
+            return False
 
-    def stop_monitoring(self):
-        """停止监控"""
+    def stop_monitoring(self) -> bool:
+        """停止监控;线程未真停或保存失败返False。"""
         self.monitoring_enabled = False
         self._stop_event.set()
-
-        # 等待线程结束
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            self._monitor_thread.join(timeout=5)
-
-        if self._auto_save_thread and self._auto_save_thread.is_alive():
-            self._auto_save_thread.join(timeout=5)
-
-        # 最后保存状态
-        self.save_state()
-
-        self.logger.info("迁移监控已停止")
+        for _t in (self._monitor_thread, self._auto_save_thread):
+            if _t and _t.is_alive(): _t.join(timeout=5)
+        _alive = any(_t and _t.is_alive() for _t in (self._monitor_thread, self._auto_save_thread))
+        _saved = self.save_state()
+        if _alive or _saved is False:
+            self.logger.error("迁移监控停止未确认"); return False
+        self.logger.info("迁移监控已停止"); return True
 
     def __enter__(self):
         return self

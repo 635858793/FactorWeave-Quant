@@ -66,14 +66,15 @@ class PositionManager:
         Returns:
             int: 买入数量
         """
-        if not signal.buy_price or signal.buy_price <= 0:
+        import math as _m
+        if isinstance(signal.buy_price,bool) or not isinstance(signal.buy_price,(int,float)) or not _m.isfinite(signal.buy_price) or signal.buy_price <= 0:
             return 0
 
         if not self.account or not hasattr(self.account, 'available_cash'):
             return 0
             
         available_cash = self.account.available_cash
-        if available_cash <= 0:
+        if isinstance(available_cash,bool) or not isinstance(available_cash,(int,float)) or not _m.isfinite(available_cash) or available_cash <= 0:
             return 0
 
         # 计算每手交易成本
@@ -94,10 +95,18 @@ class PositionManager:
         return max_lots * self.lot_size
 
     def get_sell_num(self, cash: float, price: float, risk_per_trade: float = 0.02) -> int:
-        risk_amount = cash * risk_per_trade
-        return int(risk_amount / price)
+        import math as _m
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) for v in (cash,price,risk_per_trade)):
+            return 0
+        if cash <= 0 or price <= 0 or not (0 < risk_per_trade <= 1):
+            return 0
+        return max(0, int(cash * risk_per_trade / price))
 
     def calculate_exposure(self, positions: List) -> Dict[str, float]:
+        import math as _m
+        _unknown = [p for p in positions if p.position_type not in (PositionType.LONG, PositionType.SHORT, getattr(PositionType,'EMPTY',None))]
+        if _unknown or any(isinstance(p.quantity,bool) or isinstance(p.current_price,bool) or not _m.isfinite(p.quantity) or not _m.isfinite(p.current_price) or p.quantity < 0 or p.current_price < 0 for p in positions):
+            return {'long': None, 'short': None, 'net': None, 'assessed': False}
         long_value = sum(p.quantity * p.current_price for p in positions if p.position_type == PositionType.LONG)
         short_value = sum(p.quantity * p.current_price for p in positions if p.position_type == PositionType.SHORT)
-        return {'long': long_value, 'short': short_value, 'net': long_value - short_value}
+        return {'long': long_value, 'short': short_value, 'net': long_value - short_value, 'assessed': True}

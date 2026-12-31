@@ -338,20 +338,19 @@ class ApplicationMetricsService:
             logger.error(f"加载指标数据失败: {e}")
             return False
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """
         停止服务并强制持久化所有缓存指标
         """
         if self._disposed:
-            return
+            return True
         self._stop_flush_timer()
         _flushed = self.flush() if self._dirty else True
+        if not _flushed:
+            logger.error("指标持久化失败(dirty数据未落盘),保留可重试"); return False
         self._disposed = True
         self._enabled = False
-        if _flushed:
-            logger.info("应用性能度量服务已停止，指标数据已持久化")
-        else:
-            logger.error("应用性能度量服务已停止，指标持久化失败(dirty数据未落盘)")
+        logger.info("应用性能度量服务已停止，指标数据已持久化"); return True
 
     def measure_time(self, operation_name: Optional[str] = None) -> Callable:
         """
