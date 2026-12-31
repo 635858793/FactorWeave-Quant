@@ -542,12 +542,19 @@ class RecommendationModelTrainer:
                     raise Exception(f"模型配置不存在: {model_id}")
 
             # 创建训练任务
-            job_id = f"train_{model_id}_{datetime.now().timestamp()}"
+            job_id = f"train_{model_id}_{__import__('uuid').uuid4().hex[:12]}"
             job = TrainingJob(
                 job_id=job_id,
                 model_config=config
             )
 
+            while len(self.training_jobs) >= 512:
+                _term = [k for k,j in self.training_jobs.items()
+                         if getattr(j.status,'value',str(j.status)).lower()
+                         in ('completed','failed','cancelled','error')]
+                if not _term:
+                    raise RuntimeError('训练任务登记已满且无终态可淘汰,拒绝新任务')
+                self.training_jobs.pop(_term[0], None)
             self.training_jobs[job_id] = job
             # 代次守卫:同模型旧任务晚完成不覆盖新模型
             if not hasattr(self, '_model_generation'):
@@ -621,6 +628,24 @@ class RecommendationModelTrainer:
 
             job.progress = 0.9
 
+            # 迭代121: 测试指标缺失/coverage=0 不得假零完美分+COMPLETED
+            _tm = job.test_metrics or {}
+            _need = [m for m in job.model_config.evaluation_metrics]
+            if (not _tm or _tm.get('coverage', 0) == 0
+                    or any(m not in _tm or _tm[m] is None
+                           or (isinstance(_tm[m], float)
+                               and not (_tm[m] == _tm[m]
+                                        and abs(_tm[m]) != float('inf')))
+                           for m in _need)):
+                job.status = TrainingStatus.FAILED
+                job.error_message = f'测试指标未评估: {_tm!r}'
+                job.completed_at = datetime.now()
+                if job.started_at:
+                    job.duration = (job.completed_at - job.started_at).total_seconds()
+                self._update_training_stats(False, job.duration or 0)
+                logger.error(f"模型指标未评估标失败: {job.job_id}")
+                return
+            # 迭代127: 指标门通过后才保存/注册,失败模型不可取用不落盘
             # 保存模型
             model_path = await self._save_model(job.model_config.model_id, model, job.job_id)
             job.model_path = model_path
@@ -637,17 +662,20 @@ class RecommendationModelTrainer:
             performance = ModelPerformance(
                 model_id=job.model_config.model_id,
                 evaluation_date=datetime.now(),
-                rmse=job.test_metrics.get('rmse', 0.0),
-                mae=job.test_metrics.get('mae', 0.0),
-                precision=job.test_metrics.get('precision', 0.0),
-                recall=job.test_metrics.get('recall', 0.0),
-                f1_score=job.test_metrics.get('f1_score', 0.0),
+                rmse=job.test_metrics.get('rmse'),
+                mae=job.test_metrics.get('mae'),
+                precision=job.test_metrics.get('precision'),
+                recall=job.test_metrics.get('recall'),
+                f1_score=job.test_metrics.get('f1_score'),
                 training_samples=job.training_data_size,
                 test_samples=job.test_data_size,
                 feature_count=len(self.feature_columns)
             )
 
-            self.model_performances[job.model_config.model_id].append(performance)
+            _hist = self.model_performances[job.model_config.model_id]
+            _hist.append(performance)
+            while len(_hist) > 200:  # 迭代121: 性能历史容量上限
+                _hist.pop(0)
 
             # 完成训练
             job.status = TrainingStatus.COMPLETED
@@ -698,7 +726,7 @@ class RecommendationModelTrainer:
                         hyperparams['n_components'] = n_features
                     
                     svd_model = TruncatedSVD(**hyperparams)
-                    svd_model.fit(user_item_matrix)
+                    await asyncio.to_thread(svd_model.fit, user_item_matrix)
                     
                     # 使用包装类包装SVD模型
                     model = SVDModelWrapper(svd_model, user_item_matrix)
@@ -718,7 +746,7 @@ class RecommendationModelTrainer:
                 else:
                     raise Exception(f"不支持的内容基础算法: {algorithm}")
 
-                model.fit(X_train, y_train)
+                await asyncio.to_thread(model.fit, X_train, y_train)
                 return model
 
             elif config.model_type == ModelType.MATRIX_FACTORIZATION:
@@ -736,7 +764,7 @@ class RecommendationModelTrainer:
                         hyperparams['n_components'] = n_features
                     
                     nmf_model = NMF(**hyperparams)
-                    nmf_model.fit(user_item_matrix)
+                    await asyncio.to_thread(nmf_model.fit, user_item_matrix)
                     
                     # 使用包装类包装NMF模型
                     model = NMFModelWrapper(nmf_model, user_item_matrix)
@@ -745,13 +773,13 @@ class RecommendationModelTrainer:
             elif config.model_type == ModelType.ENSEMBLE:
                 if algorithm == "lightgbm":
                     model = lgb.LGBMRegressor(**hyperparams)
-                    model.fit(X_train, y_train)
+                    await asyncio.to_thread(model.fit, X_train, y_train)
                     return model
 
             elif config.model_type == ModelType.CLUSTERING:
                 if algorithm == "kmeans":
                     model = KMeans(**hyperparams)
-                    model.fit(X_train)
+                    await asyncio.to_thread(model.fit, X_train)
                     return model
 
             raise Exception(f"不支持的模型类型或算法: {config.model_type} - {algorithm}")
@@ -764,6 +792,10 @@ class RecommendationModelTrainer:
         """创建用户-物品矩阵"""
         try:
             # 从训练数据创建用户-物品矩阵
+            _nu = self.training_data['user_id'].nunique(); _ni = self.training_data['item_id'].nunique()
+            if max(_nu * _ni, _nu ** 2, _ni ** 2) > 20_000_000:
+                logger.error(f"用户-物品矩阵超格数预算拒绝物化: {_nu}x{_ni}")
+                return pd.DataFrame()
             matrix_data = self.training_data.pivot_table(
                 index='user_id',
                 columns='item_id',
@@ -811,7 +843,7 @@ class RecommendationModelTrainer:
 
         except Exception as e:
             logger.error(f"计算评估指标失败: {e}")
-            return {}
+            return {'coverage': 0.0, 'error': str(e), 'degraded': True}
 
     async def _save_model(self, model_id: str, model: Any, job_id: str = None) -> str:
         """保存模型"""
@@ -880,7 +912,7 @@ class RecommendationModelTrainer:
                 n_jobs=-1
             )
 
-            grid_search.fit(X, y)
+            await asyncio.to_thread(grid_search.fit, X, y)
 
             # 更新配置
             best_params = grid_search.best_params_
@@ -939,11 +971,10 @@ class RecommendationModelTrainer:
             y = self.training_data[self.target_column]
 
             # 交叉验证
-            cv_scores = cross_val_score(
-                model, X, y,
+            cv_scores = await asyncio.to_thread(
+                cross_val_score, model, X, y,
                 cv=config.cross_validation_folds,
-                scoring='neg_mean_squared_error'
-            )
+                scoring='neg_mean_squared_error')
 
             # 预测
             y_pred = model.predict(X)

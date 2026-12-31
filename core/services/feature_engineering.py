@@ -412,6 +412,9 @@ class FeatureEngineer:
         Returns:
             选中的特征列表
         """
+        if isinstance(n_features,bool) or not isinstance(n_features,int) or n_features<=0:
+            self.selected_features=[]; self.last_selection_error=f'invalid_n_features:{n_features!r}'
+            raise ValueError(f"n_features须为正整数: {n_features!r}")
         if method == "importance":
             selected = self._select_by_importance(X, y, n_features)
         elif method == "correlation":

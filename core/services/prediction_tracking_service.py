@@ -216,6 +216,7 @@ class PredictionTrackingService(BaseService):
             self._statistics_load_failed=True; logger.warning(f"加载现有准确性统计失败: {e}")
 
     def _load_existing_records(self, limit: int = 500) -> None:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """加载近期的预测记录以便UI可以立即显示历史数据"""
         try:
             if self._database_service:
@@ -287,6 +288,8 @@ class PredictionTrackingService(BaseService):
             self._save_prediction_to_database(record_data)
             with self._record_lock:
                 self._prediction_records[record_id] = record_data
+                while len(self._prediction_records) > 5000:
+                    self._prediction_records.pop(next(iter(self._prediction_records)))
 
             # 发布事件
             self._event_bus.publish("prediction.recorded",
@@ -635,5 +638,5 @@ class PredictionTrackingService(BaseService):
             # 按时间倒序排序
             records.sort(key=lambda x: x['prediction_time'], reverse=True)
             
-            return records[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
+            return __import__('copy').deepcopy(records[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
 

@@ -353,6 +353,23 @@ class DistributedTaskScheduler:
             bool: True表示添加成功，False表示失败（如节点已存在）
         """
         try:
+            import copy as _cp, math as _m
+            with self._lock:
+                if node is not None and node.node_id not in self.nodes and len(self.nodes)>=1000:
+                    return False
+                if node is not None:
+                    if (not node.node_id or not node.ip_address or isinstance(node.port,bool)
+                        or not isinstance(node.port,int) or not 1<=node.port<=65535
+                        or node.status not in ('active','busy','overloaded','inactive','unknown',None,'')
+                        or isinstance(node.task_count,bool) or not isinstance(node.task_count,int) or node.task_count<0
+                        or not _m.isfinite(node.cpu_usage or 0) or not _m.isfinite(node.memory_usage or 0)):
+                        return False
+                    node=_cp.deepcopy(node)
+                if node_id and host and port:
+                    if isinstance(port,bool) or not isinstance(port,int) or not 1<=port<=65535 or any(ch in str(host) for ch in '/@:?#[] \\'):
+                        return False
+                    if node_id not in self.nodes and len(self.nodes)>=1000:
+                        return False
             if node is not None:
                 # 方式1: 直接使用NodeInfo对象
                 # 检查节点是否已存在
@@ -363,11 +380,10 @@ class DistributedTaskScheduler:
                     existing.port = node.port
                     if node.capabilities:
                         existing.capabilities = list(node.capabilities)
-                    existing.last_heartbeat = datetime.now()
-                    existing.status = node.status or "active"
-                    existing.cpu_usage = node.cpu_usage
-                    existing.memory_usage = node.memory_usage
-                    existing.task_count = node.task_count
+                    # 重注册只更新地址/能力:状态与指标以探活/心跳为准,
+                    # 缺省值(unknown/0)不得复活 inactive 或抹掉真实指标
+                    if node.status not in (None,'','unknown'):
+                        existing.status = node.status
                     if api_key:
                         existing.api_key = api_key
                     return True
@@ -381,8 +397,7 @@ class DistributedTaskScheduler:
                     existing = self.nodes[node_id]
                     existing.ip_address = host
                     existing.port = port
-                    existing.status = "active"
-                    existing.last_heartbeat = datetime.now()
+                    # 地址更新不冒充探活成功:保留旧状态/心跳
                     if api_key:
                         existing.api_key = api_key
                     logger.info(f"节点重注册更新地址: {node_id} ({host}:{port})")
@@ -430,6 +445,12 @@ class DistributedTaskScheduler:
         with self._lock:
             node = self.nodes.get(node_id)
             if node is None:
+                if len(self.nodes) >= 1000:
+                    for _nid,_n in list(self.nodes.items()):
+                        if getattr(_n,'status',None) == 'inactive':
+                            self.nodes.pop(_nid,None); break
+                    else:
+                        raise ValueError('node registry full')
                 node = NodeInfo(node_id=node_id, ip_address=host, port=port)
                 self.nodes[node_id] = node
             node.ip_address = host
@@ -450,12 +471,12 @@ class DistributedTaskScheduler:
                 return False
             host = str(payload.get('host') or '').strip()
             if 'host' in payload and (not host or any(ch in host for ch in '/@:?#[] \\') or len(host)>253): return False
-            if host: node.ip_address = host
             port = payload.get('port')
             if 'port' in payload and not (isinstance(port,int) and not isinstance(port,bool) and 1<=port<=65535): return False
-            if isinstance(port,int): node.port = port
             caps = payload.get('capabilities')
             if 'capabilities' in payload and not (isinstance(caps,list) and len(caps)<=32 and all(isinstance(c,str) and len(c)<=64 for c in caps)): return False
+            if host: node.ip_address = host
+            if isinstance(port,int): node.port = port
             if isinstance(caps,list): node.capabilities = list(caps)
             if node.status not in ('busy','overloaded'): node.status = 'active'
             node.last_heartbeat = datetime.now()
@@ -538,11 +559,16 @@ class DistributedTaskScheduler:
         """
         调度后台更新节点统计（不阻塞）
         """
+        with self._lock:
+            if node_id in self._probe_inflight: return
+            self._probe_inflight.add(node_id)
         def update_worker():
             try:
                 self._update_node_stats_sync(node_id)
             except Exception as e:
                 logger.debug(f"后台更新节点 {node_id} 统计失败: {e}")
+            finally:
+                with self._lock: self._probe_inflight.discard(node_id)
 
         # 使用线程池执行器异步更新
         if hasattr(self, 'executor'):
@@ -571,14 +597,36 @@ class DistributedTaskScheduler:
                 allow_redirects=False)
             if response.status_code == 200:
                 data = response.json()
-                node.cpu_usage = data.get('cpu_percent', 0.0)
-                node.memory_usage = data.get('memory_percent', 0.0)
-                node.task_count = data.get('active_tasks', 0)
-                node.status = data.get('status', 'active')
+                # 迭代125: 节点自报字段校验,非法整包拒绝且不刷新心跳防毒化调度
+                import math as _m
+                if not isinstance(data, dict) or not all(
+                        k in data for k in ('status','cpu_percent','memory_percent','active_tasks')):
+                    logger.warning(f"节点 {node_id} 健康字段缺失,拒绝更新不刷新心跳")
+                    node.status = 'inactive'
+                    return
+                _st = data.get('status')
+                _cpu = data.get('cpu_percent'); _mem = data.get('memory_percent')
+                _tc = data.get('active_tasks')
+                _caps = data.get('capabilities')
+                if (_st not in ('active','busy','overloaded','inactive','unknown')
+                        or isinstance(_cpu,bool) or isinstance(_mem,bool) or isinstance(_tc,bool)
+                        or not isinstance(_cpu,(int,float)) or not _m.isfinite(_cpu)
+                        or not isinstance(_mem,(int,float)) or not _m.isfinite(_mem)
+                        or not isinstance(_tc,int) or _tc < 0
+                        or not (0 <= _cpu <= 100) or not (0 <= _mem <= 100)
+                        or (_caps is not None and (not isinstance(_caps,list) or len(_caps)>32
+                            or not all(isinstance(c,str) for c in _caps)))):
+                    logger.warning(f"节点 {node_id} 健康字段非法,拒绝更新不刷新心跳")
+                    node.status = 'inactive'
+                    return
+                node.cpu_usage = float(_cpu)
+                node.memory_usage = float(_mem)
+                node.task_count = _tc
+                node.status = _st
                 node.last_heartbeat = datetime.now()
-                if 'capabilities' in data:
+                if _caps is not None:
                     if not node.capabilities or node.capabilities == [""]:
-                        node.capabilities = data['capabilities']
+                        node.capabilities = list(_caps)
                         logger.info(f"节点 {node.node_id} 能力已获取: {node.capabilities}")
                 return
             logger.warning(
@@ -720,6 +768,8 @@ class DistributedTaskScheduler:
                     raise ValueError(f'重复task_id payload不一致拒绝: {task.task_id}')
                 logger.warning(f"重复 task_id 忽略: {task.task_id}")
                 return task.task_id
+            if len(self.task_queue) >= 10000:
+                raise RuntimeError('distributed_pending_queue_full:10000')
             self.task_queue.append(task)
             # priority 数字越小越高
             self.task_queue.sort(key=lambda t: (t.priority, t.created_time))
@@ -777,6 +827,10 @@ class DistributedTaskScheduler:
             if task.task_id in self.running_tasks:
                 return False
             if any(t.task_id == task.task_id for t in self.task_queue):
+                return False
+            if str(getattr(task, 'status', '')).lower() in (
+                    'completed', 'failed', 'cancelled', 'cancelling',
+                    'running', 'running_locally') or getattr(task, 'result_unknown', False) or getattr(task, 'cancel_requested', False):
                 return False
             task.status = "pending"
             task.assigned_node = None
@@ -859,7 +913,8 @@ class DistributedTaskScheduler:
             logger.error(f"分配任务失败: {e}")
             task.status = "failed"; task.error_message = str(e)
             self.running_tasks.pop(task.task_id,None)
-            if task not in self.completed_tasks: self.completed_tasks.append(task)
+            if task not in self.completed_tasks:
+                self.completed_tasks.append(task); del self.completed_tasks[:-500]
 
     def _execute_task_on_node(self, task: DistributedTask, node: NodeInfo):
         """在节点上执行任务 - 使用HTTP Bridge真正分布式执行"""
@@ -878,6 +933,11 @@ class DistributedTaskScheduler:
 
                 # 异步执行任务
                 async def execute():
+                    # 迭代125: 调度已选定节点,指定节点执行不串到别节点/不拆分
+                    _node = self.http_bridge.available_nodes.get(node.node_id)
+                    if _node is not None and hasattr(self.http_bridge, '_execute_on_specific_node'):
+                        return await self.http_bridge._execute_on_specific_node(
+                            _node, task.task_id, task.task_type, task.task_data, task.priority, 300)
                     return await self.http_bridge._execute_distributed(
                         task_id=task.task_id,
                         task_type=task.task_type,
@@ -1009,39 +1069,51 @@ class DistributedTaskScheduler:
                 logger.info(f"执行真实{analysis_type}分析: {stock_code}")
 
                 # 调用真实分析方法
+                _err = None
                 if analysis_type == "technical":
-                    # 使用generate_signals生成技术信号
                     signals = analysis_service.generate_signals(stock_code, TimeFrame.DAILY)
+                    _err = getattr(analysis_service, 'last_signal_error', None)
                     result = {
                         "signals": [{"type": s.signal_type, "strength": s.strength,
                                      "indicator": s.indicator_id} for s in signals],
                         "signal_count": len(signals)
                     }
                 elif analysis_type == "indicator":
-                    # 计算特定指标
                     indicator_id = task.task_data.get("indicator_id", "ma_20")
                     values = analysis_service.calculate_indicator(indicator_id, stock_code, TimeFrame.DAILY)
+                    _err = getattr(analysis_service, 'last_calculate_error', None)
+                    if not values and not _err:
+                        _err = 'no_indicator_values'
                     result = {
                         "indicator_id": indicator_id,
                         "values": [{"time": str(v.timestamp), "value": float(v.value)}
-                                   for v in values[-50:]],  # 最近50个值
+                                   for v in values[-50:]],
                         "count": len(values)
                     }
-                else:
-                    # 综合分析：信号+指标
+                elif analysis_type in ("comprehensive", "combined"):
                     signals = analysis_service.generate_signals(stock_code, TimeFrame.DAILY)
+                    _err = getattr(analysis_service, 'last_signal_error', None)
                     result = {
                         "signals": [{"type": s.signal_type, "strength": s.strength} for s in signals],
                         "metrics": analysis_service.get_analysis_metrics().__dict__
                     }
-
+                else:
+                    return {"task_type": "analysis", "stock_code": stock_code,
+                            "analysis_type": analysis_type, "status": "failed",
+                            "error": f"unknown analysis_type: {analysis_type}",
+                            "processed_by": node.node_id, "is_mock": False}
+                if _err:
+                    return {"task_type": "analysis", "stock_code": stock_code,
+                            "analysis_type": analysis_type, "status": "degraded",
+                            "error": str(_err), "result": result,
+                            "processed_by": node.node_id, "is_mock": False}
                 return {
-                    "task_type": "analysis",
+                    "task_type": "analysis", "status": "completed",
                     "stock_code": stock_code,
                     "analysis_type": analysis_type,
                     "result": result,
                     "processed_by": node.node_id,
-                    "is_mock": False  # 真实数据
+                    "is_mock": False
                 }
             else:
                 logger.warning("AnalysisService未注册，返回待集成状态")
@@ -1107,7 +1179,12 @@ class DistributedTaskScheduler:
                     "1w": 7, "2w": 14, "1m": 30, "3m": 90,
                     "6m": 180, "1y": 365, "2y": 730, "5y": 1825
                 }
-                days = period_map.get(period, 365)
+                if period not in period_map:
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "failed",
+                            "error": f"invalid_period: {period}",
+                            "processed_by": node.node_id, "is_mock": False}
+                days = period_map[period]
                 kdata = stock_service.get_kdata(stock_code, period='D', count=days)
 
                 if kdata is None or kdata.empty:
@@ -1646,7 +1723,7 @@ class DistributedService:
                         task = self.task_scheduler.task_queue.pop(i)
                         task.status = 'cancelled'
                         task.end_time = datetime.now()
-                        self.task_scheduler.completed_tasks.append(task)
+                        self.task_scheduler.completed_tasks.append(task); del self.task_scheduler.completed_tasks[:-500]
                         logger.info(f"任务 {full_task_id} 已从队列取消")
                         return True
 
@@ -1780,22 +1857,30 @@ class DistributedService:
 
         logger.debug(f"过滤节点，要求: {requirements}")
 
+        import math as _m
+        from core.bool_parsing import strict_bool as _sb
+        _caps_req=requirements.get('capabilities',[])
+        if _caps_req is not None and not isinstance(_caps_req,(list,tuple,set)):
+            return []
         for node in nodes:
-            # 检查CPU需求
             cpu_required = requirements.get('cpu_required', 1)
-            if node.cpu_count < cpu_required:
+            if isinstance(cpu_required,bool) or not isinstance(cpu_required,(int,float)) or not _m.isfinite(cpu_required) or cpu_required<0:
+                return []
+            if getattr(node,'cpu_count',0) and node.cpu_count < cpu_required:
                 logger.debug(f"节点 {node.node_id} CPU不足: {node.cpu_count} < {cpu_required}")
                 continue
 
             # 检查内存需求
-            memory_required = requirements.get('memory_required', 1.0)  # GB
-            available_memory = node.memory_total * (1 - node.memory_usage / 100) / (1024**3)
-            if available_memory < memory_required:
+            memory_required = requirements.get('memory_required', 1.0)
+            if isinstance(memory_required,bool) or not isinstance(memory_required,(int,float)) or not _m.isfinite(memory_required) or memory_required<0:
+                return []
+            available_memory = node.memory_total * (1 - node.memory_usage / 100) / (1024**3) if getattr(node,'memory_total',0) else None
+            if available_memory is not None and available_memory < memory_required:
                 logger.debug(f"节点 {node.node_id} 内存不足: {available_memory:.2f}GB < {memory_required}GB")
                 continue
 
             # 检查GPU需求
-            gpu_required = requirements.get('gpu_required', False)
+            gpu_required = _sb(requirements.get('gpu_required', False), default=False)
             if gpu_required and not hasattr(node, 'gpu_count'):
                 logger.debug(f"节点 {node.node_id} 缺少GPU")
                 continue
@@ -1830,6 +1915,9 @@ class DistributedService:
 
     def _calculate_node_score(self, node: NodeInfo, requirements: Dict[str, Any]) -> float:
         """计算节点评分（分数越低越好）"""
+        import math as _m
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) or v<0 for v in (node.task_count,node.cpu_usage,node.memory_usage)):
+            return float('inf')
         score = 0.0
 
         # 任务负载评分（30%权重）
@@ -1933,7 +2021,7 @@ class DistributedService:
 
         except Exception as e:
             logger.error(f"获取集群性能指标失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def get_capabilities_summary(self) -> Dict[str, Any]:
         """
@@ -1986,7 +2074,7 @@ class DistributedService:
 
         except Exception as e:
             logger.error(f"获取能力汇总失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def recommend_node_for_task(self, task_type: str, task_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
@@ -2133,4 +2221,4 @@ class DistributedService:
 
             if task.task_id in self.task_scheduler.running_tasks:
                 del self.task_scheduler.running_tasks[task.task_id]
-            self.task_scheduler.completed_tasks.append(task)
+            self.task_scheduler.completed_tasks.append(task); del self.task_scheduler.completed_tasks[:-500]

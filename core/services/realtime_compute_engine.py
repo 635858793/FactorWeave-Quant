@@ -520,12 +520,12 @@ class RealtimeComputeEngine:
             except Exception: _v=float('nan')
             if not math.isfinite(_v) or _v < 0:
                 self.last_error='invalid_tick_volume'; return
-            _ts = tick_data.get('timestamp') or datetime.now()
+            _ts = tick_data.get('timestamp')  # 迭代128: 缺源时间拒绝不盖now
             if isinstance(_ts, str):
                 try: _ts = datetime.fromisoformat(_ts)
                 except Exception: self.last_error='invalid_tick_timestamp'; return
-            if not isinstance(_ts, datetime) or (_ts - datetime.now(_ts.tzinfo)).total_seconds() > 60:
-                self.last_error='invalid_tick_timestamp'; return
+            if not isinstance(_ts, datetime) or not (-60 <= (datetime.now(_ts.tzinfo) - _ts).total_seconds() <= 900):
+                self.last_error='invalid_or_stale_tick_timestamp'; return
             data_point = {
                 'timestamp': _ts,
                 'price': _p,
@@ -561,12 +561,12 @@ class RealtimeComputeEngine:
                 self.last_error='invalid_realtime_fields'; return
             if not all(math.isfinite(x) and x >= 0 for x in (_v,_bid,_ask)):
                 self.last_error='invalid_realtime_fields'; return
-            _ts = realtime_data.get('timestamp') or datetime.now()
+            _ts = realtime_data.get('timestamp')  # 迭代128: 缺源时间拒绝不盖now
             if isinstance(_ts, str):
                 try: _ts = datetime.fromisoformat(_ts)
                 except Exception: self.last_error='invalid_realtime_timestamp'; return
-            if not isinstance(_ts, datetime) or (_ts - datetime.now(_ts.tzinfo)).total_seconds() > 60:
-                self.last_error='invalid_realtime_timestamp'; return
+            if not isinstance(_ts, datetime) or not (-60 <= (datetime.now(_ts.tzinfo) - _ts).total_seconds() <= 900):
+                self.last_error='invalid_or_stale_realtime_timestamp'; return
             data_point = {
                 'timestamp': _ts,
                 'price': _p,
@@ -681,7 +681,7 @@ class RealtimeComputeEngine:
                     _ts=None
                     try: _ts=processor.data_buffer[-1].get('timestamp')
                     except Exception: pass
-                    if not isinstance(_ts, datetime): _ts=processor.last_update or datetime.now()
+                    if not isinstance(_ts, datetime): return None  # 无源时间不盖now冒充新鲜
                     return IndicatorValue(
                         symbol=symbol,
                         indicator_type=config.indicator_type,
@@ -715,7 +715,7 @@ class RealtimeComputeEngine:
 
         except Exception as e:
             logger.error(f"获取所有指标值失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def get_compute_stats(self) -> Dict[str, Any]:
         """获取计算统计"""
@@ -735,7 +735,7 @@ class RealtimeComputeEngine:
 
         except Exception as e:
             logger.error(f"获取计算统计失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def create_custom_formula(self, formula_code: str) -> Optional[Callable]:
         """创建自定义公式函数"""

@@ -80,10 +80,18 @@ class GPUAccelerationConfig:
         from core.bool_parsing import strict_bool as _sb
         _bool_fields = ('enabled','auto_detect','enable_profiling','auto_fallback_on_error')
         _kw = {}
+        import math as _math
         for k, v in (config_dict or {}).items():
             if not hasattr(cls, k):
                 continue
-            _kw[k] = _sb(v) if k in _bool_fields else v
+            if k in _bool_fields:
+                _kw[k] = _sb(v)
+            elif k in ('memory_limit_mb', 'cpu_threads', 'max_batch_size', 'timeout_seconds'):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v) or v <= 0:
+                    continue  # 非法数值不放行,保留默认
+                _kw[k] = int(v)
+            else:
+                _kw[k] = v
         return cls(**_kw)
     
     @classmethod
@@ -99,8 +107,8 @@ class GPUAccelerationConfig:
             
             return cls.from_dict(config_dict)
         except Exception as e:
-            logger.warning(f"加载GPU配置失败: {e}，使用默认配置")
-            return cls()
+            logger.warning(f"加载GPU配置失败，保持禁用: {e}")
+            _c = cls(); _c.enabled = False; return _c
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -293,8 +301,9 @@ class GPUAccelerationManager(BaseService):
                 logger.info("使用默认GPU加速配置")
                 
         except Exception as e:
-            logger.warning(f"加载GPU加速配置失败: {e}，使用默认配置")
-            self._config = GPUAccelerationConfig()
+            logger.warning(f"加载GPU加速配置失败，保持禁用: {e}")
+            self._config = GPUAccelerationConfig(); self._config.enabled = False
+            self.last_load_error = str(e)
     
     def _detect_gpu(self) -> None:
         """检测GPU"""

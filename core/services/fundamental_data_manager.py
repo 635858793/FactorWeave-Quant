@@ -88,6 +88,12 @@ class FundamentalDataManager:
                 # 处理返回的数据
                 processed_data = await self._process_financial_data(result, context.actual_plugin_id, symbol, report_type)
                 if processed_data is not None and not processed_data.empty:
+                    if as_of == 'latest':
+                        from datetime import date as _d
+                        _today=_d.today().isoformat()
+                        for _c in ('announcement_date','report_date'):
+                            if _c in processed_data.columns:
+                                processed_data=processed_data[processed_data[_c].astype(str).str[:10]<=_today]
                     if as_of != 'latest':
                         # R5 PIT: 历史回测只用 as_of 前已公告的报表
                         from core.quant_rules import pit_filter_records
@@ -115,16 +121,18 @@ class FundamentalDataManager:
         dict 透传+字段归一, 保留公告日/报告期/来源, 数值字符串转 float。"""
         if not isinstance(item, dict):
             raise TypeError(f"基本面数据项须为dict: {type(item)}")
-        out = dict(item)
+        import copy as _cp; out = _cp.deepcopy(item)
         out.setdefault('source', plugin_id)
         for src, dst in (('REPORT_DATE', 'report_date'), ('NOTICE_DATE', 'announcement_date'),
                          ('notice_date', 'announcement_date'), ('公告日期', 'announcement_date')):
             if out.get(src) and not out.get(dst):
                 out[dst] = str(out[src])[:10]
+        _keep={'symbol','code','report_date','announcement_date','source','report_type','name','period','date','REPORT_DATE','NOTICE_DATE'}
         for k, v in list(out.items()):
-            if isinstance(v, str):
+            if isinstance(v, str) and k not in _keep:
                 try:
-                    out[k] = float(v.replace(',', ''))
+                    import math as _m; _fv=float(v.replace(',', ''))
+                    if _m.isfinite(_fv): out[k]=_fv
                 except (ValueError, AttributeError):
                     pass
         return out
@@ -152,8 +160,13 @@ class FundamentalDataManager:
             for item in data_list:
                 try:
                     # 逐行身份校验:插件返回错symbol不改写成请求身份冒充溯源
+                    import copy as _cp2; item=_cp2.deepcopy(item)
                     _rs = item.get('symbol') or item.get('code')
-                    if _rs and str(_rs).split('.')[0] != str(symbol).split('.')[0]:
+                    # 迭代129: 裸代码错票也比对主体+市场,禁止改写身份冒充请求标的
+                    def _norm(_x):
+                        _p=str(_x).strip().upper().split('.')
+                        return (_p[0], _p[1] if len(_p)>1 else '')
+                    if _rs and (_norm(_rs)[0]!=_norm(symbol)[0] or (_norm(_rs)[1] and _norm(symbol)[1] and _norm(_rs)[1]!=_norm(symbol)[1])):
                         logger.warning(f"财务数据symbol不符丢弃: {_rs} != {symbol}")
                         continue
                     item['symbol'] = symbol
@@ -247,7 +260,10 @@ class FundamentalDataManager:
 
         for raw_anno in raw_announcements:
             try:
-                # 添加基本信息
+                import copy as _cp3; raw_anno=_cp3.deepcopy(raw_anno)  # 迭代129: 不改写插件缓存活引用
+                _rs = raw_anno.get('symbol') or raw_anno.get('code')
+                if _rs and str(_rs).strip().upper().split('.')[0]!=str(symbol).strip().upper().split('.')[0]:
+                    logger.warning(f"公告symbol不符丢弃: {_rs} != {symbol}"); continue
                 raw_anno['symbol'] = symbol
                 raw_anno['source'] = plugin_id
 
@@ -355,7 +371,10 @@ class FundamentalDataManager:
 
         for raw_rating in ratings_list:
             try:
-                # 添加基本信息
+                import copy as _cp4; raw_rating=_cp4.deepcopy(raw_rating)  # 迭代129: 不改写插件缓存活引用
+                _rs = raw_rating.get('symbol') or raw_rating.get('code')
+                if _rs and str(_rs).strip().upper().split('.')[0]!=str(symbol).strip().upper().split('.')[0]:
+                    logger.warning(f"评级symbol不符丢弃: {_rs} != {symbol}"); continue
                 raw_rating['symbol'] = symbol
                 raw_rating['source'] = plugin_id
 
@@ -408,11 +427,10 @@ class FundamentalDataManager:
                 except Exception as e:
                     logger.warning(f"获取 {report_type} 失败: {e}")
 
-            # 获取最近3个月的公告
-            end_date = datetime.now()
+            end_date = datetime.now() if as_of=='latest' else (as_of if isinstance(as_of,datetime) else datetime.fromisoformat(str(as_of)[:10]))
             start_date = end_date - timedelta(days=90)
             announcements = await self.get_company_announcements(symbol, start_date=start_date, end_date=end_date)
-            comprehensive_data['announcements'] = announcements[:20]  # 最多20条
+            comprehensive_data['announcements'] = [a for a in announcements if str(a.get('publish_date') or a.get('date') or a.get('announcement_date') or '')[:10] <= end_date.date().isoformat()][:20]
 
             # 获取最近6个月的分析师评级
             start_date = end_date - timedelta(days=180)

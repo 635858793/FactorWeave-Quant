@@ -913,6 +913,14 @@ class LifecycleService(BaseService):
         )
 
         with self._tasks_lock:
+            if len(self._task_queue) >= 10000:
+                raise RuntimeError('LifecycleService task queue full')
+            # 终态任务有界保留512,防完成任务对象/结果无限驻留
+            _term=[_tid for _tid,_t in self._execution_tasks.items()
+                   if str(getattr(getattr(_t,'status',None),'value',getattr(_t,'status',''))).lower()
+                   in ('completed','failed','cancelled','canceled','timeout')]
+            for _tid in _term[:-512] if len(_term)>512 else []:
+                self._execution_tasks.pop(_tid,None)
             self._execution_tasks[task_id] = task
             self._task_queue.append(task_id)
 

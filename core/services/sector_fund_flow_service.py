@@ -632,22 +632,15 @@ class SectorFundFlowService(QObject):
     def _test_legacy_source_health(self, source_id: str, source_instance) -> float:
         """测试传统数据源健康状态"""
         try:
-            # 尝试连接测试
+            # 尝试连接测试(实测)
             if hasattr(source_instance, 'test_connection'):
-                if source_instance.test_connection():
-                    return 0.8
-                else:
-                    return 0.2
-
-            # 简单可用性检查
-            if source_instance is not None:
-                return 0.6
-
-            return 0.1
+                return 1.0 if source_instance.test_connection() else 0.0
+            # 迭代121: 实例存在未探活=未实测,不编造 0.6/0.1 健康分
+            return 0.0
 
         except Exception as e:
             logger.debug(f"测试传统数据源 {source_id} 健康状态失败: {e}")
-            return 0.1
+            return 0.0
 
     def _rank_data_sources(self) -> None:
         """根据健康状态和功能支持对数据源进行排序"""
@@ -855,9 +848,10 @@ class SectorFundFlowService(QObject):
 
     def get_available_sources_info(self) -> Dict[str, Any]:
         """获取可用数据源信息"""
+        import copy as _c
         return {
-            'available_sources': self._available_sources,
-            'optimal_sources': self._optimal_sources,
+            'available_sources': _c.deepcopy(self._available_sources),
+            'optimal_sources': _c.deepcopy(self._optimal_sources),
             'current_source': self._current_source
         }
 

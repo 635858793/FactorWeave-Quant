@@ -77,7 +77,7 @@ class PluginDatabaseService(QObject):
                 install_size=metadata.get('install_size', 0),
                 checksum=metadata.get('checksum', ''),
                 remote_url=metadata.get('remote_url', ''),
-                auto_update=metadata.get('auto_update', False),
+                auto_update=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(metadata.get('auto_update', False)),
                 priority=metadata.get('priority', 100)
             )
 
@@ -186,22 +186,20 @@ class PluginDatabaseService(QObject):
                     'install_size': record.install_size,
                     'checksum': record.checksum,
                     'remote_url': record.remote_url,
-                    'auto_update': record.auto_update,
+                    'auto_update': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(record.auto_update),
                     'priority': record.priority
                 }
                 plugins.append(plugin_dict)
 
-            # 更新缓存
-            self._plugins_cache = plugins
-            self._cache_timestamp = current_time
-
+            _status={}
             for plugin in plugins:
-                try:
-                    self._status_cache[plugin['name']] = PluginStatus(plugin['status'])
-                    self._status_cache_time[plugin['name']] = current_time
+                try: _status[plugin['name']] = PluginStatus(plugin['status'])
                 except Exception as e:
-                    logger.error(f"插件状态坏行 {plugin.get('name')}: {e}")
-                    raise
+                    logger.error(f"插件状态坏行 {plugin.get('name')}: {e}"); raise
+            self._plugins_cache = plugins; self._cache_timestamp = current_time
+            for _n,_s in _status.items():
+                if _n in self._status_cache or len(self._status_cache)<4096:
+                    self._status_cache[_n]=_s; self._status_cache_time[_n]=current_time
             return __import__('copy').deepcopy(plugins)  # 首返与缓存隔离
         except Exception as e:
             logger.error(f"获取所有插件信息失败: {e}")

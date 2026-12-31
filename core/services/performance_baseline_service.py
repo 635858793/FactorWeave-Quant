@@ -571,7 +571,7 @@ class PerformanceBaselineService(BaseService):
                         description=row[2],
                         timestamp=datetime.fromisoformat(row[3]),
                         duration_seconds=row[4],
-                        success=bool(row[5]),
+                        success=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[5]),
                         error_message=row[6],
                         system_info=json.loads(row[7]) if row[7] else {},
                         metrics=metrics
@@ -691,6 +691,7 @@ class PerformanceBaselineService(BaseService):
                 for k, v in result.changes.items()})
 
     def get_benchmark_history(self, limit: int = 10) -> List[PerformanceBenchmark]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         获取基准测试历史
 
@@ -719,7 +720,7 @@ class PerformanceBaselineService(BaseService):
                         description=row[2],
                         timestamp=datetime.fromisoformat(row[3]),
                         duration_seconds=row[4],
-                        success=bool(row[5]),
+                        success=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[5]),
                         error_message=row[6],
                         system_info=json.loads(row[7]) if row[7] else {},
                         metrics=[]  # 不加载详细指标以提高性能
@@ -848,7 +849,7 @@ class PerformanceBaselineService(BaseService):
                     description=row[2],
                     timestamp=datetime.fromisoformat(row[3]),
                     duration_seconds=row[4],
-                    success=bool(row[5]),
+                    success=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[5]),
                     error_message=row[6],
                     system_info=json.loads(row[7]) if row[7] else {},
                     metrics=metrics

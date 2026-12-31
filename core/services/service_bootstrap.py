@@ -157,6 +157,7 @@ class ServiceBootstrap:
         # 实例级别的跟踪
         self._instance_registered_services: Set[Type] = set()
         self._duplicate_attempts = 0
+        self.failed_services = []
 
     def _is_service_registered(self, service_type: Type) -> bool:
         """检查服务是否已注册"""
@@ -199,8 +200,8 @@ class ServiceBootstrap:
                 )
                 return False
 
-            # 检查是否已在类级别跟踪中
-            if service_type in self._initialized_services:
+            # 类级跟踪按容器分键:新容器不得被旧容器注册记录跳过
+            if (id(self.service_container), service_type) in self._initialized_services:
                 self._duplicate_attempts += 1
                 logger.warning(
                     f"Service {service_name} already in initialized services list. "
@@ -225,13 +226,14 @@ class ServiceBootstrap:
                     self.service_container.register(service_type, scope=scope, name=name)
 
                 # 记录成功注册
-                self._initialized_services.add(service_type)
+                self._initialized_services.add((id(self.service_container), service_type))
                 self._instance_registered_services.add(service_type)
 
                 logger.info(f"Service {service_name} registered successfully")
                 return True
 
             except Exception as e:
+                self.failed_services.append(service_name)
                 logger.error(
                     f"[ERROR] Failed to register service {service_name}: {e}\n"
                     f"Stack trace: {traceback.format_exc()}"
@@ -285,6 +287,17 @@ class ServiceBootstrap:
             # 单例）随 apply_default_config 真正生效。
             self._restore_duckdb_config_from_storage()
 
+            _core = [ConfigService, DatabaseService, UnifiedDataManager]
+            _missing = [c.__name__ for c in _core
+                        if not self.service_container.is_registered(c)]
+            if _missing:
+                self.failed_services.extend(_missing)
+                logger.error(f"[BOOTSTRAP] 核心服务未注册: {_missing},引导失败不报成功")
+                _set_bootstrap_report(False, list(dict.fromkeys(self.failed_services)))
+                return False
+            if self.failed_services:
+                logger.warning(f"[BOOTSTRAP] 部分服务注册失败(degraded): {self.failed_services}")
+            _set_bootstrap_report(True, list(dict.fromkeys(self.failed_services)))
             logger.info("Service bootstrap completed successfully")
             return True
         except Exception as e:
@@ -307,8 +320,12 @@ class ServiceBootstrap:
             config_service = self.service_container.resolve(ConfigService)
             memory_gb = config_service.get('duckdb.memory_limit_gb')
             thread_count = config_service.get('duckdb.thread_count')
-            if not memory_gb or not thread_count:
+            if not memory_gb and not thread_count:
                 logger.debug("未找到已保存的 DuckDB 配置，跳过启动恢复")
+                return
+            if not memory_gb or not thread_count:
+                logger.warning("DuckDB配置不完整(memory/thread只存其一),跳过恢复")
+                self.failed_services.append('duckdb_config_partial')
                 return
 
             from core.database.duckdb_manager import get_connection_manager, DuckDBConfig
@@ -320,8 +337,12 @@ class ServiceBootstrap:
                 logger.info(
                     f"[BOOTSTRAP] 已恢复 GUI DuckDB 配置: "
                     f"memory_limit={cfg.memory_limit} threads={cfg.threads}")
+            else:
+                logger.warning("DuckDB配置恢复apply返回失败")
+                self.failed_services.append('duckdb_config_apply')
         except Exception as e:
-            logger.debug(f"恢复 DuckDB 配置跳过（容器未就绪或无保存配置）: {e}")
+            logger.warning(f"恢复 DuckDB 配置失败: {e}")
+            self.failed_services.append('duckdb_config_restore')
 
     def _run_orphan_pub_scan_impl(self):
         """R237-A 实施: 启动期 ORPHAN_PUB 扫描 (R222 3 层治理 + R235 §14.2 5 类模式).
@@ -2702,6 +2723,14 @@ class ServiceBootstrap:
             logger.error(f"❌ 通知服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
+
+_last_bootstrap_report = {'ok': None, 'failed_services': []}
+def _set_bootstrap_report(ok, failed):
+    global _last_bootstrap_report
+    _last_bootstrap_report = {'ok': ok, 'failed_services': list(failed)}
+def get_bootstrap_report():
+    return {'ok': _last_bootstrap_report['ok'],
+            'failed_services': list(_last_bootstrap_report['failed_services'])}
 
 def bootstrap_services() -> bool:
     """

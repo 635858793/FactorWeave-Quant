@@ -388,7 +388,7 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
 
         try:
             # 从实时数据计算简单情绪指标
-            if 'change_percent' in realtime_data:
+            if 'change_percent' in realtime_data and isinstance(realtime_data['change_percent'],(int,float)) and not isinstance(realtime_data['change_percent'],bool) and __import__('math').isfinite(realtime_data['change_percent']):
                 change_pct = float(realtime_data['change_percent'])
                 # 将涨跌幅转换为恐贪指数（简化版）
                 if change_pct > 5:
@@ -405,7 +405,7 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
                 sentiment_data['fear_greed_index'] = fear_greed
 
             # 从成交量数据估算资金流向
-            if 'volume' in realtime_data and 'change_percent' in realtime_data:
+            if 'volume' in realtime_data and 'change_percent' in realtime_data and all(isinstance(realtime_data.get(k),(int,float)) and not isinstance(realtime_data.get(k),bool) and __import__('math').isfinite(realtime_data.get(k)) for k in ('volume','change_percent')):
                 volume = float(realtime_data.get('volume', 0))
                 change_pct = float(realtime_data.get('change_percent', 0))
 

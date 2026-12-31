@@ -217,10 +217,9 @@ class ServiceHealthMonitor(QObject):
         if 'uptime_seconds' in metrics:
             service_metrics.uptime_seconds = metrics['uptime_seconds']
 
-        _known = ('response_time_ms','memory_usage_mb','cpu_usage_percent','request_count',
-                  'error_count','last_error','uptime_seconds')
-        if any(k in metrics and metrics[k] is not None for k in _known):
-            service_metrics.timestamp = datetime.now()
+        _core = ('response_time_ms','request_count','error_count')
+        if any(k in metrics and metrics[k] is not None for k in _core):
+            service_metrics.timestamp = datetime.now()  # 非核心字段不刷新整表新鲜度
 
         # 发出更新信号
         self.metrics_updated.emit(service_name, asdict(service_metrics))
@@ -289,7 +288,8 @@ class ServiceHealthMonitor(QObject):
             if _probe is not None:
                 try:
                     _r = _probe()
-                    _ok = _r.get('healthy', _r.get('is_healthy')) if isinstance(_r, dict) else bool(_r)
+                    _raw = _r.get('healthy', _r.get('is_healthy')) if isinstance(_r, dict) else _r
+                    _ok = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(_raw)
                     self._update_service_health_status(
                         service_name,
                         ServiceStatus.HEALTHY.value if _ok else ServiceStatus.FAILED.value,
@@ -349,6 +349,13 @@ class ServiceHealthMonitor(QObject):
                 self._update_service_health_status(
                     service_name, ServiceStatus.UNKNOWN.value,
                     "No metric samples, health unverified")
+            elif not all(isinstance(v,(int,float)) and not isinstance(v,bool)
+                         and __import__('math').isfinite(float(v)) and float(v) >= 0
+                         for v in (metrics.response_time_ms, metrics.error_count,
+                                   metrics.memory_usage_mb, metrics.request_count)):
+                self._update_service_health_status(
+                    service_name, ServiceStatus.UNKNOWN.value,
+                    "Metric values non-finite/negative, health unverified")
             elif (metrics.response_time_ms < 5000 and
                 metrics.error_count == 0 and
                     metrics.memory_usage_mb < 1000):
@@ -585,10 +592,17 @@ class ServiceHealthMonitor(QObject):
 
                     parts = []
                     for name, metrics in self.monitor._service_metrics.items():
-                        status_class = "unknown" if not metrics.request_count else "healthy"
-                        if metrics.error_count > 0:
+                        import math as _m
+                        _age = (datetime.now() - metrics.timestamp).total_seconds() if metrics.timestamp else None
+                        _vals_ok = all(isinstance(v,(int,float)) and not isinstance(v,bool)
+                                       and _m.isfinite(float(v)) and float(v) >= 0
+                                       for v in (metrics.request_count, metrics.error_count,
+                                                 metrics.response_time_ms))
+                        status_class = "healthy" if (_vals_ok and metrics.request_count
+                            and _age is not None and is_fresh_age(_age, 300)) else "unknown"
+                        if _vals_ok and metrics.error_count > 0:
                             status_class = "error"
-                        elif metrics.response_time_ms > 1000:
+                        elif _vals_ok and metrics.response_time_ms > 1000:
                             status_class = "warning"
 
                         parts.append(f"""
@@ -662,7 +676,10 @@ class ServiceHealthMonitor(QObject):
             _age = (_now - metrics.timestamp).total_seconds() if metrics.timestamp else None
             if not metrics.request_count or _age is None or not is_fresh_age(_age, 2 * self._check_interval):
                 unknown_services += 1  # 零样本/陈旧未评估, 不计健康
-            elif metrics.error_count == 0 and metrics.response_time_ms < 5000:
+            elif (all(isinstance(v,(int,float)) and not isinstance(v,bool)
+                      and __import__('math').isfinite(float(v)) and float(v) >= 0
+                      for v in (metrics.error_count, metrics.response_time_ms))
+                  and metrics.error_count == 0 and metrics.response_time_ms < 5000):
                 healthy_services += 1
             else:
                 unhealthy_services += 1
@@ -733,11 +750,21 @@ class ServiceHealthMonitor(QObject):
 
         if hasattr(self, '_services_text'):
             services_info = []
+            _now = datetime.now()
             for name, metrics in self._service_metrics.items():
-                status = "⚪" if not metrics.request_count else "🟢" if metrics.error_count == 0 else "🔴"
+                # 迭代121: 单服务状态同摘要口径查新鲜度,陈旧不绿灯
+                _age = (_now - metrics.timestamp).total_seconds() if metrics.timestamp else None
+                _stale = (not metrics.request_count or _age is None
+                          or not is_fresh_age(_age, 2 * self._check_interval))
+                status = "⚪" if _stale else "🟢" if metrics.error_count == 0 else "🔴"
+                _rt = metrics.response_time_ms
+                _rt_txt = f"{_rt:.1f}ms" if isinstance(_rt, (int, float)) and _rt == _rt and abs(_rt) != float('inf') else "--ms"
+                _mem = metrics.memory_usage_mb
+                _mem_txt = f"{_mem:.1f}MB" if isinstance(_mem, (int, float)) and _mem == _mem and abs(_mem) != float('inf') else "--MB"
                 services_info.append(
-                    f"{status} {name}: {metrics.response_time_ms:.1f}ms, "
-                    f"{metrics.memory_usage_mb:.1f}MB, {metrics.error_count} errors"
+                    f"{status} {name}: {_rt_txt}, "
+                    f"{_mem_txt}, {metrics.error_count} errors"
+                    + (" (stale)" if _stale and metrics.request_count else "")
                 )
 
             self._services_text.setPlainText("\n".join(services_info))

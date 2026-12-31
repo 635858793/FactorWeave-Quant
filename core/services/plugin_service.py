@@ -1111,7 +1111,7 @@ class PluginService(BaseService):
         """获取插件事件历史(副本;limit<=0返回空不返全部)"""
         if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(self._event_history[-limit:])
+        return __import__('copy').deepcopy(self._event_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def _do_health_check(self) -> Dict[str, Any]:
         """执行健康检查"""

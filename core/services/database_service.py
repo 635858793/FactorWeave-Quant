@@ -228,7 +228,7 @@ class DatabaseConnection:
         self.query_count = 0
         self.is_active = True
 
-    def execute(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any], Tuple[Any, ...]]] = None) -> Any:
+    def execute(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any], Tuple[Any, ...]]] = None, max_rows: int = 200000) -> Any:
         """执行SQL"""
         self.last_used = datetime.now()
         self.query_count += 1
@@ -250,28 +250,21 @@ class DatabaseConnection:
                 if (is_select or _returning) and result is not None and getattr(result,'description',None) is not None:
                     # 尝试使用 fetchdf 获取 DataFrame 并转换为字典列表
                     try:
-                        df = result.fetchdf()
-                        return df.to_dict('records')
+                        _cap = 200000 if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0 else min(max_rows, 1000000)
+                        _cols = [c[0] for c in result.description]
+                        _rows = result.fetchmany(_cap + 1)
+                        if len(_rows) > _cap:
+                            raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
+                        return [dict(zip(_cols, r)) for r in _rows]
+                    except ValueError:
+                        raise  # 超限不得回退:游标已消费,回退返残缺剩余行
                     except Exception as e:
-                        # 如果 fetchdf 失败，尝试其他方法
                         logger.debug(f"fetchdf failed: {e}, trying alternative method")
-                        try:
-                            # 尝试获取列名并转换
-                            if hasattr(result, 'description'):
-                                columns = [col[0] for col in result.description]
-                            elif hasattr(result, 'columns'):
-                                columns = result.columns
-                            else:
-                                columns = None
-                            
-                            if columns:
-                                rows = result.fetchall()
-                                return [dict(zip(columns, row)) for row in rows]
-                            else:
-                                return result.fetchall()
-                        except Exception as e2:
-                            logger.warning(f"Alternative conversion failed: {e2}, returning raw result")
-                            return result.fetchall()
+                        _cols2 = [c[0] for c in result.description] if getattr(result,'description',None) else None
+                        _rows2 = result.fetchmany(_cap + 1)
+                        if len(_rows2) > _cap:
+                            raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
+                        return [dict(zip(_cols2, r)) for r in _rows2] if _cols2 else _rows2
                 else:
                     # 写路径返回影响行数(DuckDB DML结果首行首列为count),
                     # 零行守卫才可判定;此前恒None致终态订单经缓存复活
@@ -291,7 +284,11 @@ class DatabaseConnection:
                     result = cursor.execute(sql)
                 if (is_select or 'RETURNING' in sql.upper()) and result.description is not None:
                     cols = [c[0] for c in result.description]
-                    return [dict(zip(cols, row)) for row in result.fetchall()]
+                    _cap = 200000 if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0 else min(max_rows, 1000000)
+                    _rows = result.fetchmany(_cap + 1)
+                    if len(_rows) > _cap:
+                        raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
+                    return [dict(zip(cols, row)) for row in _rows]
                 # 写路径返回rowcount供零行守卫判定
                 return result.rowcount if isinstance(result.rowcount, int) and result.rowcount >= 0 else None
         except Exception as e:
@@ -403,13 +400,26 @@ class DuckDBCursorWrapper:
             raise RuntimeError('fetchall 前未执行查询或执行已失败')
         
         try:
-            # 尝试转换为字典列表
+            _cap = 200000
+            _desc = getattr(self._last_result, 'description', None)
+            if _desc is not None and hasattr(self._last_result, 'fetchmany'):
+                _rows = self._last_result.fetchmany(_cap + 1)
+                if len(_rows) > _cap:
+                    raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
+                _cols = [c[0] for c in _desc]
+                return [dict(zip(_cols, r)) for r in _rows]
             if hasattr(self._last_result, 'fetchdf'):
                 df = self._last_result.fetchdf()
+                if len(df) > _cap:
+                    raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
                 return df.to_dict('records')
             elif hasattr(self._last_result, '__iter__'):
-                # 如果是可迭代对象，转换为列表
-                return list(self._last_result)
+                _out = []
+                for _r in self._last_result:
+                    _out.append(_r)
+                    if len(_out) > _cap:
+                        raise ValueError(f'查询结果超{_cap}行上限,请加LIMIT/分页')
+                return _out
             else:
                 raise TypeError(f'不支持的结果类型: {type(self._last_result)}')
         except Exception as e:
@@ -422,17 +432,20 @@ class DuckDBCursorWrapper:
             raise RuntimeError('fetchone 前未执行查询或执行已失败')
         
         try:
-            # 尝试获取第一行
+            _desc = getattr(self._last_result, 'description', None)
+            if _desc is not None and hasattr(self._last_result, 'fetchmany'):
+                _rows = self._last_result.fetchmany(1)
+                if not _rows:
+                    return None
+                return dict(zip([c[0] for c in _desc], _rows[0]))
             if hasattr(self._last_result, 'fetchdf'):
                 df = self._last_result.fetchdf()
                 if len(df) > 0:
                     return df.iloc[0].to_dict()
                 return None
             elif hasattr(self._last_result, '__iter__'):
-                # 如果是可迭代对象，获取第一个元素
-                result_list = list(self._last_result)
-                if len(result_list) > 0:
-                    return result_list[0]
+                for _r in self._last_result:
+                    return _r
                 return None
             else:
                 raise TypeError(f'不支持的结果类型: {type(self._last_result)}')
@@ -1060,7 +1073,7 @@ class DatabaseService(BaseService):
                 execution_time = (datetime.now() - start_time).total_seconds()
                 query_metrics = QueryMetrics(
                     query_id=query_id,
-                    sql=sql,
+                    sql=(sql or '')[:500],
                     start_time=start_time,
                     end_time=datetime.now(),
                     execution_time=execution_time,
@@ -1071,6 +1084,10 @@ class DatabaseService(BaseService):
 
                 with self._query_lock:
                     self._query_metrics[query_id] = query_metrics
+                while len(self._query_metrics) > 1000:
+                    self._query_metrics.pop(next(iter(self._query_metrics)))
+                    while len(self._query_metrics) > 1000:
+                        self._query_metrics.pop(next(iter(self._query_metrics)))
                     self._metrics.successful_queries += 1
 
                     # 更新平均查询时间
@@ -1085,7 +1102,7 @@ class DatabaseService(BaseService):
             execution_time = (datetime.now() - start_time).total_seconds()
             query_metrics = QueryMetrics(
                 query_id=query_id,
-                sql=sql,
+                sql=(sql or '')[:500],
                 start_time=start_time,
                 end_time=datetime.now(),
                 execution_time=execution_time,
@@ -1095,6 +1112,8 @@ class DatabaseService(BaseService):
 
             with self._query_lock:
                 self._query_metrics[query_id] = query_metrics
+                while len(self._query_metrics) > 1000:
+                    self._query_metrics.pop(next(iter(self._query_metrics)))
                 self._metrics.failed_queries += 1
 
             logger.error(f"Query execution failed: {e}")
@@ -3103,7 +3122,9 @@ class DatabaseService(BaseService):
                 
         logger.info(f"Saved {len(results)} AI selection results")
 
-    def get_ai_strategies(self, active_only: bool = True) -> List[Dict[str, Any]]:
+    def get_ai_strategies(self, active_only: bool = True, limit: int = 10000) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
+        active_only = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(active_only, default=True)
         """
         获取AI策略列表
         
@@ -3121,8 +3142,8 @@ class DatabaseService(BaseService):
         if active_only:
             sql += " WHERE is_active = TRUE"
             
-        sql += " ORDER BY created_at DESC"
-        
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params = (limit,)
         with self.get_connection("analytics_duckdb") as conn:
             rows = conn.execute(sql, params)
             
@@ -3139,6 +3160,7 @@ class DatabaseService(BaseService):
         return strategies
 
     def get_latest_selection_results(self, strategy_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         获取最新的选股结果
         
@@ -3173,6 +3195,7 @@ class DatabaseService(BaseService):
         end_date: datetime,
         limit: int = 100
     ) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         按日期范围查询选股结果
         
@@ -3202,6 +3225,7 @@ class DatabaseService(BaseService):
     def get_selection_history_by_date_range(self, start_date, end_date,
                                             strategy_type: str = '',
                                             limit: int = 20):
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit, allow_zero=False)
         """按组聚合查询历史(统计为整组真值);strategy_type经ai_strategies过滤。
         返回 (rows, truncated):多取一组判截断,不以截断行冒充整组。"""
         sql = """
@@ -3228,7 +3252,10 @@ class DatabaseService(BaseService):
         rows = list(rows or [])
         return rows[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)], len(rows) > limit
 
-    def get_selection_result_by_result_id(self, result_id: str) -> List[Dict[str, Any]]:
+    def get_selection_result_by_result_id(self, result_id: str, limit: int = 10000) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
+        if not isinstance(result_id, str) or len(result_id) != 36:
+            raise ValueError(f'result_id须为36位UUID前缀: {result_id!r}')
         """
         按result_id查询选股结果（返回同一result_id的所有股票）
         
@@ -3242,10 +3269,10 @@ class DatabaseService(BaseService):
         SELECT * FROM ai_selection_results 
         WHERE SUBSTR(id, 1, 36) = ?
         ORDER BY score DESC
+        LIMIT ?
         """
-        
         with self.get_connection("analytics_duckdb") as conn:
-            results = conn.execute(sql, (result_id,))
+            results = conn.execute(sql, (result_id, limit))
             
         for result in results:
             result['selection_reason'] = json.loads(result['selection_reason']) if result['selection_reason'] else {}
@@ -3274,6 +3301,7 @@ class DatabaseService(BaseService):
                 'total_pages': int     # 总页数
             }
         """
+        page, page_size = __import__('core.limit_validation',fromlist=['validate_page']).validate_page(page, page_size)
         offset = (page - 1) * page_size
         
         # 查询总数
@@ -3601,9 +3629,8 @@ class DatabaseService(BaseService):
         
         sql += " ORDER BY timestamp DESC"
         
-        if limit:
-            sql += f" LIMIT {limit}"
-        
+        _lim = min(limit,100000) if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else (0 if limit is not None else 100000)
+        sql += " LIMIT ?"; params.append(_lim)
         with self.get_connection("analytics_duckdb") as conn:
             rows = conn.execute(sql, tuple(params))
         
@@ -3641,9 +3668,8 @@ class DatabaseService(BaseService):
         
         sql += " ORDER BY created_at DESC"
         
-        if limit:
-            sql += f" LIMIT {limit}"
-        
+        _lim = min(limit,100000) if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else (0 if limit is not None else 100000)
+        sql += " LIMIT ?"; params.append(_lim)
         with self.get_connection("analytics_duckdb") as conn:
             rows = conn.execute(sql, tuple(params))
         
@@ -3769,11 +3795,10 @@ class DatabaseService(BaseService):
         """
         sql = "SELECT * FROM user_profiles WHERE is_active = TRUE ORDER BY updated_at DESC"
         
-        if limit:
-            sql += f" LIMIT {limit}"
-        
+        _lim = min(limit,100000) if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else (0 if limit is not None else 100000)
+        sql += " LIMIT ?"
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql)
+            rows = conn.execute(sql, (_lim,))
         
         results = []
         for row in rows:
@@ -4050,7 +4075,7 @@ class DatabaseService(BaseService):
             logger.error(f"获取策略信息失败: {e}")
             return None
 
-    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None) -> Optional[List[Dict[str, Any]]]:
+    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None, limit: int = 1000) -> Optional[List[Dict[str, Any]]]:
         """
         列出策略
 
@@ -4073,9 +4098,11 @@ class DatabaseService(BaseService):
 
             if is_active is not None:
                 sql += " AND is_active = ?"
-                params.append(is_active)
-
-            sql += " ORDER BY created_at DESC"
+                params.append(1 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(is_active) else 0)
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                raise ValueError('limit须正整数')
+            sql += " ORDER BY created_at DESC LIMIT ?"
+            params.append(min(limit,5000))
 
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
@@ -4248,11 +4275,11 @@ class DatabaseService(BaseService):
                     execution_data['strategy_id'],
                     execution_data['execution_time'],
                     execution_data['data_hash'],
-                    execution_data.get('signals_count', 0),
-                    execution_data.get('execution_duration', 0.0),
-                    execution_data.get('success', False),  # 缺失不落库为成功
+                    execution_data.get('signals_count', 0) if isinstance(execution_data.get('signals_count',0),int) and not isinstance(execution_data.get('signals_count',0),bool) and execution_data.get('signals_count',0)>=0 else (_ for _ in ()).throw(ValueError('signals_count非法')),
+                    execution_data.get('execution_duration', 0.0) if isinstance(execution_data.get('execution_duration',0.0),(int,float)) and not isinstance(execution_data.get('execution_duration',0.0),bool) and execution_data.get('execution_duration',0.0)==execution_data.get('execution_duration',0.0) and abs(execution_data.get('execution_duration',0.0))!=float('inf') and execution_data.get('execution_duration',0.0)>=0 else (_ for _ in ()).throw(ValueError('execution_duration非法')),
+                    1 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(execution_data.get('success')) else 0,
                     execution_data.get('error_message'),
-                    json.dumps(execution_data.get('performance_metrics', {}))
+                    json.dumps(execution_data.get('performance_metrics', {}), allow_nan=False)
                 ))
                 conn.commit()
 
@@ -4265,6 +4292,7 @@ class DatabaseService(BaseService):
             return False
 
     def get_execution_history(self, strategy_id: int, limit: int = 100) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         获取策略执行历史
 
@@ -4321,7 +4349,7 @@ class DatabaseService(BaseService):
             是否删除成功
         """
         try:
-            sql = "UPDATE strategies SET is_active = 0 WHERE id = ?"
+            sql = "UPDATE strategies SET is_active = 0 WHERE id = ? AND is_active = 1"
 
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
@@ -4350,12 +4378,17 @@ class DatabaseService(BaseService):
             成功导入的策略数
         """
         try:
+            if isinstance(strategies_data,(str,bytes)) or not isinstance(strategies_data,(list,tuple)) or len(strategies_data)>1000:
+                self.last_import_strategies_error='strategies_data须<=1000列表'; return -1
+            _names=[d.get('name') if isinstance(d,dict) else None for d in strategies_data]
+            if len(set(_names))!=len(_names):
+                self.last_import_strategies_error='同名重复导入拒绝'; return -1
             success_count = 0
-
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
 
                 for strategy_data in strategies_data:
+                    cursor.execute("SAVEPOINT import_one")
                     try:
                         from core.strategy.strategy_database import is_allowed_class_path as _allowed_cp
                         _cp = strategy_data.get('class_path','') or ''
@@ -4373,6 +4406,7 @@ class DatabaseService(BaseService):
                             category = excluded.category,
                             metadata = excluded.metadata,
                             class_path = excluded.class_path,
+                            is_active = excluded.is_active,
                             updated_at = CURRENT_TIMESTAMP
                         """
                         cursor.execute(sql, (
@@ -4384,7 +4418,7 @@ class DatabaseService(BaseService):
                             strategy_data.get('category', ''),
                             json.dumps(strategy_data.get('metadata', {})),
                             strategy_data['class_path'],
-                            (1 if strategy_data.get('is_active', True) is True or strategy_data.get('is_active', True) == 1 or str(strategy_data.get('is_active', True)).lower() in ('true','1') else 0)
+                            (1 if strategy_data.get('is_active', False) is True or strategy_data.get('is_active', False) == 1 or str(strategy_data.get('is_active', False)).lower() in ('true','1') else 0)
                         ))
                         _params = strategy_data.get('parameters')
                         if _params is not None:
@@ -4400,8 +4434,10 @@ class DatabaseService(BaseService):
                                     _pt = (_pv.get('type') if isinstance(_pv, dict) else None) or type(_val).__name__
                                     cursor.execute("INSERT INTO strategy_parameters (strategy_id, param_name, param_value, param_type) VALUES (?,?,?,?)",
                                                    (_sid, _pn, json.dumps(_val), _pt))
+                        cursor.execute("RELEASE import_one")
                         success_count += 1
                     except Exception as e:
+                        cursor.execute("ROLLBACK TO import_one"); cursor.execute("RELEASE import_one")
                         logger.warning(f"导入策略失败: {strategy_data.get('name', 'unknown')} - {e}")
 
                 conn.commit()
@@ -4429,34 +4465,27 @@ class DatabaseService(BaseService):
                     FROM strategies WHERE 1=1"""
             params = []
 
+            if strategy_ids is not None and (isinstance(strategy_ids,(str,bytes)) or not isinstance(strategy_ids,(list,tuple)) or len(strategy_ids)>1000):
+                raise ValueError('strategy_ids须<=1000列表')
             if strategy_ids:
                 placeholders = ','.join(['?' for _ in strategy_ids])
                 sql += f" AND id IN ({placeholders})"
                 params.extend(strategy_ids)
 
+            sql += " LIMIT 1000"
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
                 cursor.execute(sql, params)
                 results = cursor.fetchall()
-
             strategies = []
             for result in results:
                 result_dict = dict(result)
                 strategies.append({
-                    'id': result_dict['id'],
-                    'name': result_dict['name'],
-                    'strategy_type': result_dict['strategy_type'],
-                    'version': result_dict['version'],
-                    'author': result_dict['author'],
-                    'description': result_dict['description'],
-                    'category': result_dict['category'],
-                    'created_at': result_dict['created_at'],
-                    'updated_at': result_dict['updated_at'],
-                    'is_active': result_dict['is_active'],
-                    'metadata': self._safe_json_parse(result_dict['metadata']),
-                    'class_path': result_dict['class_path'],
-                    'parameters': self.get_strategy_parameters(result_dict['id'])
-                })
+                    'id': result_dict['id'],'name': result_dict['name'],'strategy_type': result_dict['strategy_type'],
+                    'version': result_dict['version'],'author': result_dict['author'],'description': result_dict['description'],
+                    'category': result_dict['category'],'created_at': result_dict['created_at'],'updated_at': result_dict['updated_at'],
+                    'is_active': result_dict['is_active'],'metadata': self._safe_json_parse(result_dict['metadata']),
+                    'class_path': result_dict['class_path'],'parameters': self.get_strategy_parameters(result_dict['id'])})
 
             logger.info(f"策略导出成功: {len(strategies)}个策略")
             return strategies
@@ -4554,7 +4583,7 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"获取数据库统计信息失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def _safe_json_parse(self, value: Any, default: Any = None) -> Any:
         """

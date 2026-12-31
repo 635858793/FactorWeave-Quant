@@ -62,6 +62,10 @@ class ExternalAlertConfigPersistence:
         Returns:
             是否保存成功
         """
+        _valid = {'email', 'sms', 'webhook', 'dingtalk', 'desktop', 'sound'}
+        if channel_type not in _valid or not isinstance(config, dict):
+            logger.error(f"渠道类型/配置非法拒绝保存: {channel_type!r}")
+            return False
         try:
             all_configs = self.load_all_configs()
             if self.last_load_error:
@@ -105,6 +109,11 @@ class ExternalAlertConfigPersistence:
         Returns:
             是否保存成功
         """
+        _valid = {'email', 'sms', 'webhook', 'dingtalk', 'desktop', 'sound'}
+        if not isinstance(configs, dict) or not configs or any(
+                k not in _valid or not isinstance(v, dict) for k, v in configs.items()):
+            logger.error("save_all_configs非法(空/未知渠道/非dict)拒绝清空")
+            return False
         try:
             # 创建备份
             self._create_backup()
@@ -126,6 +135,8 @@ class ExternalAlertConfigPersistence:
         """
         try:
             if not self.config_file.exists():
+                self.last_load_error = None
+                self.last_load_degraded = False
                 return {}
 
             with open(self.config_file, 'r', encoding='utf-8') as f:
@@ -338,14 +349,16 @@ class ExternalAlertConfigPersistence:
                 logger.warning("没有可用的备份文件")
                 return {}
 
-            # 使用最新的备份
-            latest_backup = backup_files[0]
-
-            with open(latest_backup, 'r', encoding='utf-8') as f:
-                configs = json.load(f)
-
-            logger.info(f"从备份恢复配置: {latest_backup}")
-            return configs
+            for _bf in backup_files:
+                try:
+                    with open(_bf, 'r', encoding='utf-8') as f:
+                        configs = json.load(f)
+                    if isinstance(configs, dict) and configs:
+                        logger.info(f"从备份恢复配置: {_bf}")
+                        return configs
+                except Exception:
+                    continue
+            return {}
 
         except Exception as e:
             logger.error(f"从备份恢复配置失败: {e}")

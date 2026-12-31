@@ -64,10 +64,12 @@ class FundService(CacheableService, ConfigurableService):
                     if fund_type:
                         fund_list = [f for f in fund_list if f.get('type') == fund_type]
                     self.last_list_attrs = dict(df.attrs)
-                    if fund_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                    if fund_list and __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs):
                         self.set_to_cache(cache_key, fund_list)
                     self._fund_list = fund_list
-                    self.last_error = None; self.last_list_degraded = False
+                    _deg = not __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs)
+                    self.last_error = (df.attrs.get('error') or 'partial_fund_list') if _deg else None
+                    self.last_list_degraded = _deg
                     logger.info(f"真实数据路径: 获取基金列表成功, 共 {len(fund_list)} 条")
                     return __import__('copy').deepcopy(fund_list)
                 self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_fund_list'

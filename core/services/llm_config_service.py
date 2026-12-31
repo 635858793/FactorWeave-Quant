@@ -214,13 +214,15 @@ class LLMConfigService(ConfigurableService):
         self._config_manager = None
         self._configs: Dict[LLMProvider, LLMConfig] = {}
         self._current_provider: Optional[LLMProvider] = None
+        self.last_load_error = None
 
     def _do_initialize(self) -> None:
         """初始化服务"""
         try:
             if self._config_manager is None:  # R6: 不覆盖注入的管理器(测试/隔离部署)
                 self._config_manager = get_llm_config_manager()
-            self._load_configs()
+            if not self._load_configs():
+                raise RuntimeError(f"LLM配置加载失败: {self.last_load_error}")
             logger.info(f"LLM配置服务初始化完成，已加载 {len(self._configs)} 个配置")
         except Exception as e:
             logger.error(f"LLM配置服务初始化失败: {e}")
@@ -248,7 +250,7 @@ class LLMConfigService(ConfigurableService):
             logger.warning(f"LLMConfigService _do_dispose 失败: {e}")
             raise  # 释放失败上抛,基类不置终态可重试
 
-    def _load_configs(self) -> None:
+    def _load_configs(self) -> bool:
         """从数据库加载配置"""
         try:
             configs_dict = self._config_manager.get_all_configs()
@@ -261,9 +263,14 @@ class LLMConfigService(ConfigurableService):
             _cur=LLMProvider(current_provider_str) if current_provider_str else None
             if _cur is not None and _cur not in _new: raise ValueError('当前提供商配置缺失')
             self._configs=_new; self._current_provider=_cur
-                
+            self.last_load_error = None
+            return True
+
         except Exception as e:
+            # 加载失败保留旧配置但标stale,不得报健康/成功
+            self.last_load_error = str(e)
             logger.error(f"从数据库加载LLM配置失败: {e}")
+            return False
 
     def get_provider_info(self, provider: LLMProvider) -> Optional[LLMProviderInfo]:
         """获取提供商信息(副本)"""
@@ -308,6 +315,8 @@ class LLMConfigService(ConfigurableService):
         """设置当前使用的提供商"""
         if provider not in self._configs:
             raise ValueError(f"提供商 {provider.value} 未配置,未切换")
+        if self._configs[provider].enabled is not True:
+            raise ValueError(f"提供商 {provider.value} 已禁用,拒绝设为当前(禁用开关不得是死开关)")
         
         if self._config_manager.set_current_provider(provider.value):
             self._current_provider = provider
@@ -326,10 +335,9 @@ class LLMConfigService(ConfigurableService):
         """测试连接"""
         config = self._configs.get(provider)
         if not config:
-            return {
-                'success': False,
-                'error': '配置不存在'
-            }
+            return {'success': False, 'error': '配置不存在'}
+        if config.enabled is not True:
+            return {'success': False, 'error': '提供商已禁用,拒绝真实调用'}
         
         try:
             # 连接测试前同样校验 base_url, 防 key 发往任意端点
@@ -464,7 +472,9 @@ class LLMConfigService(ConfigurableService):
     def get_api_key_for_provider(self, provider: LLMProvider) -> Optional[str]:
         """获取指定提供商的API密钥"""
         config = self._configs.get(provider)
-        return config.api_key if config else None
+        if not config or config.enabled is not True:
+            return None  # 禁用不交付密钥,防绕过开关真实调用计费
+        return config.api_key
 
     def get_api_key_for_current_provider(self) -> Optional[str]:
         """获取当前提供商的API密钥"""
@@ -482,7 +492,7 @@ class LLMConfigService(ConfigurableService):
         """健康检查"""
         return {
             'service': 'LLMConfigService',
-            'status': 'unverified' if self._configs and self._current_provider else 'degraded', 'verified': False,  # 有配置!=连接健康,health不发真请求
+            'status': 'unverified' if (self._configs and self._current_provider and not self.last_load_error and self._configs.get(self._current_provider) is not None and self._configs[self._current_provider].enabled is True) else 'degraded', 'last_load_error': self.last_load_error, 'verified': False,  # 有配置!=连接健康,health不发真请求
             'current_provider': self._current_provider.value if self._current_provider else None,
             'configured_providers': len(self._configs),
             'providers': [p.value for p in self._configs.keys()]
@@ -537,7 +547,7 @@ class LLMConfigService(ConfigurableService):
         try:
             success = self._config_manager.import_config(file_path)
             if success:
-                self._load_configs()
+                return self._load_configs()  # 重载失败不报全成功,内存仍旧配置
             return success
         except Exception as e:
             logger.error(f"导入配置失败: {e}")

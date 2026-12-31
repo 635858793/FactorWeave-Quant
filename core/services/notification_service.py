@@ -183,15 +183,15 @@ class NotificationHistoryRecord:
             'title': self.title,
             'content': self.content,
             'alert_level': self.alert_level.value,
-            'channels': self.channels,
+            'channels': __import__('copy').deepcopy(self.channels),
             'status': self.status.value,
             'created_time': self.created_time.isoformat() if self.created_time else None,
             'sent_time': self.sent_time.isoformat() if self.sent_time else None,
             'delivered_time': self.delivered_time.isoformat() if self.delivered_time else None,
             'error_message': self.error_message,
             'retry_count': self.retry_count,
-            'metadata': self.metadata,
-            'channel_results': self.channel_results
+            'metadata': __import__('copy').deepcopy(self.metadata),
+            'channel_results': __import__('copy').deepcopy(self.channel_results)
         }
 
 
@@ -1170,7 +1170,8 @@ class NotificationService(BaseService):
                                             if r['status'] == 'failed']
                         if message.channels:
                             with self._message_lock:
-                                self._pending_messages.append(message)
+                                if len(self._pending_messages) < int(self._notification_config.get('max_pending_messages',1000)):
+                                    self._pending_messages.append(message)
                     return failed_channels == 0
                 message.status = AlertStatus.FAILED
                 message.retry_count += 1
@@ -1641,6 +1642,10 @@ class NotificationService(BaseService):
             import threading
             
             config = channel.config
+            from core.bool_parsing import strict_bool as _sb
+            if not _sb(config.get("use_system_sound", True), default=True):
+                logger.info("Sound disabled by config, not played")
+                return False
             use_system_sound = config.get("use_system_sound", True)
             volume = config.get("volume", 0.8)
             sound_type = config.get("sound_type", "默认提示音")
@@ -1679,6 +1684,10 @@ class NotificationService(BaseService):
             
             def play_sound():
                 try:
+                    # 静音对所有平台生效(此前仅Windows分支判)
+                    if not get_beep_params(message.alert_level) and sound_type != "自定义声音文件":
+                        logger.info("Sound configured silent, not played")
+                        return False
                     system = platform.system()
                     
                     if system == "Windows":
@@ -1900,7 +1909,7 @@ class NotificationService(BaseService):
             
         except Exception as e:
             logger.error(f"Failed to get notification history stats: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def clear_notification_history(self, before_time: datetime = None) -> int:
         """清理通知历史记录

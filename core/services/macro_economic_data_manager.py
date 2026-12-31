@@ -832,7 +832,7 @@ class MacroEconomicDataManager:
 
         except Exception as e:
             logger.error(f"获取指标摘要失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def cleanup_cache(self):
         """清理缓存"""

@@ -1110,7 +1110,7 @@ class SecurityService(BaseService):
             if threat_level:
                 events = [e for e in events if e.threat_level == threat_level]
 
-            return __import__('copy').deepcopy(events[-limit:])
+            return __import__('copy').deepcopy(events[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def get_active_sessions(self) -> Dict[str, Dict[str, Any]]:
         """获取活跃会话"""

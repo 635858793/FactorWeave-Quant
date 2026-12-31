@@ -357,6 +357,7 @@ class MarketService(BaseService):
                 
                 if stock_list:
                     _new_stocks = {}
+                    _new_industry = {}
                     with self._stock_lock:
                         for stock_data in stock_list:
                             code = stock_data.get('code', '')
@@ -657,10 +658,12 @@ class MarketService(BaseService):
         """订阅行情: 无真实上游订阅通道时明示 local_only, 不假报已订阅实时源"""
         try:
             with self._quote_lock:
+                if len(self._quote_subscriptions) >= 5000 and symbol not in self._quote_subscriptions:
+                    return False
                 self._quote_subscriptions.add(symbol)
             self.last_subscribe_local_only = True
             logger.warning(f"Quote subscribed local-only (no upstream feed): {symbol}")
-            return True
+            return False  # 迭代127: 无上游通道不与真订阅同形报成功
 
         except Exception as e:
             logger.error(f"Failed to subscribe quote {symbol}: {e}")
@@ -670,8 +673,9 @@ class MarketService(BaseService):
         """取消订阅行情"""
         try:
             with self._quote_lock:
+                if symbol not in self._quote_subscriptions:
+                    return False
                 self._quote_subscriptions.discard(symbol)
-
             logger.info(f"Quote unsubscribed: {symbol}")
             return True
 
@@ -684,8 +688,13 @@ class MarketService(BaseService):
         quotes = []
         with self._quote_lock:
             for symbol in self._quote_subscriptions:
-                if symbol in self._quotes:
-                    quotes.append(self._quotes[symbol])
+                q = self._quotes.get(symbol)
+                if q is None:
+                    continue
+                _age = (datetime.now() - q.timestamp).total_seconds() if q.timestamp else None
+                if _age is None or _age < 0 or _age > 60:
+                    continue  # 与get_quote同一陈旧门
+                quotes.append(__import__('copy').deepcopy(q))
         return quotes
 
     # 自选股接口
@@ -835,6 +844,7 @@ class MarketService(BaseService):
                         logger.warning("刷新列表疑似截断,保留旧池不覆盖")
                         return False
                     _new_stocks = {}
+                    _new_industry = {}
                     with self._stock_lock:
                         for stock_data in stock_list:
                             code = stock_data.get('code', '')
@@ -864,12 +874,13 @@ class MarketService(BaseService):
                             _new_stocks[code] = stock
                             
                             if industry_code:
-                                self._industry_stocks[industry_code].add(code)
+                                _new_industry.setdefault(industry_code, set()).add(code)
                     
                     if not _new_stocks:
                         return False
                     with self._stock_lock:
                         self._stocks = _new_stocks
+                        self._industry_stocks = _new_industry  # 整表重建,旧行业成员不残留
                     self._market_metrics.last_update = datetime.now()
                     self._market_metrics.data_refresh_count += 1
                     self._market_metrics.total_stocks = len(self._stocks)

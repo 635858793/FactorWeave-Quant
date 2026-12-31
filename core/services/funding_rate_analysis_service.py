@@ -90,7 +90,7 @@ class FundingRateAnalysisService(BaseService):
             
             if kline_data and kline_data.data is not None and not kline_data.data.empty:
                 df = kline_data.data
-                if self._unified_cache is not None:
+                if self._unified_cache is not None and __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(getattr(df,'attrs',{})):
                     self._unified_cache.set(cache_key, df, ttl=timedelta(seconds=self._cache_ttl), namespace=self._cache_namespace)
                 logger.info(f"获取资金费率数据成功: {symbol}, {len(df)} 条")
                 return df

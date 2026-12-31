@@ -328,6 +328,7 @@ class SmartRecommendationEngine:
         try:
             with self._lock:
                 self.interactions.append(interaction)
+                del self.interactions[:-50000]
 
                 # 更新用户画像
                 self._update_user_profile(interaction)
@@ -362,6 +363,8 @@ class SmartRecommendationEngine:
         """添加内容项"""
         try:
             with self._lock:
+                if item.item_id not in self.content_items and len(self.content_items) >= 50000:
+                    self.content_items.pop(next(iter(self.content_items)))
                 self.content_items[item.item_id] = item
 
                 # 提取内容特征
@@ -424,8 +427,8 @@ class SmartRecommendationEngine:
             ORDER BY timestamp DESC
             """
             
-            if limit:
-                query += f" LIMIT {limit}"
+            _lim = 50000 if limit is None else (0 if limit==0 and not isinstance(limit,bool) else (_ for _ in ()).throw(ValueError('limit非法')) if isinstance(limit,bool) or not isinstance(limit,int) or limit<0 else min(limit,50000))
+            query += f" LIMIT {_lim}"
             
             # 执行查询
             result = db_manager.execute_query(query)
@@ -434,8 +437,8 @@ class SmartRecommendationEngine:
                 logger.warning("数据库中没有找到交互数据")
                 return 0
             
-            # 转换为 UserInteraction 对象
-            loaded_count = 0
+            self.interactions=[]; self.recommendation_cache.clear(); self.last_load_partial=False
+            loaded_count = 0; _failed=0
             for row in result:
                 try:
                     interaction = UserInteraction(
@@ -447,11 +450,13 @@ class SmartRecommendationEngine:
                         rating=row[5]
                     )
                     self.interactions.append(interaction)
+                    del self.interactions[:-50000]
                     loaded_count += 1
                 except Exception as e:
-                    logger.warning(f"解析交互记录失败: {e}")
+                    _failed+=1; logger.warning(f"解析交互记录失败: {e}")
                     continue
             
+            self.last_load_partial=bool(_failed)
             logger.info(f"成功从数据库加载 {loaded_count} 条交互数据")
             
             # 标记需要重新训练
@@ -493,8 +498,8 @@ class SmartRecommendationEngine:
             ORDER BY created_at DESC
             """
             
-            if limit:
-                query += f" LIMIT {limit}"
+            _lim = 50000 if limit is None else (0 if limit==0 and not isinstance(limit,bool) else (_ for _ in ()).throw(ValueError('limit非法')) if isinstance(limit,bool) or not isinstance(limit,int) or limit<0 else min(limit,50000))
+            query += f" LIMIT {_lim}"
             
             # 执行查询
             result = db_manager.execute_query(query)
@@ -503,8 +508,8 @@ class SmartRecommendationEngine:
                 logger.warning("数据库中没有找到内容项数据")
                 return 0
             
-            # 转换为 ContentItem 对象
-            loaded_count = 0
+            self.content_items={}; self.last_load_partial=False
+            loaded_count = 0; _failed=0
             for row in result:
                 try:
                     content_item = ContentItem(
@@ -521,6 +526,8 @@ class SmartRecommendationEngine:
                         created_at=datetime.fromisoformat(row[10]) if isinstance(row[10], str) else row[10],
                         updated_at=datetime.fromisoformat(row[11]) if isinstance(row[11], str) else row[11]
                     )
+                    if content_item.item_id not in self.content_items and len(self.content_items) >= 50000:
+                        self.content_items.pop(next(iter(self.content_items)))
                     self.content_items[content_item.item_id] = content_item
                     loaded_count += 1
                 except Exception as e:
@@ -529,11 +536,11 @@ class SmartRecommendationEngine:
             
             logger.info(f"成功从数据库加载 {loaded_count} 条内容项数据")
             
-            # 标记需要重新训练
             self._model_trained = False
-            
+            self.recommendation_cache.clear()  # 迭代128: 重载失效正缓存
+            self._bump_data_version()
             return loaded_count
-            
+
         except Exception as e:
             logger.error(f"从数据库加载内容项数据失败: {e}")
             import traceback
@@ -566,8 +573,8 @@ class SmartRecommendationEngine:
             ORDER BY last_active DESC
             """
             
-            if limit:
-                query += f" LIMIT {limit}"
+            _lim = 50000 if limit is None else (0 if limit==0 and not isinstance(limit,bool) else (_ for _ in ()).throw(ValueError('limit非法')) if isinstance(limit,bool) or not isinstance(limit,int) or limit<0 else min(limit,50000))
+            query += f" LIMIT {_lim}"
             
             # 执行查询
             result = db_manager.execute_query(query)
@@ -576,6 +583,7 @@ class SmartRecommendationEngine:
                 logger.warning("数据库中没有找到用户画像数据")
                 return 0
             
+            self.user_profiles={}; self.recommendation_cache.clear(); self.last_load_partial=False
             # 转换为 UserProfile 对象
             loaded_count = 0
             for row in result:
@@ -590,6 +598,8 @@ class SmartRecommendationEngine:
                         risk_tolerance=row[6] or "medium",
                         investment_horizon=row[7] or "medium"
                     )
+                    if user_profile.user_id not in self.user_profiles and len(self.user_profiles) >= 50000:
+                        self.user_profiles.pop(next(iter(self.user_profiles)))
                     self.user_profiles[user_profile.user_id] = user_profile
                     loaded_count += 1
                 except Exception as e:
@@ -597,7 +607,10 @@ class SmartRecommendationEngine:
                     continue
             
             logger.info(f"成功从数据库加载 {loaded_count} 条用户画像数据")
-            
+            self._model_trained = False
+            self.recommendation_cache.clear()
+            self._profile_version = getattr(self, '_profile_version', 0) + 1
+            self._bump_data_version()
             return loaded_count
             
         except Exception as e:
@@ -628,6 +641,8 @@ class SmartRecommendationEngine:
         """更新用户画像"""
         try:
             with self._lock:
+                if user_id not in self.user_profiles and len(self.user_profiles) >= 50000:
+                    self.user_profiles.pop(next(iter(self.user_profiles)))
                 if user_id not in self.user_profiles:
                     self.user_profiles[user_id] = UserProfile(
                         user_id=user_id,
@@ -637,10 +652,15 @@ class SmartRecommendationEngine:
 
                 profile = self.user_profiles[user_id]
 
-                # 更新字段
+                _allowed = {'activity_level','preferred_stocks','preferred_sectors',
+                            'preferred_indicators','preferred_timeframes','search_history',
+                            'risk_tolerance','investment_horizon','last_active'}
                 for field, value in updates.items():
-                    if hasattr(profile, field):
-                        setattr(profile, field, value)
+                    if field not in _allowed:
+                        continue  # 迭代128: 内部字段禁止外部改
+                    if isinstance(value, list):
+                        value = value[:1000]
+                    setattr(profile, field, value)
 
                 profile.last_updated = datetime.now()
                 self._profile_version = getattr(self, '_profile_version', 0) + 1
@@ -1129,6 +1149,10 @@ class SmartRecommendationEngine:
                 users.add(interaction.user_id)
                 items.add(interaction.item_id)
 
+            # 迭代127: 稠密矩阵格数预算,合法上限内防OOM(25k x 25k=6.25亿格)
+            _cells = max(len(users) * len(items), len(users) ** 2, len(items) ** 2)
+            if _cells > 20_000_000:
+                raise ValueError(f'推荐矩阵超格数预算拒绝物化: users={len(users)} items={len(items)} cells={_cells}')
             # 创建矩阵
             matrix_data = defaultdict(lambda: defaultdict(float))
 
@@ -1326,6 +1350,8 @@ class SmartRecommendationEngine:
             if cache_key in self.recommendation_cache:
                 recommendations = self.recommendation_cache[cache_key]
 
+                if not recommendations:
+                    del self.recommendation_cache[cache_key]; return None
                 # 检查是否过期
                 if recommendations and recommendations[0].expires_at:
                     if datetime.now() < recommendations[0].expires_at:
@@ -1343,11 +1369,15 @@ class SmartRecommendationEngine:
         """缓存推荐结果"""
         try:
             # 设置过期时间
+            if not recommendations:
+                return
             expires_at = datetime.now() + self.cache_ttl
             _copy=__import__('copy').deepcopy(recommendations)
             for rec in _copy:
                 rec.expires_at = expires_at
             self.recommendation_cache[cache_key] = _copy
+            while len(self.recommendation_cache) > 1000:
+                self.recommendation_cache.pop(next(iter(self.recommendation_cache)))
 
         except Exception as e:
             logger.error(f"缓存推荐失败: {e}")
@@ -1388,7 +1418,7 @@ class SmartRecommendationEngine:
 
         except Exception as e:
             logger.error(f"获取推荐统计失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def clear_cache(self):
         """清除推荐缓存"""
@@ -1440,6 +1470,16 @@ class SmartRecommendationEngine:
                 logger.error("模型文件无用户-物品矩阵,拒绝标记已训练")
                 self._model_trained = False
                 return False
+            # 迭代127: 形状一致性+格数预算,残缺模型不报已训练
+            _shape = getattr(_m, 'shape', (0, 0))
+            if max(_shape[0] * _shape[1], _shape[0] ** 2, _shape[1] ** 2) > 20_000_000:
+                logger.error("模型矩阵超格数预算拒绝加载"); self._model_trained = False; return False
+            for _k, _exp in (('user_similarity_matrix', (_shape[0], _shape[0])),
+                             ('content_similarity_matrix', (_shape[1], _shape[1]))):
+                _v = model_data.get(_k)
+                if _v is not None and tuple(getattr(_v, 'shape', ())) != _exp:
+                    logger.error(f"模型{_k}形状不一致拒绝标记已训练")
+                    self._model_trained = False; return False
             self.user_item_matrix = _m
             self.user_similarity_matrix = model_data.get('user_similarity_matrix')
             self.content_similarity_matrix = model_data.get('content_similarity_matrix')
@@ -1466,6 +1506,13 @@ class SmartRecommendationEngine:
             self.content_items.clear()
             self.interactions.clear()
 
+            # 迭代127: 同步清矩阵/模型,清理后旧矩阵不复活
+            self.user_item_matrix = None
+            self.user_similarity_matrix = None
+            self.content_similarity_matrix = None
+            self.svd_model = None
+            self.tfidf_vectorizer = None
+            self._model_version = getattr(self, '_model_version', 0) + 1
             # 重置状态
             self._model_trained = False
 

@@ -110,7 +110,7 @@ class IndustryService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        cache_key = f"industry_list_{source}"
+        cache_key = f"industry_list:{len(str(source))}:{source}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             self.last_query_error = None
@@ -132,8 +132,10 @@ class IndustryService(CacheableService, ConfigurableService):
                         'count': len(industries) if industries else 0
                     }
                 )
-                self.event_bus.publish(event)
-
+                try:
+                    self.event_bus.publish(event)
+                except Exception as _pe:
+                    logger.warning(f"行业事件发布失败不影响取数结果: {_pe}")
                 return industries if industries else []
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
@@ -158,7 +160,7 @@ class IndustryService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        cache_key = f"industry_stocks_{industry_code}_{source}"
+        cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             self.last_query_error = None
@@ -198,19 +200,21 @@ class IndustryService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        # 检查缓存
+        if isinstance(industry_codes,(str,bytes)) or not isinstance(industry_codes,(list,tuple)):
+            self.last_query_error='industry_codes须列表'; return {}
+        industry_codes=list(dict.fromkeys(str(c) for c in industry_codes))[:512]
         result = {}
         uncached_industries = []
         for industry_code in industry_codes:
-            cache_key = f"industry_stocks_{industry_code}_{source}"
+            cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
             cached_result = self.get_from_cache(cache_key)
             if cached_result is not None:
                 result[industry_code] = cached_result
             else:
                 uncached_industries.append(industry_code)
 
-        # 如果所有行业都有缓存，直接返回
         if not uncached_industries:
+            self.last_query_error=None; self.last_partial=False
             return result
 
         try:
@@ -221,12 +225,15 @@ class IndustryService(CacheableService, ConfigurableService):
 
                 # 缓存结果
                 for industry_code, stocks in batch_result.items():
-                    cache_key = f"industry_stocks_{industry_code}_{source}"
+                    cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
                     if stocks:
                         self.put_to_cache(cache_key, stocks)
                     result[industry_code] = stocks
-                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if any(batch_result.values()) else 'empty_result')
-
+                _missing = [c for c in uncached_industries if not batch_result.get(c)]
+                for _c in _missing:
+                    result.setdefault(_c, [])
+                self.last_partial = bool(_missing)
+                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (f'partial_missing:{_missing}' if _missing else None)
                 return result
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
@@ -267,8 +274,10 @@ class IndustryService(CacheableService, ConfigurableService):
                             'success': True
                         }
                     )
-                    self.event_bus.publish(event)
-
+                    try:
+                        self.event_bus.publish(event)
+                    except Exception as _pe:
+                        logger.warning(f"行业更新事件发布失败不影响更新结果: {_pe}")
                     logger.info(
                         f"Industry data updated successfully from {source}")
 

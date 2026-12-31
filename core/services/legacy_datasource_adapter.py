@@ -66,8 +66,9 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
             capabilities={
                 "markets": ["SH", "SZ"],
                 "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],
-                "real_time_support": True,
-                "historical_data": True
+                # 能力按实际方法实测,不无条件自报双True派错请求
+                "real_time_support": any(hasattr(self.legacy_source, m) for m in ('get_real_time_quotes','get_quote')),
+                "historical_data": any(hasattr(self.legacy_source, m) for m in ('get_kdata','get_historical_data'))
             }
         )
 
@@ -196,10 +197,12 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
                 )
             else:
                 logger.warning(f"传统数据源 {self.source_id} 不支持获取K线数据")
-                return pd.DataFrame()
+                self.last_error = 'unsupported_kdata'
+                _e = pd.DataFrame(); _e.attrs['error'] = 'unsupported_kdata'; return _e
         except Exception as e:
             logger.error(f"传统数据源 {self.source_id} 获取K线数据异常: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_real_time_quotes(self, symbols: List[str]) -> pd.DataFrame:
         """获取实时行情"""
@@ -212,25 +215,36 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
                 elif isinstance(quotes, dict):
                     return pd.DataFrame([quotes])
                 else:
-                    return pd.DataFrame()
+                    self.last_error = 'invalid_quotes_type'
+                    _e = pd.DataFrame(); _e.attrs['error'] = 'invalid_quotes_type'; return _e
             elif hasattr(self.legacy_source, 'get_quote'):
                 # 单个股票行情获取
                 quotes_list = []
+                _failed = []
                 for symbol in symbols:
                     try:
                         quote = self.legacy_source.get_quote(symbol)
                         if quote:
                             quotes_list.append(quote)
+                        else:
+                            _failed.append(symbol)
                     except Exception as e:
                         logger.warning(f"获取 {symbol} 实时行情失败: {e}")
+                        _failed.append(symbol)
                         continue
-                return pd.DataFrame(quotes_list)
+                _df = pd.DataFrame(quotes_list)
+                if _failed:
+                    _df.attrs['partial'] = True
+                    _df.attrs['failed_symbols'] = _failed
+                return _df
             else:
                 logger.warning(f"传统数据源 {self.source_id} 不支持获取实时行情")
-                return pd.DataFrame()
+                self.last_error = 'unsupported_real_time'
+                _e = pd.DataFrame(); _e.attrs['error'] = 'unsupported_real_time'; return _e
         except Exception as e:
             logger.error(f"传统数据源 {self.source_id} 获取实时行情异常: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _empty_df = pd.DataFrame(); _empty_df.attrs['error'] = str(e); return _empty_df
 
     def get_supported_frequencies(self) -> List[str]:
         """获取支持的频率列表"""
@@ -275,7 +289,7 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         if fn is None:
             return False, "底层数据源不支持配置验证"
         result = fn(config)
-        return result if isinstance(result, tuple) else (bool(result), "")
+        return result if isinstance(result, tuple) else (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result), "")
 
     def update_config(self, config: Dict[str, Any]) -> bool:
         """更新配置：转发底层，无底层实现返回False不空转假成功"""
@@ -283,7 +297,7 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         if fn is None:
             logger.warning(f"传统数据源 {self.source_id} 不支持配置更新，未应用")
             return False
-        return bool(fn(config))
+        return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(fn(config))
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

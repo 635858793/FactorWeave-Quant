@@ -711,7 +711,15 @@ class DynamicRiskAdjustmentEngine:
                 'current_params': self.current_params,
                 'current_strategy': self.current_strategy.value,
                 'learning_rate': self.learning_rate,
-                'adjustment_history': list(self.adjustment_history),
+                'adjustment_history': [
+                    {'timestamp': a.timestamp.isoformat(), 'strategy': a.strategy.value,
+                     'trigger': a.trigger.value,
+                     'before_params': __import__('copy').deepcopy(a.before_params),
+                     'after_params': __import__('copy').deepcopy(a.after_params),
+                     'market_conditions': __import__('copy').deepcopy(a.market_conditions),
+                     'performance_impact': a.performance_impact,
+                     'success': a.success, 'notes': a.notes}
+                    for a in self.adjustment_history],  # 迭代128: 存读同形往返
                 'performance_history': [
                     {
                         'timestamp': m.timestamp.isoformat(),
@@ -747,16 +755,29 @@ class DynamicRiskAdjustmentEngine:
             with open(filepath, 'rb') as f:
                 state_data = safe_load(f)
             
+            for _pk in ('base_params','current_params'):
+                _pv = state_data.get(_pk)
+                if _pv is not None:
+                    if not isinstance(_pv, dict) or any(
+                            isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v)
+                            for v in _pv.values()):
+                        raise ValueError(f'{_pk}含非有限/非数值拒绝加载毒化')
+            _lr = state_data.get('learning_rate', 0.01)
+            if isinstance(_lr,bool) or not isinstance(_lr,(int,float)) or not math.isfinite(_lr) or not (0 < _lr <= 1):
+                raise ValueError('learning_rate非法拒绝加载')
             self.base_params = state_data.get('base_params', self.base_params)
             self.current_params = state_data.get('current_params', self.current_params)
             self.current_strategy = AdjustmentStrategy(state_data.get('current_strategy', 'adaptive'))
-            self.learning_rate = state_data.get('learning_rate', 0.01)
+            self.learning_rate = _lr
             
             # 重建历史记录
             self.adjustment_history = deque(maxlen=1000)
             for adj_data in state_data.get('adjustment_history', []):
+                _adj_ts = datetime.fromisoformat(adj_data['timestamp']) if isinstance(adj_data, dict) else adj_data.timestamp
+                if _adj_ts > datetime.now(_adj_ts.tzinfo) + timedelta(seconds=60):
+                    raise ValueError('调整历史未来时间戳拒绝加载')
                 adj = AdjustmentHistory(
-                    timestamp=datetime.fromisoformat(adj_data['timestamp']),
+                    timestamp=_adj_ts,
                     strategy=AdjustmentStrategy(adj_data['strategy']),
                     trigger=AdjustmentTrigger(adj_data['trigger']),
                     before_params=adj_data['before_params'],

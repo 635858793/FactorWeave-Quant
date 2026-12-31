@@ -169,6 +169,8 @@ class EnhancedRealtimeDataManager:
 
         if not symbols or not data_types:
             raise ValueError("空订阅不报成功:symbols/data_types不能为空")
+        if source_plugin_id and source_plugin_id not in self.realtime_plugins:
+            raise ValueError(f"指定插件不存在拒绝静默改用默认插件: {source_plugin_id}")
         errors = []
         done = []  # (plugin_id, symbol) 已成功项,失败时回滚防孤儿订阅
         try:
@@ -289,13 +291,13 @@ class EnhancedRealtimeDataManager:
         # R290 修复：插件签名统一为 (symbols, callback)，勿传 data_type（适配器自带）
         success = plugin.subscribe_realtime_data([symbol], adapter)
 
-        if not success:
+        if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(success):
             error_msg = f"Callback 模式订阅失败，插件 {plugin_id} 返回 False，无法订阅 {symbol} 的 {data_type.value} 数据"
             logger.error(error_msg)
             raise RuntimeError(error_msg)
 
         self._ensure_subscription_status(plugin_id)
-        subscription_key = f"{plugin_id}_{data_type.value}"
+        subscription_key = f"{plugin_id}_{data_type.value}_{symbol}"  # 迭代127: 键含symbol防退订串号
         self.subscription_status[plugin_id][subscription_key] = True
         logger.info(f"Callback 模式订阅成功: {symbol}, 插件: {plugin_id}, 类型: {data_type.value}")
 
@@ -456,7 +458,7 @@ class EnhancedRealtimeDataManager:
                 capabilities = plugin.get_capabilities()
                 logger.debug(f"插件 {plugin_id} 的能力: {capabilities}")
                 if required_capability:
-                    if capabilities.get(required_capability, False):
+                    if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(capabilities.get(required_capability, False)):
                         logger.info(f"找到匹配的插件: {plugin_id}，能力: {required_capability}")
                         return plugin_id
                     else:
@@ -559,14 +561,15 @@ class EnhancedRealtimeDataManager:
     async def _poll_realtime_data(self, plugin_id: str, plugin: IDataSourcePlugin, symbols: List[str], data_type: DataType, asset_type: AssetType):
         """轮询实时数据"""
         self._ensure_subscription_status(plugin_id)
-        subscription_key = f"{plugin_id}_{data_type.value}"
-        self.subscription_status[plugin_id][subscription_key] = True
-
-        while self.subscription_status[plugin_id].get(subscription_key, False):
+        _keys = {sym: f"{plugin_id}_{data_type.value}_{sym}" for sym in symbols}
+        for _k in _keys.values():
+            self.subscription_status[plugin_id][_k] = True
+        while any(self.subscription_status[plugin_id].get(_k, False) for _k in _keys.values()):
             try:
-                # 获取实时数据
-                if hasattr(plugin, 'get_real_time_data'):
-                    raw_data = plugin.get_real_time_data(symbols)
+                _alive = [sym for sym, _k in _keys.items()
+                          if self.subscription_status[plugin_id].get(_k, False)]
+                if hasattr(plugin, 'get_real_time_data') and _alive:
+                    raw_data = plugin.get_real_time_data(_alive)
                     if raw_data is not None and not raw_data.empty:
                         await self._process_realtime_data(plugin_id, raw_data, data_type)
 
@@ -580,12 +583,13 @@ class EnhancedRealtimeDataManager:
     async def _poll_tick_data(self, plugin_id: str, plugin: IDataSourcePlugin, symbols: List[str], asset_type: AssetType):
         """轮询Tick数据"""
         self._ensure_subscription_status(plugin_id)
-        subscription_key = f"{plugin_id}_tick"
-        self.subscription_status[plugin_id][subscription_key] = True
-
-        while self.subscription_status[plugin_id].get(subscription_key, False):
+        _keys = {sym: f"{plugin_id}_tick_data_{sym}" for sym in symbols}
+        for _k in _keys.values():
+            self.subscription_status[plugin_id][_k] = True
+        while any(self.subscription_status[plugin_id].get(_k, False) for _k in _keys.values()):
             try:
-                for symbol in symbols:
+                for symbol in [sym for sym, _k in _keys.items()
+                               if self.subscription_status[plugin_id].get(_k, False)]:
                     if hasattr(plugin, 'get_tick_data'):
                         # 获取最近的Tick数据
                         end_time = datetime.now()
@@ -604,12 +608,13 @@ class EnhancedRealtimeDataManager:
     async def _poll_order_book_data(self, plugin_id: str, plugin: IDataSourcePlugin, symbols: List[str], asset_type: AssetType):
         """轮询订单簿数据"""
         self._ensure_subscription_status(plugin_id)
-        subscription_key = f"{plugin_id}_orderbook"
-        self.subscription_status[plugin_id][subscription_key] = True
-
-        while self.subscription_status[plugin_id].get(subscription_key, False):
+        _keys = {sym: f"{plugin_id}_order_book_{sym}" for sym in symbols}
+        for _k in _keys.values():
+            self.subscription_status[plugin_id][_k] = True
+        while any(self.subscription_status[plugin_id].get(_k, False) for _k in _keys.values()):
             try:
-                for symbol in symbols:
+                for symbol in [sym for sym, _k in _keys.items()
+                               if self.subscription_status[plugin_id].get(_k, False)]:
                     if hasattr(plugin, 'get_order_book'):
                         order_book = plugin.get_order_book(symbol, datetime.now(), asset_type)
                         if order_book:
@@ -672,7 +677,31 @@ class EnhancedRealtimeDataManager:
 
                 if not standard_tick:
                     continue
-
+                # 迭代127: tick自带symbol不一致丢弃;源时间门;指纹去重防60s窗口重复发布
+                _tsym = standard_tick.get('symbol') or standard_tick.get('stock_code')
+                if _tsym and str(_tsym) != str(symbol):
+                    continue
+                _raw_ts = standard_tick.get('timestamp') or standard_tick.get('time') or standard_tick.get('datetime')
+                if _raw_ts is None:
+                    continue  # 无源时间不冒充实时发布
+                try:
+                    _ts = _raw_ts if isinstance(_raw_ts, datetime) else datetime.fromisoformat(str(_raw_ts).replace('Z', '+00:00'))
+                    _age = (datetime.now(_ts.tzinfo) - _ts).total_seconds()
+                except Exception:
+                    continue
+                if _age < -60 or _age > 300:
+                    continue
+                _seen = self.__dict__.setdefault('_tick_seen', {})
+                _skey = (plugin_id, symbol)
+                _bucket = _seen.setdefault(_skey, {})
+                _fp = hash(repr(sorted((str(k), repr(v)) for k, v in standard_tick.items())))
+                if _fp in _bucket:
+                    continue
+                _bucket[_fp] = True
+                while len(_bucket) > 5000:
+                    _bucket.pop(next(iter(_bucket)), None)
+                while len(_seen) > 5000:
+                    _seen.pop(next(iter(_seen)), None)
                 should_validate = self.data_validator is not None
                 is_valid = True
                 if should_validate:
@@ -855,11 +884,10 @@ class EnhancedRealtimeDataManager:
             if source_plugin_id and plugin_id != source_plugin_id:
                 continue
             _matched=True
-            keys = [f"{plugin_id}_{dt.value}" for dt in data_types
-                    if self.subscription_status.get(plugin_id, {}).get(f"{plugin_id}_{dt.value}")]
+            keys = [f"{plugin_id}_{dt.value}_{sym}" for dt in data_types for sym in symbols
+                    if f"{plugin_id}_{dt.value}_{sym}" in self.subscription_status.get(plugin_id, {})]
             if not keys:
-                # 本地已False但远端可能残留:仍调远端退订核回执
-                keys=[f"{plugin_id}_{dt.value}" for dt in data_types]
+                continue  # 迭代127: 本地无订阅记录不调远端不翻他人状态
             unsub = getattr(plugin, 'unsubscribe_realtime_data', None)
             if unsub is None:
                 errors.append(f"插件 {plugin_id} 无退订方法,远端订阅可能残留")
@@ -876,6 +904,9 @@ class EnhancedRealtimeDataManager:
             for subscription_key in keys:
                 self.subscription_status[plugin_id][subscription_key] = False
                 logger.info(f"已停止插件 {plugin_id} 的 {subscription_key} 数据订阅")
+        if not any(f"{pid}_{dt.value}_{sym}" in self.subscription_status.get(pid, {})
+                   for pid in self.realtime_plugins for dt in data_types for sym in symbols):
+            raise ValueError("本地无此订阅记录,退订拒绝假成功")
         if errors:
             raise RuntimeError(f"退订未完全成功: {'; '.join(errors)}")
 
@@ -888,7 +919,7 @@ class EnhancedRealtimeDataManager:
         buffer = self.data_buffers.get(symbol, deque())
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(list(buffer)[-limit:]) if buffer else []
+        return __import__('copy').deepcopy(list(buffer)[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []) if buffer else []
 
     def _flush_buffered_data(self, symbol: str, keep_last: int = 10) -> None:
         """
@@ -1088,7 +1119,13 @@ class EnhancedRealtimeDataManager:
             }
         
         self._fallback_stats[symbol]['total_fallbacks'] += 1
-        self._fallback_stats[symbol]['reasons'].append(reason)
+        _rs = self._fallback_stats[symbol]['reasons']
+        _rs.append(reason)
+        del _rs[:-50]
+        while len(self._fallback_stats) > 5000:
+            self._fallback_stats.pop(next(iter(self._fallback_stats)), None)
+        while len(self.data_buffers) > 5000:
+            self.data_buffers.pop(next(iter(self.data_buffers)), None)
         
         logger.warning(f"降级记录：{symbol}, 原因：{reason}, 总次数：{self._fallback_stats[symbol]['total_fallbacks']}")
     

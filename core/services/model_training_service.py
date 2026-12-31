@@ -327,7 +327,7 @@ class ModelTrainingService(BaseService):
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM training_tasks")
+                    cursor.execute("SELECT * FROM training_tasks ORDER BY created_at DESC LIMIT 1000")  # 迭代129: 启动不全表物化
                     rows = cursor.fetchall()
 
                     for row in rows:
@@ -386,7 +386,7 @@ class ModelTrainingService(BaseService):
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM model_versions")
+                    cursor.execute("SELECT * FROM model_versions ORDER BY created_at DESC LIMIT 1000")
                     rows = cursor.fetchall()
 
                     for row in rows:
@@ -399,7 +399,7 @@ class ModelTrainingService(BaseService):
                             'training_task_id': row[4],
                             'performance_metrics': json.loads(row[5]) if row[5] else {},
                             'config': json.loads(row[6]) if row[6] else {},
-                            'is_current': bool(row[7]),
+                            'is_current': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[7]),
                             'created_at': row[8],
                             'created_by': row[9],
                             'description': row[10]
@@ -2212,6 +2212,7 @@ class ModelTrainingService(BaseService):
         }
 
     def get_training_logs(self, task_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         获取训练日志
 

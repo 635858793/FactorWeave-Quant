@@ -17,16 +17,16 @@ class NegativeCache:
         self._lock = threading.Lock()
 
     def add(self, key, ttl: float = None, reason: str = "empty_or_error"):
+        _ttl=self.default_ttl if ttl is None else ttl
+        if isinstance(_ttl,bool) or not isinstance(_ttl,(int,float)) or not math.isfinite(_ttl) or _ttl<=0: return
         with self._lock:
-            if len(self._expiry) >= self.max_entries:
+            if key not in self._expiry and len(self._expiry) >= self.max_entries:
                 now = time.monotonic()
                 for k in [k for k, exp in self._expiry.items() if exp <= now]:
                     del self._expiry[k]; self._reasons.pop(k, None)
                 while len(self._expiry) >= self.max_entries:
                     oldest = min(self._expiry, key=self._expiry.get)
                     del self._expiry[oldest]; self._reasons.pop(oldest, None)
-            _ttl=self.default_ttl if ttl is None else ttl
-            if isinstance(_ttl,bool) or not isinstance(_ttl,(int,float)) or not math.isfinite(_ttl) or _ttl<=0: return
             self._expiry[key] = time.monotonic() + _ttl
             self._reasons[key] = reason
 
