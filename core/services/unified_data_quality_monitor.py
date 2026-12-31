@@ -675,6 +675,8 @@ class UnifiedDataQualityMonitor:
             latest_time = timestamps.max()
             current_time = datetime.now()
 
+            if pd.isna(latest_time):
+                return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=0.0, passed=False, issues=[], details={'message': '时间全NaT及时性未知', 'unknown': True})
             # 计算数据延迟
             if pd.notna(latest_time):
                 delay_minutes = (current_time - latest_time).total_seconds() / 60
@@ -684,7 +686,10 @@ class UnifiedDataQualityMonitor:
                 details['delay_minutes'] = delay_minutes
                 details['threshold_minutes'] = threshold_minutes
 
-                if delay_minutes > threshold_minutes:
+                if delay_minutes < -1:
+                    details['unknown'] = True
+                    timeliness_score = 0.0  # 未来时间戳不给满分
+                elif delay_minutes > threshold_minutes:
                     level = QualityIssueLevel.HIGH if delay_minutes > threshold_minutes * 2 else QualityIssueLevel.MEDIUM
                     issues.append(QualityIssue(
                         issue_id=f"data_delay_{int(time.time())}",

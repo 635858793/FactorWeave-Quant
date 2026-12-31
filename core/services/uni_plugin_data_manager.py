@@ -558,8 +558,11 @@ class UniPluginDataManager:
             
             # 新鲜度门:陈旧/年龄未知不冒充当前,留待回源刷新(容忍天数待主人定,默认7天可调)
             _tol = float(params.get('fundamental_stale_tolerance_days', 7))
+            import math as _m
             db_results = {s: d for s, d in db_results.items()
-                          if d.get('_stale_days') is not None and d['_stale_days'] <= _tol}
+                          if isinstance(d.get('_stale_days'),(int,float)) and not isinstance(d.get('_stale_days'),bool)
+                          and _m.isfinite(d['_stale_days']) and _m.isfinite(_tol)
+                          and -1 <= d['_stale_days'] <= _tol}
             # 缓存数据库结果
             for symbol, fundamental_data in db_results.items():
                 context = RequestContext(
@@ -650,8 +653,10 @@ class UniPluginDataManager:
                     logger.info(f"[DATABASE-QUERY] 开始查询基本面数据: {symbol}, asset_type={context.asset_type.value}")
                     db_result = self._load_fundamental_from_database(symbol, context.asset_type)
                     _tol = float(params.get('fundamental_stale_tolerance_days', 7))
-                    if db_result and (db_result.get('_stale_days') is None
-                                      or db_result['_stale_days'] > _tol):
+                    import math as _m
+                    _sd = db_result.get('_stale_days') if db_result else None
+                    if db_result and not (isinstance(_sd,(int,float)) and not isinstance(_sd,bool)
+                                          and _m.isfinite(_sd) and _m.isfinite(_tol) and -1 <= _sd <= _tol):
                         logger.info(f"[DATABASE-STALE] 基本面陈旧/年龄未知(_stale_days={db_result.get('_stale_days')}),回源刷新: {symbol}")
                         context.stale_db_fallback = db_result
                         db_result = None
@@ -800,7 +805,7 @@ class UniPluginDataManager:
             _cache_floor = max(0.6, min(1.0, float(getattr(context, 'quality_requirement', 0.6) or 0.6)))
             _is_partial = (getattr(context, 'partial_delivery', False)
                            or (isinstance(result, pd.DataFrame)
-                               and (result.attrs.get('partial') or result.attrs.get('complete') is False
+                               and (result.attrs.get('partial') or (result.attrs.get('complete') is False or str(result.attrs.get('complete')).strip().lower() in ('false','0'))
                                     or result.attrs.get('degraded') or result.attrs.get('is_degraded')
                                     or result.attrs.get('stale') or result.attrs.get('error')))
                            or (isinstance(result, dict) and (result.get('_degraded') or result.get('_error')
@@ -961,6 +966,8 @@ class UniPluginDataManager:
             _reg = self._unified_cache.get('__cache_sources__', namespace=self._cache_namespace)
             if isinstance(_reg, dict):
                 self._cache_sources = {**_reg, **self._cache_sources}
+                while len(self._cache_sources) > 512:
+                    self._cache_sources.pop(next(iter(self._cache_sources)))
         except Exception as e:
             logger.warning(f"缓存源登记加载失败,无登记条目不交付: {e}")
             self._cache_sources = {}
@@ -984,22 +991,25 @@ class UniPluginDataManager:
             if self._unified_cache is None:
                 return
             _a = getattr(result,'attrs',{}) or {}
-            if (result is None or (hasattr(result,'empty') and result.empty)
+            if (result is None or (isinstance(result,(dict,list,tuple,set)) and len(result)==0)
+                    or (hasattr(result,'empty') and result.empty)
                     or _a.get('partial') or _a.get('degraded') or _a.get('is_degraded')
-                    or _a.get('stale') or _a.get('error') or _a.get('complete') is False
+                    or _a.get('stale') or _a.get('error') or (_a.get('complete') is False or str(_a.get('complete')).strip().lower() in ('false','0'))
                     or (isinstance(result,dict) and (result.get('_degraded') or result.get('_error')
-                        or result.get('degraded') or result.get('error') or result.get('partial')))):
+                        or result.get('degraded') or result.get('error') or result.get('partial')
+                        or result.get('stale') or (result.get('complete') is False or str(result.get('complete')).strip().lower() in ('false','0'))))):
                 return
+            # 先确认缓存值写入成功再登记来源,失败登记会指向不存在/旧值
+            if not self._unified_cache.set(cache_key, result, ttl=self._cache_ttl, namespace=self._cache_namespace):
+                logger.warning(f"缓存写入失败,不登记来源: {cache_key}")
+                return
+            self._load_cache_sources()
             if source_plugin_id:
                 self._cache_sources[cache_key] = source_plugin_id
             else:
                 self._cache_sources.pop(cache_key, None)
-            self._load_cache_sources()
-            if source_plugin_id:
-                self._cache_sources[cache_key] = source_plugin_id
             while len(self._cache_sources) > 512:
                 self._cache_sources.pop(next(iter(self._cache_sources)))
-            self._unified_cache.set(cache_key, result, ttl=self._cache_ttl, namespace=self._cache_namespace)
             try:
                 self._unified_cache.set('__cache_sources__', dict(self._cache_sources),
                                         ttl=self._cache_ttl, namespace=self._cache_namespace)
@@ -1132,12 +1142,20 @@ class UniPluginDataManager:
                 if _adj and 'adj_type' in df.columns:
                     _want={'forward':'qfq','backward':'hfq'}.get(str(_adj).lower(),str(_adj).lower())
                     df = df[df['adj_type'].astype(str).str.lower()==_want]
-            _count = params.get('count') or getattr(context,'count',None)
-            if _count and not (start_date or end_date):
-                if df is None or len(df) < int(_count):
+            _count = params.get('count')
+            if _count is None:
+                _count = getattr(context,'count',None)
+            if _count is not None and not (start_date or end_date):
+                try:
+                    from core.limit_validation import validate_limit as _vl
+                    _count = _vl(_count, max_limit=100000, allow_zero=False, name='count')
+                except ValueError:
+                    logger.warning(f"[DATABASE-COUNT] count非法拒绝DB直读: {_count!r} {symbol}")
+                    return None
+                if df is None or len(df) < _count:
                     logger.info(f"[DATABASE-COVERAGE] DB条数不足 count={_count} have={0 if df is None else len(df)}: {symbol}")
                     return None
-                df = df.tail(int(_count)).reset_index(drop=True)
+                df = df.tail(_count).reset_index(drop=True)
             if df is not None and not df.empty and end_date is None:
                 _tscol = 'timestamp' if 'timestamp' in df.columns else 'datetime'
                 _last = pd.to_datetime(df[_tscol], errors='coerce').max()
@@ -1448,7 +1466,7 @@ class UniPluginDataManager:
                     persist_state = self._persist_fetched_data(
                         context, params, result, validation_result)
                     context.persist_state = persist_state
-                    if isinstance(result, pd.DataFrame) and result.attrs.get('complete') is False:
+                    if isinstance(result, pd.DataFrame) and (result.attrs.get('complete') is False or str(result.attrs.get('complete')).strip().lower() in ('false','0')):
                         result.attrs['partial'] = True
                         context.partial_delivery = True
                         logger.warning(f" 插件 {plugin_id} 返回半成品历史(complete=False,{result.attrs.get('partial_reason')}),真行交付但完整性单独记账")

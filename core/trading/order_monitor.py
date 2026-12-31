@@ -122,7 +122,9 @@ class OrderMonitor:
     def _reload_active_orders(self):
         try:
             for _o in self.repository.get_active_orders():
-                self._order_create_times.setdefault(_o.order_id, _o.create_time)
+                _k=(str(getattr(_o,'account_id','') or ''),str(getattr(getattr(_o,'asset_type',None),'value',getattr(_o,'asset_type','')) or ''),_o.order_id)
+                if _k not in self._order_create_times and len(self._order_create_times)>=10000: self._tracking_evicted=getattr(self,'_tracking_evicted',0)+1; continue
+                self._order_create_times.setdefault(_k, _o.create_time)
         except Exception as e:
             self.last_check_error = f'reload_active_failed:{e}'
             logger.error(self.last_check_error)
@@ -141,19 +143,19 @@ class OrderMonitor:
         return True
 
     def stop_monitoring(self) -> bool:
-        """停止监控"""
+        _subs=[('order_created',self._on_order_created),('order_submitted',self._on_order_submitted),('order_filled',self._on_order_filled),('order_partially_filled',self._on_order_partially_filled),('order_cancelled',self._on_order_cancelled),('order_submitted_failed',self._on_order_submitted_failed),('order_updated',self._on_order_updated)]
         self._monitoring_enabled = False
+        _done=[]
         try:
-            self.event_bus.unsubscribe('order_created', self._on_order_created)
-            self.event_bus.unsubscribe('order_submitted', self._on_order_submitted)
-            self.event_bus.unsubscribe('order_filled', self._on_order_filled)
-            self.event_bus.unsubscribe('order_partially_filled', self._on_order_partially_filled)
-            self.event_bus.unsubscribe('order_cancelled', self._on_order_cancelled)
-            self.event_bus.unsubscribe('order_submitted_failed', self._on_order_submitted_failed)
-            self.event_bus.unsubscribe('order_updated', self._on_order_updated)
+            for _n,_h in _subs:
+                self.event_bus.unsubscribe(_n,_h); _done.append((_n,_h))
         except Exception as e:
             logger.error(f"取消订阅事件失败: {e}")
+            for _n,_h in _done:
+                try: self.event_bus.subscribe(_n,_h)
+                except Exception: pass
             self._monitoring_enabled = True
+            self.last_check_error=f'stop_monitoring_partial:{e}'
             return False
         logger.info("订单监控已停止"); return True
 
@@ -188,6 +190,8 @@ class OrderMonitor:
         - 大幅减少数据库查询
         """
         if not self._monitoring_enabled:
+            self.last_check_error = 'monitoring_disabled'
+            self.last_check_assessed = False
             return []
 
         try:
@@ -201,7 +205,8 @@ class OrderMonitor:
 
             # 检查待处理超时
             pending_timeout = self._config['pending_timeout']
-            for order_id, create_time in self._order_create_times.items():
+            for _key, create_time in self._order_create_times.items():
+                order_id = _key[2] if isinstance(_key,tuple) else _key
                 elapsed = (now - create_time).total_seconds()
                 if elapsed > pending_timeout:
                     orders_to_check.append(order_id)
@@ -210,8 +215,10 @@ class OrderMonitor:
             self._reload_active_orders()
             _reload_failed = self.last_check_error not in (None, _err_before) or (
                 self.last_check_error and str(self.last_check_error).startswith('reload_active_failed'))
-            for order_id in list(self._order_create_times.keys()):
-                order = self.repository.get_order(order_id, raise_on_error=True)
+            for _key in list(self._order_create_times.keys()):
+                order_id = _key[2] if isinstance(_key,tuple) else _key
+                _acct = _key[0] if isinstance(_key,tuple) and _key[0] else None
+                order = self.repository.get_order(order_id, raise_on_error=True, account_id=_acct)
                 if order and order.is_active:
                     for _a in self._check_order_timeout(order, now) + self._check_abnormal_orders([order]):
                         _k = (getattr(order,'account_id',None), _a.order_id, _a.alert_type)
@@ -338,13 +345,15 @@ class OrderMonitor:
             ]
 
             _now = datetime.now()
-            for order_id in list(self._order_create_times.keys()):
-                order = self.repository.get_order(order_id)
+            for _key in list(self._order_create_times.keys()):
+                order_id = _key[2] if isinstance(_key,tuple) else _key
+                _acct = _key[0] if isinstance(_key,tuple) and _key[0] else None
+                order = self.repository.get_order(order_id, account_id=_acct)
                 if order and order.order_status in completed_statuses:
-                    del self._order_create_times[order_id]
-                elif order is None and (_now - self._order_create_times[order_id]).total_seconds() > 86400:
+                    del self._order_create_times[_key]
+                elif order is None and (_now - self._order_create_times[_key]).total_seconds() > 86400:
                     # 已删/查不到的订单条目超龄摘除,防无界+每轮全表查单
-                    del self._order_create_times[order_id]
+                    del self._order_create_times[_key]
                     self._tracking_evicted = getattr(self, '_tracking_evicted', 0) + 1
 
         except Exception as e:
@@ -461,8 +470,11 @@ class OrderMonitor:
 
             # 检查待处理订单数量(分页拉全:单页1000静默截断计数失真,迭代109)
             def _paged_count(_status, _since=None):
-                return len(self.repository.iter_orders(OrderQuery(
-                    order_status=_status, start_time=_since)))
+                try:
+                    return len(self.repository.iter_orders(OrderQuery(
+                        order_status=_status, start_time=_since, sort_order='asc'), max_total=100000))
+                except RuntimeError:
+                    return 100001  # 超上限本身即数量告警,不在最该告警时失明
             pending_count = _paged_count(OrderStatus.PENDING)
             pending_orders = [None] * pending_count
 
@@ -542,7 +554,7 @@ class OrderMonitor:
         import copy as _copy
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return _copy.deepcopy(list(self._alerts)[-limit:])
+        return _copy.deepcopy(list(self._alerts)[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def get_alerts_by_order(self, order_id: str) -> List[OrderAlert]:
         """获取订单告警"""
@@ -554,7 +566,7 @@ class OrderMonitor:
         import copy as _copy
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return _copy.deepcopy([alert for alert in self._alerts if alert.alert_level == level][-limit:])
+        return _copy.deepcopy([alert for alert in self._alerts if alert.alert_level == level][-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def clear_old_alerts(self, days: int = 7):
         """清理旧告警"""
@@ -584,7 +596,7 @@ class OrderMonitor:
             # 统计最近1小时订单
             # 一次拉取分桶,不重复深分页(游标拉全)
             daily_orders = [o for o in self.repository.iter_orders(
-                OrderQuery(start_time=one_day_ago)) if o.create_time >= one_day_ago]
+                OrderQuery(start_time=one_day_ago, sort_order='asc')) if o.create_time >= one_day_ago]
             recent_orders = [o for o in daily_orders if o.create_time >= one_hour_ago]
 
             # 统计告警
@@ -678,28 +690,38 @@ class OrderMonitor:
         logger.info(f"订单监控器配置已更新: {_pending}")
         return True
 
+    @staticmethod
+    def _evkey(event, order_id):
+        _d = getattr(event,'data',None) or {}
+        _acct = getattr(event,'account_id',None) or (_d.get('account_id') if isinstance(_d,dict) else None) or ''
+        _at = getattr(event,'asset_type',None) or (_d.get('asset_type') if isinstance(_d,dict) else None) or ''
+        return (str(_acct), str(getattr(_at,'value',_at)), order_id)
     def _on_order_created(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单创建事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单创建事件: {order_id}")
 
         # 优化：立即记录订单创建时间，用于后续超时检查
-        if order_id not in self._order_create_times and len(self._order_create_times) >= 10000:
+        _key = self._evkey(event, order_id)
+        if _key not in self._order_create_times and len(self._order_create_times) >= 10000:
             _oldest = min(self._order_create_times, key=self._order_create_times.get)
             del self._order_create_times[_oldest]
             self._tracking_evicted = getattr(self, '_tracking_evicted', 0) + 1
-        self._order_create_times[order_id] = datetime.now()
+        self._order_create_times.setdefault(_key, datetime.now())
 
     def _on_order_submitted(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单提交事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单提交事件: {order_id}")
 
-        # 优化：订单已提交，更新创建时间为提交时间
-        if order_id in self._order_create_times:
-            self._order_create_times[order_id] = datetime.now()
+        _k=self._evkey(event,order_id)
+        if _k in self._order_create_times or len(self._order_create_times)<10000: self._order_create_times.setdefault(_k, datetime.now())
+        else: self._tracking_evicted=getattr(self,'_tracking_evicted',0)+1
 
     def _on_order_updated(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单更新事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单更新事件: {order_id}")
@@ -730,15 +752,17 @@ class OrderMonitor:
             logger.error(f"处理订单更新事件失败: {e}")
 
     def _on_order_filled(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单成交事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单成交事件: {order_id}")
 
         # 优化：订单已成交，从跟踪列表中移除
-        if order_id in self._order_create_times:
-            del self._order_create_times[order_id]
+        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+            del self._order_create_times[_k]
 
     def _on_order_partially_filled(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单部分成交事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单部分成交事件: {order_id}")
@@ -776,15 +800,17 @@ class OrderMonitor:
             logger.error(f"处理订单部分成交事件失败: {e}")
 
     def _on_order_cancelled(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单取消事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         logger.debug(f"监控器收到订单取消事件: {order_id}")
 
         # 优化：订单已取消，从跟踪列表中移除
-        if order_id in self._order_create_times:
-            del self._order_create_times[order_id]
+        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+            del self._order_create_times[_k]
 
     def _on_order_submitted_failed(self, event):
+        if getattr(self,"_disposed",False) or not getattr(self,"_monitoring_enabled",False): return
         """订单提交失败事件处理（事件驱动：立即响应）"""
         order_id = event.order_id if hasattr(event, 'order_id') else event.data.get('order_id')
         error = event.error if hasattr(event, 'error') else event.data.get('error')
@@ -792,8 +818,8 @@ class OrderMonitor:
         logger.warning(f"监控器收到订单提交失败事件: {order_id} - {error}")
 
         # 优化：订单提交失败，从跟踪列表中移除
-        if order_id in self._order_create_times:
-            del self._order_create_times[order_id]
+        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+            del self._order_create_times[_k]
 
         # 创建告警
         alert = OrderAlert(

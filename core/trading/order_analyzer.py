@@ -179,7 +179,7 @@ class OrderAnalyzer:
         也不无界全量进内存。"""
         try:
             return self.repository.iter_orders(OrderQuery(
-                stock_code=stock_code, start_time=start_time, end_time=end_time),
+                stock_code=stock_code, start_time=start_time, end_time=end_time, sort_order='asc'),
                 max_total=max_orders)
         except RuntimeError as e:
             raise ValueError(f"订单分析样本超上限{max_orders},请缩小时间范围") from e
@@ -229,13 +229,14 @@ class OrderAnalyzer:
             avg_execution_time = statistics.mean(execution_times) if execution_times else None
 
             # 7. 计算平均成交比例
-            fill_ratios = [o.fill_ratio for o in period_orders]
+            import math as _m; fill_ratios = [o.fill_ratio for o in period_orders if isinstance(o.fill_ratio,(int,float)) and not isinstance(o.fill_ratio,bool) and _m.isfinite(o.fill_ratio)]
             avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else None
 
             # 8. 计算订单价值
-            total_value = sum(o.total_value for o in period_orders)
-            filled_value = sum(o.filled_value for o in period_orders)
-            total_commission = sum(o.commission for o in period_orders)
+            def _fin(v): return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else 0.0
+            total_value = sum(_fin(o.total_value) for o in period_orders)
+            filled_value = sum(_fin(o.filled_value) for o in period_orders)
+            total_commission = sum(_fin(o.commission) for o in period_orders)
 
             avg_order_value = total_value / total_orders if total_orders > 0 else 0
             _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else None
@@ -292,7 +293,7 @@ class OrderAnalyzer:
             def _slip(o):
                 raw=(o.filled_price-o.order_price)/o.order_price
                 return raw if o.order_type in (OrderType.BUY, OrderType.COVER) else -raw  # 正=不利;COVER买回同BUY
-            slippages=[_slip(o) for o in period_orders if o.filled_quantity>0 and o.order_price>0 and o.filled_price>0]
+            import math as _m; slippages=[s for s in (_slip(o) for o in period_orders if o.filled_quantity>0 and isinstance(o.order_price,(int,float)) and isinstance(o.filled_price,(int,float)) and _m.isfinite(o.order_price) and _m.isfinite(o.filled_price) and o.order_price>0 and o.filled_price>0) if _m.isfinite(s)]
 
             if not slippages:
                 logger.warning("没有可计算的滑点数据")
@@ -1374,7 +1375,7 @@ class OrderAnalyzer:
                 return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
-            fills = self.repository.get_order_fills(order_id, order.asset_type)
+            fills = self.repository.get_order_fills(order_id, order.asset_type, raise_on_error=True)
 
             # 3. 分析执行路径
             path_analysis = {
@@ -1490,7 +1491,7 @@ class OrderAnalyzer:
                 return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
-            fills = self.repository.get_order_fills(order_id, order.asset_type)
+            fills = self.repository.get_order_fills(order_id, order.asset_type, raise_on_error=True)
 
             # 3. 计算各项成本
             cost_analysis = {
@@ -1538,7 +1539,7 @@ class OrderAnalyzer:
             logger.error(f"分析订单成本失败: {e}")
             return {'error': str(e), 'assessed': False}
 
-    def analyze_order_timing(self, period: AnalysisPeriod = AnalysisPeriod.DAY) -> Dict[str, Any]:
+    def analyze_order_timing(self, period: AnalysisPeriod = AnalysisPeriod.DAY, _orders=None) -> Dict[str, Any]:
         """
         分析订单时间特征
 
@@ -1650,7 +1651,7 @@ class OrderAnalyzer:
                 return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
-            fills = self.repository.get_order_fills(order_id, order.asset_type)
+            fills = self.repository.get_order_fills(order_id, order.asset_type, raise_on_error=True)
 
             # 3. 计算风险指标
             risk_analysis = {

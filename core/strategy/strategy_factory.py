@@ -120,7 +120,7 @@ class StrategyFactory:
                     self._creation_stats['failed_creations'] += 1
                     return None
 
-                if register:
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(register):
                     _existing = self._instances.get(instance_name)
                     if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
                         self.logger.error(f"同名运行中实例拒绝覆盖: {instance_name}")
@@ -181,7 +181,7 @@ class StrategyFactory:
                         strategy_info = s
                         break
 
-                if strategy_info and not strict_bool(strategy_info.get('is_active', True)):
+                if strategy_info and not strict_bool(strategy_info.get('is_active', False)):
                     self.logger.error(f"策略已禁用拒绝回载: {strategy_name}")
                     self._creation_stats['failed_database_loads'] += 1
                     return None
@@ -252,6 +252,8 @@ class StrategyFactory:
                 if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
                     self.logger.error(f"同名运行中实例拒绝覆盖: {instance_name}")
                     return None
+                if instance_name not in self._instances and len(self._instances) >= 512:
+                    self.logger.error("策略工厂登记实例超512上限拒绝"); return None
                 self._instances[instance_name] = strategy
 
                 # 更新统计
@@ -541,6 +543,8 @@ class StrategyFactory:
                 if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
                     self.logger.error(f"克隆目标同名运行中拒绝覆盖: {target_instance_name}")
                     return None
+                if target_instance_name not in self._instances and len(self._instances) >= 512:
+                    self.logger.error("策略工厂登记实例超512上限拒绝"); return None
                 self._instances[target_instance_name] = cloned_strategy
 
                 self.logger.info(f"策略实例克隆成功: {target_instance_name}")
@@ -780,9 +784,22 @@ def initialize_strategy_factory(registry: StrategyRegistry = None) -> StrategyFa
 
     with _factory_lock:
         if registry is None:
+            from .strategy_registry import get_strategy_registry
             registry = get_strategy_registry()
-
-        _strategy_factory = StrategyFactory(registry)
+        _old = _strategy_factory
+        _new = StrategyFactory(registry)
+        _stop_errors = []
+        if _old is not None and _old is not _new:
+            for _inst in list(getattr(_old, '_instances', {}).values()):
+                try:
+                    _stop = getattr(_inst, 'stop', None)
+                    if callable(_stop) and _stop() is False:
+                        _stop_errors.append('stop_returned_false')
+                except Exception as _e:
+                    _stop_errors.append(str(_e))
+        if _stop_errors:
+            raise RuntimeError(f"旧策略实例停止失败,拒绝替换工厂: {_stop_errors}")
+        _strategy_factory = _new
         return _strategy_factory
 
 # 模块级别的便捷函数，用于向后兼容

@@ -41,6 +41,11 @@ class CTPConfig:
     # 是否使用模拟模式
     use_simulation: bool = True
 
+    def __post_init__(self):
+        # 迭代123 P0: 歧义值(None/'yes'/2)不得落到实盘侧,模拟为安全侧
+        from core.bool_parsing import strict_bool as _sb
+        self.use_simulation = _sb(self.use_simulation, default=True)
+
 
 # 默认配置（模拟模式）
 DEFAULT_CTP_CONFIG = CTPConfig(
@@ -118,7 +123,7 @@ class CTPConfigManager:
             app_id=config_dict.get('app_id', ''),
             auth_code=config_dict.get('auth_code', ''),
             product_info=config_dict.get('product_info', ''),
-            use_simulation=__import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(config_dict.get('use_simulation', True))
+            use_simulation=__import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(config_dict.get('use_simulation', True), default=True)
         )
 
 

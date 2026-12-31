@@ -41,7 +41,7 @@ class ParameterRange:
     values: Optional[List[Any]] = None
     distribution: str = "uniform"  # uniform, normal, log_uniform
 
-    def generate_values(self, count: int = 10) -> List[Any]:
+    def generate_values(self, count: int = 10, deterministic: bool = False) -> List[Any]:
         """生成参数值列表; 范围非有限/倒置抛错不生成NaN参数"""
         for _b in (self.min_value, self.max_value, self.step):
             if _b is not None and (isinstance(_b,bool) or not isinstance(_b,(int,float)) or _b!=_b or abs(_b)==float('inf')):
@@ -50,13 +50,29 @@ class ParameterRange:
             raise ValueError('ParameterRange min>max')
         if isinstance(count,bool) or not isinstance(count,int) or count<1 or count>100000: raise ValueError('count无效')
         if self.values:
-            import copy as _c
+            import copy as _c, math as _m
+            if any(isinstance(v,(int,float)) and not isinstance(v,bool) and not _m.isfinite(v) for v in self.values):
+                raise ValueError('ParameterRange values含非有限值')
             vals=self.values
             if len(vals)<=count: return _c.deepcopy(vals)
             step=len(vals)/count
             return _c.deepcopy([vals[int(i*step)] for i in range(count)])
 
         if self.distribution == "uniform":
+            if deterministic:
+                # 网格搜索须确定性含端点,无种子随机抽点名实不符不可复现
+                if self.min_value is None or self.max_value is None:
+                    raise ValueError('uniform要求min/max')
+                if count == 1:
+                    _vals = [self.min_value]
+                elif isinstance(self.min_value, int) and isinstance(self.max_value, int):
+                    _vals = sorted({int(round(self.min_value + (self.max_value - self.min_value) * i / (count - 1))) for i in range(count)})
+                else:
+                    _vals = [self.min_value + (self.max_value - self.min_value) * i / (count - 1) for i in range(count)]
+                if self.step:
+                    _vals = [min(self.max_value, self.min_value + round((v - self.min_value) / self.step) * self.step) for v in _vals]
+                    _vals = list(dict.fromkeys(_vals))
+                return _vals
             if isinstance(self.min_value, int) and isinstance(self.max_value, int):
                 _vals = list(np.random.randint(self.min_value, self.max_value + 1, count))
             else:
@@ -77,7 +93,7 @@ class ParameterRange:
             log_values = np.random.uniform(log_min, log_max, count)
             return list(np.exp(log_values))
 
-        return []
+        raise ValueError(f'未知distribution拒绝静默空: {self.distribution!r}')
 
 @dataclass
 class ParameterOptimizationResult:
@@ -89,6 +105,9 @@ class ParameterOptimizationResult:
     optimization_time: float = 0.0
     convergence_info: Dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None  # 故障原因(迭代102: 不与无最优混同)
+    failed_combinations: int = 0
+    total_combinations: int = 0
+    partial: bool = False
 
 class ParameterValidator:
     """高性能参数验证器"""
@@ -274,8 +293,9 @@ class StrategyParameterManager:
             max_workers: 最大工作线程数
         """
         self.validator = ParameterValidator()
-        self.max_workers = max_workers
-        self.executor = ThreadPoolExecutor(max_workers=max_workers)
+        if isinstance(max_workers,bool) or not isinstance(max_workers,int) or max_workers<=0: raise ValueError('max_workers须正整数')
+        self.max_workers = min(max_workers,64)
+        self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
 
         # 参数模板和预设
         self._parameter_templates: Dict[str, Dict[str, StrategyParameter]] = {}
@@ -401,11 +421,11 @@ class StrategyParameterManager:
                 datetime.now() - start_time).total_seconds()
 
             # 保存优化历史
+            import copy as _copy
             with self._lock:
-                self._optimization_history.append(result)
+                self._optimization_history.append(_copy.deepcopy(result))
                 del self._optimization_history[:-100]
-
-            return result
+            return _copy.deepcopy(result)
 
         except Exception as e:
             logger.error(f"参数优化失败: {e}")
@@ -429,47 +449,58 @@ class StrategyParameterManager:
         best_score = float('-inf')
         best_params = {}
         evaluation_history = []
-
+        failed = 0
+        import math as _math
+        def _record(params, score):
+            nonlocal best_score, best_params, failed
+            if score is None or not _math.isfinite(float(score)):
+                failed += 1
+                return
+            evaluation_history.append({'parameters': params, 'score': score})
+            if score > best_score:
+                best_score = score
+                best_params = params.copy()
         if parallel and len(param_combinations) > 1:
-            # 并行评估
-            futures = []
-            for params in param_combinations:
-                future = self.executor.submit(
-                    self._evaluate_parameters, strategy, data, params, objective_function
-                )
-                futures.append((future, params))
-
-            for future, params in futures:
+            # 有界窗口提交,防全量入队无界;超时取消
+            _window = 32
+            _pending = []
+            _it = iter(param_combinations)
+            def _submit_next():
                 try:
-                    score = future.result(timeout=30)  # 30秒超时
-                    evaluation_history.append(
-                        {'parameters': params, 'score': score})
-
-                    if score > best_score:
-                        best_score = score
-                        best_params = params.copy()
+                    _params = next(_it)
+                except StopIteration:
+                    return False
+                _pending.append((self.executor.submit(
+                    self._evaluate_parameters, strategy, data, _params,
+                    objective_function), _params))
+                return True
+            for _ in range(min(_window, len(param_combinations))):
+                _submit_next()
+            while _pending:
+                future, params = _pending.pop(0)
+                try:
+                    _record(params, future.result(timeout=30))
                 except Exception as e:
+                    future.cancel()
+                    failed += 1
                     warnings.warn(f"Parameter evaluation failed: {e}")
+                _submit_next()
         else:
-            # 串行评估
             for params in param_combinations:
                 try:
-                    score = self._evaluate_parameters(
-                        strategy, data, params, objective_function)
-                    evaluation_history.append(
-                        {'parameters': params, 'score': score})
-
-                    if score > best_score:
-                        best_score = score
-                        best_params = params.copy()
+                    _record(params, self._evaluate_parameters(
+                        strategy, data, params, objective_function))
                 except Exception as e:
+                    failed += 1
                     warnings.warn(f"Parameter evaluation failed: {e}")
-
         return ParameterOptimizationResult(
             best_parameters=best_params,
             best_score=best_score,
             optimization_history=evaluation_history,
-            total_evaluations=len(evaluation_history)
+            total_evaluations=len(evaluation_history),
+            failed_combinations=failed,
+            total_combinations=len(param_combinations),
+            partial=failed > 0,
         )
 
     def _random_search_optimization(self, strategy: BaseStrategy, data: pd.DataFrame,
@@ -490,40 +521,57 @@ class StrategyParameterManager:
         best_score = float('-inf')
         best_params = {}
         evaluation_history = []
-
+        failed = 0
+        import math as _math
+        def _record(params, score):
+            nonlocal best_score, best_params, failed
+            if score is None or not _math.isfinite(float(score)):
+                failed += 1
+                return
+            evaluation_history.append({'parameters': params, 'score': score})
+            if score > best_score:
+                best_score = score
+                best_params = params.copy()
         if parallel and len(param_combinations) > 1:
-            futures = []
-            for params in param_combinations:
-                future = self.executor.submit(
-                    self._evaluate_parameters, strategy, data, params, objective_function
-                )
-                futures.append((future, params))
-
-            for future, params in futures:
+            _window = 32
+            _pending = []
+            _it = iter(param_combinations)
+            def _submit_next():
                 try:
-                    score = future.result(timeout=30)
-                    evaluation_history.append({'parameters': params, 'score': score})
-                    if score > best_score:
-                        best_score = score
-                        best_params = params.copy()
+                    _params = next(_it)
+                except StopIteration:
+                    return False
+                _pending.append((self.executor.submit(
+                    self._evaluate_parameters, strategy, data, _params,
+                    objective_function), _params))
+                return True
+            for _ in range(min(_window, len(param_combinations))):
+                _submit_next()
+            while _pending:
+                future, params = _pending.pop(0)
+                try:
+                    _record(params, future.result(timeout=30))
                 except Exception as e:
+                    future.cancel()
+                    failed += 1
                     warnings.warn(f"Parameter evaluation failed: {e}")
+                _submit_next()
         else:
             for params in param_combinations:
                 try:
-                    score = self._evaluate_parameters(strategy, data, params, objective_function)
-                    evaluation_history.append({'parameters': params, 'score': score})
-                    if score > best_score:
-                        best_score = score
-                        best_params = params.copy()
+                    _record(params, self._evaluate_parameters(
+                        strategy, data, params, objective_function))
                 except Exception as e:
+                    failed += 1
                     warnings.warn(f"Parameter evaluation failed: {e}")
-
         return ParameterOptimizationResult(
             best_parameters=best_params,
             best_score=best_score,
             optimization_history=evaluation_history,
-            total_evaluations=len(evaluation_history)
+            total_evaluations=len(evaluation_history),
+            failed_combinations=failed,
+            total_combinations=len(param_combinations),
+            partial=failed > 0,
         )
 
     def _bayesian_optimization(self, strategy: BaseStrategy, data: pd.DataFrame,
@@ -610,7 +658,12 @@ class StrategyParameterManager:
         best_score_val = float('-inf')
         best_params_val = {}
 
+        _budget = {'used': 0, 'skipped': 0}
         def obj_func(x):
+            if _budget['used'] >= max_evaluations:
+                _budget['skipped'] += 1
+                return 1e18  # 超预算不评估,惩罚值不冒充分数
+            _budget['used'] += 1
             params = {}
             for i, name in enumerate(param_names):
                 raw_val = float(x[i])
@@ -626,8 +679,9 @@ class StrategyParameterManager:
 
             return -score
 
-        pop_size = min(15, max(5, len(param_names) * 3))
-        max_iter = max(1, int(max_evaluations / pop_size))
+        # scipy popsize是每维倍数:实际种群=popsize*n_params,预算须按此反推
+        pop_size = max(1, min(15, max_evaluations // max(1, len(param_names) * 2)))
+        max_iter = max(1, int(max_evaluations / (pop_size * len(param_names))) - 1)
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -648,6 +702,9 @@ class StrategyParameterManager:
             best_score=best_score_val,
             optimization_history=evaluation_history,
             total_evaluations=len(evaluation_history),
+            failed_combinations=_budget['skipped'],
+            total_combinations=_budget['used'] + _budget['skipped'],
+            partial=_budget['skipped'] > 0,
             convergence_info={'method': 'differential_evolution', 'pop_size': pop_size,
                             'max_iter': max_iter}
         )
@@ -664,7 +721,7 @@ class StrategyParameterManager:
                 optimization_history=[], total_evaluations=0
             )
 
-        n_particles = max(5, min(15, max_evaluations // 10))
+        n_particles = max(1, min(15, max_evaluations))  # 预算硬截断,小预算不超评
         w = 0.7
         c1 = 1.5
         c2 = 2.0
@@ -702,6 +759,7 @@ class StrategyParameterManager:
             evaluation_history.append({'parameters': int_params, 'score': score})
             return score
 
+        _failed = [0]
         particles = [_random_params() for _ in range(n_particles)]
         velocities = [_random_velocity() for _ in range(n_particles)]
         personal_best = [p.copy() for p in particles]
@@ -711,6 +769,7 @@ class StrategyParameterManager:
             try:
                 personal_best_scores.append(_evaluate_particle(p))
             except Exception as e:
+                _failed[0] += 1
                 warnings.warn(f"PSO initial evaluation failed: {e}")
                 personal_best_scores.append(float('-inf'))
 
@@ -718,7 +777,7 @@ class StrategyParameterManager:
         global_best = particles[best_idx].copy()
         global_best_score = personal_best_scores[best_idx]
 
-        iterations = max(1, (max_evaluations - n_particles) // n_particles)
+        iterations = max(0, (max_evaluations - n_particles) // n_particles)
         for _ in range(iterations):
             for i in range(n_particles):
                 for pn in param_names:
@@ -736,7 +795,11 @@ class StrategyParameterManager:
                 try:
                     score = _evaluate_particle(p)
                 except Exception as e:
+                    _failed[0] += 1
                     warnings.warn(f"PSO iteration evaluation failed: {e}")
+                    continue
+                if score is None or not np.isfinite(score):
+                    _failed[0] += 1
                     continue
 
                 if score > personal_best_scores[i]:
@@ -747,18 +810,28 @@ class StrategyParameterManager:
                     global_best_score = score
                     global_best = p.copy()
 
-        best = max(evaluation_history, key=lambda x: x['score']) if evaluation_history else {'parameters': {}, 'score': float('-inf')}
-
+        _finite = [h for h in evaluation_history
+                   if h['score'] is not None and np.isfinite(h['score'])]
+        _failed[0] += len(evaluation_history) - len(_finite) - sum(
+            1 for h in evaluation_history if h['score'] is not None and not np.isfinite(h['score']))
+        best = max(_finite, key=lambda x: x['score']) if _finite else {'parameters': {}, 'score': float('-inf')}
+        _total = len(evaluation_history) + _failed[0]
         return ParameterOptimizationResult(
-            best_parameters=best['parameters'],
+            best_parameters=dict(best['parameters']),
             best_score=best['score'],
             optimization_history=evaluation_history,
-            total_evaluations=len(evaluation_history)
+            total_evaluations=len(evaluation_history),
+            failed_combinations=_failed[0],
+            total_combinations=_total,
+            partial=_failed[0] > 0,
+            error=None if _finite else 'pso_all_evaluations_failed',
         )
 
     def _generate_parameter_combinations(self, parameter_ranges: Dict[str, ParameterRange],
                                          max_combinations: int) -> List[Dict[str, Any]]:
         """生成参数组合"""
+        if isinstance(max_combinations,bool) or not isinstance(max_combinations,int) or max_combinations<=0:
+            raise ValueError(f"max_combinations须为正整数: {max_combinations!r}")
         combinations = []
         param_names = list(parameter_ranges.keys())
 
@@ -773,7 +846,7 @@ class StrategyParameterManager:
         param_values = {}
         for param_name, param_range in parameter_ranges.items():
             param_values[param_name] = param_range.generate_values(
-                values_per_param)
+                values_per_param, deterministic=True)
 
         # 生成组合（简化版，避免笛卡尔积过大）
         import itertools

@@ -47,8 +47,8 @@ class OrderCache:
 
     @staticmethod
     def _accepts(existing, new) -> bool:
-        _term = {'filled','cancelled','rejected','expired','failed'}
-        _rank = {'pending':0,'submitted':1,'partially_filled':2}
+        _term = {'filled','cancelled','partially_cancelled','rejected','expired','failed'}
+        _rank = {'pending':0,'submitted':1,'partially_filled':2,'cancel_pending':2}
         def _st(o): return str(getattr(getattr(o,'order_status',None),'value',getattr(o,'order_status',''))).lower()
         es, ns = _st(existing), _st(new)
         if es in _term and ns != es:
@@ -57,6 +57,12 @@ class OrderCache:
             for _f in ('filled_quantity','order_quantity','order_price','stock_code','account_id'):
                 if getattr(existing,_f,None) != getattr(new,_f,None):
                     return False
+            _em = getattr(existing,'metadata',None) or {}
+            _nm = getattr(new,'metadata',None) or {}
+            for _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty'):
+                _ev, _nv = _em.get(_k), _nm.get(_k)
+                if isinstance(_ev,(int,float)) and isinstance(_nv,(int,float)) and float(_nv) < float(_ev) - 1e-9:
+                    return False  # 台账回退旧快照不覆盖终态缓存
         if es in _rank and ns in _rank and _rank[ns] < _rank[es]:
             return False
         import math as _m
@@ -69,6 +75,15 @@ class OrderCache:
                     return False  # NaN比较恒False,毒化订单不进缓存掩盖DB真值
         if float(getattr(new,'filled_quantity',0) or 0) < float(getattr(existing,'filled_quantity',0) or 0):
             return False
+        _eu, _nu = getattr(existing,'update_time',None), getattr(new,'update_time',None)
+        if _eu is not None and _nu is not None:
+            try:
+                from datetime import datetime as _dt, timedelta as _td
+                _cap = _dt.now() + _td(seconds=300)
+                if min(_nu, _cap) < min(_eu, _cap):
+                    return False  # 陈旧快照不覆盖较新缓存(未来戳钳制)
+            except Exception:
+                return False  # 时间不可比不放行陈旧覆盖
         return True
 
     def _evict(self, key):
@@ -112,6 +127,8 @@ class OrderCache:
         with self._lock:
             _k = self._order_key(order)
             _ex = self._cache.get(_k)
+            if not self._accepts(order, order):
+                logger.warning(f"订单缓存毒化拒绝: {order.order_id}"); return False
             if _ex is not None and not self._accepts(_ex, order):
                 logger.warning(f"订单缓存终态/倒退覆盖拒绝: {order.order_id}")
                 return False

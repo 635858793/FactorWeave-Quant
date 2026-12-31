@@ -99,18 +99,20 @@ class XTPTradingInterface(TradingInterface):
             self._logged_in = False
             return False
 
-    def disconnect(self):
+    def disconnect(self) -> bool:
         """断开XTP连接"""
         try:
             logger.info("正在断开XTP连接...")
-
             self._logged_in = False
             self._connected = False
-
+            if hasattr(self,'_orders'): self._orders.clear()
+            self.bound_account_id = None
+            self.is_real_broker = False; self.is_simulated = True
             logger.info("XTP连接已断开")
-
+            return True
         except Exception as e:
             logger.error(f"断开XTP连接失败: {e}")
+            return False
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """
@@ -125,9 +127,21 @@ class XTPTradingInterface(TradingInterface):
         try:
             logger.info(f"提交订单到XTP: {order.order_id}")
             _bound = getattr(self, 'bound_account_id', None)
-            if _bound and getattr(order, 'account_id', None) and order.account_id != _bound:
+            if not _bound or not getattr(order, 'account_id', None) or order.account_id != _bound:
                 return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
-                                       message="订单账户与接口绑定账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+                                       message="真实接口未绑定账户或订单账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+            _st0 = str(getattr(getattr(order,'order_status',None),'value',getattr(order,'order_status',''))).lower()
+            if _st0 in ('filled','cancelled','canceled','rejected','expired','failed','partially_cancelled'):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="终态单不可重提复活", error_code="ORDER_COMPLETED")
+            import math as _mx
+            if (isinstance(order.order_quantity,bool) or not isinstance(order.order_quantity,(int,float))
+                    or not _mx.isfinite(order.order_quantity) or order.order_quantity<=0
+                    or float(order.order_quantity)!=int(order.order_quantity)
+                    or isinstance(order.order_price,bool) or not isinstance(order.order_price,(int,float))
+                    or not _mx.isfinite(order.order_price) or order.order_price<0):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="价量非法拒绝模拟报单", error_code="INVALID_PRICE_QUANTITY")
             if order.order_id in getattr(self, '_orders', {}):
                 return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
                                        message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
@@ -155,6 +169,8 @@ class XTPTradingInterface(TradingInterface):
 
             # 保存订单
             _snap = __import__('copy').deepcopy(order)  # 快照防外部改写
+            from core.trading.order_models import OrderStatus as _OSx
+            _snap.order_status = _OSx.SUBMITTED
             _snap.metadata = {**(_snap.metadata or {}), 'simulated': True}
             self._orders[order.order_id] = _snap
             if len(self._orders) > 10000:
@@ -334,8 +350,8 @@ class XTPTradingInterface(TradingInterface):
                 event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = service_container.try_resolve(AccountManager) or AccountManager(service_container, event_bus)
 
-                if getattr(self,'bound_account_id',None) and self.bound_account_id!=account_id:
-                    logger.warning("XTP绑定账户不一致拒绝本地资金冒充查询"); return None
+                if not getattr(self,'bound_account_id',None) or self.bound_account_id!=account_id:
+                    logger.warning("XTP未绑定/绑定不一致拒绝本地资金冒充查询"); return None
                 fund_info = account_manager.get_fund_info(account_id)
                 if fund_info:
                     import copy as _c
@@ -399,8 +415,8 @@ class XTPTradingInterface(TradingInterface):
                 event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = service_container.try_resolve(AccountManager) or AccountManager(service_container, event_bus)
 
-                if getattr(self,'bound_account_id',None) and self.bound_account_id!=account_id:
-                    logger.warning("XTP绑定账户不一致拒绝本地持仓冒充查询"); return None
+                if not getattr(self,'bound_account_id',None) or self.bound_account_id!=account_id:
+                    logger.warning("XTP未绑定/绑定不一致拒绝本地持仓冒充查询"); return None
                 positions = account_manager.get_account_positions(account_id)
                 for _p in positions or []:
                     try:

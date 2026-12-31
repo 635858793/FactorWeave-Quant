@@ -56,7 +56,14 @@ class StrategyHotReloader:
         self._reload_history = _dq(maxlen=1000)
         self._reload_listeners: List[Callable[[ReloadResult], None]] = []
         self._lock = threading.RLock()
-        self._status = ReloadStatus.IDLE
+        self._strategy_locks: Dict[str, threading.RLock] = {}
+        self._status = ReloadStatus.IDLE; self._active_reloads=0
+
+    def _strategy_lock(self, name):
+        with self._lock:
+            if name not in self._strategy_locks and len(self._strategy_locks)>=4096:
+                raise RuntimeError('策略锁表容量耗尽')
+            return self._strategy_locks.setdefault(name, threading.RLock())
         
         logger.info("策略热重载器初始化完成")
     
@@ -73,6 +80,8 @@ class StrategyHotReloader:
         with self._lock:
             if strategy_name in self._strategies:
                 raise ValueError(f"策略已注册拒绝覆盖: {strategy_name}")
+            if len(self._strategies) >= 4096:
+                raise ValueError('策略登记超4096上限拒绝')
             info = StrategyReloadInfo(
                 strategy_name=strategy_name,
                 module_path=module_path,
@@ -92,14 +101,29 @@ class StrategyHotReloader:
             strategy_name: 策略名称
         """
         with self._lock:
+            if strategy_name not in self._strategies:
+                return False  # 未知名字不建锁防锁表毒化
+        with self._strategy_lock(strategy_name):  # 迭代129: 与reload互斥防孤儿复活
+         with self._lock:
             if strategy_name in self._strategies:
                 _r = self._unload_strategy(strategy_name)
                 if _r.status != ReloadStatus.SUCCESS:
                     raise RuntimeError(f"卸载失败拒绝取消注册: {_r.message}")
                 del self._strategies[strategy_name]
+                self._strategy_locks.pop(strategy_name, None)
                 logger.info(f"取消注册策略: {strategy_name}")
+                return True
+            return False
     
     def reload_strategy(self, strategy_name: str) -> ReloadResult:
+        with self._lock:
+            if strategy_name not in self._strategies:
+                return ReloadResult(strategy_name=strategy_name, status=ReloadStatus.FAILED,
+                                    message=f"策略 {strategy_name} 未注册")
+        with self._strategy_lock(strategy_name):  # 迭代129: 全过程互斥
+            return self._reload_strategy_locked(strategy_name)
+
+    def _reload_strategy_locked(self, strategy_name: str) -> ReloadResult:
         """重载单个策略
         
         Args:
@@ -117,7 +141,7 @@ class StrategyHotReloader:
                 )
             
             info = self._strategies[strategy_name]
-            self._status = ReloadStatus.RELOADING
+            self._active_reloads=getattr(self,'_active_reloads',0)+1; self._status = ReloadStatus.RELOADING
         
         try:
             logger.info(f"开始重载策略: {strategy_name}")
@@ -162,7 +186,8 @@ class StrategyHotReloader:
             return result
         finally:
             with self._lock:
-                self._status = ReloadStatus.IDLE
+                self._active_reloads=max(0,getattr(self,'_active_reloads',1)-1)
+                self._status = ReloadStatus.RELOADING if self._active_reloads else ReloadStatus.IDLE
     
     def _unload_strategy(self, strategy_name: str) -> ReloadResult:
         """卸载策略
@@ -223,9 +248,26 @@ class StrategyHotReloader:
             _was_loaded = module_name in sys.modules
             module = importlib.import_module(module_name)
             if _was_loaded:
-                # 共享模块卸载时未删sys.modules:必须reload,否则跑旧代码报SUCCESS
+                # 共享模块reload原地执行:先快照字典,中途抛错整体回滚防半更新毒化同模块策略
                 _old_cls = getattr(module, info.class_name, None)
-                module = importlib.reload(module)
+                _snap = dict(module.__dict__)
+                try:
+                    module = importlib.reload(module)
+                except Exception:
+                    module.__dict__.clear(); module.__dict__.update(_snap)
+                    raise
+                # 幽灵类清理:旧文件定义的类/函数新文件已删除则移除
+                try:
+                    import ast as _ast
+                    _src = Path(module.__file__).read_text(encoding='utf-8')
+                    _defined = {n.name for n in _ast.parse(_src).body
+                                if isinstance(n, (_ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef))}
+                    for _k, _v in list(module.__dict__.items()):
+                        if _k not in _defined and getattr(_v, '__module__', None) == module_name \
+                                and isinstance(_v, type):
+                            del module.__dict__[_k]
+                except Exception as _ge:
+                    raise RuntimeError(f'幽灵类清理失败拒绝报成功: {_ge}')
                 if getattr(module, info.class_name, None) is _old_cls and _old_cls is not None:
                     logger.warning(f"共享模块reload后类对象未更新(文件可能未变): {module_name}")
             strategy_class = getattr(module, info.class_name)
@@ -245,6 +287,19 @@ class StrategyHotReloader:
                 strategy_class()
             info.loaded_class = strategy_class
             info.is_active = True
+            # 同模块其他策略刷新到新类,不留旧类冒充活跃
+            for _n,_i in self._strategies.items():
+                if _n!=strategy_name and _i.module_path==info.module_path and _i.is_active:
+                    _c=getattr(module,_i.class_name,None)
+                    if isinstance(_c,type):
+                        _i.loaded_class=_c
+                        try:
+                            from core.strategy.strategy_registry import get_strategy_registry as _gr
+                            _r=_gr()
+                            if _r.get_strategy_class(_n) is not _c:
+                                _r.unregister(_n); _r.register(_n,_c)
+                        except Exception:
+                            _i.is_active=False; _i.loaded_class=None
             # 同步注册表,引擎不跑旧类;同步失败整体失败
             try:
                 from core.strategy.strategy_registry import get_strategy_registry
@@ -395,7 +450,7 @@ class StrategyHotReloader:
         """
         if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0:
             return []
-        return (__import__('copy').deepcopy(list(self._reload_history)[-limit:])
+        return (__import__('copy').deepcopy(list(self._reload_history)[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
                 if isinstance(limit, int) and not isinstance(limit, bool)
                 and limit > 0 else [])
     
@@ -436,8 +491,9 @@ class StrategyHotReloader:
             }
 
 
+_hot_reloader_lock=threading.Lock()
 def get_strategy_hot_reloader() -> StrategyHotReloader:
-    """获取策略热重载器单例"""
-    if not hasattr(get_strategy_hot_reloader, '_instance'):
-        get_strategy_hot_reloader._instance = StrategyHotReloader()
-    return get_strategy_hot_reloader._instance
+    with _hot_reloader_lock:
+        if not hasattr(get_strategy_hot_reloader, '_instance'):
+            get_strategy_hot_reloader._instance = StrategyHotReloader()
+        return get_strategy_hot_reloader._instance

@@ -221,6 +221,24 @@ class OrderRepository:
                     except Exception:
                         logger.error(f"订单update_time解析失败拒绝: {order.order_id}")
                         return False, None
+            # 迭代129: 通用整行更新不得回滚资金台账单调量(陈旧副本刷update_time绕过)
+            try:
+                _cm = json.loads(cur.get('metadata') or '{}') if isinstance(cur.get('metadata'), str) else (cur.get('metadata') or {})
+                _nm = d.get('metadata') or {}
+                for _k in ('reserved_released','reserved_settled','sell_settled_qty','reserved_amount'):
+                    _cv, _nv = _cm.get(_k), _nm.get(_k)
+                    if isinstance(_cv,(int,float)) and not isinstance(_cv,bool):
+                        if not isinstance(_nv,(int,float)) or isinstance(_nv,bool) or float(_nv) < float(_cv) - 1e-9:
+                            logger.error(f"订单台账回滚拒绝: {order.order_id} {_k} {_cv}->{_nv}")
+                            return False, None
+                if fq == float(cur.get('filled_quantity') or 0):
+                    _cfp, _nfp = cur.get('filled_price'), d.get('filled_price')
+                    if isinstance(_cfp,(int,float)) and _cfp and (not isinstance(_nfp,(int,float)) or abs(float(_nfp)-float(_cfp))>1e-9):
+                        logger.error(f"成交量未变改写成交价拒绝: {order.order_id}")
+                        return False, None
+            except (ValueError, TypeError):
+                logger.error(f"订单metadata解析失败拒绝更新: {order.order_id}")
+                return False, None
             if cur_status not in self._TERMINAL and (cur.get('filled_quantity') is not None
                     and fq < float(cur.get('filled_quantity') or 0)):
                 logger.error(f"成交量倒退拒绝: {order.order_id} {cur.get('filled_quantity')}->{fq}")
@@ -511,6 +529,44 @@ class OrderRepository:
         except Exception as e:
             logger.error(f"批量保存订单异常: {e}")
             return {(str(getattr(o.asset_type,'value',o.asset_type)), o.account_id, o.order_id): False for o in orders}
+
+    def claim_order_submitted(self, order: Order) -> bool:
+        """原子 claim(迭代118 P0): 仅 DB 当前 PENDING 可迁 SUBMITTED。
+
+        跨实例/进程重复 submit 时只有一个 UPDATE 命中,零行即已被
+        claim/终态,调用方禁止 dispatch。CAS 预检只防覆盖不作 claim。
+        """
+        try:
+            from core.services.database_service import DatabaseService
+            db_service = self.service_container.resolve(DatabaseService)
+            pool_name = self._get_database_pool_name(order.asset_type)
+            _d = order.to_dict()
+            _res = db_service.execute_query(
+                "UPDATE orders SET order_status='submitted', update_time=?,"
+                " metadata=?, tags=? WHERE order_id=?"
+                " AND order_status='pending'"
+                " AND account_id=? AND user_id=? AND stock_code=?"
+                " AND strategy_id=? AND asset_type=? AND order_type=?"
+                " AND order_category=? AND order_quantity=?"
+                " AND ABS(order_price-?)<1e-9",
+                [_d['update_time'],
+                 json.dumps(_d['metadata'] or {}, allow_nan=False),
+                 json.dumps(_d['tags'] or [], allow_nan=False),
+                 order.order_id, _d['account_id'], _d['user_id'],
+                 _d['stock_code'], _d['strategy_id'], _d['asset_type'],
+                 _d['order_type'], _d['order_category'],
+                 _d['order_quantity'], float(_d['order_price'])],
+                pool_name=pool_name)
+            if self._affected_rows(_res) in (0, None):
+                logger.error(f"订单claim零行拒绝重复报单: {order.order_id}")
+                self.last_query_error = 'claim_conflict'
+                return False
+            self.cache.update(order)
+            return True
+        except Exception as e:
+            logger.error(f"订单claim异常拒绝报单: {e}")
+            self.last_query_error = 'claim_failed'
+            return False
 
     def update_order(self, order: Order) -> bool:
         """更新订单"""
@@ -820,7 +876,7 @@ class OrderRepository:
             logger.error(f"批量更新订单异常: {e}")
             return {(str(getattr(o.asset_type,'value',o.asset_type)), o.account_id, o.order_id): False for o in orders}
 
-    def get_order(self, order_id: str, asset_type: Optional[AssetType] = None, use_cache: bool = True, raise_on_error: bool = False) -> Optional[Order]:
+    def get_order(self, order_id: str, asset_type: Optional[AssetType] = None, use_cache: bool = True, raise_on_error: bool = False, account_id: Optional[str] = None) -> Optional[Order]:
         self.last_query_error = None
         """
         获取订单
@@ -836,7 +892,7 @@ class OrderRepository:
         try:
             # 先从缓存获取
             if use_cache:
-                cached_order = self.cache.get(order_id, asset_type=asset_type)
+                cached_order = self.cache.get(order_id, asset_type=asset_type, account_id=account_id)
                 if cached_order and asset_type is not None and str(
                         getattr(getattr(cached_order, 'asset_type', None), 'value',
                                 getattr(cached_order, 'asset_type', ''))) != str(
@@ -852,6 +908,8 @@ class OrderRepository:
 
             sql = "SELECT * FROM orders WHERE order_id = ?"
             parameters = [order_id]
+            if account_id:
+                sql += " AND account_id = ?"; parameters.append(account_id)
 
             if asset_type:
                 pool_name = self._get_database_pool_name(asset_type)
@@ -873,6 +931,12 @@ class OrderRepository:
                     return None
                 result = _found
 
+            if result and len(result) > 1:
+                logger.error(f"同池同order_id歧义拒绝串号: {order_id} x{len(result)}")
+                self.last_query_error = 'ambiguous_order_id_same_pool'
+                if raise_on_error:
+                    raise RuntimeError(self.last_query_error)
+                return None
             if result and len(result) > 0:
                 order_data = result[0]
                 order = Order.from_dict(order_data)
@@ -1035,6 +1099,12 @@ class OrderRepository:
         物化;游标每池只取下一页,k 路归并,总物化 O(n)。
         超 max_total 显式报错不静默截断。故障 raise,不冒充空。
         """
+        if isinstance(max_total,bool) or not isinstance(max_total,int) or not (1<=max_total<=200000):
+            raise ValueError('max_total须1..200000整数')
+        _sb=str(getattr(query,'sort_by',None) or 'create_time')
+        if _sb not in ('create_time',) or str(getattr(query,'sort_order','ASC')).upper()!='ASC' or getattr(query,'offset',0):
+            raise ValueError('iter_orders仅支持create_time升序无offset,拒绝静默改序')
+        self.last_query_truncated=False; self.last_query_error=None
         from core.services.database_service import DatabaseService
         db_service = self.service_container.resolve(DatabaseService)
         conditions, parameters = [], []
@@ -1064,37 +1134,49 @@ class OrderRepository:
         where = " AND ".join(conditions) if conditions else "1=1"
         pools = ([self._get_database_pool_name(query.asset_type)] if query.asset_type
                  else [self._get_database_pool_name(a) for a in self._order_asset_types()])
-        cursors = {pool: None for pool in pools}  # (create_time_str, order_id)
-        done = set(); out = []; page = 1000
+        cursors = {pool: None for pool in pools}  # (create_time_str, order_id, account_id)
+        # 快照上界:开始时每池最大键,分页期间新插入旧时间戳单不漏/不串入
+        bounds={}
+        for pool in pools:
+            _b=db_service.fetch_all(f"SELECT create_time,order_id,account_id FROM orders WHERE {where} ORDER BY COALESCE(create_time,'') DESC, order_id DESC, COALESCE(account_id,'') DESC LIMIT 1", parameters, pool_name=pool)
+            bounds[pool]=(str(_b[0].get('create_time') or ''),str(_b[0].get('order_id')),str(_b[0].get('account_id') or '')) if _b else None
+        done = set(); out = []
         while len(done) < len(pools):
+            page = max(1, min(1000, (max_total-len(out))//max(1,len(pools))+1))
             batch = []
             for pool in pools:
                 if pool in done:
                     continue
-                cur = cursors[pool]
+                cur = cursors[pool]; bnd = bounds.get(pool)
+                if bnd is None:
+                    done.add(pool); continue
+                _bcond = (" AND (COALESCE(create_time,'') < ? OR (COALESCE(create_time,'') = ? AND order_id < ?) "
+                          "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') <= ?))")
+                _bparams = [bnd[0], bnd[0], bnd[1], bnd[0], bnd[1], bnd[2]]
                 if cur is None:
-                    sql = f"SELECT * FROM orders WHERE {where} ORDER BY create_time ASC, order_id ASC LIMIT ?"
-                    params = parameters + [page]
+                    sql = f"SELECT * FROM orders WHERE {where}{_bcond} ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC LIMIT ?"
+                    params = parameters + _bparams + [page]
                 else:
-                    sql = (f"SELECT * FROM orders WHERE {where} AND "
-                           "(create_time > ? OR (create_time = ? AND order_id > ?)) "
-                           "ORDER BY create_time ASC, order_id ASC LIMIT ?")
-                    params = parameters + [cur[0], cur[0], cur[1], page]
+                    sql = (f"SELECT * FROM orders WHERE {where}{_bcond} AND "
+                           "(COALESCE(create_time,'') > ? OR (COALESCE(create_time,'') = ? AND order_id > ?) "
+                           "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') > ?)) "
+                           "ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC LIMIT ?")
+                    params = parameters + _bparams + [cur[0], cur[0], cur[1], cur[0], cur[1], cur[2], page]
                 rows = db_service.fetch_all(sql, params, pool_name=pool)
                 if len(rows) < page:
                     done.add(pool)
                 if rows:
                     last = rows[-1]
-                    cursors[pool] = (str(last.get('create_time')), str(last.get('order_id')))
+                    cursors[pool] = (str(last.get('create_time') or ''), str(last.get('order_id')), str(last.get('account_id') or ''))
                     batch.extend(Order.from_dict(r) for r in rows)
             if not batch:
                 break
-            batch.sort(key=lambda o: (o.create_time.isoformat() if o.create_time else '', str(o.order_id)))
+            batch.sort(key=lambda o: (o.create_time.isoformat() if o.create_time else '', str(o.order_id), str(getattr(o,'account_id','') or '')))
             out.extend(batch)
             if len(out) > max_total:
                 self.last_query_truncated = True
                 raise RuntimeError(f'订单拉全超{max_total}上限拒绝静默截断')
-        out.sort(key=lambda o: (o.create_time.isoformat() if o.create_time else '', str(o.order_id)))
+        out.sort(key=lambda o: (o.create_time.isoformat() if o.create_time else '', str(o.order_id), str(getattr(o,'account_id','') or '')))
         return out
 
     def get_active_orders(self, account_id: Optional[str] = None) -> List[Order]:
@@ -1107,7 +1189,7 @@ class OrderRepository:
         # keyset游标拉全:活跃>1000时静默截断会低估在途敞口/漏撤
         return self.iter_orders(OrderQuery(
             order_statuses=[OrderStatus.PENDING, OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED],
-            account_id=account_id), max_total=200000)
+            account_id=account_id, sort_order='asc'), max_total=200000)
 
     def get_orders_by_strategy(self, strategy_id: str, limit: int = 100, raise_on_error: bool = False) -> List[Order]:
         """获取策略订单"""
@@ -1207,15 +1289,17 @@ class OrderRepository:
         except Exception:
             return False
 
-    def delete_order(self, order_id: str, asset_type: AssetType = None) -> bool:
+    def delete_order(self, order_id: str, asset_type: AssetType = None, account_id: str = None) -> bool:
         """删除订单"""
         try:
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
 
             sql = ("DELETE FROM orders WHERE order_id = ? AND lower(COALESCE(order_status,'')) "
-                   "NOT IN ('pending','submitted','partially_filled')")
+                   "IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')")
             parameters = [order_id]
+            if account_id:
+                sql += " AND account_id = ?"; parameters.append(account_id)
 
             pools_to_try = []
             if asset_type:
@@ -1229,7 +1313,7 @@ class OrderRepository:
                 try:
                     # 先确认该池真有此单, 影响0行不得报删除成功
                     _exists = db_service.fetch_one(
-                        "SELECT order_id FROM orders WHERE order_id = ?",
+                        "SELECT order_id FROM orders WHERE order_id = ?" + (" AND account_id = ?" if account_id else ""),
                         parameters, pool_name=pool_name)
                     if not _exists:
                         continue
@@ -1363,8 +1447,8 @@ class OrderRepository:
 
     def generate_order_id(self) -> str:
         """生成订单ID"""
-        return f"ORD{datetime.now().strftime('%Y%m%d%H%M%S')}{uuid4().hex[:8].upper()}"
+        return f"ORD{datetime.now().strftime('%Y%m%d%H%M%S')}{uuid4().hex[:16].upper()}"
 
     def generate_fill_id(self) -> str:
         """生成成交ID"""
-        return f"FIL{datetime.now().strftime('%Y%m%d%H%M%S')}{uuid4().hex[:8].upper()}"
+        return f"FIL{datetime.now().strftime('%Y%m%d%H%M%S')}{uuid4().hex[:16].upper()}"
