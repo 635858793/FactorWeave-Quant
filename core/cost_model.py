@@ -105,7 +105,8 @@ class CostModel:
         import math
         if not math.isfinite(float(price)) or float(price) <= 0:
             raise ValueError(f"price must be finite > 0: {price!r}")
-        return price * (1.0 + self.slippage_pct) if is_buy \
+        from core.bool_parsing import strict_bool
+        return price * (1.0 + self.slippage_pct) if strict_bool(is_buy) \
             else price * (1.0 - self.slippage_pct)
 
     def stamp_tax_pct_for(self, trade_date=None) -> float:
@@ -131,7 +132,7 @@ class CostModel:
             return FeeBreakdown()
         return FeeBreakdown(
             commission=max(value * self.commission_pct, self.min_commission),
-            stamp_tax=value * self.stamp_tax_pct_for(trade_date) if is_sell else 0.0,
+            stamp_tax=value * self.stamp_tax_pct_for(trade_date) if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(is_sell) else 0.0,
             transfer_fee=value * self.transfer_fee_pct,
         )
 
@@ -153,7 +154,8 @@ class CostModel:
 
     def cash_delta(self, shares: float, price: float, is_buy: bool) -> float:
         """Signed cash change of a transaction (buy < 0, sell > 0)."""
-        return -self.buy_cost(shares, price) if is_buy \
+        from core.bool_parsing import strict_bool
+        return -self.buy_cost(shares, price) if strict_bool(is_buy) \
             else self.sell_proceeds(shares, price)
 
     def affordable_shares(self, budget: float, price: float) -> float:
@@ -205,6 +207,10 @@ class CostModel:
         return signal > 0 or self.allow_short
 
     def check_open(self, signal: float, position: float) -> None:
+        import math
+        if isinstance(signal, bool) or isinstance(position, bool) \
+                or not math.isfinite(float(signal)) or not math.isfinite(float(position)):
+            raise ValueError(f"signal/position must be finite: {signal!r}/{position!r}")
         if position == 0 and signal < 0 and not self.allow_short:
             raise ValueError(
                 "A-share cash equity cannot open a short position; "

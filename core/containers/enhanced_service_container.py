@@ -330,7 +330,7 @@ class EnhancedServiceContainer(ServiceContainer):
                 events = [e for e in events if e.service_type == service_type]
 
             # 按时间倒序返回最新的事件
-            return sorted(events, key=lambda e: e.timestamp, reverse=True)[:limit]
+            return sorted(events, key=lambda e: e.timestamp, reverse=True)[:limit] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []
 
     def _record_lifecycle_event(self, service_type: Type, event_type: str, details: Optional[Dict[str, Any]] = None) -> None:
         """

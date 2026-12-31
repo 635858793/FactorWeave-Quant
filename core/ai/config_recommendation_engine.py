@@ -565,6 +565,8 @@ class ConfigRecommendationEngine:
         if constraints:
             if 'max_workers_range' in constraints:
                 min_w, max_w = constraints['max_workers_range']
+                # 先钳制硬上限再物化,防 (1,10**9) 单次OOM
+                min_w = max(1, min(int(min_w), 64)); max_w = max(min_w, min(int(max_w), 64))
                 search_space['max_workers'] = list(range(min_w, max_w + 1))
             
             if 'batch_size_range' in constraints:

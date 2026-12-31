@@ -357,27 +357,29 @@ class ProfessionalUISystem:
                 latest_result = list(
                     st.session_state.backtest_results.values())[-1]
                 risk_metrics = latest_result.get('risk_metrics', {})
-                sharpe = getattr(risk_metrics, 'sharpe_ratio', 0) if hasattr(
-                    risk_metrics, 'sharpe_ratio') else risk_metrics.get('sharpe_ratio', 0)
+                sharpe = getattr(risk_metrics, 'sharpe_ratio', None) if hasattr(
+                    risk_metrics, 'sharpe_ratio') else risk_metrics.get('sharpe_ratio')
+                _sh = f"{sharpe:.3f}" if isinstance(sharpe,(int,float)) and sharpe==sharpe else "--"
                 st.markdown(
-                    f'<div class="real-time-data"> Sharpe比率: {sharpe:.3f}</div>', unsafe_allow_html=True)
+                    f'<div class="real-time-data"> Sharpe比率: {_sh}</div>', unsafe_allow_html=True)
 
         with col4:
             if st.session_state.monitoring_data:
                 latest_data = st.session_state.monitoring_data[-1]
-                return_rate = latest_data.get('cumulative_return', 0) * 100
-                color = self.theme["success"] if return_rate >= 0 else self.theme["error"]
+                _cr = latest_data.get('cumulative_return'); return_rate = _cr * 100 if isinstance(_cr,(int,float)) and _cr==_cr else None
+                color = self.theme["success"] if (return_rate or 0) >= 0 else self.theme["error"]
+                _rr = f"{return_rate:.2f}%" if return_rate is not None else "--"
                 st.markdown(
-                    f'<div class="real-time-data"> 累积收益: <span style="color:{color}">{return_rate:.2f}%</span></div>',
+                    f'<div class="real-time-data"> 累积收益: <span style="color:{color}">{_rr}</span></div>',
                     unsafe_allow_html=True
                 )
 
         with col5:
             if st.session_state.monitoring_data:
                 latest_data = st.session_state.monitoring_data[-1]
-                drawdown = latest_data.get('max_drawdown', 0) * 100
+                _dd = latest_data.get('max_drawdown'); drawdown = _dd * 100 if isinstance(_dd,(int,float)) and _dd==_dd else None
                 st.markdown(
-                    f'<div class="real-time-data"> 最大回撤: {drawdown:.2f}%</div>', unsafe_allow_html=True)
+                    f'<div class="real-time-data"> 最大回撤: {drawdown:.2f}%</div>' if drawdown is not None else '<div class="real-time-data"> 最大回撤: --</div>', unsafe_allow_html=True)
 
     def _render_control_panel(self):
         """渲染控制面板"""
@@ -867,19 +869,17 @@ class ProfessionalUISystem:
             col1, col2 = st.columns(2)
 
             with col1:
-                current_return = latest_data.get('current_return', 0)
-                color = "green" if current_return >= 0 else "red"
-                st.markdown(f"**当前收益:** :{color}[{current_return:.2%}]")
-
-                sharpe = latest_data.get('sharpe_ratio', 0)
-                st.markdown(f"**Sharpe比率:** {sharpe:.3f}")
+                current_return = latest_data.get('current_return')
+                color = "green" if (current_return or 0) >= 0 else "red"
+                st.markdown(f"**当前收益:** :{color}[{current_return:.2%}]" if isinstance(current_return,(int,float)) and current_return==current_return else "**当前收益:** --")
+                sharpe = latest_data.get('sharpe_ratio')
+                st.markdown(f"**Sharpe比率:** {sharpe:.3f}" if isinstance(sharpe,(int,float)) and sharpe==sharpe else "**Sharpe比率:** --")
 
             with col2:
-                drawdown = latest_data.get('current_drawdown', 0)
-                st.markdown(f"**当前回撤:** :red[{drawdown:.2%}]")
-
-                volatility = latest_data.get('volatility', 0)
-                st.markdown(f"**波动率:** {volatility:.2%}")
+                drawdown = latest_data.get('current_drawdown')
+                st.markdown(f"**当前回撤:** :red[{drawdown:.2%}]" if isinstance(drawdown,(int,float)) and drawdown==drawdown else "**当前回撤:** --")
+                volatility = latest_data.get('volatility')
+                st.markdown(f"**波动率:** {volatility:.2%}" if isinstance(volatility,(int,float)) and volatility==volatility else "**波动率:** --")
 
         # 监控历史
         if len(st.session_state.monitoring_data) > 1:

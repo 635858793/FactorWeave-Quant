@@ -359,7 +359,7 @@ class PerformanceOptimizer:
         """获取调整历史"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             return []
-        return __import__('copy').deepcopy(self.adjustment_history[-limit:])
+        return __import__('copy').deepcopy(self.adjustment_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
     
     def get_optimization_stats(self) -> Dict[str, Any]:
         """获取优化统计"""

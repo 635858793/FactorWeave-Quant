@@ -77,9 +77,12 @@ class StockRepository(BaseRepository):
         """连接数据源"""
         try:
             if self.data_manager is None:
-                # 使用统一数据管理器
                 from core.services.unified_data_manager import get_unified_data_manager
                 self.data_manager = get_unified_data_manager()
+            if not any(callable(getattr(self.data_manager, m, None))
+                       for m in ('get_stock_info','get_stock_list','get_kline_data','get_historical_data')):
+                self.logger.error("stock data_manager无必需方法,不报已连接")
+                return False
             return True
         except Exception as e:
             self.logger.error(f"Failed to connect stock repository: {e}")
@@ -757,7 +760,7 @@ class KlineRepository(BaseRepository):
                 _cdf = getattr(cached_data, 'data', None)
                 _ca = getattr(_cdf,'attrs',{}) or {} if _cdf is not None else {}
                 if _cdf is not None and not getattr(_cdf, 'empty', True) \
-                        and not (_ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('stale') or _ca.get('error') or _ca.get('complete') is False) \
+                        and not (_ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('stale') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0'))) \
                         and self._kline_df_quality_ok(_cdf):
                     self.logger.debug(f"缓存命中: {params.stock_code} ({asset_type.value})")
                     return cached_data
@@ -919,7 +922,7 @@ class KlineRepository(BaseRepository):
                 kline_df.attrs['partial'] = True
             if getattr(self, '_unified_cache', None) is not None and not (
                     _ka.get('partial') or _ka.get('degraded') or _ka.get('is_degraded')
-                    or _ka.get('stale') or _ka.get('error') or _ka.get('complete') is False or _short):
+                    or _ka.get('stale') or _ka.get('error') or (_ka.get('complete') is False or str(_ka.get('complete')).strip().lower() in ('false','0')) or _short):
                 from datetime import timedelta
                 self._unified_cache.set(cache_key, kline_data, ttl=timedelta(minutes=5), namespace=getattr(self, '_cache_namespace', 'kline_repository'))
             return kline_data
@@ -957,8 +960,12 @@ class KlineRepository(BaseRepository):
                     return None
                 if _col:
                     import pandas as _pd
-                    _age = (_pd.Timestamp.now() - _pd.to_datetime(_df[_col]).max()).total_seconds()/86400
-                    if _age > 4 or _age < -1:
+                    _maxd = _pd.to_datetime(_df[_col], errors='coerce').max()
+                    if _pd.isna(_maxd):
+                        self.last_latest_price_error = 'invalid_date'
+                        return None
+                    _age = (_pd.Timestamp.now() - _maxd).total_seconds()/86400
+                    if not __import__('math').isfinite(_age) or _age > 4 or _age < -1:
                         self.last_latest_price_error = 'stale'
                         return None
                 return _price
@@ -1152,9 +1159,12 @@ class MarketRepository(BaseRepository):
         """连接数据源"""
         try:
             if self.data_manager is None:
-                #  使用统一数据管理器
                 from core.services.unified_data_manager import get_unified_data_manager
                 self.data_manager = get_unified_data_manager()
+            if not any(callable(getattr(self.data_manager, m, None))
+                       for m in ('get_market_data','get_market_data_range','get_index_data')):
+                self.logger.error("market data_manager无必需方法,不报已连接")
+                return False
             return True
         except Exception as e:
             self.logger.error(f"Failed to connect market repository: {e}")
@@ -1344,11 +1354,28 @@ class MarketRepository(BaseRepository):
             _dropped = 0
             for item in raw_data or []:
                 if isinstance(item, MarketData):
+                    _d = {'date': item.date, 'index_code': item.index_code,
+                          'open': item.open, 'high': item.high, 'low': item.low,
+                          'close': item.close, 'volume': item.volume,
+                          'amount': item.amount}
+                    if not _valid_market_dict(_d) or item.index_code != index_code \
+                            or not (start_date <= item.date <= end_date):
+                        _dropped += 1; continue
                     result.append(item)
                 elif hasattr(item, 'get') and not _valid_market_dict(item):
                     _dropped += 1
                     continue
                 elif hasattr(item, 'get'):
+                    if item.get('index_code', index_code) != index_code \
+                            or item.get('volume') is None or item.get('amount') is None:
+                        _dropped += 1; continue
+                    _dt = item.get('date')
+                    try:
+                        _dtv = _dt if isinstance(_dt, datetime) else datetime.fromisoformat(str(_dt))
+                    except Exception:
+                        _dropped += 1; continue
+                    if not (start_date <= _dtv <= end_date):
+                        _dropped += 1; continue
                     result.append(MarketData(
                         date=item.get('date', datetime.now()),
                         index_code=item.get('index_code', index_code),

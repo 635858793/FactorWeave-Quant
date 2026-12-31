@@ -680,7 +680,7 @@ class ContinuousLearningManager:
         self.version_manager = ModelVersionManager(self.storage_path)
 
         # 学习任务管理
-        self.learning_tasks = queue.PriorityQueue()
+        self.learning_tasks = queue.PriorityQueue(maxsize=1000)
         self.active_tasks = {}
         self.task_executor = ThreadPoolExecutor(max_workers=2)
 
@@ -714,6 +714,9 @@ class ContinuousLearningManager:
                 logger.warning("持续学习服务已在运行")
                 return
 
+            # stop 后 executor 已关停,start 须真重建防假运行丢任务
+            if getattr(self.task_executor, '_shutdown', False):
+                self.task_executor = ThreadPoolExecutor(max_workers=2)
             self.is_running = True
 
             # 启动调度器线程
@@ -742,7 +745,8 @@ class ContinuousLearningManager:
         """添加训练样本"""
         try:
             _det=self._drift_detectors.setdefault(model_id, DataDriftDetector())
-            if is_reference: _det.add_reference_sample(__import__('copy').deepcopy(sample))
+            from core.bool_parsing import strict_bool as _sb
+            if _sb(is_reference, default=False): _det.add_reference_sample(__import__('copy').deepcopy(sample))
             else: _det.add_current_sample(__import__('copy').deepcopy(sample))
 
             # 检查是否需要触发学习
@@ -776,8 +780,18 @@ class ContinuousLearningManager:
     def trigger_learning(self, model_id: str, trigger: LearningTrigger,
                          learning_mode: LearningMode = LearningMode.INCREMENTAL,
                          priority: int = 1, config: Optional[Dict[str, Any]] = None) -> str:
-        """触发学习任务"""
+        """触发学习任务;停机拒绝不堆陈旧任务"""
         try:
+            if not getattr(self,'is_running',True):
+                logger.warning("持续学习未运行,拒绝触发")
+                return ""
+            if self.learning_tasks.full():
+                logger.warning("持续学习队列已满,拒绝触发")
+                return ""
+            # 同model已有活跃/排队任务去重
+            if any(t.model_id == model_id for t in list(getattr(self,'active_tasks',{}).values())):
+                logger.warning(f"模型已有活跃学习任务,去重拒绝: {model_id}")
+                return "" 
             task_id = self._generate_task_id(model_id)
 
             task = LearningTask(
@@ -890,13 +904,13 @@ class ContinuousLearningManager:
             result = self._compute_baseline_training(task)
 
             task.completed_at = datetime.now()
-            task.status = "completed" if result.get('success', False) else "failed"
-            if result.get('success', False):
+            task.status = "completed" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')) else "failed"
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 task.progress = 1.0
             task.result = result
 
             # 如果训练成功，创建新版本
-            if result.get('success', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 self._create_new_model_version(task, result)
 
             return result
@@ -1047,7 +1061,7 @@ class ContinuousLearningManager:
                 task = self.active_tasks[task_id]
                 del self.active_tasks[task_id]
 
-                if result.get('success', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                     logger.info(f"学习任务完成: {task_id} (模型: {task.model_id})")
                 else:
                     logger.error(f"学习任务失败: {task_id} - {result.get('error', 'Unknown error')}")
@@ -1065,29 +1079,35 @@ class ContinuousLearningManager:
         except Exception as e:
             logger.error(f"定期检查失败: {e}")
 
-    _last_trigger_at = {}
-
     def _check_learning_triggers(self, model_id: str):
         """检查学习触发条件"""
         try:
             # 检查数据漂移
             drift_result = self._drift_detectors.get(model_id, self.drift_detector).detect_drift() if model_id in self._drift_detectors else {'drift_detected':None,'assessed':False}
             if drift_result.get('drift_detected', False):
-                # 去重/冷却:同模型1小时内不重复入队,防任务洪泛
+                # 实例级冷却(类级共享串号)+锁+上限;入队成功才占位
+                import threading as _th
+                if '_trigger_lock' not in self.__dict__:
+                    self._trigger_lock = _th.Lock(); self._last_trigger_at = {}
                 _now = datetime.now()
-                _last = self._last_trigger_at.get(model_id)
-                if _last and is_fresh_dt(_last, 3600, now=_now):
-                    return
+                with self._trigger_lock:
+                    _last = self._last_trigger_at.get(model_id)
+                    if _last and is_fresh_dt(_last, 3600, now=_now):
+                        return
                 if any(t.model_id == model_id for t in self.active_tasks.values()):
                     return
-                self._last_trigger_at[model_id] = _now
                 logger.info(f"检测到数据漂移: {model_id}")
-                self.trigger_learning(
+                _tid = self.trigger_learning(
                     model_id=model_id,
                     trigger=LearningTrigger.DATA_DRIFT,
                     priority=3,
                     config={'drift_result': drift_result}
                 )
+                if _tid:
+                    with self._trigger_lock:
+                        self._last_trigger_at[model_id] = _now
+                        while len(self._last_trigger_at) > 1024:
+                            self._last_trigger_at.pop(next(iter(self._last_trigger_at)))
 
             # 性能退化检查在record_prediction_metrics中处理
 
@@ -1155,7 +1175,7 @@ class ContinuousLearningManager:
                 'pending_tasks': pending_tasks,
                 'average_performance_improvement': avg_improvement,
                 'service_status': 'running' if self.is_running else 'stopped',
-                'config': self.config
+                'config': __import__('copy').deepcopy(self.config)
             }
 
         except Exception as e:

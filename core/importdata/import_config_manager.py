@@ -99,6 +99,11 @@ class DataSourceConfig:
     base_url: Optional[str] = None      # 基础URL
     extra_params: Dict[str, Any] = field(default_factory=dict)  # 额外参数
 
+    def __post_init__(self):
+        # 迭代121: JSON "false" 不得真值启用
+        from core.bool_parsing import strict_bool
+        self.enabled = strict_bool(self.enabled, default=False)
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return asdict(self)
@@ -160,6 +165,19 @@ class ImportTaskConfig:
     quality_monitoring: bool = True
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
+
+    def __post_init__(self):
+        # 迭代121: 全部 bool 字段 strict_bool;启用/危险类 default=False,
+        # 安全校验类 default=True(歧义时宁可多查不可跳过)
+        from core.bool_parsing import strict_bool
+        for _f in ('enabled', 'force_full_update',
+                   'enable_fundamental_download', 'ai_optimization',
+                   'auto_tuning', 'distributed'):
+            setattr(self, _f, strict_bool(getattr(self, _f), default=False))
+        for _f in ('validate_data', 'enable_incremental',
+                   'check_completeness', 'skip_latest_data',
+                   'caching', 'quality_monitoring'):
+            setattr(self, _f, strict_bool(getattr(self, _f), default=True))
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""

@@ -95,8 +95,7 @@ class StockManager:
             self.last_search_error = getattr(self.data_access, 'last_search_error', None)
 
             # 限制返回数量
-            if limit > 0:
-                stock_list = stock_list[:limit]
+            stock_list = stock_list[:limit] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []
 
             # 添加自选股标记
             for stock in stock_list:

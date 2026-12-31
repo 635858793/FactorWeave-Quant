@@ -218,6 +218,30 @@ class VectorizedBacktestEngine:
         return can_buy, can_sell, limit_up, limit_down
 
     @staticmethod
+    def _validate_single_symbol(data):
+        """单标的状态机入口门:多标的panel/日期倒序拒绝,防跨股串号拼序列。"""
+        for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
+            if _c in data.columns and data[_c].nunique(dropna=True) > 1:
+                raise ValueError('向量化单标的引擎不接受多标的panel,请用panel_engine')
+        _dates = None
+        for _c in ('date', 'trade_date', 'datetime'):
+            if _c in data.columns:
+                _s = data[_c]
+                if pd.api.types.is_numeric_dtype(_s):
+                    if len(_s.dropna()) and _s.dropna().between(19000101, 21001231).all():
+                        _dates = pd.to_datetime(_s.astype('Int64').astype(str), format='%Y%m%d', errors='coerce')
+                else:
+                    _dates = pd.to_datetime(_s, errors='coerce')
+                break
+        if _dates is None and isinstance(data.index, pd.DatetimeIndex):
+            _dates = pd.Series(data.index)
+        if _dates is not None and len(_dates):
+            if _dates.isna().any():
+                raise ValueError('日期列含不可解析值')
+            if not _dates.is_monotonic_increasing:
+                raise ValueError('日期倒序,拒绝回测(防跨段拼接)')
+
+    @staticmethod
     def _bar_dates(data):
         """Per-bar dates for stamp-tax segmentation, or None."""
         for col in ('date', 'trade_date', 'datetime'):
@@ -521,6 +545,7 @@ class VectorizedBacktestEngine:
             pd.DataFrame: 回测结果
         """
         try:
+            self._validate_single_symbol(data)
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
             if len(prices) == 0:
@@ -529,7 +554,7 @@ class VectorizedBacktestEngine:
                     result[_c] = np.zeros(0)
                 result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20
                 result.attrs['empty_data'] = True
-                return (result, (float(initial_capital if 'init_cash' not in dir() or init_cash is None else init_cash), 0.0, -1, 0.0, 0)) if locals().get('return_state') else result
+                return result
 
             if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
                 raise ValueError("价格数据包含NaN或无穷大值")
@@ -630,6 +655,7 @@ class VectorizedBacktestEngine:
         """
         try:
             # 提取数据为NumPy数组，确保数据类型正确
+            self._validate_single_symbol(data)
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
             if len(prices) == 0:
@@ -638,7 +664,7 @@ class VectorizedBacktestEngine:
                     result[_c] = np.zeros(0)
                 result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20
                 result.attrs['empty_data'] = True
-                return (result, (float(initial_capital if 'init_cash' not in dir() or init_cash is None else init_cash), 0.0, -1, 0.0, 0)) if locals().get('return_state') else result
+                return (result, (float(initial_capital if init_cash is None else init_cash), float(init_position), int(init_buy_day), float(init_pending), int(init_pending_age))) if return_state else result
 
             # 检查数据有效性
             if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
@@ -735,6 +761,16 @@ class ParallelBacktestEngine:
             self.logger.info(
                 f"开始并行回测 - 股票数: {len(data_dict)}, 参数组合数: {len(param_combinations)}")
 
+            if not isinstance(use_processes, bool):
+                raise ValueError('use_processes须bool,字符串false不得误启进程池')
+            if not data_dict or not param_combinations:
+                raise ValueError('并行回测空任务拒绝假成功(no_data)')
+            _ntasks = len(data_dict) * len(param_combinations)
+            if _ntasks > 10000:
+                raise ValueError(f'并行任务数{_ntasks}超上限10000,结果全量驻留拒绝')
+            _est = sum(len(d) for d in data_dict.values()) * max(1, len(param_combinations)) * 20 * 8
+            if _est > 2 * 1024**3:
+                raise ValueError('并行结果预估超2GiB预算拒绝')
             _workers = self.max_workers if max_workers is None else max_workers
             if isinstance(_workers, bool) or not isinstance(_workers, int) or not (1 <= _workers <= 64):
                 raise ValueError('max_workers须1-64整数')
@@ -847,10 +883,13 @@ class ParallelBacktestEngine:
         """
         if optimization_metric not in ('sharpe_ratio','total_return','max_drawdown','calmar_ratio','win_rate'):
             raise ValueError(f"unknown optimization_metric: {optimization_metric!r}")
-        if purge_bars < 0:
-            raise ValueError("purge_bars must be >= 0")
-        if cv_folds < 1:
-            raise ValueError("cv_folds must be >= 1")
+        if isinstance(purge_bars,bool) or not isinstance(purge_bars,int) or purge_bars < 0:
+            raise ValueError("purge_bars must be int >= 0")
+        if isinstance(cv_folds,bool) or not isinstance(cv_folds,int) or cv_folds < 1:
+            raise ValueError("cv_folds must be int >= 1")
+        for _k,_v in param_grid.items():
+            if isinstance(_v,(str,bytes)) or not hasattr(_v,'__iter__'):
+                raise ValueError(f"param_grid[{_k}]须为值列表,字符串/标量拒绝展开")
         if data is not None and len(data)>1:
             _idx=data.index
             if _idx.has_duplicates or not _idx.is_monotonic_increasing:
@@ -924,8 +963,8 @@ class ParallelBacktestEngine:
                     if _ts is not None and _m.isfinite(_ts):
                         test_scores.append(_ts)
                 import math as _m
-                if train_score is not None and not _m.isfinite(train_score):
-                    failed_combinations += 1
+                if train_score is None or not _m.isfinite(train_score):
+                    failed_combinations += 1  # 未评估计入失败,总数对账
                     continue
                 if train_score is not None:
                     optimization_results.append({
@@ -957,6 +996,11 @@ class ParallelBacktestEngine:
                 'purge_bars': purge_bars,
                 'failed_combinations': failed_combinations,
                 'total_combinations': len(param_combinations),
+                'strategy_saw_full_sample': True,
+                'warnings': ['strategy_func在全样本上生成信号后切段,'
+                             '含全样本归一化/未来函数的策略会泄漏,'
+                             'holdout非严格隔离OOS'],
+                'degraded': True,
             }
         except Exception as e:
             self.logger.error(f"参数优化失败: {e}")
@@ -1078,6 +1122,14 @@ class MemoryOptimizedBacktestEngine:
                 _cap = kwargs.get('initial_capital', 100000)
                 if isinstance(_cap, bool) or not isinstance(_cap, (int, float)) or not np.isfinite(float(_cap)) or float(_cap) <= 0:
                     raise ValueError(f"initial_capital须有限正数: {_cap!r}")
+                _allowed_kw = {'signal_col','price_col','position_size','commission_pct',
+                    'slippage_pct','code','min_commission','stamp_tax_pct','transfer_fee_pct',
+                    'allow_short','cost_model','lot_size','lot_step','initial_capital','warmup'}
+                _unknown_kw = set(kwargs) - _allowed_kw
+                if _unknown_kw:
+                    raise ValueError(f'分块回测不支持参数拒绝静默忽略: {sorted(_unknown_kw)}')
+                if len(data) * 20 * 8 > 2 * 1024**3:
+                    raise ValueError('分块结果预估超2GiB预算拒绝')
                 result_chunks = []
                 carry_cash = float(kwargs.pop('initial_capital', 100000))
                 carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
@@ -1100,7 +1152,7 @@ class MemoryOptimizedBacktestEngine:
                     if warm_signals.index.has_duplicates or data.index.has_duplicates:
                         # 重复索引 loc[intersection] 扩张行数静默重复计入(迭代109)
                         raise ValueError('duplicate index rows; cannot align chunked backtest')
-                    chunk_with_signals = warm_signals.loc[warm_signals.index.intersection(data.iloc[i:chunk_end].index)].copy()
+                    chunk_with_signals = warm_signals.reindex(data.iloc[i:chunk_end].index).copy()  # 按原序对齐,策略乱序不串位
                     if len(chunk_with_signals) != chunk_end-i:
                         raise ValueError('strategy_func dropped chunk rows; cannot align chunked backtest')
 
@@ -1425,7 +1477,7 @@ def optimize_backtest_performance(optimization_level: BacktestOptimizationLevel 
                 # 内存优化
                 optimized_data = optimizer.performance_optimizer.optimize_dataframe(
                     data)
-                args = (optimized_data) + args[1:]
+                args = (optimized_data,) + args[1:]
 
             return func(*args, **kwargs)
         return wrapper

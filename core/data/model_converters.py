@@ -17,6 +17,7 @@ from typing import Dict, Any, List, Tuple, Optional, Union
 from datetime import datetime, date
 from decimal import Decimal, InvalidOperation
 import json
+import copy as _copy
 
 from .enhanced_models import (
     FinancialStatement, MacroEconomicData, ReportType,
@@ -45,6 +46,7 @@ class FinancialStatementConverter:
         Raises:
             DataValidationError: 数据验证失败
         """
+        data = _copy.deepcopy(data)
         try:
             # 验证必需字段
             required_fields = ['symbol', 'report_date', 'report_type']
@@ -124,7 +126,8 @@ class FinancialStatementConverter:
             for field in decimal_fields:
                 if field in data and data[field] is not None:
                     try:
-                        data[field] = Decimal(str(data[field]))
+                        _dec = Decimal(str(data[field]))
+                        data[field] = _dec if _dec.is_finite() else None
                     except (InvalidOperation, ValueError) as e:
                         logger.warning(f"无法转换字段 {field} 为Decimal: {data[field]}, 错误: {e}")
                         data[field] = None
@@ -136,7 +139,7 @@ class FinancialStatementConverter:
                     try:
                         data[field] = datetime.fromisoformat(data[field])
                     except ValueError:
-                        data[field] = datetime.now()
+                        data[field] = None  # 非法时间不补now冒充刚更新
 
             # 处理JSON字段
             if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):
@@ -364,6 +367,7 @@ class MacroEconomicDataConverter:
         Raises:
             DataValidationError: 数据验证失败
         """
+        data = _copy.deepcopy(data)
         try:
             # 处理字段映射 (兼容不同数据源的字段名)
             field_mappings = {
@@ -421,7 +425,8 @@ class MacroEconomicDataConverter:
             for field in decimal_fields:
                 if field in data and data[field] is not None:
                     try:
-                        data[field] = Decimal(str(data[field]))
+                        _dec = Decimal(str(data[field]))
+                        data[field] = _dec if _dec.is_finite() else None
                     except (InvalidOperation, ValueError) as e:
                         logger.warning(f"无法转换字段 {field} 为Decimal: {data[field]}, 错误: {e}")
                         data[field] = None
@@ -433,7 +438,7 @@ class MacroEconomicDataConverter:
                     try:
                         data[field] = datetime.fromisoformat(data[field])
                     except ValueError:
-                        data[field] = datetime.now()
+                        data[field] = None  # 非法时间不补now冒充刚更新
 
             # 处理JSON字段
             if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):

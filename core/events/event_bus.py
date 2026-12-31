@@ -703,8 +703,8 @@ class EventBus:
                     h for h in self._event_history
                     if h['event_type'] == event_type
                 ]
-                return __import__('copy').deepcopy(list(filtered_history)[-limit:])
-            return __import__('copy').deepcopy(list(self._event_history)[-limit:])
+                return __import__('copy').deepcopy(list(filtered_history)[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
+            return __import__('copy').deepcopy(list(self._event_history)[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
 
     def clear_history(self) -> None:
         """清空事件历史"""

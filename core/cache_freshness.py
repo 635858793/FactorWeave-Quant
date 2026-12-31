@@ -60,3 +60,21 @@ def is_fresh_dt(moment, ttl, now=None, skew_seconds=SKEW_SECONDS) -> bool:
     except (TypeError, ValueError, OverflowError):
         return False
     return is_fresh_age(age, ttl, skew_seconds)
+
+
+def attrs_cacheable(attrs) -> bool:
+    """DataFrame/dict attrs 是否干净可入正缓存:error/degraded/partial/
+    stale/is_degraded/complete=False/status异常一律不可(防降级冒充新鲜)。"""
+    if not isinstance(attrs, dict):
+        return attrs is None
+    if any(attrs.get(k) for k in ('error','degraded','partial','stale','is_degraded','_degraded','_error')):
+        return False
+    _comp = attrs.get('complete')
+    if _comp is not None:
+        from core.bool_parsing import strict_bool as _sb
+        if _sb(_comp, default=True) is False:
+            return False
+    _st = attrs.get('status')
+    if _st is not None and str(_st).lower() not in ('ok','success','complete','completed','ready'):
+        return False
+    return True

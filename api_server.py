@@ -91,16 +91,27 @@ data_manager = _LazyDataManager()
 #      永不命中 → HTTP API 永久 503 (R241-D 子智能体 + 主智能体验证)
 _bootstrapped=False
 _bootstrap_lock=threading.Lock()
+_bootstrap_error=None
+_bootstrap_last_attempt=0.0
 def _ensure_bootstrapped():
-    global _bootstrapped
+    global _bootstrapped, _bootstrap_error, _bootstrap_last_attempt
     if _bootstrapped: return
+    import time as _t
+    if _bootstrap_error and _t.time() - _bootstrap_last_attempt < 30:
+        return  # 失败退避,防每请求全量重试
     with _bootstrap_lock:
         if _bootstrapped: return
+        _bootstrap_last_attempt = _t.time()
         try:
-            from core.services.service_bootstrap import bootstrap_services
-            bootstrap_services()
-            _bootstrapped=True  # 成功后才置位, 失败可重试
+            from core.services.service_bootstrap import bootstrap_services, get_bootstrap_report
+            if bootstrap_services():
+                _bootstrapped=True
+                _rep = get_bootstrap_report()
+                _bootstrap_error = ('degraded:' + ','.join(_rep['failed_services'])) if _rep['failed_services'] else None
+            else:
+                _bootstrap_error = 'bootstrap_failed:' + ','.join(get_bootstrap_report()['failed_services'])
         except Exception as e:
+            _bootstrap_error = f"{type(e).__name__}: {e}"
             logger.warning(f"service bootstrap failed (degraded): {type(e).__name__}")
 
 async def get_hybrid_engine():
@@ -296,6 +307,8 @@ def health_check():
         degraded.append("analysis_service_unavailable")
     if _LazyDataManager._init_error:
         degraded.append("data_manager_init_failed")
+    if _bootstrap_error:
+        degraded.append("bootstrap_degraded")
     # do not leak key-config state to unauthenticated health probes
     return {"status": "degraded" if degraded else "healthy",
             "service": "FactorWeave-Quant UI API", "degraded": degraded}
@@ -310,6 +323,9 @@ def readiness_check():
         degraded.append("backtest_engine_unavailable")
     if AnalysisService is None:
         degraded.append("analysis_service_unavailable")
+    _ensure_bootstrapped()
+    if _bootstrap_error and not _bootstrapped:
+        degraded.append("bootstrap_failed")
     try:
         data_manager._get()
     except Exception:
@@ -629,8 +645,8 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
             # fundamental 未实现, 不卖空气: 明示不支持且不计量计算
             raise HTTPException(status_code=400, detail=f"analysis_type {analysis_type} 未实现")
         kline_data = params.get('kline_data', [])
-        if kline_data and _rows_exceeds(kline_data):
-            raise HTTPException(status_code=413, detail="kline_data rows > 200000")
+        if kline_data and (_rows_exceeds(kline_data) or _cols_exceeds(kline_data)):
+            raise HTTPException(status_code=413, detail="kline_data rows/cols exceeds cap")
 
         from utils.async_utils import run_async_safe
         from core.containers import get_service_container
@@ -697,8 +713,8 @@ def ai_select_stocks(params: Dict[str, Any], request: Request = None):
     model_type = params.get('model_type', 'ml')
     if not stock_data:
         raise HTTPException(status_code=400, detail="stock_data 不能为空")
-    if _rows_exceeds(stock_data, cap=20000):
-        raise HTTPException(status_code=413, detail="stock_data rows > 20000")
+    if _rows_exceeds(stock_data, cap=20000) or _cols_exceeds(stock_data):
+        raise HTTPException(status_code=413, detail="stock_data rows/cols exceeds cap")
     _mark_compute_started(request)  # 建表/预处理即贵计算, 标记须在此之前
     df = pd.DataFrame(stock_data)
     df = _kdata_preprocess(df, context="API选股")
@@ -796,7 +812,8 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
                         "market_analysis": {}, "strategy_scores": {},
                         "risk_metrics": {},
                         "recommendation_time": datetime.now().isoformat()}
-            candidate_strategies = all_strategies
+            _cand_truncated = len(all_strategies) > 50
+            candidate_strategies = all_strategies[:50]  # 迭代128: 默认候选同样封顶
         
         logger.info(f"候选策略: {candidate_strategies}")
         
@@ -2667,8 +2684,11 @@ def import_sector_historical_data(params: Dict[str, Any]):
         )
 
         if import_result.get('success', False):
+            _partial = import_result.get('status') == 'partial' or bool(import_result.get('failed_count'))
             return {
-                "status": "success",
+                "status": "partial" if _partial else "success",
+                "degraded": bool(import_result.get('degraded') or _partial),
+                "failed_count": import_result.get('failed_count', 0),
                 "message": import_result.get('message', '导入成功'),
                 "processed_count": import_result.get('processed_count', 0),
                 "params": params

@@ -108,6 +108,9 @@ class RealTimeBacktestMonitor:
         self._stop_event = threading.Event(); self._stop_event.set()
         self._generation = 0
         self.last_store_error = None
+        self.last_metrics_store_error = None
+        self.last_alerts_store_error = None
+        self._store_count = 0
         self.last_start_error = None
 
         # 预警阈值
@@ -719,14 +722,18 @@ class RealTimeBacktestMonitor:
                     metrics.memory_usage,
                     metrics.cpu_usage
                 ))
-                # 保留策略:30天+行数上限,防只增不删无限增长
-                conn.execute("DELETE FROM metrics_history WHERE timestamp < datetime('now','-30 days')")
-                conn.execute("DELETE FROM metrics_history WHERE id NOT IN (SELECT id FROM metrics_history ORDER BY id DESC LIMIT 100000)")
+                # 保留策略低频执行(每100次),防每chunk全表扫描
+                self._store_count = getattr(self, '_store_count', 0) + 1
+                if self._store_count % 100 == 1:
+                    conn.execute("DELETE FROM metrics_history WHERE timestamp < datetime('now','-30 days')")
+                    conn.execute("DELETE FROM metrics_history WHERE id NOT IN (SELECT id FROM metrics_history ORDER BY id DESC LIMIT 100000)")
 
-            self.last_store_error = None
+            self.last_metrics_store_error = None
+            self.last_store_error = self.last_alerts_store_error
             return True
         except Exception as e:
             logger.error(f"存储指标失败: {e}")
+            self.last_metrics_store_error = str(e)
             self.last_store_error = str(e)
             return False
 
@@ -757,13 +764,16 @@ class RealTimeBacktestMonitor:
                         current_value, threshold_value, recommendation
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, [(self.run_id,) + tuple(a) for a in alert_data])
-                conn.execute("DELETE FROM alerts_history WHERE timestamp < datetime('now','-30 days')")
-                conn.execute("DELETE FROM alerts_history WHERE id NOT IN (SELECT id FROM alerts_history ORDER BY id DESC LIMIT 50000)")
+                if getattr(self, '_store_count', 0) % 100 == 1:
+                    conn.execute("DELETE FROM alerts_history WHERE timestamp < datetime('now','-30 days')")
+                    conn.execute("DELETE FROM alerts_history WHERE id NOT IN (SELECT id FROM alerts_history ORDER BY id DESC LIMIT 50000)")
 
-            self.last_store_error = None
+            self.last_alerts_store_error = None
+            self.last_store_error = self.last_metrics_store_error
             return True
         except Exception as e:
             logger.error(f"存储预警失败: {e}")
+            self.last_alerts_store_error = str(e)
             self.last_store_error = str(e)
             return False
 

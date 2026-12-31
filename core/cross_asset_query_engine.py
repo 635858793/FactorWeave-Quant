@@ -28,6 +28,7 @@ from .asset_type_identifier import get_asset_type_identifier
 from .data_router import DataSource
 from .quant_rules import validate_sql_identifier as _ident
 from core.cache_freshness import is_fresh_dt
+from core.bool_parsing import strict_bool
 
 def _esc(v):
     return str(v).replace("'", "''")
@@ -184,12 +185,15 @@ class CrossAssetQueryRequest:
             if self.query_type != QueryType.AGGREGATED:
                 errors.append("Aggregations require group_by fields or AGGREGATED query type")
 
-        # 验证分页参数
-        if self.limit is not None and self.limit <= 0:
-            errors.append("limit must be positive")
-
-        if self.offset < 0:
-            errors.append("offset must be non-negative")
+        # 验证分页参数(类型严格+封顶,防bool/float/str物化OOM)
+        if self.limit is not None and (isinstance(self.limit, bool)
+                or not isinstance(self.limit, int) or not (1 <= self.limit <= 200000)):
+            errors.append("limit must be int in 1..200000")
+        if isinstance(self.offset, bool) or not isinstance(self.offset, int) or not (0 <= self.offset <= 200000):
+            errors.append("offset must be int in 0..200000")
+        self.distinct = strict_bool(self.distinct)
+        self.include_metadata = strict_bool(self.include_metadata)
+        self.parallel_execution = strict_bool(self.parallel_execution)
 
         return errors
 
@@ -201,6 +205,7 @@ class QueryExecutionPlan:
     execution_order: List[AssetType]
     estimated_cost: float
     parallel_execution: bool
+    missing_assets: List[AssetType] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -272,6 +277,9 @@ class CrossAssetQueryEngine:
 
         # 线程锁
         self._engine_lock = threading.RLock()
+        self._closed = False
+        self._cache_hits = 0
+        self._cache_misses = 0
 
         logger.info("CrossAssetQueryEngine 初始化完成")
 
@@ -286,7 +294,8 @@ class CrossAssetQueryEngine:
             查询结果
         """
         start_time = datetime.now()
-
+        if getattr(self, '_closed', False):
+            return QueryResult(success=False, errors=['engine closed'])
         try:
             # 验证请求
             validation_errors = request.validate()
@@ -307,18 +316,44 @@ class CrossAssetQueryEngine:
             # 生成执行计划
             execution_plan = self._generate_execution_plan(request)
 
+            if not execution_plan.asset_queries:
+                _miss = [a.value for a in execution_plan.missing_assets]
+                return QueryResult(success=False, data=pd.DataFrame(), total_records=0,
+                                   errors=[f'目标资产全部不可用: {_miss}'],
+                                   metadata={'degraded': True, 'missing_assets': _miss},
+                                   execution_plan=execution_plan)
             # 执行查询
             if request.parallel_execution and len(execution_plan.asset_queries) > 1:
                 result = self._execute_parallel_query(execution_plan)
             else:
                 result = self._execute_sequential_query(execution_plan)
 
+            # 全局分页:每资产已取limit+offset,合并后统一切片
+            if result.data is not None and len(result.data):
+                if request.sort_by:
+                    _cols = [sb.field for sb in request.sort_by if sb.field in result.data.columns]
+                    if _cols:
+                        result.data = result.data.sort_values(
+                            _cols, ascending=[sb.order == SortOrder.ASC for sb in request.sort_by if sb.field in result.data.columns],
+                            kind='mergesort').reset_index(drop=True)
+                if request.limit is not None:
+                    result.data = result.data.iloc[request.offset:request.offset + request.limit].reset_index(drop=True)
+                elif len(result.data) > 200000:
+                    result.data = result.data.iloc[:200000].reset_index(drop=True)
+                    result.warnings.append('结果超200000行已截断')
+                    result.metadata['truncated'] = True
+                result.total_records = len(result.data)
+            if execution_plan.missing_assets:
+                _miss = [a.value for a in execution_plan.missing_assets]
+                result.warnings.append(f'部分资产不可用: {_miss}')
+                result.metadata['degraded'] = True
+                result.metadata['missing_assets'] = _miss
             # 计算执行时间
             execution_time = (datetime.now() - start_time).total_seconds() * 1000
             result.execution_time_ms = execution_time
             result.execution_plan = execution_plan
 
-            _ok = bool(getattr(result, 'success', False)) and not getattr(result, 'errors', None)
+            _ok = strict_bool(getattr(result, 'success', False)) and not getattr(result, 'errors', None)
             self._update_query_stats(request.query_type.value, _ok, execution_time)
             if _ok and getattr(result,'total_records',0):
                 self._cache_result(cache_key, result)
@@ -347,7 +382,7 @@ class CrossAssetQueryEngine:
         estimated_cost = 0.0
 
         # 确定涉及的资产类型
-        target_assets = self._determine_target_assets(request)
+        target_assets, missing_assets = self._determine_target_assets(request)
 
         # 为每个资产类型生成查询
         for asset_type in target_assets:
@@ -363,10 +398,11 @@ class CrossAssetQueryEngine:
             asset_queries=asset_queries,
             execution_order=execution_order,
             estimated_cost=estimated_cost,
-            parallel_execution=request.parallel_execution and len(asset_queries) > 1
+            parallel_execution=request.parallel_execution and len(asset_queries) > 1,
+            missing_assets=missing_assets
         )
 
-    def _determine_target_assets(self, request: CrossAssetQueryRequest) -> List[AssetType]:
+    def _determine_target_assets(self, request: CrossAssetQueryRequest):
         """确定目标资产类型"""
         target_assets = []
 
@@ -394,7 +430,8 @@ class CrossAssetQueryEngine:
             except Exception:
                 continue
 
-        return available_assets
+        missing = [a for a in target_assets if a not in available_assets]
+        return available_assets, missing
 
     def _build_sql_query(self, request: CrossAssetQueryRequest, asset_type: AssetType) -> str:
         """构建SQL查询"""
@@ -526,11 +563,9 @@ class CrossAssetQueryEngine:
     def _build_limit_clause(self, request: CrossAssetQueryRequest) -> str:
         """构建LIMIT子句"""
         if request.limit is not None:
-            if request.offset > 0:
-                return f"LIMIT {int(request.limit)} OFFSET {int(request.offset)}"
-            else:
-                return f"LIMIT {int(request.limit)}"
-        return ""
+            # 每资产取limit+offset供全局切片,不做每资产offset假分页
+            return f"LIMIT {int(request.limit) + int(request.offset)}"
+        return "LIMIT 200001"  # 无limit封顶防全表物化OOM,超限截断披露
 
     def _estimate_query_cost(self, sql_query: str, asset_type: AssetType) -> float:
         """估算查询成本"""
@@ -687,18 +722,28 @@ class CrossAssetQueryEngine:
 
                 # 检查缓存是否过期
                 if is_fresh_dt(timestamp, self._cache_ttl_seconds):
-                    return copy.deepcopy(cached_result)
+                    self._cache_hits += 1
+                    _hit = copy.deepcopy(cached_result)
+                    _hit.metadata = dict(_hit.metadata or {})
+                    _hit.metadata['cache_hit'] = True
+                    _hit.metadata['cache_age_seconds'] = max(0.0, (datetime.now() - timestamp).total_seconds())
+                    return _hit
                 else:
                     # 删除过期缓存
                     del self._query_cache[cache_key]
-
+            self._cache_misses += 1
         return None
 
     def _cache_result(self, cache_key: str, result: QueryResult):
         """缓存查询结果"""
         with self._engine_lock:
             if getattr(result,'total_records',0):
-                self._query_cache[cache_key] = (copy.deepcopy(result), datetime.now())
+                try:
+                    _bytes = int(result.data.memory_usage(deep=True).sum()) if result.data is not None else 0
+                except Exception:
+                    _bytes = 0
+                if _bytes <= 64 * 1024 * 1024:
+                    self._query_cache[cache_key] = (copy.deepcopy(result), datetime.now())
 
             # 限制缓存大小
             if len(self._query_cache) > 100:
@@ -747,8 +792,8 @@ class CrossAssetQueryEngine:
 
     def _calculate_cache_hit_rate(self) -> float:
         """计算缓存命中率"""
-        # 简化实现，实际应该跟踪缓存命中和未命中次数
-        return 0.0
+        _tot = self._cache_hits + self._cache_misses
+        return (self._cache_hits / _tot) if _tot else None
 
     def clear_cache(self):
         """清空查询缓存"""
@@ -758,6 +803,7 @@ class CrossAssetQueryEngine:
 
     def close(self):
         """关闭查询引擎"""
+        self._closed = True
         self.executor.shutdown(wait=True)
         self.clear_cache()
         logger.info("CrossAssetQueryEngine 已关闭")
@@ -781,10 +827,11 @@ def initialize_cross_asset_query_engine(max_workers: int = 4) -> CrossAssetQuery
     global _cross_asset_query_engine
 
     with _engine_lock:
-        if _cross_asset_query_engine:
-            _cross_asset_query_engine.close()
-
-        _cross_asset_query_engine = CrossAssetQueryEngine(max_workers=max_workers)
+        _new = CrossAssetQueryEngine(max_workers=max_workers)  # 先建新,失败保留旧
+        _old = _cross_asset_query_engine
+        _cross_asset_query_engine = _new
+        if _old:
+            _old.close()
         logger.info("CrossAssetQueryEngine 已初始化")
 
         return _cross_asset_query_engine

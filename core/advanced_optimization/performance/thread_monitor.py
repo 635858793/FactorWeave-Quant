@@ -840,14 +840,14 @@ class ThreadMonitor:
         """获取历史线程指标"""
         if isinstance(count,bool) or not isinstance(count,int) or count<=0:
             return []
-        return [copy.deepcopy(m) for m in list(self.metrics_history)[-count:]]
+        return [copy.deepcopy(m) for m in (list(self.metrics_history)[-count:] if isinstance(count,int) and not isinstance(count,bool) and count>0 else [])]
     
     def get_thread_usage_trend(self, count: int = 60) -> Dict[str, List[float]]:
         """获取线程使用趋势"""
         if len(self.metrics_history) < count:
             count = len(self.metrics_history)
         
-        recent_metrics = list(self.metrics_history)[-count:]
+        recent_metrics = list(self.metrics_history)[-count:] if isinstance(count,int) and not isinstance(count,bool) and count>0 else []
         
         return {
             'cpu_utilization': [m.cpu_utilization_percent for m in recent_metrics],

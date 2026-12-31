@@ -146,8 +146,8 @@ class ProfessionalBacktestValidator:
             _subs=[structure_score, quality_score, signal_score, timeseries_score, market_score]
             metrics['data_quality_subscore']=quality_score
             quality_score = float(np.mean(_subs))
-            if errors or min(_subs) <= 0:
-                quality_score = min(quality_score, 40.0)  # 硬错误不被均值稀释成FAIR
+            if errors or min(_subs) <= 0 or any('数据长度不足' in _w for _w in warnings):
+                quality_score = min(quality_score, 40.0)  # 硬错误/短数据不被均值稀释成FAIR
 
             # 确定质量等级
             quality_level = self._determine_quality_level(quality_score)
@@ -330,7 +330,10 @@ class ProfessionalBacktestValidator:
             warnings.append(f"存在缺失数据: {missing_ratio:.2%}")
             score -= 10
 
-        # 非有限全检:Inf不算缺失/非正,旧版全Inf满分EXCELLENT
+        for col in ["open","high","low","close","volume"]:
+            if col in data.columns and pd.api.types.is_bool_dtype(data[col]):
+                errors.append(f"必需列 {col} 为bool类型"); score-=30
+        # 非有限全检
         import numpy as _np
         for col in ["open", "high", "low", "close", "volume"]:
             if col in data.columns and pd.api.types.is_numeric_dtype(data[col]):
@@ -413,7 +416,11 @@ class ProfessionalBacktestValidator:
         if not isinstance(data.index, pd.DatetimeIndex):
             if 'datetime' in data.columns:
                 try:
-                    time_series = pd.to_datetime(data['datetime'])
+                    _dc=data['datetime']
+                    if pd.api.types.is_numeric_dtype(_dc):
+                        time_series = pd.to_datetime(_dc.astype(str), format='%Y%m%d', errors='raise')
+                    else:
+                        time_series = pd.to_datetime(_dc)
                 except Exception:
                     errors.append("无法解析时间列")
                     return 0.0
@@ -429,7 +436,9 @@ class ProfessionalBacktestValidator:
         else:
             time_series = data.index
 
-        # 检查时间顺序
+        if pd.isna(time_series).any():
+            errors.append("时间序列含NaT/空时间")
+            score -= 40
         if not time_series.is_monotonic_increasing:
             errors.append("时间序列不是递增的")
             score -= 30
@@ -584,13 +593,13 @@ class ProfessionalBacktestValidator:
         suggestions = []
 
         # 基于分数生成建议
-        if metrics.get("structure_score", 100) < 90:
+        if metrics.get("structure_score", 0) < 90:
             suggestions.append("建议检查数据结构和必需列")
 
-        if metrics.get("quality_score", 100) < 90:
+        if metrics.get("quality_score", 0) < 90:
             suggestions.append("建议进行数据清洗，处理缺失值和异常值")
 
-        if metrics.get("signal_score", 100) < 90:
+        if metrics.get("signal_score", 0) < 90:
             suggestions.append("建议优化交易信号的生成逻辑")
 
         if metrics.get("timeseries_score", 100) < 90:
@@ -685,7 +694,9 @@ class ProfessionalBacktestValidator:
                 errors=errors,
                 warnings=warnings,
                 suggestions=suggestions,
-                metrics={"result_score": result_score,
+                metrics={**{k: (v if v is None or np.isfinite(v) else None)
+                             for k, v in metrics.items()},
+                         "result_score": result_score,
                          "trade_count": trade_count},
                 validation_time=start_time
             )

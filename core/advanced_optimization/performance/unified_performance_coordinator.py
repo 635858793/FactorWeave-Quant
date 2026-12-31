@@ -460,7 +460,7 @@ class UnifiedPerformanceCoordinator:
     
     def get_metrics_history(self, count: int = 100) -> List[UnifiedPerformanceMetrics]:
         """获取历史统一指标"""
-        return list(self.metrics_history)[-count:]
+        return list(self.metrics_history)[-count:] if isinstance(count,int) and not isinstance(count,bool) and count>0 else []
     
     def get_performance_summary(self) -> Dict[str, Any]:
         """获取性能摘要"""

@@ -420,7 +420,13 @@ class UnifiedDataQualityMetrics:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'UnifiedDataQualityMetrics':
-        """从字典创建"""
+        """从字典创建;缺时间/状态/分数不补now/completed/0冒充刚检查完成"""
+        for _req in ('check_timestamp', 'overall_score'):
+            if data.get(_req) is None:
+                raise ValueError(f"quality metrics missing {_req}")
+        _os = Decimal(str(data['overall_score']))
+        if not _os.is_finite():
+            raise ValueError("quality overall_score non-finite")
         # 创建基本对象
         metrics = cls(
             data_source=data['data_source'],
@@ -432,13 +438,13 @@ class UnifiedDataQualityMetrics:
             null_records=data.get('null_records', 0),
             duplicate_records=data.get('duplicate_records', 0),
             invalid_records=data.get('invalid_records', 0),
-            overall_score=Decimal(str(data.get('overall_score', 0.0))),
+            overall_score=_os,
             quality_level=DataQuality(data.get('quality_level', 'unknown')),
             previous_score=Decimal(str(data['previous_score'])) if data.get('previous_score') else None,
             score_trend=data.get('score_trend'),
             recommendations=data.get('recommendations', []),
             action_items=data.get('action_items', []),
-            check_timestamp=datetime.fromisoformat(data.get('check_timestamp', datetime.now().isoformat())),
+            check_timestamp=datetime.fromisoformat(str(data['check_timestamp'])),
             check_duration=data.get('check_duration', 0.0),
             checker_version=data.get('checker_version', '1.0'),
             rule_version=data.get('rule_version', '1.0')
@@ -448,14 +454,16 @@ class UnifiedDataQualityMetrics:
         dimension_scores_data = data.get('dimension_scores', {})
         for dim_name, score_data in dimension_scores_data.items():
             dimension = QualityDimension(dim_name)
+            if score_data.get('status') is None or score_data.get('check_time') is None:
+                raise ValueError(f"dimension {dim_name} missing status/check_time")
             score_info = QualityDimensionScore(
                 dimension=dimension,
                 score=score_data['score'],
                 weight=score_data.get('weight', 1.0),
-                status=QualityCheckStatus(score_data.get('status', 'completed')),
+                status=QualityCheckStatus(score_data['status']),
                 message=score_data.get('message', ''),
                 details=score_data.get('details', {}),
-                check_time=datetime.fromisoformat(score_data.get('check_time', datetime.now().isoformat()))
+                check_time=datetime.fromisoformat(str(score_data['check_time']))
             )
             metrics.dimension_scores[dimension] = score_info
 

@@ -896,7 +896,7 @@ class DatabaseMaintenanceEngine:
     def get_maintenance_history(self, limit: int = 100) -> List[Dict[str, Any]]:
         """获取维护历史"""
         with self._engine_lock:
-            history = (self._maintenance_history[-limit:]
+            history = (self._maintenance_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []
                        if isinstance(limit, int) and not isinstance(limit, bool)
                        and limit > 0 else [])
 

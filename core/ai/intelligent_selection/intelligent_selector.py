@@ -728,7 +728,10 @@ class IntelligentModelSelector:
                 'initialized_models': sorted(self.initialized_models.keys()),
             }
             cache_key = self._generate_cache_key(cache_data, 'selection')
-            _entry = self.selection_cache.get(cache_key)
+            _cache_on = getattr(self.config, 'enable_cache', True) is True
+            if not _cache_on:
+                self.selection_cache.clear()
+            _entry = self.selection_cache.get(cache_key) if _cache_on else None
             if _entry is not None:
                 _age = (datetime.now() - _entry['timestamp']).total_seconds()
                 if -60 <= _age < getattr(self.config, 'cache_ttl', 300):
@@ -797,7 +800,7 @@ class IntelligentModelSelector:
             )
             
             # 8. 缓存结果(degraded 不缓存,瞬时失败不毒化后续选择)
-            if not result.selection_metadata.get('degraded'):
+            if _cache_on and not result.selection_metadata.get('degraded'):
                 self._cache_result(cache_key, result)
             
             # 9. 更新统计信息
@@ -1619,7 +1622,10 @@ class IntelligentModelSelector:
     
     def _cache_result(self, cache_key: str, result: Dict[str, Any]):
         """缓存结果"""
-        if cache_key not in self.selection_cache and len(self.selection_cache) >= self.config.max_cache_size:
+        _max = getattr(self.config, 'max_cache_size', 0)
+        if isinstance(_max, bool) or not isinstance(_max, int) or _max <= 0:
+            return  # 容量非法不缓存,不对空dict取min崩溃
+        if cache_key not in self.selection_cache and len(self.selection_cache) >= _max:
             # 清除最旧的缓存
             oldest_key = min(self.selection_cache.keys(), 
                            key=lambda k: self.selection_cache[k]['timestamp'])
