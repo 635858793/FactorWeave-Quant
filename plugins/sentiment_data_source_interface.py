@@ -16,9 +16,11 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timedelta
 import json
+import math
 import hashlib
 from enum import Enum
 from core.plugin_types import PluginType, PluginCategory
+from core.cache_freshness import is_fresh_dt
 
 class SentimentStatus(Enum):
     """情绪状态枚举"""
@@ -72,6 +74,7 @@ class SentimentResponse:
     update_time: datetime = field(default_factory=datetime.now)  # 更新时间
     cache_used: bool = False  # 是否使用了缓存
     has_real_data: bool = False  # 是否包含真实数据（非模拟/假数据）
+    quality_score: float = None  # 质量分数(与data_quality来源标签分离)
 
 class ISentimentDataSource(ABC):
     """情绪数据源插件接口"""
@@ -141,11 +144,17 @@ class ISentimentDataSource(ABC):
         total_weight = 0.0
 
         for sentiment in data:
+            if (isinstance(sentiment.value, bool)
+                    or not isinstance(sentiment.value, (int, float))
+                    or not math.isfinite(sentiment.value)):
+                continue  # 非有限分量剔除,不钳成极端情绪
             indicator_name = sentiment.indicator_name
             weight = weights.get(indicator_name, 0.1)  # 默认权重
 
             # 标准化情绪值到-1到1范围
             normalized_value = self._normalize_sentiment_value(sentiment.value, indicator_name)
+            if normalized_value is None:
+                continue
 
             # 考虑置信度
             confidence_factor = max(0.1, sentiment.score or 0.0)  # 未校准评分权重
@@ -160,7 +169,7 @@ class ISentimentDataSource(ABC):
 
         # 归一化到-1到1范围
         composite_score = total_score / total_weight
-        return max(-1.0, min(1.0, composite_score))
+        return max(-1.0, min(1.0, composite_score)) if math.isfinite(composite_score) else None
 
     def _normalize_sentiment_value(self, value: float, indicator_name: str) -> float:
         """
@@ -173,6 +182,9 @@ class ISentimentDataSource(ABC):
         Returns:
             float: 标准化后的值
         """
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
+            return None
         # 根据不同指标类型进行标准化
         if 'VIX' in indicator_name or '恐慌' in indicator_name:
             # VIX类指标：高值表示恐慌（负面）
@@ -206,6 +218,10 @@ class ISentimentDataSource(ABC):
 
     def get_sentiment_status(self, composite_score: float) -> str:
         """根据综合评分获取情绪状态"""
+        if (isinstance(composite_score, bool)
+                or not isinstance(composite_score, (int, float))
+                or not math.isfinite(composite_score)):
+            return 'unknown'
         if composite_score >= 0.6:
             return SentimentStatus.EXTREMELY_BULLISH.value
         elif composite_score >= 0.2:
@@ -219,6 +235,10 @@ class ISentimentDataSource(ABC):
 
     def get_trading_signal(self, composite_score: float) -> str:
         """根据综合评分获取交易信号"""
+        if (isinstance(composite_score, bool)
+                or not isinstance(composite_score, (int, float))
+                or not math.isfinite(composite_score)):
+            return 'unknown'
         if composite_score >= 0.7:
             return TradingSignal.STRONG_BUY.value
         elif composite_score >= 0.3:
@@ -232,6 +252,9 @@ class ISentimentDataSource(ABC):
 
     def get_investment_suggestion(self, composite_score: float) -> str:
         """根据综合评分获取投资建议"""
+        import math as _m
+        if isinstance(composite_score,bool) or not isinstance(composite_score,(int,float)) or not _m.isfinite(composite_score):
+            return "市场情绪未知,无建议"
         if composite_score >= 0.6:
             return "市场情绪极度乐观，建议适当获利了结，防范风险"
         elif composite_score >= 0.2:
@@ -245,6 +268,9 @@ class ISentimentDataSource(ABC):
 
     def get_status_color(self, composite_score: float) -> str:
         """根据综合评分获取状态颜色"""
+        import math as _m
+        if isinstance(composite_score,bool) or not isinstance(composite_score,(int,float)) or not _m.isfinite(composite_score):
+            return "#888888"
         if composite_score >= 0.6:
             return "#FF4444"  # 红色：极度乐观（警示）
         elif composite_score >= 0.2:
@@ -285,8 +311,10 @@ class BaseSentimentPlugin(ISentimentDataSource):
             if self._is_cache_valid():
                 cached_response = self._cache.get('sentiment_data')
                 if cached_response:
-                    cached_response.cache_used = True
-                    return cached_response
+                    import copy as _copy
+                    _out = _copy.deepcopy(cached_response)  # 不改缓存对象本身
+                    _out.cache_used = True
+                    return _out
 
             # 获取新数据
             response = self._fetch_raw_sentiment_data()
@@ -294,10 +322,17 @@ class BaseSentimentPlugin(ISentimentDataSource):
             # 计算综合评分
             if response.success and response.data:
                 response.composite_score = self.calculate_composite_sentiment(response.data)
-                response.data_quality = self.validate_data_quality(response.data)
+                # 质量分另设字段, 不覆写子类来源标签(real/simulated/...)
+                try:
+                    _q = self.validate_data_quality(response.data)
+                    response.quality_score = float(_q) if isinstance(_q, (int, float)) else None
+                except Exception:
+                    response.quality_score = None
+                response.has_real_data = (response.data_quality == 'real')
 
             if response.success and response.data:
-                self._cache['sentiment_data'] = response
+                import copy as _copy
+                self._cache['sentiment_data'] = _copy.deepcopy(response)
                 self._last_fetch_time = datetime.now()
             else:
                 self._cache.pop('sentiment_data',None); self._last_fetch_error=getattr(response,'error_message',None) or 'empty'
@@ -326,7 +361,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
         if self._last_fetch_time is None:
             return False
 
-        return datetime.now() - self._last_fetch_time < self._cache_duration
+        return is_fresh_dt(self._last_fetch_time, self._cache_duration)
 
     def get_default_config(self) -> Dict[str, Any]:
         """获取默认配置"""

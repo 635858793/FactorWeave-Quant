@@ -481,10 +481,22 @@ class AlgorithmOptimizer:
             test_datasets = self.evaluator.create_test_datasets(
                 pattern_name, count=5)
 
+        if not test_datasets:
+            # 零样本不得跑迭代报completed落库污染统计
+            return {'status': 'no_data', 'degraded': True,
+                    'message': '无测试数据集,优化未评估',
+                    'best_score': None, 'improvement_percentage': None,
+                    'iterations': 0}
         # 评估基准性能
         baseline_metrics = self.evaluator.evaluate_algorithm(
             pattern_name, test_datasets
         )
+        _meta = getattr(baseline_metrics, 'metadata', None) or {}
+        if isinstance(_meta, dict) and _meta.get('source') in ('no_data', 'no_test_datasets'):
+            return {'status': 'no_data', 'degraded': True,
+                    'message': '基准评估无数据,优化未评估',
+                    'best_score': None, 'improvement_percentage': None,
+                    'iterations': 0}
 
         logger.info(f"基准性能: {baseline_metrics.overall_score:.3f}")
 

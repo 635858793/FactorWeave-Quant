@@ -587,7 +587,8 @@ class ConnectionPool:
             # 30 秒缓存：上次数据级验证成功后在窗口内直接复用结果
             now = time.time()
             last_check = connection_info.get('last_valid_check', 0)
-            if now - last_check < 30:
+            from core.cache_freshness import is_fresh_ts
+            if is_fresh_ts(last_check, 30, now=now):
                 return True
 
             # socket 级检查
@@ -615,8 +616,21 @@ class ConnectionPool:
 
             new_client = TdxHq_API()
             if new_client.connect(*connection_info['server']):
+                # 数据级验证:TCP可连但数据不可用不得交出取数冒充无数据
+                try:
+                    _cnt = new_client.get_security_count(0)
+                except Exception:
+                    _cnt = None
+                if not _cnt or _cnt <= 0:
+                    try:
+                        new_client.disconnect()
+                    except Exception:
+                        pass
+                    logger.debug(f"重建连接数据级验证失败: {connection_info['server']}")
+                    return False
                 connection_info['client'] = new_client
                 connection_info['created_time'] = time.time()
+                connection_info['last_valid_check'] = time.time()
                 logger.debug(f"重新创建连接到 {connection_info['server']}")
                 return True
         except Exception as e:
@@ -663,27 +677,47 @@ class ConnectionPool:
         return None, None
 
     def health_check(self):
-        """健康检查和连接维护"""
+        """健康检查:真实探活池内连接,未来时间戳不永久跳过"""
         current_time = time.time()
-        if current_time - self._last_health_check < self._health_check_interval:
+        _age = current_time - self._last_health_check
+        if -60 <= _age < self._health_check_interval:
             return
-
         logger.debug("开始连接池健康检查")
         self._last_health_check = current_time
-
-        # 这里可以添加更多的健康检查逻辑
-        # 比如检查连接的响应时间、重新测试服务器等
-
-    def close_all(self):
-        """关闭所有连接"""
+        _healthy = 0
         with self.lock:
+            _conns = list(getattr(self, 'connections_list', []) or [])
+        for _ci in _conns:
+            try:
+                _client = _ci.get('client') if isinstance(_ci, dict) else None
+                if _client is not None and _client.get_security_count(0):
+                    _healthy += 1
+                    if isinstance(_ci, dict):
+                        _ci['healthy'] = True
+                elif isinstance(_ci, dict):
+                    _ci['healthy'] = False
+            except Exception:
+                if isinstance(_ci, dict):
+                    _ci['healthy'] = False
+        self._pool_healthy_count = _healthy
+        self._pool_health_verified = bool(_conns)
+
+    def close_all(self) -> bool:
+        """关闭所有连接; 失败连接保留引用返False,不报全关闭。"""
+        with self.lock:
+            _failed = []
             for connection_info in self.connections_list:
                 try:
-                    connection_info['client'].disconnect()
+                    if connection_info['client'].disconnect() is False:
+                        _failed.append(connection_info)
                 except Exception:
-                    pass
-            self.connections_list.clear()
+                    _failed.append(connection_info)
+            self.connections_list = _failed
+            if _failed:
+                logger.error(f"连接池关闭部分失败,保留{len(_failed)}个连接待重试")
+                return False
             logger.info("连接池已关闭所有连接")
+            return True
 
     def get_ip_usage_stats(self) -> Dict[str, Dict[str, Any]]:
         """
@@ -897,7 +931,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
     def get_plugin_info(self) -> PluginInfo:
         """获取插件信息（方法形式）"""
-        return self.plugin_info
+        return __import__('copy').deepcopy(self.plugin_info)
 
     def connect(self, **kwargs) -> bool:
         """连接数据源"""
@@ -922,19 +956,31 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return False
 
     def disconnect(self) -> bool:
-        """断开连接"""
-        try:
-            with self.connection_lock:
-                if self.api_client:
-                    try:
-                        self.api_client.disconnect()
-                    except Exception:
-                        pass  # 忽略断开连接时的错误
-                    self.api_client = None
-                return True
-        except Exception as e:
-            self.logger.error(f"断开连接失败: {e}")
-            return False
+        """断开连接: 单连接+连接池全断, 失败保留引用返False;
+        只断单连接会让取数路径经连接池继续可用(假断开)。"""
+        _ok = True
+        with self.connection_lock:
+            if self.api_client:
+                try:
+                    if self.api_client.disconnect() is False:
+                        _ok = False
+                    else:
+                        self.api_client = None
+                except Exception as e:
+                    self.logger.error(f"断开单连接失败: {e}")
+                    _ok = False
+            if getattr(self, 'connection_pool', None):
+                try:
+                    if self.connection_pool.close_all() is False:
+                        _ok = False
+                    else:
+                        self.connection_pool = None
+                except Exception as e:
+                    self.logger.error(f"关闭连接池失败: {e}")
+                    _ok = False
+            if _ok:
+                self.pool_ready = False
+            return _ok
 
     def is_connected(self) -> bool:
         """检查连接状态"""
@@ -948,7 +994,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 # 最近 30 秒内验证过连接成功则直接返回 True, 不再重复网络测试。
                 if self.last_success_time:
                     elapsed = (datetime.now() - self.last_success_time).total_seconds()
-                    if elapsed < 30:
+                    if -60 <= elapsed < 30:
                         return True
                 # 简单的连接测试
                 return self._test_connection()
@@ -1058,11 +1104,13 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 if data and isinstance(data, dict):
                     quote = {
                         "symbol": symbol,
-                        "price": data.get('price', 0.0),
-                        "change": data.get('change', 0.0),
-                        "change_percent": data.get('change_percent', 0.0),
-                        "volume": data.get('volume', 0),
-                        "timestamp": data.get('timestamp', datetime.now().isoformat())
+                        "price": data.get('price'),
+                        "change": data.get('change'),
+                        "change_percent": data.get('change_percent'),
+                        "volume": data.get('volume'),
+                        "timestamp": data.get('timestamp'),
+                        "received_at": data.get('received_at') or datetime.now().isoformat(),
+                        "stale_unknown": data.get('timestamp') is None,
                     }
                     quotes.append(quote)
 
@@ -1108,23 +1156,31 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if not REQUESTS_AVAILABLE:
                 raise ImportError("requests库未安装")
 
-            # 合并配置
-            merged = self.DEFAULT_CONFIG.copy()
+            # 合并配置:先全量校验转换到局部变量,成功才原子赋值(失败不半应用)
+            merged = __import__('copy').deepcopy(self.DEFAULT_CONFIG)
             merged.update(config or {})
+            def _pos_int(v, name, allow_zero=False):
+                if isinstance(v, bool) or int(v) != v or int(v) < (0 if allow_zero else 1):
+                    raise ValueError(f"{name}须为{'非负' if allow_zero else '正'}整数: {v!r}")
+                return int(v)
+            _timeout = _pos_int(merged.get('timeout', self.DEFAULT_CONFIG['timeout']), 'timeout')
+            _max_retries = _pos_int(merged.get('max_retries', self.DEFAULT_CONFIG['max_retries']), 'max_retries', allow_zero=True)
+            _cache_duration = _pos_int(merged.get('cache_duration', self.DEFAULT_CONFIG['cache_duration']), 'cache_duration', allow_zero=True)
+            from core.bool_parsing import strict_bool as _sb
+            _use_pool = _sb(merged.get('use_connection_pool', self.DEFAULT_CONFIG['use_connection_pool']), default=False)
+            _pool_size = _pos_int(merged.get('connection_pool_size', self.DEFAULT_CONFIG['connection_pool_size']), 'connection_pool_size')
+            host = merged.get('host', self.DEFAULT_CONFIG['host'])
+            if not isinstance(host, str) or not host.strip():
+                raise ValueError(f"host无效: {host!r}")
+            port = _pos_int(merged.get('port', self.DEFAULT_CONFIG['port']), 'port')
+            if port > 65535:
+                raise ValueError(f"port超范围: {port}")
             self.config = merged
-
-            # 配置参数（快速）
-            self.timeout = int(self.config.get('timeout', self.DEFAULT_CONFIG['timeout']))
-            self.max_retries = int(self.config.get('max_retries', self.DEFAULT_CONFIG['max_retries']))
-            self.cache_duration = int(self.config.get('cache_duration', self.DEFAULT_CONFIG['cache_duration']))
-
-            # 连接池配置参数（快速）
-            self.use_connection_pool = self.config.get('use_connection_pool', self.DEFAULT_CONFIG['use_connection_pool'])
-            self.connection_pool_size = int(self.config.get('connection_pool_size', self.DEFAULT_CONFIG['connection_pool_size']))
-
-            # 服务器配置（快速）
-            host = self.config.get('host', self.DEFAULT_CONFIG['host'])
-            port = int(self.config.get('port', self.DEFAULT_CONFIG['port']))
+            self.timeout = _timeout
+            self.max_retries = _max_retries
+            self.cache_duration = _cache_duration
+            self.use_connection_pool = _use_pool
+            self.connection_pool_size = _pool_size
             self.current_server = (host, port)
 
             # 标记初始化完成（不做网络测试和连接池初始化）
@@ -1135,6 +1191,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             self.last_error = str(e)
+            self.initialized = False  # 失败清旧initialized,不以半新半旧配置报已初始化
             self.plugin_state = PluginLifecycle.FAILED
             logger.error(f"通达信股票数据源插件初始化失败: {e}")
             logger.error(traceback.format_exc())
@@ -1176,7 +1233,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 # 传统单连接模式
                 # 标记连接池未就绪
                 self.pool_ready = False
-                if self.config.get('auto_select_server', True):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('auto_select_server', True), default=True):
                     self._select_best_server()
 
                 # 创建API客户端
@@ -1209,35 +1266,36 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             logger.error(traceback.format_exc())
             return False
 
-    def shutdown(self) -> None:
-        """关闭插件"""
-        try:
-            with self.connection_lock:
-                # 关闭连接池
-                if self.connection_pool:
-                    try:
-                        self.connection_pool.close_all()
+    def shutdown(self) -> bool:
+        """关闭插件; 任一步失败保留引用返False,不报关闭成功。"""
+        _ok = True
+        with self.connection_lock:
+            if self.connection_pool:
+                try:
+                    if self.connection_pool.close_all() is False:
+                        _ok = False
+                    else:
                         self.connection_pool = None
                         logger.info("连接池已关闭")
-                    except Exception as e:
-                        logger.error(f"关闭连接池失败: {e}")
-                # 重置连接池就绪标志
-                self.pool_ready = False
-
-                # 关闭传统单连接
-                if self.api_client:
-                    try:
-                        self.api_client.disconnect()
-                    except Exception:
-                        pass
-                    self.api_client = None
-
-                self.initialized = False
-                self._stock_list_cache = None
-                logger.info("通达信股票数据源插件关闭成功")
-
-        except Exception as e:
-            logger.error(f"通达信股票数据源插件关闭失败: {e}")
+                except Exception as e:
+                    logger.error(f"关闭连接池失败: {e}")
+                    _ok = False
+            if self.api_client:
+                try:
+                    if self.api_client.disconnect() is False:
+                        _ok = False
+                    else:
+                        self.api_client = None
+                except Exception as e:
+                    logger.error(f"断开单连接失败: {e}")
+                    _ok = False
+            if not _ok:
+                return False
+            self.pool_ready = False
+            self.initialized = False
+            self._stock_list_cache = None
+            logger.info("通达信股票数据源插件关闭成功")
+            return True
 
     def ensure_pool_populated(self) -> bool:
         """
@@ -1262,10 +1320,14 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 try:
                     info = self.connection_pool.get_connection_pool_info()
                     total = int(info.get('total_connections', 0))
-                    if total > 0:
-                        logger.info(f"预检：连接池已有可用连接（{total}）")
+                    healthy = int(info.get('healthy_ips', 0))
+                    if total > 0 and healthy >= 1:
+                        logger.info(f"预检：连接池已有健康连接（{healthy}/{total}）")
                         self.pool_ready = True
                         return True
+                    if total > 0:
+                        logger.warning(
+                            f"预检：连接池有{total}条但健康0,重建池")
                 except Exception:
                     pass
 
@@ -1279,6 +1341,11 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if not getattr(self.connection_pool, 'connections_list', None):
                 self.pool_ready = False
                 logger.warning("预检：连接池初始化后无可用连接")
+                return False
+            _info = self.connection_pool.get_connection_pool_info()
+            if int(_info.get('healthy_ips', 0)) < 1:
+                self.pool_ready = False
+                logger.warning("预检：连接池初始化后无健康连接,不报ready")
                 return False
             self.pool_ready = True
             logger.info(f"预检：连接池初始化完成，池大小: {self.connection_pool_size}")
@@ -2204,7 +2271,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 # 重要限制：pytdx API单次请求最多返回800条记录
                 # 如果请求的count超过800，使用分批获取
                 MAX_COUNT_PER_REQUEST = 800
-                enable_batch_fetch = self.config.get('enable_batch_fetch', True)
+                enable_batch_fetch = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('enable_batch_fetch', True), default=True)
                 max_batch_count = self.config.get('max_batch_count', 10000)
 
                 # 限制最大请求数量
@@ -2214,7 +2281,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
                 if effective_count > MAX_COUNT_PER_REQUEST and enable_batch_fetch:
                     # 检查是否启用并发分批获取
-                    enable_parallel = self.config.get('enable_parallel_fetch', True)
+                    enable_parallel = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('enable_parallel_fetch', True), default=True)
 
                     if enable_parallel and self.use_connection_pool and self.connection_pool:
                         logger.info(f"请求count={effective_count}超过pytdx单次限制({MAX_COUNT_PER_REQUEST})，启用并发分批获取模式")
@@ -2840,11 +2907,12 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     df[col] = pd.to_numeric(df[col], errors='coerce')
 
                     # NaN volume = unknown, not suspension(0); NaN OHLC dropped later
-                    if col == 'amount':
-                        df[col] = df[col].fillna(default_val)
+                    # amount/volume NaN=未知保留,不填0冒充无成交
 
                     # 处理负值（除了amount可能为负）
-                    if col != 'amount':
+                    if col in ('volume','amount'):
+                        df.loc[df[col] < 0, col] = float('nan')
+                    elif col != 'amount':
                         df.loc[df[col] < 0, col] = default_val
 
                     # 处理异常大的值（可能是数据错误）
@@ -2853,14 +2921,14 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                         df.loc[df[col] > 10000, col] = default_val
                     elif col == 'volume':
                         # 成交量异常值检测
-                        df.loc[df[col] > 1e12, col] = default_val  # 1万亿股
+                        df.loc[df[col] > 1e12, col] = float('nan')
                     elif col == 'amount':
                         # 成交额异常值检测
-                        df.loc[df[col] > 1e15, col] = default_val  # 1千万亿元
+                        df.loc[df[col] > 1e15, col] = float('nan')
 
                 except Exception as e:
                     logger.warning(f"处理数值列 {col} 失败: {e}")
-                    df[col] = default_val
+                    df[col] = float('nan'); df.attrs['degraded']=f'column_failed:{col}'
 
             return df
 
@@ -3051,8 +3119,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     else:
                         return pd.to_datetime(date_str)
                 except Exception as e:
-                    logger.warning(f"日期解析失败: {date_str}, 错误: {e}")
-                    return None
+                    # 解析失败不得跳过过滤交付区间外数据
+                    raise ValueError(f"日期解析失败: {date_str}: {e}") from e
 
             start_dt = parse_date(start_date)
             end_dt = parse_date(end_date)
@@ -3074,7 +3142,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"日期过滤失败: {e}")
-            return df
+            self.last_error = f'日期过滤失败:{e}'
+            return pd.DataFrame()
 
     def _finalize_dataframe_format(self, df: pd.DataFrame) -> pd.DataFrame:
         """最终格式化DataFrame"""
@@ -3186,10 +3255,15 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 return pd.DataFrame()
 
             timestamps = self._generate_intraday_timestamps(trade_date)
+            if len(raw) > len(timestamps):
+                self.last_error='intraday_rows_exceed_session'; raw=raw[:len(timestamps)]
             rows = []
             for idx, item in enumerate(raw):
-                ts = timestamps[idx] if idx < len(timestamps) else timestamps[-1] + timedelta(minutes=idx - len(timestamps) + 1)
-                price = float(item.get('price', 0))
+                ts = timestamps[idx]
+                try: price = float(item.get('price'))
+                except Exception: continue
+                import math as _m
+                if not _m.isfinite(price) or price<=0: continue
                 vol = int(item.get('vol', 0)) * 100  # pytdx 分时 vol 为手 -> 股
                 rows.append({
                     'datetime': ts,
@@ -3234,7 +3308,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             result[symbol] = {
                                 'symbol': symbol,
                                 'name': quote.get('name', ''),
-                                'price': quote.get('price', 0),
+                                'price': quote.get('price'),
                                 'open': quote.get('open', 0),
                                 'high': quote.get('high', 0),
                                 'low': quote.get('low', 0),
@@ -3245,7 +3319,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                 'bid_vol1': quote.get('bid_vol1', 0),
                                 'ask1': quote.get('ask1', 0),
                                 'ask_vol1': quote.get('ask_vol1', 0),
-                                'timestamp': datetime.now().isoformat()
+                                'timestamp': quote.get('servertime') or quote.get('server_time'),
+                                'received_at': datetime.now().isoformat(),
+                                'stale_unknown': not (quote.get('servertime') or quote.get('server_time')),
                             }
 
                     except Exception as e:

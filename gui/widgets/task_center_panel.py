@@ -80,7 +80,7 @@ class TaskCenterPanel(QWidget):
     def upsert(self, tid, title, progress=0, status="运行", eta="", detail=""):
         # 进度钳位 0-100 并取整 (此前 150% / 33.333% 原样显示)
         try: progress = int(round(float(progress)))
-        except (TypeError, ValueError): progress = 0
+        except (TypeError, ValueError, OverflowError): progress = 0
         progress = max(0, min(100, progress))
         it = self._items.get(tid)
         if it is None:

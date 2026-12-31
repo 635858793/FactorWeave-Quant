@@ -43,6 +43,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         self.logger = logger.bind(plugin_id=self.plugin_id)
 
         self._is_connected = False
+        self._probe_ok_at = None
+        self._last_activity = None
         self.session = requests.Session()
 
         # 设置通用请求头
@@ -92,15 +94,13 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             author="FactorWeave-Quant Team",
             supported_asset_types=[AssetType.STOCK_A, AssetType.FUND, AssetType.BOND, AssetType.INDEX],
             supported_data_types=[
-                DataType.REAL_TIME_QUOTE, DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK,
+                DataType.REAL_TIME_QUOTE, DataType.LEVEL2_DATA, DataType.TICK_DATA,
                 DataType.HISTORICAL_KLINE, DataType.ASSET_LIST,
-                DataType.FINANCIAL_STATEMENT, DataType.ANNOUNCEMENT, DataType.ANALYST_RATING,
-                DataType.MACRO_ECONOMIC, DataType.FUND_FLOW
+                DataType.FINANCIAL_STATEMENT
             ],
             capabilities={
                 'features': [
-                    'realtime_data', 'historical_data', 'fundamental_data',
-                    'macro_data', 'money_flow', 'websocket_support'
+                    'realtime_data', 'historical_data', 'fundamental_data'
                 ]
             }
         )
@@ -120,6 +120,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                     payload = response.json()
                     if payload.get('data'):
                         self._is_connected = True
+                        self._probe_ok_at = datetime.now()
+                        self._last_activity = self._probe_ok_at
                         self.logger.info(f"成功连接到 {self.plugin_id} 统一数据服务。")
                         return True
                 except ValueError:
@@ -142,7 +144,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 self.websocket_connection.close()
                 self.websocket_connection = None
             except Exception as e:
-                self.logger.warning(f"关闭WebSocket连接失败: {e}")
+                self.logger.warning(f"关闭WebSocket连接失败: {e}"); return False
 
         self.session.close()
         self.session = requests.Session()
@@ -151,13 +153,16 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         return True
 
     def is_connected(self) -> bool:
-        return self._is_connected
+        if not self._is_connected:
+            return False
+        from core.cache_freshness import is_fresh_dt
+        return is_fresh_dt(getattr(self, '_probe_ok_at', None), 300)
 
     def get_connection_info(self) -> ConnectionInfo:
         return ConnectionInfo(
-            is_connected=self._is_connected,
-            connection_time=None,
-            last_activity=datetime.now(),
+            is_connected=self.is_connected(),
+            connection_time=getattr(self, '_probe_ok_at', None),
+            last_activity=getattr(self, '_last_activity', None),
             connection_params={'base_url': 'https://www.eastmoney.com'},
             error_message=None if self._is_connected else '未连接'
         )
@@ -179,6 +184,9 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 try:
                     payload = response.json()
                     if payload.get('data'):
+                        self._is_connected = True
+                        self._probe_ok_at = datetime.now()
+                        self._last_activity = self._probe_ok_at
                         return HealthCheckResult(is_healthy=True, message="连接正常")
                 except ValueError:
                     pass
@@ -382,7 +390,9 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'low': self._safe_float(item.get('f16')),
                 'open': self._safe_float(item.get('f17')),
                 'pre_close': self._safe_float(item.get('f18')),
-                'timestamp': datetime.now().isoformat(),
+                'timestamp': item.get('f124'),
+                'received_at': datetime.now().isoformat(),
+                'stale_unknown': item.get('f124') is None,
                 'source': self.plugin_id
             }
             quotes.append(quote)
@@ -396,7 +406,9 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
         return {
             'symbol': symbol,
-            'timestamp': datetime.now().isoformat(),
+            'timestamp': raw_data.get('f124'),
+            'received_at': datetime.now().isoformat(),
+            'stale_unknown': raw_data.get('f124') is None,
             'bid_prices': [self._safe_float(raw_data.get(f'f{51+i}')) for i in range(5)],
             'bid_volumes': [self._safe_float(raw_data.get(f'f{61+i}')) for i in range(5)],
             'ask_prices': [self._safe_float(raw_data.get(f'f{71+i}')) for i in range(5)],
@@ -469,9 +481,11 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
     def _safe_float(self, value) -> Optional[float]:
         """安全转换为浮点数"""
         try:
-            if value is None or value == '' or value == '--':
+            if value is None or value == '' or value == '--' or isinstance(value, bool):
                 return None
-            return float(value)
+            _v = float(value)
+            import math as _m
+            return _v if _m.isfinite(_v) else None
         except (ValueError, TypeError):
             return None
 
@@ -603,12 +617,12 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
     # 占位方法，用于其他数据类型
     def _get_order_book_data(self, symbols: List[str], asset_type: AssetType) -> List[Dict]:
         """获取订单簿数据（占位方法）"""
-        self.logger.info("订单簿数据获取功能开发中...")
+        self.last_error="not_implemented:订单簿数据"; self.logger.warning("订单簿数据未实现")
         return []
 
     def _get_company_announcements(self, symbol: str, announcement_type: Optional[str], start_date: Optional[datetime], end_date: Optional[datetime]) -> List[Dict]:
         """获取公司公告（占位方法）"""
-        self.logger.info("公司公告数据获取功能开发中...")
+        self.last_error="not_implemented:公司公告数据"; self.logger.warning("公司公告数据未实现")
         return []
 
     def _get_analyst_ratings(self, symbol: str, start_date: Optional[datetime], end_date: Optional[datetime]) -> List[Dict]:
@@ -618,10 +632,10 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     def _get_macro_data(self, indicator_id: str, country: str, start_date: datetime, end_date: datetime) -> List[Dict]:
         """获取宏观数据（占位方法）"""
-        self.logger.info("宏观数据获取功能开发中...")
+        self.last_error="not_implemented:宏观数据"; self.logger.warning("宏观数据未实现")
         return []
 
     def _get_money_flow_data(self, symbol: str, start_date: datetime, end_date: datetime, asset_type: AssetType) -> List[Dict]:
         """获取资金流向数据（占位方法）"""
-        self.logger.info("资金流向数据获取功能开发中...")
+        self.last_error="not_implemented:资金流向数据"; self.logger.warning("资金流向数据未实现")
         return []

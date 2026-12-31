@@ -127,8 +127,8 @@ class ChartRenderer(QObject):
 
     def start(self):
         """启动渲染器"""
-        if self.is_running:
-            return
+        if self.is_running or (self.worker_thread is not None and self.worker_thread.is_alive()):
+            return False
 
         self.is_running = True
 
@@ -141,30 +141,33 @@ class ChartRenderer(QObject):
         self.worker_thread.start()
 
         logger.info("ChartRenderer已启动")
+        return True
 
     def stop(self):
-        """停止渲染器"""
+        """停止渲染器;未确认停止返False并保留线程/任务/线程池可重试"""
         if not self.is_running:
-            return
-
-        try:
-            self.render_queue.join()
-        except Exception:
-            pass
+            return not (self.worker_thread is not None and self.worker_thread.is_alive())
+        import time as _time
+        _deadline = _time.monotonic() + 2.0
+        while getattr(self.render_queue, 'unfinished_tasks', 0) and _time.monotonic() < _deadline:
+            _time.sleep(0.02)
+        if getattr(self.render_queue, 'unfinished_tasks', 0):
+            logger.warning("ChartRenderer队列未排空,停止未确认")
+            return False
         self.is_running = False
         if self.worker_thread is not None:
             self.worker_thread.join(timeout=2.0)
-
-        # 取消所有正在进行的任务
+            if self.worker_thread.is_alive():
+                logger.warning("ChartRenderer工作线程仍存活,停止未确认")
+                return False
+            self.worker_thread = None
         with self.tasks_lock:
             for task_id, future in self.current_tasks.items():
                 future.cancel()
             self.current_tasks.clear()
-
-        # 关闭线程池
         self.executor.shutdown(wait=True)
-
         logger.info("ChartRenderer已停止")
+        return True
 
     def _worker_loop(self):
         """工作线程主循环"""

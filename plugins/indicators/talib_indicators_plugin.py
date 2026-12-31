@@ -98,7 +98,8 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
 
     def get_indicator_metadata(self, indicator_name: str) -> Optional[IndicatorMetadata]:
         """获取指标元数据"""
-        return self._metadata_cache.get(indicator_name.upper())
+        _m = self._metadata_cache.get(indicator_name.upper())
+        return __import__('copy').deepcopy(_m) if _m is not None else None
 
     def get_network_config(self) -> 'PluginNetworkConfig':
         """获取网络配置"""

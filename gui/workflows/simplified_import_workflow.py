@@ -139,11 +139,11 @@ class TemplateManager:
 
     def get_template(self, template_id: str) -> Optional[ImportTemplate]:
         """获取模板"""
-        return self.templates.get(template_id)
+        return __import__('copy').deepcopy(self.templates.get(template_id))
 
     def get_templates_by_type(self, data_source_type: DataSourceType) -> List[ImportTemplate]:
         """按数据源类型获取模板"""
-        return [t for t in self.templates.values() if t.data_source_type == data_source_type]
+        return __import__('copy').deepcopy([t for t in self.templates.values() if t.data_source_type == data_source_type])
 
     def get_popular_templates(self, limit: int = 5) -> List[ImportTemplate]:
         """获取热门模板"""
@@ -152,7 +152,7 @@ class TemplateManager:
             key=lambda t: t.usage_count,
             reverse=True
         )
-        return sorted_templates[:limit]
+        return sorted_templates[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
 
     def use_template(self, template_id: str) -> Optional[ImportTemplate]:
         """使用模板"""
@@ -908,6 +908,8 @@ class WorkflowManager(QObject):
                 'completed_at': datetime.now(),
                 'success': bool(_success) and not _failed
             })
+            if len(self.workflow_history) > 200:
+                del self.workflow_history[:-200]
 
             # 清理活跃工作流
             self._cleanup_completed_workflow()
@@ -929,6 +931,8 @@ class WorkflowManager(QObject):
                 'success': False,
                 'cancelled': True
             })
+            if len(self.workflow_history) > 200:
+                del self.workflow_history[:-200]
 
             # 清理活跃工作流
             self._cleanup_completed_workflow()

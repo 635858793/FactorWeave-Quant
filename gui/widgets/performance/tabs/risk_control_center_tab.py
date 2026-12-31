@@ -1584,9 +1584,11 @@ class ModernRiskControlCenterTab(QWidget):
             self.scenarios_table.setRowCount(len(scenarios))
             for row, scenario in enumerate(scenarios):
                 self.scenarios_table.setItem(row, 0, QTableWidgetItem(scenario.get('name', '')))
-                self.scenarios_table.setItem(row, 1, QTableWidgetItem(f"{scenario.get('probability', 0):.1%}"))
-                self.scenarios_table.setItem(row, 2, QTableWidgetItem(f"{scenario.get('impact', 0):.1%}"))
-                self.scenarios_table.setItem(row, 3, QTableWidgetItem(f"{scenario.get('risk_score', 0):.2f}"))
+                # 缺字段显N/A,风险分假零方向最差(迭代109)
+                _pb,_im,_rk=(scenario.get('probability'),scenario.get('impact'),scenario.get('risk_score'))
+                self.scenarios_table.setItem(row, 1, QTableWidgetItem(f"{_pb:.1%}" if isinstance(_pb,(int,float)) else "N/A"))
+                self.scenarios_table.setItem(row, 2, QTableWidgetItem(f"{_im:.1%}" if isinstance(_im,(int,float)) else "N/A"))
+                self.scenarios_table.setItem(row, 3, QTableWidgetItem(f"{_rk:.2f}" if isinstance(_rk,(int,float)) else "N/A"))
 
         except Exception as e:
             logger.error(f"更新风险情景失败: {e}")

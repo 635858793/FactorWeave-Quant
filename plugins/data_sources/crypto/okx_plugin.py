@@ -38,6 +38,7 @@ from pathlib import Path
 from plugins.data_sources.templates.http_api_plugin_template import HTTPAPIPluginTemplate
 from plugins.data_sources.templates.websocket_plugin_template import WebSocketPluginTemplate
 from core.plugin_types import PluginType, AssetType, DataType
+from core.cache_freshness import is_fresh_ts
 
 logger = logger.bind(module=__name__)
 
@@ -141,8 +142,8 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         ]
 
         # 交易对信息缓存
-        self._instruments_info = None
-        self._instruments_info_time = 0
+        self._instruments_info = {}
+        self._instruments_info_time = {}
         self._instruments_info_ttl = 3600  # 交易所信息缓存1小时
 
     def _get_default_config(self) -> Dict[str, Any]:
@@ -245,24 +246,30 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         try:
             # 检查缓存
             current_time = time.time()
-            if not force_refresh and self._instruments_info:
-                if current_time - self._instruments_info_time < self._instruments_info_ttl:
-                    return self._instruments_info
+            _key=str(inst_type or 'SPOT').upper()
+            if not force_refresh and isinstance(self._instruments_info,dict) and self._instruments_info.get(_key):
+                if is_fresh_ts(self._instruments_info_time.get(_key,0), self._instruments_info_ttl, now=current_time):
+                    return __import__('copy').deepcopy(self._instruments_info[_key])
 
             # 获取交易产品信息
             endpoint = self.config['api_endpoints']['instruments']
             params = {'instType': inst_type}
             response = self._request('GET', endpoint, params=params)
 
-            if response and response.get('code') == '0':
-                self._instruments_info = response
-                self._instruments_info_time = current_time
+            if response and str(response.get('code')) == '0' and isinstance(response.get('data'),list):
+                if not isinstance(self._instruments_info,dict): self._instruments_info={}
+                if not isinstance(self._instruments_info_time,dict): self._instruments_info_time={}
+                self._instruments_info[_key] = __import__('copy').deepcopy(response)
+                self._instruments_info_time[_key] = current_time
+                self.last_error = None
                 self.logger.info(f"获取OKX交易产品信息成功 ({inst_type})")
-                return response
+                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
 
+            self.last_error = f"okx_instruments_error:{response.get('code') if isinstance(response,dict) else type(response).__name__}"
             return {}
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取交易产品信息失败: {e}")
             return {}
 
@@ -515,6 +522,12 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 'timestamp': depth_item.get('ts', 0)
             }
 
+            if not depth_data['bids'] or not depth_data['asks'] or any(
+                    not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
+                self.last_error = 'empty_or_nonfinite_depth'
+                return {}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

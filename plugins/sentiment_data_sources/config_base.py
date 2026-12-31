@@ -59,7 +59,7 @@ class ConfigurablePlugin(ABC):
         # 如果没有配置文件，使用默认配置
         if not self._config_file or not os.path.exists(self._config_file):
             self._config = self.get_default_config()
-            return self._config
+            return __import__('copy').deepcopy(self._config)
 
         try:
             with open(self._config_file, 'r', encoding='utf-8') as f:
@@ -70,29 +70,35 @@ class ConfigurablePlugin(ABC):
             default_config.update(file_config)
             self._config = default_config
 
-            # 验证配置
             is_valid, error_msg = self.validate_config(self._config)
             if not is_valid:
-                self._safe_log("warning", f"配置验证失败: {error_msg}，使用默认配置")
-                self._config = self.get_default_config()
+                # 迭代101: 已保存禁用配置损坏/校验失败不得换默认启用复活
+                self._safe_log("warning", f"配置验证失败: {error_msg}，保持禁用")
+                self._config = {**self.get_default_config(), 'enabled': False,
+                                'load_error': str(error_msg)}
+                self.load_error = str(error_msg)
 
         except Exception as e:
-            self._safe_log("warning", f"加载配置文件失败: {e}，使用默认配置")
-            self._config = self.get_default_config()
+            self._safe_log("warning", f"加载配置文件失败: {e}，保持禁用")
+            self._config = {**self.get_default_config(), 'enabled': False,
+                            'load_error': str(e)}
+            self.load_error = str(e)
 
-        return self._config
+        return __import__('copy').deepcopy(self._config)
 
     def save_config(self, config: Dict[str, Any] = None) -> bool:
-        """保存配置"""
+        """保存配置(落盘失败回滚内存,不假应用)"""
+        _prev=__import__('copy').deepcopy(self._config)
         if config is not None:
             # 验证配置
             is_valid, error_msg = self.validate_config(config)
             if not is_valid:
                 self._safe_log("error", f"配置验证失败: {error_msg}")
                 return False
-            self._config = config
+            self._config = __import__('copy').deepcopy(config)
 
         if not self._config_file:
+            self._config=_prev
             self._safe_log("error", "未设置配置文件路径")
             return False
 
@@ -106,20 +112,26 @@ class ConfigurablePlugin(ABC):
             config_to_save = self._config.copy()
             config_to_save['_last_updated'] = datetime.now().isoformat()
 
-            with open(self._config_file, 'w', encoding='utf-8') as f:
-                json.dump(config_to_save, f, indent=2, ensure_ascii=False)
+            _tmp = self._config_file + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
+                json.dump(config_to_save, f, indent=2, ensure_ascii=False, allow_nan=False)
+            os.replace(_tmp, self._config_file)
 
             self._safe_log("info", f"配置已保存到: {self._config_file}")
             return True
 
         except Exception as e:
+            self._config=_prev
             self._safe_log("error", f"保存配置失败: {e}")
             return False
 
     def reset_config(self) -> bool:
-        """重置为默认配置"""
+        """重置为默认配置(保存失败回滚)"""
+        _prev=__import__('copy').deepcopy(self._config)
         self._config = self.get_default_config()
-        return self.save_config()
+        if not self.save_config():
+            self._config=_prev; return False
+        return True
 
     def get_config(self, key: str = None, default: Any = None) -> Any:
         """获取配置值"""
@@ -127,28 +139,34 @@ class ConfigurablePlugin(ABC):
             self.load_config()
 
         if key is None:
-            return self._config
+            return __import__('copy').deepcopy(self._config)
 
-        return self._config.get(key, default)
+        _v = self._config.get(key, default)
+        if isinstance(default, bool):
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_v, default=default)  # 字符串false不启用
+        return __import__('copy').deepcopy(_v)
 
     def set_config(self, key: str, value: Any) -> bool:
         """设置配置值"""
         if self._config is None:
             self.load_config()
 
-        self._config[key] = value
-
-        # 验证更新后的配置
-        is_valid, error_msg = self.validate_config(self._config)
+        # 副本上校验,通过才落:校验失败不得半应用
+        _candidate = __import__('copy').deepcopy(self._config)
+        _candidate[key] = __import__('copy').deepcopy(value)
+        is_valid, error_msg = self.validate_config(_candidate)
         if not is_valid:
             self._safe_log("error", f"配置更新失败: {error_msg}")
             return False
-
+        _prev=self._config; self._config=_candidate
+        if not self.save_config():
+            self._config=_prev; return False
         return True
 
     def is_enabled(self) -> bool:
-        """检查插件是否启用"""
-        return self.get_config('enabled', True)
+        """检查插件是否启用:严格解析,缺失/字符串false不复活"""
+        _v = self.get_config('enabled', False)
+        return _v is True or (isinstance(_v, str) and _v.strip().lower() in ('true', '1', 'yes')) or _v == 1 and not isinstance(_v, bool)
 
     def set_enabled(self, enabled: bool) -> bool:
         """启用/禁用插件"""
@@ -186,8 +204,7 @@ class ConfigurablePlugin(ABC):
     def _safe_log(self, level: str, message: str):
         """安全的日志记录方法"""
         try:
-            logger.level(message)
-
+            getattr(logger, level if level in ('debug','info','warning','error') else 'info')(message)
         except Exception:
             # 最后的备用方案，直接打印
             logger.info(f"[{level.upper()}] {message}")
@@ -214,8 +231,12 @@ def validate_api_key(api_key: str, required_format: str = None) -> tuple[bool, s
 
 def validate_number_range(value: Union[int, float], min_val: float = None, max_val: float = None) -> tuple[bool, str]:
     """验证数值范围"""
+    if isinstance(value, bool):
+        return False, "必须是有效的数值"
     try:
         num_value = float(value)
+        if num_value != num_value or abs(num_value) == float('inf'):
+            return False, "必须是有限数值"
 
         if min_val is not None and num_value < min_val:
             return False, f"值不能小于 {min_val}"

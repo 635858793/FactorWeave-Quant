@@ -2,6 +2,7 @@
 通用网络配置UI组件
 为所有需要网络配置的插件提供统一的配置界面
 """
+from datetime import datetime
 from core.utils.user_error import show_user_error
 
 from loguru import logger
@@ -566,11 +567,13 @@ class UniversalNetworkConfigWidget(QWidget):
         try:
             stats = self.network_manager.get_plugin_statistics(self.plugin_id)
 
-            self.stats_labels['total_requests'].setText(str(stats.get('total_requests', 0)))
-            self.stats_labels['success_rate'].setText(f"{stats.get('success_rate', 0) * 100:.1f}%")
-            self.stats_labels['avg_response_time'].setText(f"{stats.get('avg_response_time', 0):.2f}s")
-            self.stats_labels['active_endpoints'].setText(f"{stats.get('enabled_endpoints', 0)}/{stats.get('total_endpoints', 0)}")
-            self.stats_labels['proxy_status'].setText("启用" if stats.get('proxy_enabled') else "禁用")
+            _sr, _rt = stats.get('success_rate'), stats.get('avg_response_time')
+            self.stats_labels['total_requests'].setText(str(stats['total_requests']) if stats.get('total_requests') is not None else "--")
+            import math as _m
+            self.stats_labels['success_rate'].setText(f"{_sr * 100:.1f}%" if isinstance(_sr,(int,float)) and _m.isfinite(_sr) else "--")
+            self.stats_labels['avg_response_time'].setText(f"{_rt:.2f}s" if isinstance(_rt,(int,float)) and _m.isfinite(_rt) else "--")
+            self.stats_labels['active_endpoints'].setText(f"{stats['enabled_endpoints']}/{stats['total_endpoints']}" if stats.get('total_endpoints') is not None else "--")
+            self.stats_labels['proxy_status'].setText("启用" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(stats.get('proxy_enabled'),default=False) else "禁用")
             self.stats_labels['last_update'].setText(datetime.now().strftime("%H:%M:%S"))
 
         except Exception as e:

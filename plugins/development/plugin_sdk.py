@@ -67,7 +67,7 @@ class {class_name}({interface_name}):
     @property
     def metadata(self) -> PluginMetadata:
         """获取插件元数据"""
-        return self._plugin_metadata
+        return __import__('copy').deepcopy(self._plugin_metadata)
     
     def initialize(self, context: PluginContext) -> bool:
         """

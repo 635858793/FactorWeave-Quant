@@ -37,6 +37,7 @@ from pathlib import Path
 # 使用相对导入templates（避免sys.path操作）
 from plugins.data_sources.templates.http_api_plugin_template import HTTPAPIPluginTemplate
 from core.plugin_types import PluginType, AssetType, DataType
+from core.cache_freshness import is_fresh_ts
 
 logger = logger.bind(module=__name__)
 
@@ -252,8 +253,8 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             # 检查缓存
             current_time = time.time()
             if not force_refresh and self._instruments_info:
-                if current_time - self._instruments_info_time < self._instruments_info_ttl:
-                    return self._instruments_info
+                if is_fresh_ts(self._instruments_info_time, self._instruments_info_ttl, now=current_time):
+                    return __import__('copy').deepcopy(self._instruments_info)
 
             # 获取合约信息
             endpoint = self.config['api_endpoints']['instruments']
@@ -263,7 +264,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 self._instruments_info = response
                 self._instruments_info_time = current_time
                 self.logger.info("获取文华财经合约信息成功")
-                return response
+                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
 
             # 如果API调用失败，返回空合约列表（不返回硬编码mock数据以避免品种参数错误）
             self.logger.warning("无法从文华财经API获取合约信息，返回空合约列表")
@@ -445,10 +446,20 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
 
-            # 计算涨跌幅
+            # 剔除非有限价格行,不保留NaN冒充实时
+            if 'last_price' in df.columns:
+                import numpy as _np
+                _before = len(df)
+                df = df[_np.isfinite(df['last_price']) & (df['last_price'] > 0)].copy()
+                df.attrs['dropped_nonfinite'] = _before - len(df)
+                if df.empty:
+                    return df
+            # 计算涨跌幅:pre_close非正置NaN不产生inf
             if 'last_price' in df.columns and 'pre_close' in df.columns:
-                df['pct_change'] = ((df['last_price'] - df['pre_close']) / df['pre_close'] * 100)
-                df['change'] = df['last_price'] - df['pre_close']
+                import numpy as _np
+                _pc = df['pre_close'].where(_np.isfinite(df['pre_close']) & (df['pre_close'] > 0))
+                df['pct_change'] = ((df['last_price'] - _pc) / _pc * 100)
+                df['change'] = df['last_price'] - _pc
 
             self.logger.info(f"获取实时行情成功，共 {len(df)} 个合约")
             return df
@@ -481,13 +492,30 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 return {}
 
             data = response.get('data', {})
+            if not isinstance(data, dict) or not data.get('bids') or not data.get('asks'):
+                self.logger.warning(f"{symbol} 深度盘口为空/缺失,不构造空盘口成功")
+                return {}
+            _ts = data.get('timestamp')
+            if _ts is None:
+                self.logger.warning(f"{symbol} 深度缺源时间戳,不盖now冒充新鲜")
+                return {}
+            def _levels(rows):
+                out=[]
+                for price, volume in rows:
+                    if isinstance(price,bool) or isinstance(volume,bool):
+                        raise ValueError('bool level')
+                    fp=float(price); fv=float(volume)
+                    if fp!=fp or abs(fp)==float('inf') or fp<=0 or fv!=fv or abs(fv)==float('inf') or fv<0:
+                        raise ValueError('nonfinite level')
+                    out.append([fp, int(fv)])
+                return out
             depth_data = {
                 'symbol': symbol,
-                'bids': [[float(price), int(volume)] for price, volume in data.get('bids', [])],
-                'asks': [[float(price), int(volume)] for price, volume in data.get('asks', [])],
-                'timestamp': data.get('timestamp', int(time.time() * 1000))
+                'bids': _levels(data.get('bids', [])),
+                'asks': _levels(data.get('asks', [])),
+                'timestamp': _ts,
+                'received_at': int(time.time() * 1000),
             }
-
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

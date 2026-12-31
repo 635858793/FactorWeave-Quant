@@ -146,10 +146,14 @@ class ProgressiveLoadingManager:
         except Exception as e:
             logger.warning(f"无法根据设备性能调整延迟: {e}")
 
-    def start(self):
-        """启动加载管理器"""
+    def start(self) -> bool:
+        """启动加载管理器;僵尸worker仍活拒绝双跑返False"""
         if self.is_running:
-            return
+            return True
+        if any(th.is_alive() for th in self.worker_threads):
+            logger.warning("ProgressiveLoadingManager旧worker仍存活,拒绝重启双跑")
+            return False
+        self.worker_threads = [th for th in self.worker_threads if th.is_alive()]
 
         if getattr(self,'_executor_shutdown',False):
             self.executor=ThreadPoolExecutor(max_workers=self.max_workers,thread_name_prefix="ProgressiveLoader")
@@ -166,11 +170,12 @@ class ProgressiveLoadingManager:
             self.worker_threads.append(thread)
 
         logger.info(f"ProgressiveLoadingManager已启动 - {self.max_workers}个工作线程")
+        return True
 
-    def stop(self):
-        """停止加载管理器"""
+    def stop(self) -> bool:
+        """停止加载管理器;未确认返False保留线程表不丢僵尸"""
         if not self.is_running:
-            return
+            return not any(th.is_alive() for th in self.worker_threads)
 
         self.is_running = False
         
@@ -187,31 +192,32 @@ class ProgressiveLoadingManager:
                 time.sleep(0.1)
                 wait_time += 0.1
 
-            # 取消所有活动任务
             with self.active_tasks_lock:
                 for task_id, future in list(self.active_tasks.items()):
                     if future and not future.done():
                         future.cancel()
-                self.active_tasks.clear()
+                # 运行中cancel必False:只清已done,未done保留跟踪
+                self.active_tasks = {k: v for k, v in self.active_tasks.items()
+                                     if v is not None and not v.done()}
 
         except Exception as e:
             logger.error(f"停止加载管理器时出错: {e}")
 
-        # 等待工作线程退出
         for thread in self.worker_threads:
             if thread.is_alive():
-                thread.join(timeout=1.0)  # 最多等待1秒
-        
-        self.worker_threads.clear()
-
+                thread.join(timeout=1.0)
+        _alive = [th for th in self.worker_threads if th.is_alive()]
+        self.worker_threads = _alive
+        self.executor.shutdown(wait=False, cancel_futures=True); self._executor_shutdown=True
+        if _alive or self.active_tasks:
+            # 不清shutdown_event/不报已停止:僵尸仍活,重启由start拒绝
+            logger.warning(f"ProgressiveLoadingManager停止未确认: worker存活{len(_alive)} 活动任务{len(self.active_tasks)}")
+            return False
         self.clear_stage_queue()
-        self.executor.shutdown(wait=False); self._executor_shutdown=True
-        
-        # 清理信号
         self.task_available.clear()
         self.shutdown_event.clear()
-
         logger.info("ProgressiveLoadingManager已停止")
+        return True
 
     def _worker_loop(self):
         """工作线程主循环 - 使用信号机制实现立即唤醒"""

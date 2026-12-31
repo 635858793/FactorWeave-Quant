@@ -84,7 +84,12 @@ class ServerDiscoveryWorker(QThread):
                     if success:
                         saved_count += 1
 
-                self.discovery_progress.emit(100, "服务器发现完成")
+                if not self.running:
+                    self.discovery_progress.emit(100, f"服务器发现已停止: 保存 {saved_count}/{len(servers)} 个")
+                elif saved_count < len(servers):
+                    self.discovery_progress.emit(100, f"服务器发现部分完成: 保存 {saved_count}/{len(servers)} 个")
+                else:
+                    self.discovery_progress.emit(100, "服务器发现完成")
                 self.discovery_complete.emit(servers)
 
                 logger.info(f"服务器发现完成: 发现 {len(servers)} 个，保存 {saved_count} 个")

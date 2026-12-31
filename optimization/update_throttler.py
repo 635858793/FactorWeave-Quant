@@ -89,8 +89,8 @@ class UpdateThrottler:
 
     def start(self):
         """启动节流器"""
-        if self.is_running:
-            return
+        if self.is_running or (self.worker_thread is not None and self.worker_thread.is_alive()):
+            return False
 
         self.is_running = True
 
@@ -103,24 +103,32 @@ class UpdateThrottler:
         self.worker_thread.start()
 
         logger.info("UpdateThrottler已启动")
+        return True
 
     def stop(self):
-        """停止节流器"""
+        """停止节流器;未确认停止返False并保留线程可重试"""
         if not self.is_running:
-            return
-
+            return not (self.worker_thread is not None and self.worker_thread.is_alive())
         with self.timers_lock:
             for timer in self.debounce_timers.values():
                 timer.cancel()
             self.debounce_timers.clear()
-        try:
-            self.update_queue.join()
-        except Exception:
-            pass
+        import time as _time
+        _deadline = _time.monotonic() + 2.0
+        while getattr(self.update_queue, 'unfinished_tasks', 0) and _time.monotonic() < _deadline:
+            _time.sleep(0.02)
+        if getattr(self.update_queue, 'unfinished_tasks', 0):
+            logger.warning("UpdateThrottler队列未排空,停止未确认")
+            return False
         self.is_running = False
         if self.worker_thread is not None:
             self.worker_thread.join(timeout=2.0)
+            if self.worker_thread.is_alive():
+                logger.warning("UpdateThrottler工作线程仍存活,停止未确认")
+                return False
+            self.worker_thread = None
         logger.info("UpdateThrottler已停止")
+        return True
 
     def _worker_loop(self):
         """工作线程主循环"""

@@ -31,7 +31,7 @@ class GlobalRateLimiter:
             elapsed = now - self.last_request_time
 
             if elapsed < self.min_interval:
-                wait_time = self.min_interval - elapsed
+                wait_time = max(0.0, min(self.min_interval, self.min_interval - elapsed))
                 time.sleep(wait_time)
 
             self.last_request_time = time.time()

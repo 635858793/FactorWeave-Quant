@@ -102,24 +102,24 @@ class BaseSentimentPlugin(ISentimentDataSource):
             )
 
     def initialize(self, config: dict = None, context=None) -> bool:
-        """初始化插件"""
+        """初始化插件:真应用config,重初始化清旧缓存/连接状态防复活"""
         try:
+            if config is not None and not isinstance(config, dict):
+                self._safe_log("error", "插件配置须dict")
+                return False
             if context is not None:
                 self.context = context
-
-            if self.context is not None:
-                # log_manager已迁移到Loguru, 'log_manager', None)
-                # 尝试获取插件配置，如果context没有该方法也不会报错
-                if hasattr(context, 'get_plugin_config'):
-                    plugin_info = self.get_plugin_info()
-                    self.config = context.get_plugin_config(plugin_info.name)
-                else:
-                    self.config = {}
+            import copy as _copy
+            if config is not None:
+                self.config = _copy.deepcopy(config)
+            elif getattr(self, 'context', None) is not None and hasattr(self.context, 'get_plugin_config'):
+                plugin_info = self.get_plugin_info()
+                self.config = _copy.deepcopy(self.context.get_plugin_config(plugin_info.name) or {})
             else:
-                # 处理context为None的情况，使用默认配置
-                # log_manager已迁移到Loguru
                 self.config = {}
-
+            self.cache.clear()
+            self._last_fetch_ok_at = None
+            self.last_update = None
             return True
         except Exception as e:
             self._safe_log("error", f"插件初始化失败: {e}")
@@ -128,8 +128,10 @@ class BaseSentimentPlugin(ISentimentDataSource):
     def cleanup(self) -> None:
         """清理插件资源"""
         try:
-            # 清理缓存
+            # 清理缓存与连接状态:cleanup后is_connected不得复活
             self.cache.clear()
+            self._last_fetch_ok_at = None
+            self.last_update = None
 
             # 子类可以重写此方法进行特定的清理操作
             if hasattr(self, '_cleanup_resources'):
@@ -222,31 +224,68 @@ class BaseSentimentPlugin(ISentimentDataSource):
             if hasattr(self, '_is_connected'):
                 return self._is_connected()
 
-            # 方法2：检查插件是否已初始化
-            if not hasattr(self, 'context'):
-                return False
-
-            # 方法3：如果有API密钥等配置，检查是否已设置
-            if hasattr(self, 'config') and self.config:
-                # 检查是否有API相关配置
-                api_fields = ['api_key', 'access_token', 'secret_key', 'app_id']
-                has_api_config = any(field in self.config for field in api_fields)
-                if has_api_config:
-                    # 如果需要API配置，检查是否已设置
-                    return any(self.config.get(field) for field in api_fields if field in self.config)
-
-            # 无探针证据不假设已连接
-            return False
+            # 有Key/已初始化不算连接: 须真实fetch成功且新鲜(300s)
+            from core.cache_freshness import is_fresh_dt
+            return is_fresh_dt(getattr(self, '_last_fetch_ok_at', None), 300)
 
         except Exception as e:
             self._safe_log("warning", f"连接状态检查失败: {e}")
             return False
 
     def fetch_sentiment_data(self, use_cache: bool = True, **kwargs) -> SentimentResponse:
-        """
-        获取情绪数据
-        """
-        pass
+        """获取情绪数据(带缓存,调子类_raw;此前恒None假活)"""
+        try:
+            if kwargs:
+                # 子类均不消费kwargs:传symbol/period拿到全局情绪是串号,拒绝
+                return SentimentResponse(success=False, data=[],
+                    composite_score=None,
+                    error_message=f'unsupported_kwargs:{sorted(kwargs)}',
+                    update_time=datetime.now())
+            _en = getattr(self, 'is_enabled', None)
+            if callable(_en) and not _en():
+                # 禁用后缓存不得继续交付旧成功结果
+                self.cache.pop('sentiment_data', None)
+                return SentimentResponse(success=False, data=[],
+                    composite_score=None, error_message='plugin_disabled',
+                    update_time=datetime.now())
+            if use_cache and self._is_cache_valid() and self.cache.get('sentiment_data'):
+                import copy as _copy
+                _out = _copy.deepcopy(self.cache['sentiment_data'])
+                _out.cache_used = True
+                return _out
+            response = self._fetch_raw_sentiment_data(**kwargs)
+            if response is None:
+                return SentimentResponse(success=False, data=[],
+                    composite_score=None, error_message='raw_fetch_returned_none',
+                    update_time=datetime.now())
+            if getattr(response, 'success', False) and getattr(response, 'data', None):
+                try:
+                    _q = self.validate_data_quality(response.data)
+                    response.quality_score = float(_q) if isinstance(_q, (int, float)) else None
+                except Exception:
+                    response.quality_score = None
+                response.has_real_data = (getattr(response, 'data_quality', None) == 'real')
+                # 陈旧数据不冒充新鲜连接(迭代102): 最新点>1天/未来标degraded
+                _ts = [d.timestamp for d in response.data
+                       if getattr(d, 'timestamp', None) is not None]
+                _age = ((datetime.now() - max(_ts)).total_seconds()
+                        if _ts else None)
+                if _age is None or _age < -60 or _age > 86400:
+                    response.degraded = True
+                    response.stale = True
+                    self.cache.pop('sentiment_data', None)
+                    return response
+                self._last_fetch_ok_at = datetime.now()
+                import copy as _copy
+                self.cache['sentiment_data'] = _copy.deepcopy(response)
+                self.last_update = datetime.now()
+            else:
+                self.cache.pop('sentiment_data', None)
+            return response
+        except Exception as e:
+            return SentimentResponse(success=False, data=[],
+                composite_score=None, error_message=f"获取情绪数据失败: {e}",
+                update_time=datetime.now())
 
     @abstractmethod
     def _fetch_raw_sentiment_data(self, **kwargs) -> SentimentResponse:
@@ -267,7 +306,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
             return False
 
         elapsed = (datetime.now() - self.last_update).total_seconds()
-        return elapsed < self.cache_timeout
+        return 0 <= elapsed < self.cache_timeout  # 未来last_update恒valid禁止
 
     def validate_data_quality(self, data: List[SentimentData]) -> float:
         """验证数据质量"""
@@ -277,22 +316,29 @@ class BaseSentimentPlugin(ISentimentDataSource):
         quality_score = 0.0
 
         # 检查数据完整性
-        complete_data = [d for d in data if d.value is not None and d.timestamp is not None]
+        def _fin(v):
+            return not isinstance(v,bool) and isinstance(v,(int,float)) and v==v and abs(v)!=float('inf')
+        complete_data = [d for d in data if _fin(d.value) and d.timestamp is not None]
         completeness = len(complete_data) / len(data)
         quality_score += completeness * 0.4
 
         # 检查数据时效性
         current_time = datetime.now()
         recent_data = [d for d in complete_data
-                       if (current_time - d.timestamp).total_seconds() < 86400]  # 24小时内
+                       if 0 <= (current_time - d.timestamp).total_seconds() < 86400]
         timeliness = len(recent_data) / len(complete_data) if complete_data else 0
         quality_score += timeliness * 0.3
 
         # 检查数据置信度
-        avg_confidence = np.mean([(d.score or 0.0) for d in complete_data]) if complete_data else 0
+        _scores=[float(d.score) for d in complete_data
+                 if not isinstance(d.score,bool) and isinstance(d.score,(int,float))
+                 and d.score==d.score and abs(d.score)!=float('inf')]
+        avg_confidence = float(np.mean(_scores)) if _scores else 0.0
+        avg_confidence = max(0.0, min(1.0, avg_confidence))
         quality_score += avg_confidence * 0.3
-
-        return min(1.0, quality_score)
+        if quality_score!=quality_score or abs(quality_score)==float('inf'):
+            return 0.0
+        return max(0.0, min(1.0, quality_score))
 
     def get_default_config(self) -> Dict[str, Any]:
         """获取默认配置"""

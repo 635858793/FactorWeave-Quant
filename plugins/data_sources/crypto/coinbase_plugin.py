@@ -38,6 +38,7 @@ from pathlib import Path
 from plugins.data_sources.templates.http_api_plugin_template import HTTPAPIPluginTemplate
 from plugins.data_sources.templates.websocket_plugin_template import WebSocketPluginTemplate
 from core.plugin_types import PluginType, AssetType, DataType
+from core.cache_freshness import is_fresh_ts
 
 logger = logger.bind(module=__name__)
 
@@ -226,22 +227,25 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             # 检查缓存
             current_time = time.time()
             if not force_refresh and self._products_info:
-                if current_time - self._products_info_time < self._products_info_ttl:
-                    return self._products_info
+                if is_fresh_ts(self._products_info_time, self._products_info_ttl, now=current_time):
+                    return __import__('copy').deepcopy(self._products_info)
 
             # 获取交易产品信息
             endpoint = self.config['api_endpoints']['products']
             response = self._request('GET', endpoint)
 
             if response and isinstance(response, list):
-                self._products_info = response
+                self.last_error=None
+                self._products_info = __import__('copy').deepcopy(response)
                 self._products_info_time = current_time
                 self.logger.info(f"获取Coinbase交易产品信息成功，共 {len(response)} 个")
-                return response
+                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
 
+            self.last_error=f"coinbase_products_error:{type(response).__name__}"
             return []
 
         except Exception as e:
+            self.last_error=str(e)
             self.logger.error(f"获取交易产品信息失败: {e}")
             return []
 
@@ -323,7 +327,8 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or not isinstance(response, list):
-                return pd.DataFrame()
+                self.last_error=f"coinbase_kdata_error:{type(response).__name__}"
+                _df=pd.DataFrame(); _df.attrs['error']=self.last_error; return _df
 
             # 转换为DataFrame
             # Coinbase返回格式: [time, low, high, open, close, volume]
@@ -373,7 +378,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint)
 
             if response:
-                return response
+                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
 
             return {}
 
@@ -449,6 +454,12 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                 'sequence': response.get('sequence', 0)
             }
 
+            if not depth_data['bids'] or not depth_data['asks'] or any(
+                    not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
+                self.last_error = 'empty_or_nonfinite_depth'
+                return {}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 
@@ -474,7 +485,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if not response or not isinstance(response, list):
                 return pd.DataFrame()
 
-            df = pd.DataFrame(response[:limit])
+            df = pd.DataFrame(response[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
 
             if df.empty:
                 return df

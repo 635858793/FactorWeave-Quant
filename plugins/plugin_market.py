@@ -19,6 +19,7 @@ from PyQt5.QtCore import QThread, pyqtSignal, QObject
 from PyQt5.QtWidgets import QApplication
 from pathlib import Path
 from urllib.parse import quote as _urlquote
+from core.cache_freshness import is_fresh_age
 
 # 添加项目根目录到Python路径，确保可以导入plugins包
 current_dir = Path(__file__).parent
@@ -600,7 +601,8 @@ class PluginMarket:
         self.cache_dir = cache_dir
         self.api = PluginMarketAPI()
         self.installer = PluginInstaller(plugins_dir)
-        self.cache = {}
+        from collections import OrderedDict as _OD
+        self.cache = _OD()
 
         # 创建必要目录
         os.makedirs(plugins_dir, exist_ok=True)
@@ -621,16 +623,18 @@ class PluginMarket:
         if cache_key in self.cache:
             cache_data = self.cache[cache_key]
             if self._is_cache_valid(cache_data['timestamp']):
-                return cache_data['data']
+                import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
         plugins, total = self.api.search_plugins(**kwargs)
 
         # 缓存结果
+        import copy as _c
         self.cache[cache_key] = {
-            'data': (plugins, total),
+            'data': _c.deepcopy((plugins, total)),
             'timestamp': datetime.now()
         }
+        while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins, total
 
@@ -649,16 +653,18 @@ class PluginMarket:
         if cache_key in self.cache:
             cache_data = self.cache[cache_key]
             if self._is_cache_valid(cache_data['timestamp']):
-                return cache_data['data']
+                import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
         plugin_info = self.api.get_plugin_details(plugin_id)
 
         # 缓存结果
+        import copy as _c
         self.cache[cache_key] = {
-            'data': plugin_info,
+            'data': _c.deepcopy(plugin_info),
             'timestamp': datetime.now()
         }
+        while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugin_info
 
@@ -674,16 +680,18 @@ class PluginMarket:
         if cache_key in self.cache:
             cache_data = self.cache[cache_key]
             if self._is_cache_valid(cache_data['timestamp']):
-                return cache_data['data']
+                import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
         plugins = self.api.get_featured_plugins()
 
         # 缓存结果
+        import copy as _c
         self.cache[cache_key] = {
-            'data': plugins,
+            'data': _c.deepcopy(plugins),
             'timestamp': datetime.now()
         }
+        while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins
 
@@ -701,7 +709,7 @@ class PluginMarket:
         downloader = PluginDownloader(plugin_info, download_dir)
         return downloader
 
-    def install_plugin(self, plugin_file: str) -> bool:
+    def install_plugin(self, plugin_file: str, expected_sha256: str = None, require_hash: bool = True) -> bool:
         """
         安装插件
 
@@ -711,7 +719,7 @@ class PluginMarket:
         Returns:
             是否安装成功
         """
-        return self.installer.install_plugin(plugin_file)
+        return self.installer.install_plugin(plugin_file, expected_sha256=expected_sha256, require_hash=require_hash)
 
     def uninstall_plugin(self, plugin_name: str) -> bool:
         """
@@ -787,4 +795,4 @@ class PluginMarket:
             是否有效
         """
         age = (datetime.now() - timestamp).total_seconds()
-        return age < max_age
+        return is_fresh_age(age, max_age)

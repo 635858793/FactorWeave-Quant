@@ -6,6 +6,7 @@
 """
 
 from PyQt5.QtCore import QObject, pyqtSignal
+from core.cache_freshness import is_fresh_dt
 from typing import Dict, List, Any, Optional, Tuple, Union
 from dataclasses import dataclass
 from enum import Enum
@@ -506,6 +507,7 @@ class SignalAggregator(QObject):
 
         # 存储信号历史（未去重的原始信号）
         self.signal_history.extend(all_signals)
+        del self.signal_history[:-1000]
 
         # 生成聚合警报 - 按方向分组，每方向至少2个信号触发
         alerts = self._generate_aggregated_alerts(all_signals)
@@ -514,6 +516,7 @@ class SignalAggregator(QObject):
         for alert in alerts:
             self.alert_generated.emit(alert)
             self.alert_history.append(alert)
+            del self.alert_history[:-1000]
 
         return alerts
 
@@ -688,7 +691,7 @@ class SignalAggregator(QObject):
     def get_signal_statistics(self) -> Dict[str, Any]:
         """获取信号统计信息"""
         recent_signals = [s for s in self.signal_history if
-                          (datetime.now() - s.timestamp).total_seconds() < 3600]  # 最近1小时
+                          is_fresh_dt(s.timestamp, 3600)]  # 最近1小时
 
         return {
             "total_signals": len(self.signal_history),

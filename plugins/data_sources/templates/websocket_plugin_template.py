@@ -155,6 +155,7 @@ class WebSocketConnection:
         logger.info(f"将在 {self.reconnect_delay} 秒后重连...")
 
         time.sleep(self.reconnect_delay)
+        if not self.should_reconnect: return
 
         # 指数退避
         self.reconnect_delay = min(self.reconnect_delay * 2, self.max_reconnect_delay)
@@ -184,24 +185,26 @@ class WebSocketConnection:
         if self.heartbeat_thread:
             self.heartbeat_thread = None
 
-    def send(self, message: str):
-        """发送消息"""
+    def send(self, message: str) -> bool:
+        """发送消息;未连接明确失败"""
         if self.ws and self.state == WebSocketState.CONNECTED:
             self.ws.send(message)
-        else:
-            logger.warning("WebSocket未连接，无法发送消息")
+            return True
+        logger.warning("WebSocket未连接，无法发送消息")
+        return False
 
     def close(self):
-        """关闭连接"""
+        """关闭连接;线程未确认退出返False并保留引用"""
         self.should_reconnect = False
-
         if self.ws:
             self.ws.close()
-
         self._stop_heartbeat()
-
         if self.thread:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                return False
+            self.thread = None
+        return True
 
 
 class WebSocketPluginTemplate(BasePluginTemplate):
@@ -370,7 +373,7 @@ class WebSocketPluginTemplate(BasePluginTemplate):
     def _on_error(self, ws, error):
         """错误回调"""
         self.logger.error(f"WebSocket错误: {error}")
-        self._health_score = max(0.0, self._health_score - 0.2)
+        self._health_score = max(0.0, (self._health_score or 0.0) - 0.2)
 
     def _on_close(self, ws, close_status_code, close_msg):
         """连接关闭回调"""
@@ -407,7 +410,8 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         # 发送订阅消息
         subscribe_message = self._build_subscribe_message(channel, symbol)
         if subscribe_message:
-            self._send_to_connection('main', subscribe_message)
+            return self._send_to_connection('main', subscribe_message)
+        return True
 
     @abstractmethod
     def _build_subscribe_message(self, channel: str, symbol: str) -> Optional[str]:
@@ -458,12 +462,12 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         """
         return None
 
-    def _send_to_connection(self, connection_id: str, message: str):
+    def _send_to_connection(self, connection_id: str, message: str) -> bool:
         """发送消息到指定连接"""
         if connection_id in self.connections:
-            self.connections[connection_id].send(message)
-        else:
-            self.logger.warning(f"连接不存在: {connection_id}")
+            return bool(self.connections[connection_id].send(message))
+        self.logger.warning(f"连接不存在: {connection_id}")
+        return False
 
     def _perform_health_check(self) -> bool:
         """执行健康检查"""
@@ -481,7 +485,8 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         if main_conn.last_message_time <= 0:
             return False
         if True:
-            if time.time() - main_conn.last_message_time > 60:
+            _age = time.time() - main_conn.last_message_time
+            if _age < -60 or _age > 60:
                 self.logger.warning("长时间未收到消息")
                 return False
 

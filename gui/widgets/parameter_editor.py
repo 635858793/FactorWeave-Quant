@@ -45,8 +45,23 @@ class ParameterScanThread(QThread):
         self.results = []
         
     def run(self):
-        """执行参数扫描"""
+        """执行参数扫描(结束/中断/异常后恢复原参数,不毒化策略本体)"""
+        _orig = {}
+        _shared = self.strategy
         try:
+            import copy as _copy, math as _math
+            if isinstance(self.steps, bool) or int(self.steps) != self.steps or int(self.steps) < 2:
+                raise ValueError(f"扫描步数须为>=2整数: {self.steps!r}")
+            _lo, _hi = float(self.scan_range[0]), float(self.scan_range[1])
+            if not (_math.isfinite(_lo) and _math.isfinite(_hi) and _hi > _lo):
+                raise ValueError(f"扫描范围无效: {self.scan_range!r}")
+            try:
+                self.strategy = _copy.deepcopy(_shared)  # 扫描改副本,GUI/并发不读中间参数
+            except Exception:
+                self.strategy = _shared
+            for _n in [self.param_name, *self.other_params]:
+                if _n in self.strategy.parameters:
+                    _orig[_n] = self.strategy.parameters[_n].value
             min_val, max_val = self.scan_range
             step_size = (max_val - min_val) / (self.steps - 1)
             
@@ -87,8 +102,16 @@ class ParameterScanThread(QThread):
                 # 模拟延迟
                 self.msleep(50)
             
-            # 找到最优参数
-            best_result = max(self.results, key=lambda x: x['result']['total_return'])
+            # 找到最优参数:NaN/Inf/缺失收益不参与选优(首个NaN曾成最优)
+            import math as _math
+            _valid = [r for r in self.results
+                      if isinstance(r['result'], dict)
+                      and isinstance(r['result'].get('total_return'), (int, float))
+                      and not isinstance(r['result'].get('total_return'), bool)
+                      and _math.isfinite(float(r['result']['total_return']))]
+            if not _valid:
+                raise ValueError("参数扫描无有效回测结果,未选优")
+            best_result = max(_valid, key=lambda x: float(x['result']['total_return']))
             self.scan_result.emit({
                 'param_name': self.param_name,
                 'results': self.results,
@@ -98,7 +121,14 @@ class ParameterScanThread(QThread):
             
         except Exception as e:
             self.scan_error.emit(str(e))
-    
+        finally:
+            self.strategy = _shared
+            for _n, _v in _orig.items():
+                try:
+                    self.strategy.set_parameter(_n, _v)
+                except Exception:
+                    logger.error(f"参数扫描后恢复原值失败: {_n}")
+
     def _simulate_backtest(self, param_value):
         """执行真实回测"""
         try:
@@ -157,8 +187,19 @@ class ParameterComparisonThread(QThread):
         self.kdata = kdata
         
     def run(self):
-        """执行参数对比"""
+        """执行参数对比(结束/中断/异常后恢复原参数)"""
+        _orig = {}
+        _shared = self.strategy
         try:
+            import copy as _copy
+            try:
+                self.strategy = _copy.deepcopy(_shared)
+            except Exception:
+                self.strategy = _shared
+            for _preset in self.presets:
+                for _n in _preset.get('params', {}):
+                    if _n in self.strategy.parameters and _n not in _orig:
+                        _orig[_n] = self.strategy.parameters[_n].value
             results = []
             
             for i, preset in enumerate(self.presets):
@@ -192,7 +233,14 @@ class ParameterComparisonThread(QThread):
             
         except Exception as e:
             self.comparison_error.emit(str(e))
-    
+        finally:
+            self.strategy = _shared
+            for _n, _v in _orig.items():
+                try:
+                    self.strategy.set_parameter(_n, _v)
+                except Exception:
+                    logger.error(f"参数对比后恢复原值失败: {_n}")
+
     def _simulate_backtest(self):
         """执行真实回测"""
         try:

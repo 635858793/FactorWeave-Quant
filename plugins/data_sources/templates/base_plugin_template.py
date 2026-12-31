@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult
 from core.plugin_types import PluginType, AssetType, DataType
+from core.cache_freshness import is_fresh_ts
 from plugins.plugin_interface import PluginLifecycle
 
 
@@ -116,8 +117,9 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             self.plugin_state = PluginLifecycle.INITIALIZING
 
             # 合并配置
-            merged = self.DEFAULT_CONFIG.copy()
-            merged.update(config or {})
+            import copy as _c
+            merged = _c.deepcopy(self.DEFAULT_CONFIG)
+            merged.update(_c.deepcopy(config or {}))
             self.config = merged
 
             # 依赖检查
@@ -190,6 +192,7 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             # 子类实现具体连接逻辑
             if self._establish_connection():
                 self.plugin_state = PluginLifecycle.CONNECTED
+                self._probe_ok_at = datetime.now()
                 self.logger.info(f"{self.name} 连接成功")
                 return True
             else:
@@ -222,7 +225,10 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         Returns:
             bool: 是否已连接
         """
-        return self.initialized and self.plugin_state == PluginLifecycle.CONNECTED
+        if not (self.initialized and self.plugin_state == PluginLifecycle.CONNECTED):
+            return False
+        from core.cache_freshness import is_fresh_dt as _ifd
+        return _ifd(getattr(self, '_probe_ok_at', None), 300)  # 探活过期不冒充已连接
 
     def health_check(self) -> HealthCheckResult:
         """
@@ -235,7 +241,7 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             # 避免频繁检查
             current_time = time.time()
             if (self._last_health_result is not None
-                    and current_time - self._last_health_check < self._health_check_interval):
+                    and is_fresh_ts(self._last_health_check, self._health_check_interval, now=current_time)):
                 cached = self._last_health_result
                 return HealthCheckResult(
                     is_healthy=cached.is_healthy,
@@ -243,14 +249,21 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
                     extra_info={**(cached.extra_info or {}), 'cached': True}
                 )
 
-            self._last_health_check = current_time
-
-            # 执行健康检查
+            # 执行健康检查;时间戳只在探活落结论后更新,
+            # 否则探活抛异常后旧健康+新时间戳下次命中缓存假健康
             is_healthy = self._perform_health_check()
+            self._last_health_check = current_time
+            if is_healthy:
+                self._probe_ok_at = datetime.now()
+            elif self.plugin_state == PluginLifecycle.CONNECTED:
+                self.plugin_state = PluginLifecycle.FAILED
 
             # 计算健康度
-            base = self._health_score if self._health_score is not None else (0.6 if is_healthy else 0.4)
-            self._health_score = min(1.0, base + 0.1) if is_healthy else max(0.0, base - 0.2)
+            # 首测以实测结果为基,不编造0.6/0.4先验分
+            if self._health_score is None:
+                self._health_score = 1.0 if is_healthy else 0.0
+            else:
+                self._health_score = min(1.0, self._health_score + 0.1) if is_healthy else max(0.0, self._health_score - 0.2)
 
             # 计算错误率
             error_rate = 0.0
@@ -271,6 +284,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             return result
 
         except Exception as e:
+            self._last_health_result = None
+            self._last_health_check = 0
             self.logger.error(f"健康检查异常: {e}")
             return HealthCheckResult(
                 is_healthy=False,
@@ -294,6 +309,9 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         """断开连接"""
         try:
             self._cleanup()
+            self._last_health_result = None
+            self._last_health_check = 0
+            self._probe_ok_at = None
             self.initialized = False
             self.plugin_state = PluginLifecycle.CREATED
             self.logger.info(f"{self.name} 已断开连接")
@@ -391,10 +409,12 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         """
         try:
             if self.plugin_state == PluginLifecycle.CONNECTED:
-                return True
+                if self.is_connected():
+                    return True
+                self.plugin_state = PluginLifecycle.CREATED  # 探活过期触发重连
 
             # 触发异步连接（如果尚未连接）
-            if self.plugin_state == PluginLifecycle.CREATED:
+            if self.plugin_state in (PluginLifecycle.CREATED, PluginLifecycle.INITIALIZED, PluginLifecycle.FAILED):
                 self.plugin_state = PluginLifecycle.INITIALIZING
                 # 调用_do_connect建立连接
                 result = self._do_connect()
@@ -420,8 +440,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         from core.data_source_extensions import ConnectionInfo
         return ConnectionInfo(
             source_name=self.name,
-            is_connected=self.is_ready(),
-            last_connected_time=datetime.now() if self.is_ready() else None,
+            is_connected=self.is_connected(),
+            last_connected_time=getattr(self, '_probe_ok_at', None),
             connection_state=self.plugin_state.value if hasattr(self.plugin_state, 'value') else str(self.plugin_state),
             error_message=self.last_error
         )

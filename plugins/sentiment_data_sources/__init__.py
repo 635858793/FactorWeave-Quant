@@ -73,7 +73,7 @@ def get_default_plugin():
         return FMPSentimentPlugin()
     except Exception:
         try:
-            return MultiSourceSentimentPlugin()
+            raise RuntimeError("FMP不可用,不回退模拟插件")
         except Exception:
             if AKSHARE_AVAILABLE:
                 return AkShareSentimentPlugin()
@@ -94,13 +94,15 @@ def list_available_plugins():
 
 def check_plugin_availability():
     """检查插件可用性"""
+    # 模拟插件不可用;真实插件须配置/探活,此处只报可构造性不冒充可用
     return {
-        'fmp_sentiment': True,
-        'exorde_sentiment': True,
-        'news_sentiment': True,
-        'vix_sentiment': True,
-        'crypto_sentiment': True,
-        'multi_source': True,
+        'fmp_sentiment': False,
+        'exorde_sentiment': False,
+        'news_sentiment': False,
+        'vix_sentiment': False,
+        'crypto_sentiment': False,
+        'multi_source': False,
         'akshare': AKSHARE_AVAILABLE,
-        'total_available': len(AVAILABLE_PLUGINS)
+        'total_available': 1 if AKSHARE_AVAILABLE else 0,
+        'note': 'real plugins require config/probe; simulated disabled',
     }

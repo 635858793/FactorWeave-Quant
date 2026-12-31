@@ -298,20 +298,20 @@ class SinaPlugin(StandardDataSourcePlugin):
             kline_df = self._fetch_sina_kline(symbol, freq, count)
             if kline_df is not None and not kline_df.empty:
                 # 按起止日期裁剪（接口仅返回最近 N 根，无任意起止日期能力）
-                if start_date:
-                    try:
-                        start_ts = pd.to_datetime(
-                            str(start_date).replace('-', '').replace('/', ''))
+                try:
+                    if start_date:
+                        start_ts = pd.to_datetime(str(start_date).replace('-','').replace('/',''), errors='raise')
                         kline_df = kline_df[kline_df.index >= start_ts]
-                    except Exception:
-                        pass
-                if end_date:
-                    try:
-                        end_ts = pd.to_datetime(
-                            str(end_date).replace('-', '').replace('/', ''))
-                        kline_df = kline_df[kline_df.index <= end_ts]
-                    except Exception:
-                        pass
+                    if end_date:
+                        end_ts = pd.to_datetime(str(end_date).replace('-','').replace('/',''), errors='raise')
+                        # date-only end inclusive
+                        kline_df = kline_df[kline_df.index <= end_ts + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)]
+                except Exception as e:
+                    df = pd.DataFrame(); df.attrs['error'] = f'invalid_date_range:{e}'; return df
+                if start_date or end_date:
+                    if kline_df.empty:
+                        df = pd.DataFrame(); df.attrs['error'] = 'no_data_in_range'; return df
+                    return kline_df
                 if not kline_df.empty:
                     self.logger.debug(f"获取K线数据（历史）: {symbol} freq={freq} rows={len(kline_df)}")
                     return kline_df
@@ -322,7 +322,23 @@ class SinaPlugin(StandardDataSourcePlugin):
             if not quote_data:
                 return pd.DataFrame()
 
+            # 当日兜底仅日线且请求区间含今日;否则空+error不冒充历史
+            if str(freq).upper() not in ('D','1D','DAY','DAILY'):
+                df = pd.DataFrame(); df.attrs['error']='historical_unavailable_for_freq'; return df
+            _today = datetime.now().date()
+            try:
+                if start_date and pd.to_datetime(str(start_date).replace('-','').replace('/','')).date() > _today: raise ValueError('range_after_today')
+                if end_date and pd.to_datetime(str(end_date).replace('-','').replace('/','')).date() < _today: raise ValueError('range_before_today')
+            except Exception as e:
+                df = pd.DataFrame(); df.attrs['error']=f'historical_unavailable:{e}'; return df
             quote = quote_data[0]
+            try:
+                _price = float(quote.get('price'))
+            except Exception:
+                _price = float('nan')
+            import math as _math
+            if not _math.isfinite(_price) or _price <= 0:
+                df = pd.DataFrame(); df.attrs['error']='realtime_fallback_invalid_price'; return df
             current_date = datetime.now().strftime('%Y-%m-%d')
 
             # 构建简单的日线数据
@@ -336,7 +352,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             })
 
             df.set_index('datetime', inplace=True)
-
+            df.attrs['degraded']='realtime_fallback'; df.attrs['partial']=True
             self.logger.debug(f"获取K线数据（当日）: {symbol}")
             return df
 
@@ -530,29 +546,32 @@ class SinaPlugin(StandardDataSourcePlugin):
             if len(fields) < 30:
                 return None
 
-            # A股数据格式
+            # A股数据格式;缺失字段保持None不填0价,无源时间不盖now冒充新鲜
+            _src_ts = f"{fields[30]} {fields[31]}" if len(fields) > 31 and fields[30] and fields[31] else None
             quote = {
                 'symbol': original_symbol,
                 'code': self._extract_code_from_symbol(original_symbol),
                 'name': fields[0],
-                'open': float(fields[1]) if fields[1] else 0.0,
-                'pre_close': float(fields[2]) if fields[2] else 0.0,
-                'price': float(fields[3]) if fields[3] else 0.0,
-                'high': float(fields[4]) if fields[4] else 0.0,
-                'low': float(fields[5]) if fields[5] else 0.0,
-                'volume': int(fields[8]) if fields[8] else 0,
-                'amount': float(fields[9]) if fields[9] else 0.0,
-                'timestamp': f"{fields[30]} {fields[31]}" if len(fields) > 31 and fields[30] and fields[31] else datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'open': float(fields[1]) if fields[1] else None,
+                'pre_close': float(fields[2]) if fields[2] else None,
+                'price': float(fields[3]) if fields[3] else None,
+                'high': float(fields[4]) if fields[4] else None,
+                'low': float(fields[5]) if fields[5] else None,
+                'volume': int(fields[8]) if fields[8] else None,
+                'amount': float(fields[9]) if fields[9] else None,
+                'timestamp': _src_ts,
+                'received_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'stale_unknown': _src_ts is None,
                 'market': self._get_market_from_sina_symbol(sina_symbol)
             }
 
-            # 计算涨跌额和涨跌幅
+            # 计算涨跌额和涨跌幅;价格缺失不编造0涨跌
             if quote['price'] and quote['pre_close']:
                 quote['change'] = quote['price'] - quote['pre_close']
-                quote['change_pct'] = (quote['change'] / quote['pre_close']) * 100 if quote['pre_close'] != 0 else 0.0
+                quote['change_pct'] = (quote['change'] / quote['pre_close']) * 100
             else:
-                quote['change'] = 0.0
-                quote['change_pct'] = 0.0
+                quote['change'] = None
+                quote['change_pct'] = None
 
             return quote
 
@@ -870,12 +889,12 @@ class SinaPlugin(StandardDataSourcePlugin):
                                 # 新的数据格式：字典类型
                                 fund_flow_data.append({
                                     'date': item.get('opendate', ''),
-                                    'close_price': float(item.get('trade', 0)) if item.get('trade') else 0,
-                                    'change_ratio': float(item.get('changeratio', 0)) if item.get('changeratio') else 0,
-                                    'turnover': float(item.get('turnover', 0)) if item.get('turnover') else 0,
-                                    'net_amount': float(item.get('netamount', 0)) if item.get('netamount') else 0,
-                                    'ratio_amount': float(item.get('ratioamount', 0)) if item.get('ratioamount') else 0,
-                                    'main_net_inflow': float(item.get('r0_net', 0)) if item.get('r0_net') else 0,
+                                    'close_price': (float(item['trade']) if item.get('trade') not in (None,'') else None),
+                                    'change_ratio': (float(item['changeratio']) if item.get('changeratio') not in (None,'') else None),
+                                    'turnover': (float(item['turnover']) if item.get('turnover') not in (None,'') else None),
+                                    'net_amount': (float(item['netamount']) if item.get('netamount') not in (None,'') else None),
+                                    'ratio_amount': (float(item['ratioamount']) if item.get('ratioamount') not in (None,'') else None),
+                                    'main_net_inflow': (float(item['r0_net']) if item.get('r0_net') not in (None,'') else None),
                                     'main_ratio': float(item.get('r0_ratio', 0)) if item.get('r0_ratio') else 0
                                 })
                             except (ValueError, TypeError) as e:

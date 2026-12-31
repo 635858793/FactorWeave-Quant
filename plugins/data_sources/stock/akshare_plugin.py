@@ -30,6 +30,7 @@ from plugins.plugin_interface import PluginLifecycle
 from plugins.data_sources.utils.retry_helper import retry_on_connection_error, log_execution_time
 from plugins.templates.standard_data_source_plugin import PluginConnectionError
 from loguru import logger
+from core.cache_freshness import is_fresh_age, is_fresh_dt
 
 # 检查akshare库
 try:
@@ -87,6 +88,7 @@ class AKSharePlugin(IDataSourcePlugin):
         self.cache_duration = 300  # 5分钟缓存
         self.last_cache_time = None
         self.cached_data = None
+        self._sector_cache = {}  # indicator -> (df, time),分周期防串扰
         
         # 注意：此时只是对象创建完成，真正的初始化（如配置加载）在initialize()方法中
         # plugin_state 已经在父类 __init__ 中设置为 CREATED（第223行），第65行也设置了（冗余但无害）
@@ -107,7 +109,7 @@ class AKSharePlugin(IDataSourcePlugin):
 
     def get_supported_asset_types(self) -> List[AssetType]:
         """获取支持的资产类型"""
-        return self.supported_asset_types
+        return list(self.supported_asset_types)
 
     def get_supported_data_types(self) -> List[DataType]:
         """获取支持的数据类型"""
@@ -160,7 +162,7 @@ class AKSharePlugin(IDataSourcePlugin):
             version=self.version,
             description=self.description,
             author=self.author,
-            supported_asset_types=self.supported_asset_types,
+            supported_asset_types=list(self.supported_asset_types),
             supported_data_types=self.get_supported_data_types(),
             capabilities={
                 'real_time': True,
@@ -224,13 +226,14 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.plugin_state = PluginLifecycle.CONNECTED
                 self.connection_time = datetime.now()
                 self.last_activity = datetime.now()
+                self._probe_ok_at = self.last_activity
                 return True
             else:
-                self.logger.warning("⚠️ AkShare插件测试返回空数据，但仍认为可用")
-                self.plugin_state = PluginLifecycle.CONNECTED
-                self.connection_time = datetime.now()
-                self.last_activity = datetime.now()
-                return True
+                # 探活空数据不是连接成功: 假健康会让死源被路由选中
+                self.logger.warning("⚠️ AkShare插件测试返回空数据，判定连接失败")
+                self.last_error = "akshare_probe_empty"
+                self.plugin_state = PluginLifecycle.FAILED
+                return False
 
         except Exception as e:
             self.last_error = str(e)
@@ -248,11 +251,10 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.last_error = "akshare库未安装"
                 return False
 
-            # AKShare不需要显式连接，只需要检查库是否可用
-            self.connection_time = datetime.now()
-            self.last_activity = datetime.now()
+            # 库存在不等于源可用: 真探活成功才报连接成功
+            if not self._do_connect():
+                return False
             self.initialized = True
-
             self.logger.info("AKShare数据源连接成功")
             return True
 
@@ -265,10 +267,12 @@ class AKSharePlugin(IDataSourcePlugin):
         """内部断开连接实现"""
         try:
             self.initialized = False
+            self.plugin_state = PluginLifecycle.INITIALIZED
             self.connection_time = None
             self.last_activity = None
             self.cached_data = None
             self.last_cache_time = None
+            self._sector_cache = {}
 
             self.logger.info("AKShare数据源断开连接")
             return True
@@ -313,16 +317,22 @@ class AKSharePlugin(IDataSourcePlugin):
         """
         try:
             if not AKSHARE_AVAILABLE:
+                self.last_error='akshare_unavailable'
                 self.logger.error("akshare库不可用")
                 return pd.DataFrame()
 
             limit = params.get('limit', 50)
-            use_cache = params.get('use_cache', True)
-
-            # 检查缓存
-            if use_cache and self._is_cache_valid():
-                self.logger.info("使用缓存的板块资金流数据")
-                return self.cached_data.head(limit) if self.cached_data is not None else pd.DataFrame()
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                self.last_error='limit须正整数'; return pd.DataFrame()
+            use_cache = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('use_cache', True), default=True)
+            indicator = params.get('indicator') or (data_type if data_type not in (None, 'sector_fund_flow') else '今日')
+            if indicator not in ('今日', '5日', '10日'):
+                self.last_error = f'不支持的板块资金流周期: {indicator}'
+                self.logger.error(self.last_error)
+                return pd.DataFrame()
+            _cached = self._sector_cache.get(indicator)
+            if use_cache and _cached and is_fresh_dt(_cached[1], 300):
+                return _cached[0].head(limit).copy()
 
             self.logger.info("获取AKShare板块资金流数据...")
             
@@ -330,30 +340,32 @@ class AKSharePlugin(IDataSourcePlugin):
             time.sleep(1.5)  # 保守延迟
 
             # 调用AKShare API
-            raw_data = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)()
+            raw_data = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator=indicator)
 
             if raw_data is None or raw_data.empty:
+                self.last_error='akshare_empty_sector_fund_flow'
                 self.logger.warning("AKShare未返回板块资金流数据")
-                return pd.DataFrame()
+                _df=pd.DataFrame(); _df.attrs['error']=self.last_error; return _df
 
             # 数据标准化（向量化处理）
             raw_data = raw_data.reset_index(drop=True)
             standardized_data = raw_data.apply(
                 lambda row: {
-                    'sector_code': f'AK_{int(row.name) + 1:03d}',
+                    'sector_code': 'AK_' + __import__('hashlib').sha256(str(row.get('名称','')).encode()).hexdigest()[:8],  # 稳定哈希不按排名漂移
                     'sector_name': str(row.get('名称', '')),
-                    'change_percent': self._safe_float(row.get('今日涨跌幅')),
-                    'main_net_inflow': self._safe_float(row.get('今日主力净流入-净额')),
-                    'main_net_inflow_pct': self._safe_float(row.get('今日主力净流入-净占比')),
-                    'super_large_net_inflow': self._safe_float(row.get('今日超大单净流入-净额')),
-                    'super_large_net_inflow_pct': self._safe_float(row.get('今日超大单净流入-净占比')),
-                    'large_net_inflow': self._safe_float(row.get('今日大单净流入-净额')),
-                    'large_net_inflow_pct': self._safe_float(row.get('今日大单净流入-净占比')),
-                    'medium_net_inflow': self._safe_float(row.get('今日中单净流入-净额')),
-                    'medium_net_inflow_pct': self._safe_float(row.get('今日中单净流入-净占比')),
-                    'small_net_inflow': self._safe_float(row.get('今日小单净流入-净额')),
-                    'small_net_inflow_pct': self._safe_float(row.get('今日小单净流入-净占比')),
-                    'top_stock': str(row.get('今日主力净流入最大股', '')),
+                    'change_percent': self._safe_float(row.get(f'{indicator}涨跌幅')),
+                    'main_net_inflow': self._safe_float(row.get(f'{indicator}主力净流入-净额')),
+                    'main_net_inflow_pct': self._safe_float(row.get(f'{indicator}主力净流入-净占比')),
+                    'super_large_net_inflow': self._safe_float(row.get(f'{indicator}超大单净流入-净额')),
+                    'super_large_net_inflow_pct': self._safe_float(row.get(f'{indicator}超大单净流入-净占比')),
+                    'large_net_inflow': self._safe_float(row.get(f'{indicator}大单净流入-净额')),
+                    'large_net_inflow_pct': self._safe_float(row.get(f'{indicator}大单净流入-净占比')),
+                    'medium_net_inflow': self._safe_float(row.get(f'{indicator}中单净流入-净额')),
+                    'medium_net_inflow_pct': self._safe_float(row.get(f'{indicator}中单净流入-净占比')),
+                    'small_net_inflow': self._safe_float(row.get(f'{indicator}小单净流入-净额')),
+                    'small_net_inflow_pct': self._safe_float(row.get(f'{indicator}小单净流入-净占比')),
+                    'top_stock': str(row.get(f'{indicator}主力净流入最大股', '')),
+                    'period': indicator,
                     'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     'data_source': 'akshare'
                 }, axis=1
@@ -368,9 +380,10 @@ class AKSharePlugin(IDataSourcePlugin):
             # 更新缓存
             self.cached_data = df
             self.last_cache_time = datetime.now()
+            self._sector_cache[indicator] = (df, self.last_cache_time)
 
             self.logger.info(f"成功获取AKShare板块资金流数据: {len(df)} 条记录")
-            return df.head(limit)
+            return df.head(limit).copy()  # 视图改动不毒化缓存
 
         except Exception as e:
             self.logger.error(f"获取AKShare板块资金流数据失败: {e}")
@@ -401,7 +414,7 @@ class AKSharePlugin(IDataSourcePlugin):
             return False
 
         cache_age = (datetime.now() - self.last_cache_time).total_seconds()
-        return cache_age < self.cache_duration
+        return is_fresh_age(cache_age, self.cache_duration)
 
     # 实现抽象方法
     def connect(self, **kwargs) -> bool:
@@ -413,15 +426,18 @@ class AKSharePlugin(IDataSourcePlugin):
         return self._internal_disconnect()
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self.initialized
+        """检查连接状态: 初始化(仅查库存在)不等于已连接探活成功"""
+        if getattr(self, 'plugin_state', None) != PluginLifecycle.CONNECTED:
+            return False
+        from core.cache_freshness import is_fresh_dt as _ifd
+        return _ifd(getattr(self, '_probe_ok_at', None), 300)
 
     def get_connection_info(self) -> Dict[str, Any]:
         """获取连接信息"""
         return {
             'plugin_id': self.plugin_id,
             'name': self.name,
-            'connected': self.initialized,
+            'connected': self.is_connected(),
             'connection_time': self.connection_time.isoformat() if self.connection_time else None,
             'last_activity': self.last_activity.isoformat() if self.last_activity else None,
             'last_error': self.last_error,
@@ -698,8 +714,9 @@ class AKSharePlugin(IDataSourcePlugin):
             cache_key = f"fundamental_{symbol}"
             if hasattr(self, 'cached_fundamental_data') and cache_key in self.cached_fundamental_data:
                 _data, _ts = self.cached_fundamental_data[cache_key]
-                if (datetime.now() - _ts).total_seconds() < getattr(self, 'cache_duration', 3600):
-                    return _data
+                if is_fresh_dt(_ts, getattr(self, 'cache_duration', 3600)):
+                    import copy as _copy
+                    return _copy.deepcopy(_data)  # 活引用毒化防护
 
             self.logger.info(f"从AKShare获取股票 {symbol} 的基本面数据...")
 
@@ -847,18 +864,32 @@ class AKSharePlugin(IDataSourcePlugin):
             # 注意：PE、PB等估值指标需要实时行情数据，不在此处获取
             # 这些指标通常由实时行情数据源提供
 
+            def _core_ok(v):
+                if isinstance(v, str):
+                    return bool(v.strip())
+                try:
+                    import math as _m
+                    return v is not None and _m.isfinite(float(v))
+                except (TypeError, ValueError):
+                    return False
             _core = [k for k in ('total_shares','total_market_cap','industry','roe','pe_ratio')
-                     if fundamental_data.get(k) is not None]
+                     if _core_ok(fundamental_data.get(k))]
             if not _core:
                 self.logger.warning(f"基本面全段失败,不缓存不报成功: {symbol}")
                 return {}
             fundamental_data['data_source'] = 'akshare'
-            fundamental_data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            # 抓取时刻不是财务报告期: 改名 fetched_at 防冒充数据日期
+            fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            fundamental_data['timestamp'] = fundamental_data['fetched_at']
             if len(_core) < 3:
                 fundamental_data['degraded'] = 'partial_fundamental'
-            if not hasattr(self, 'cached_fundamental_data'):
-                self.cached_fundamental_data = {}
-            self.cached_fundamental_data[cache_key] = (fundamental_data, datetime.now())
+            if not fundamental_data.get('degraded'):
+                if not hasattr(self, 'cached_fundamental_data'):
+                    self.cached_fundamental_data = {}
+                import copy as _copy
+                self.cached_fundamental_data[cache_key] = (_copy.deepcopy(fundamental_data), datetime.now())
+                while len(self.cached_fundamental_data) > 512:
+                    self.cached_fundamental_data.pop(next(iter(self.cached_fundamental_data)))
             return fundamental_data
 
         except Exception as e:

@@ -67,13 +67,17 @@ class PluginLoggerAdapter:
         )
 
     def config_change(self, config_key: str, old_value: Any, new_value: Any):
-        """配置变更日志"""
+        """配置变更日志(敏感键值脱敏不落日志)"""
+        _sensitive = any(t in str(config_key).lower() for t in
+                         ('key', 'token', 'secret', 'password', 'credential', 'auth'))
+        _old = '***' if _sensitive else str(old_value)
+        _new = '***' if _sensitive else str(new_value)
         self.plugin_logger.bind(
             config_change=True,
             config_key=config_key,
-            old_value=str(old_value),
-            new_value=str(new_value)
-        ).info(f"[{self.plugin_name}] 配置更新: {config_key} = {new_value}")
+            old_value=_old,
+            new_value=_new
+        ).info(f"[{self.plugin_name}] 配置更新: {config_key} = {_new}")
 
     def data_operation(self, operation: str, record_count: int = 0, **extra):
         """数据操作日志"""
@@ -95,10 +99,15 @@ class SafePluginLogger:
         """安全日志记录 - 纯Loguru实现，移除print fallback"""
         try:
             # 直接使用Loguru，移除三层安全机制
-            method = getattr(self.adapter, level.lower(), self.adapter.info)
-
-            if error and level.lower() in ['error', 'critical']:
-                method(message, error=error, **extra)
+            _lvl = str(level).lower()
+            if _lvl not in ('debug', 'info', 'warning', 'error', 'critical', 'exception'):
+                raise ValueError(f"未知日志级别: {level}")
+            method = getattr(self.adapter, _lvl)
+            if error:
+                if _lvl in ('error', 'critical'):
+                    method(message, error=error, **extra)
+                else:
+                    method(f"{message}: {error}", **extra)
             else:
                 method(message, **extra)
 

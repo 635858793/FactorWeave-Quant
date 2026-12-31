@@ -65,9 +65,13 @@ class MACDIndicatorPlugin(IIndicatorPluginV2):
 
     def validate_config(self, config: Dict[str, Any]) -> bool:
         try:
-            fast_period = int(config.get('fast_period', 12))
-            slow_period = int(config.get('slow_period', 26))
-            signal_period = int(config.get('signal_period', 9))
+            if set(config) - {'fast_period', 'slow_period', 'signal_period'}:
+                return False
+            _vals = [config.get(k, d) for k, d in
+                     (('fast_period', 12), ('slow_period', 26), ('signal_period', 9))]
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in _vals):
+                return False
+            fast_period, slow_period, signal_period = _vals
             if not (1 <= fast_period <= 100):
                 return False
             if not (1 <= slow_period <= 200):
@@ -97,16 +101,16 @@ class MACDIndicatorPlugin(IIndicatorPluginV2):
     def calculate(self, data: pd.DataFrame, **params) -> Dict[str, pd.Series]:
         if not self._initialized:
             raise RuntimeError("MACD 指标未初始化")
-        fast_period = int(params.get('fast_period', self._config['fast_period']))
-        slow_period = int(params.get('slow_period', self._config['slow_period']))
-        signal_period = int(params.get('signal_period', self._config['signal_period']))
-        if fast_period >= slow_period:
-            raise ValueError("快速周期必须小于慢速周期")
-        if len(data) < slow_period:
-            raise ValueError(f"数据长度不足，需要至少{slow_period}个数据点")
-
         unknown=set(params)-{'fast_period','slow_period','signal_period'}
         if unknown: raise ValueError(f'未知参数: {sorted(unknown)}')
+        _merged = {**self._config, **params}
+        if not self.validate_config(_merged):
+            raise ValueError(f"MACD参数非法/超上限: {_merged}")
+        fast_period = _merged['fast_period']
+        slow_period = _merged['slow_period']
+        signal_period = _merged['signal_period']
+        if len(data) < slow_period:
+            raise ValueError(f"数据长度不足，需要至少{slow_period}个数据点")
         from core.indicators.indicators_algorithm import calc_macd
         macd_line,signal_line,histogram=calc_macd(data['close'].astype(float),fast_period,slow_period,signal_period)
         return {'macd':macd_line,'signal':signal_line,'histogram':histogram}

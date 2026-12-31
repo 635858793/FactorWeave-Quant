@@ -415,7 +415,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             for name, value in tuning_metrics.items():
                 if name in self.tuning_cards:
-                    if value == 0:
+                    if value is None or value == 0:
                         self.tuning_cards[name].update_value("暂无数据", "neutral")
                     else:
                         # 大部分调优指标，数值越高越好
@@ -427,14 +427,18 @@ class ModernAlgorithmOptimizationTab(QWidget):
                             self.tuning_cards[name].update_value(f"{value:.1f}", trend)
 
             # 更新进度
-            progress = tuning_metrics.get("调优进度", 0)
+            progress = tuning_metrics.get("调优进度")
             self.optimization_progress = progress
-            self.progress_bar.setValue(int(progress))
-            self.progress_label.setText(f"调优进度: {progress:.1f}%")
+            if progress is None:
+                self.progress_bar.setValue(0)
+                self.progress_label.setText("调优进度: 未接入")
+            else:
+                self.progress_bar.setValue(int(progress))
+                self.progress_label.setText(f"调优进度: {progress:.1f}%")
 
             # 更新图表
             for name, value in tuning_metrics.items():
-                if name in ["调优进度", "性能提升", "收敛速度"] and value > 0:
+                if name in ["调优进度", "性能提升", "收敛速度"] and value is not None and value > 0:
                     self.tuning_chart.add_data_point(name, value)
 
         except Exception as e:
@@ -753,37 +757,23 @@ class ModernAlgorithmOptimizationTab(QWidget):
             self.jit_cards["活跃线程"].update_value(str(self.active_threads), "neutral")
 
     def _toggle_jit_optimization(self):
-        """切换JIT优化状态"""
+        """切换JIT优化状态:后端成功后才改UI,失败不假报"""
         try:
-            current_text = self.jit_enable_btn.text()
-            if "启用" in current_text:
-                self.jit_enable_btn.setText("禁用JIT优化")
-                self.jit_enable_btn.setStyleSheet("QPushButton { background-color: #dc3545; color: white; font-weight: bold; }")
-                self.jit_enabled = True
-                logger.info("JIT优化已启用")
-                
-                # 尝试启用JIT优化器
-                try:
-                    from backtest.jit_optimizer import jit_optimizer
-                    if hasattr(jit_optimizer, 'enable'):
-                        jit_optimizer.enable()
-                except ImportError:
-                    pass
+            from backtest.jit_optimizer import jit_optimizer
+            _target = not self.jit_enabled
+            if _target:
+                jit_optimizer.enable()
             else:
-                self.jit_enable_btn.setText("启用JIT优化")
-                self.jit_enable_btn.setStyleSheet("QPushButton { background-color: #28a745; color: white; font-weight: bold; }")
-                self.jit_enabled = False
-                logger.info("JIT优化已禁用")
-                
-                # 尝试禁用JIT优化器
-                try:
-                    from backtest.jit_optimizer import jit_optimizer
-                    if hasattr(jit_optimizer, 'disable'):
-                        jit_optimizer.disable()
-                except ImportError:
-                    pass
+                jit_optimizer.disable()
+            self.jit_enabled = _target
+            self.jit_enable_btn.setText("禁用JIT优化" if _target else "启用JIT优化")
+            self.jit_enable_btn.setStyleSheet(
+                "QPushButton { background-color: #dc3545; color: white; font-weight: bold; }"
+                if _target else
+                "QPushButton { background-color: #28a745; color: white; font-weight: bold; }")
+            logger.info(f"JIT优化已{'启用' if _target else '禁用'}")
         except Exception as e:
-            logger.error(f"切换JIT优化状态失败: {e}")
+            logger.error(f"切换JIT优化状态失败(UI未改): {e}")
 
     def _clear_jit_cache(self):
         """清理JIT缓存"""
@@ -793,14 +783,8 @@ class ModernAlgorithmOptimizationTab(QWidget):
             self.jit_compile_time = 0.0
             self.jit_performance_boost = 0.0
 
-            # 尝试清理真实的JIT缓存
-            try:
-                from backtest.jit_optimizer import jit_optimizer
-                if hasattr(jit_optimizer, 'clear_cache'):
-                    jit_optimizer.clear_cache()
-            except ImportError:
-                pass
-
+            from backtest.jit_optimizer import jit_optimizer
+            jit_optimizer.clear_cache()
             logger.info("JIT缓存已清理")
         except Exception as e:
             logger.error(f"清理JIT缓存失败: {e}")
@@ -810,25 +794,19 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             current_text = self.autojit_enable_btn.text()
             if "启用" in current_text:
-                self.autojit_enable_btn.setText("禁用AutoJIT")
-                self.autojit_enable_btn.setStyleSheet("QPushButton { background-color: #dc3545; color: white; font-weight: bold; }")
-                logger.info("AutoJIT优化已启用")
-                
-                # 启用AutoJIT
                 if enable_auto_jit():
+                    self.autojit_enable_btn.setText("禁用AutoJIT")
+                    self.autojit_enable_btn.setStyleSheet("QPushButton { background-color: #dc3545; color: white; font-weight: bold; }")
                     logger.info("AutoJIT已成功启用")
                 else:
-                    logger.warning("AutoJIT启用失败")
+                    logger.warning("AutoJIT启用失败(UI未改)")
             else:
-                self.autojit_enable_btn.setText("启用AutoJIT")
-                self.autojit_enable_btn.setStyleSheet("QPushButton { background-color: #28a745; color: white; font-weight: bold; }")
-                logger.info("AutoJIT优化已禁用")
-                
-                # 禁用AutoJIT
                 if disable_auto_jit():
+                    self.autojit_enable_btn.setText("启用AutoJIT")
+                    self.autojit_enable_btn.setStyleSheet("QPushButton { background-color: #28a745; color: white; font-weight: bold; }")
                     logger.info("AutoJIT已成功禁用")
                 else:
-                    logger.warning("AutoJIT禁用失败")
+                    logger.warning("AutoJIT禁用失败(UI未改)")
         except Exception as e:
             logger.error(f"切换AutoJIT优化状态失败: {e}")
 
@@ -865,8 +843,8 @@ class ModernAlgorithmOptimizationTab(QWidget):
             # 关闭线程池 - 使用非阻塞关闭
             if hasattr(self, 'executor') and self.executor:
                 try:
-                    self.executor.shutdown(wait=False)
-                    logger.debug("算法优化监控线程池已关闭")
+                    self.executor.shutdown(wait=False, cancel_futures=True)
+                    logger.debug("算法优化监控线程池已请求关闭(在跑任务未确认)")
                 except Exception as e:
                     logger.debug(f"关闭线程池失败: {e}")
 

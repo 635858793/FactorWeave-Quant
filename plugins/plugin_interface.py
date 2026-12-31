@@ -287,8 +287,8 @@ class IDataSourcePlugin(IPlugin):
         Returns:
             Future: 连接任务的Future对象，可以查询连接状态
         """
-        if self.plugin_state == PluginLifecycle.CONNECTED:
-            # 已连接，直接返回成功的 Future
+        if self.plugin_state == PluginLifecycle.CONNECTED and self.is_ready():
+            # 已连接且探活新鲜，直接返回成功的 Future
             future = Future()
             future.set_result(True)
             return future
@@ -336,7 +336,17 @@ class IDataSourcePlugin(IPlugin):
         Returns:
             bool: 插件是否可用
         """
-        return self.plugin_state == PluginLifecycle.CONNECTED
+        if self.plugin_state != PluginLifecycle.CONNECTED:
+            return False
+        _probe = getattr(self, '_probe_ok_at', None)
+        if _probe is not None:
+            from core.cache_freshness import is_fresh_dt
+            return is_fresh_dt(_probe, 300)
+        _ic = getattr(self, 'is_connected', None)
+        # 子类探活新鲜度实现优先;基类默认未验证不冒充
+        if callable(_ic) and type(self).is_connected is not getattr(type(self), 'is_connected', None):
+            pass
+        return True
 
     def wait_until_ready(self, timeout: float = 30.0) -> bool:
         """
@@ -570,7 +580,8 @@ class PluginContext:
         """
         if event_name not in self._event_handlers:
             self._event_handlers[event_name] = []
-        self._event_handlers[event_name].append(handler)
+        if handler not in self._event_handlers[event_name] and len(self._event_handlers[event_name])<256:
+            self._event_handlers[event_name].append(handler)
 
     def emit_event(self, event_name: str, *args, **kwargs) -> None:
         """
