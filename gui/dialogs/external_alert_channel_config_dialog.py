@@ -314,11 +314,11 @@ class WebhookChannelConfigWidget(QWidget):
         headers_text = self.headers_text.toPlainText().strip()
         headers = {}
         if headers_text:
-            try:
-                import json
-                headers = json.loads(headers_text)
-            except json.JSONDecodeError:
-                pass
+            import json
+            headers = json.loads(headers_text)
+            if not isinstance(headers, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+                raise ValueError('headers必须是字符串键值JSON对象')
 
         return {
             'webhook_url': self.webhook_url.text().strip(),
@@ -332,6 +332,11 @@ class WebhookChannelConfigWidget(QWidget):
         """验证配置"""
         if not self.webhook_url.text().strip():
             QMessageBox.warning(self, "验证失败", "Webhook URL不能为空")
+            return False
+        try:
+            self.get_config()
+        except Exception as e:
+            QMessageBox.warning(self, "验证失败", f"Headers JSON无效: {e}")
             return False
         return True
 
@@ -1047,18 +1052,18 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
             
             if channel_type == 'desktop':
                 current_config.desktop_enabled = True
-                current_config.desktop_show_icon = config.get('show_icon', True)
-                current_config.desktop_auto_dismiss = config.get('auto_dismiss', True)
+                current_config.desktop_show_icon = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('show_icon', True), default=True)
+                current_config.desktop_auto_dismiss = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('auto_dismiss', True), default=True)
                 current_config.desktop_dismiss_timeout = config.get('dismiss_timeout', 5)
-                current_config.desktop_show_title = config.get('show_title', True)
-                current_config.desktop_show_content = config.get('show_content', True)
+                current_config.desktop_show_title = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('show_title', True), default=True)
+                current_config.desktop_show_content = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('show_content', True), default=True)
                 current_config.desktop_max_content_length = config.get('max_content_length', 200)
-                current_config.desktop_critical_popup = config.get('critical_popup', True)
-                current_config.desktop_sound_with_desktop = config.get('sound_with_desktop', True)
+                current_config.desktop_critical_popup = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('critical_popup', True), default=True)
+                current_config.desktop_sound_with_desktop = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('sound_with_desktop', True), default=True)
             
             elif channel_type == 'sound':
                 current_config.sound_enabled = True
-                current_config.sound_use_system = config.get('use_system_sound', True)
+                current_config.sound_use_system = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('use_system_sound', True), default=True)
                 current_config.sound_volume = config.get('volume', 0.8)
                 current_config.sound_type = config.get('sound_type', '默认提示音')
                 current_config.sound_custom_path = config.get('custom_sound_path', '')

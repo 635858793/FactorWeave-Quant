@@ -1415,6 +1415,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 self.db_progress_label.setText("未发现数据库文件")
                 return
 
+            _scan_ok = 0
             for idx, db_path in enumerate(db_files):
                 try:
                     file_size = db_path.stat().st_size
@@ -1423,14 +1424,20 @@ class UnifiedDataManagementDialog(BaseDialog):
                     self.db_list_widget.addItem(
                         f"📁 {relative_path} ({size_mb:.1f} MB)"
                     )
+                    _scan_ok += 1
                     progress = 20 + int(80 * (idx + 1) / len(db_files))
                     self.db_progress_bar.setValue(progress)
                 except Exception:
                     pass
 
             self.db_progress_bar.setValue(100)
-            self.db_progress_label.setText(f"扫描完成，发现 {len(db_files)} 个数据库文件")
-            self.database_updated.emit("数据库扫描完成")
+            _scan_failed = len(db_files) - _scan_ok
+            if _scan_failed:
+                self.db_progress_label.setText(f"扫描完成，发现 {len(db_files)} 个，成功读取 {_scan_ok} 个（{_scan_failed} 个失败）")
+                self.database_updated.emit(f"数据库扫描部分完成: {_scan_ok}/{len(db_files)}")
+            else:
+                self.db_progress_label.setText(f"扫描完成，发现 {len(db_files)} 个数据库文件")
+                self.database_updated.emit("数据库扫描完成")
         except Exception as e:
             logger.warning(f"扫描数据库失败: {e}")
             self.db_progress_bar.setValue(0)

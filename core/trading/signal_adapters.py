@@ -49,7 +49,7 @@ def convert_strategy_to_trading_signal(
     if not isinstance(_ts,_dt) or _ts > _dt.now(_ts.tzinfo) + _td(seconds=60):
         raise ValueError(f"timestamp非法/未来拒绝转换: {_ts!r}")
     _max_age = (enriched_metadata or {}).get('max_signal_age_days', 4)
-    if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) or _max_age < 0:
+    if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) or not _m0.isfinite(_max_age) or not (0 <= _max_age <= 30):
         raise ValueError(f"max_signal_age_days非法拒绝转换: {_max_age!r}")
     if (_dt.now(_ts.tzinfo) - _ts).total_seconds() > float(_max_age) * 86400:
         raise ValueError(f"信号陈旧拒绝转换: {_ts!r}")
@@ -88,8 +88,17 @@ def convert_strategy_to_trading_signal(
             "请在调用 convert_strategy_to_trading_signal 时传入 symbol 参数。"
         )
 
+    symbol = str(symbol).strip()
     if not symbol:
         raise ValueError("StrategySignal 转 TradingSignal 失败: symbol 为空拒绝转换,不以 asset_type 冒充标的")
+    _md_code = enriched_metadata.get('stock_code') or enriched_metadata.get('symbol')
+    if _md_code and str(_md_code).strip() != symbol:
+        raise ValueError(f"metadata标的与显式symbol冲突拒绝转换: {_md_code!r}!={symbol!r}")
+    if strategy_signal.signal_type in (SignalType.BUY, SignalType.STRONG_BUY):
+        if strategy_signal.stop_loss is not None and strategy_signal.stop_loss >= _price:
+            raise ValueError("BUY止损不低于现价拒绝转换(方向错误)")
+        if strategy_signal.take_profit is not None and strategy_signal.take_profit <= _price:
+            raise ValueError("BUY止盈不高于现价拒绝转换(方向错误)")
     _ps = strategy_signal.position_size
     import math as _m
     if (isinstance(_ps, bool) or not isinstance(_ps, (int, float))
@@ -162,6 +171,7 @@ class SignalToOrderConverter:
         stock_code = signal.metadata.get('stock_code', signal.metadata.get('symbol', ''))
         if not stock_code:
             stock_code = getattr(signal, 'stock_code', None)
+        stock_code = str(stock_code).strip() if stock_code else ''
         if not stock_code:
             logger.warning("SignalToOrderConverter: 无股票代码拒绝转换,不以策略名冒充")
             return None
@@ -173,6 +183,11 @@ class SignalToOrderConverter:
             _v = getattr(signal,_f)
             if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0):
                 logger.warning(f"SignalToOrderConverter: {_f}非法拒绝: {_v!r}"); return None
+        if signal.signal_type in (SignalType.BUY, SignalType.STRONG_BUY):
+            if signal.stop_loss is not None and signal.stop_loss >= _price:
+                logger.warning("SignalToOrderConverter: BUY止损不低于现价拒绝"); return None
+            if signal.take_profit is not None and signal.take_profit <= _price:
+                logger.warning("SignalToOrderConverter: BUY止盈不高于现价拒绝"); return None
         _at_raw = (signal.metadata or {}).get('asset_type')
         _asset = AssetType.STOCK_A
         if _at_raw is not None:
@@ -199,7 +214,7 @@ class SignalToOrderConverter:
         if _ts_dt.tzinfo is not None:
             _ts_dt = _ts_dt.astimezone().replace(tzinfo=None)
         _max_age = (signal.metadata or {}).get('max_signal_age_days', 4)
-        if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) or not _m.isfinite(_max_age) or _max_age < 0:
+        if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) or not _m.isfinite(_max_age) or not (0 <= _max_age <= 30):
             logger.warning(f"SignalToOrderConverter: max_signal_age_days非法拒绝: {_max_age!r}")
             return None
         _age_days = (_dt.datetime.now() - _ts_dt).total_seconds() / 86400.0
@@ -213,7 +228,7 @@ class SignalToOrderConverter:
                               str(_acct), order_type_str, str(quantity),
                               str(getattr(signal, 'price', None)),
                               str(getattr(signal, 'stop_loss', None)),
-                              str(_asset), str((signal.metadata or {}).get('user_id'))])
+                              str(_asset), str((signal.metadata or {}).get('user_id')), str(getattr(signal,'take_profit',None)), str(getattr(signal,'signal_type',getattr(signal,'strength',None)))])  # reason文案不入幂等键,微变不重复建单
         _client_order_id = 'sig-' + _hl.sha256(_idem_src.encode()).hexdigest()[:32]
         return OrderRequest(
             client_order_id=_client_order_id,

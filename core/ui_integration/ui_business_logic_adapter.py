@@ -432,7 +432,7 @@ class UIBusinessLogicAdapter(QObject):
                     consistency=quality_data.get('consistency'),
                     timeliness=quality_data.get('timeliness'),
                     validity=quality_data.get('validity'),
-                    assessed=bool(quality_data.get('assessed', False)),
+                    assessed=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(quality_data.get('assessed', False)),
                     anomaly_count=quality_data.get('anomaly_count', 0),
                     critical_issues=quality_data.get('critical_issues', []),
                     source_service='quality_services', stale=self._cache_stale.get('quality', False), fetch_error=self.last_fetch_error if self._cache_stale.get('quality') else None

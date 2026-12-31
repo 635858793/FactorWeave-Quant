@@ -442,19 +442,19 @@ class DataSourcePluginConfigDialog(BaseDialog):
         metrics_layout = QGridLayout(metrics_group)
 
         metrics_layout.addWidget(QLabel("总请求数:"), 0, 0)
-        self.total_requests_label = QLabel("0")
+        self.total_requests_label = QLabel("--")
         metrics_layout.addWidget(self.total_requests_label, 0, 1)
 
         metrics_layout.addWidget(QLabel("成功率:"), 1, 0)
-        self.success_rate_label = QLabel("0%")
+        self.success_rate_label = QLabel("--")
         metrics_layout.addWidget(self.success_rate_label, 1, 1)
 
         metrics_layout.addWidget(QLabel("平均响应时间:"), 2, 0)
-        self.avg_response_time_label = QLabel("0ms")
+        self.avg_response_time_label = QLabel("--")
         metrics_layout.addWidget(self.avg_response_time_label, 2, 1)
 
         metrics_layout.addWidget(QLabel("健康分数:"), 3, 0)
-        self.health_score_label = QLabel("0.0")
+        self.health_score_label = QLabel("--")
         metrics_layout.addWidget(self.health_score_label, 3, 1)
 
         # 重置统计按钮
@@ -1090,14 +1090,14 @@ class DataSourcePluginConfigDialog(BaseDialog):
             return {}
 
     def get_custom_params(self):
-        """获取自定义参数"""
-        try:
-            text = self.custom_config_text.toPlainText().strip()
-            if not text:
-                return {}
-            return json.loads(text)
-        except json.JSONDecodeError:
+        """获取自定义参数:解析失败抛错阻止保存,不得静默清空已存参数"""
+        text = self.custom_config_text.toPlainText().strip()
+        if not text:
             return {}
+        _v = json.loads(text)
+        if not isinstance(_v, dict):
+            raise ValueError('custom_params必须是JSON对象')
+        return _v
 
     def update_auth_fields(self):
         """根据认证类型更新字段显示"""
@@ -1135,7 +1135,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
     def on_health_result(self, is_healthy: bool, response_time: float, message: str):
         """健康检查结果处理"""
         try:
-            if is_healthy:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(is_healthy):
                 self.status_label.setText("已连接")
                 self.status_label.setStyleSheet("color: #28a745; font-weight: bold;")
                 self.connection_status_label.setText("正常")
@@ -1145,7 +1145,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 self.connection_status_label.setText(f" 失败: {message}")
 
             self.last_check_label.setText(datetime.now().strftime("%H:%M:%S"))
-            self.response_time_label.setText(f"{response_time:.1f}ms")
+            self.response_time_label.setText(f"{response_time:.1f}ms" if isinstance(response_time,(int,float)) and response_time==response_time and abs(response_time)!=float('inf') else "--")
 
             # 更新性能指标
             self.update_metrics()
@@ -1159,17 +1159,20 @@ class DataSourcePluginConfigDialog(BaseDialog):
             from core.services.unified_data_manager import get_unified_data_manager
             unified_manager = get_unified_data_manager()
             if not unified_manager or not hasattr(unified_manager, 'data_source_router'):
+                for _l in (self.total_requests_label,self.success_rate_label,self.avg_response_time_label,self.health_score_label): _l.setText("--")
                 return
-
             router = unified_manager.data_source_router
             metrics = router.get_all_metrics()
-
+            if self.source_id not in metrics:
+                for _l in (self.total_requests_label,self.success_rate_label,self.avg_response_time_label,self.health_score_label): _l.setText("--")
+                return
             if self.source_id in metrics:
                 metric = metrics[self.source_id]
+                def _fin(v): return isinstance(v,(int,float)) and v==v and abs(v)!=float('inf')
                 self.total_requests_label.setText(str(metric.total_requests))
-                self.success_rate_label.setText(f"{metric.success_rate:.2%}")
-                self.avg_response_time_label.setText(f"{metric.avg_response_time_ms:.1f}ms")
-                self.health_score_label.setText(f"{metric.health_score:.2f}")
+                self.success_rate_label.setText(f"{metric.success_rate:.2%}" if _fin(metric.success_rate) else "--")
+                self.avg_response_time_label.setText(f"{metric.avg_response_time_ms:.1f}ms" if _fin(metric.avg_response_time_ms) else "--")
+                self.health_score_label.setText(f"{metric.health_score:.2f}" if _fin(metric.health_score) else "--")
 
         except Exception as e:
             logger.error(f"更新性能指标失败: {str(e)}")
@@ -1221,7 +1224,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 QMessageBox.information(self, "验证通过", "空配置，验证通过。")
                 return
 
-            json.loads(text)
+            _v = json.loads(text)
+            if not isinstance(_v, dict):
+                QMessageBox.warning(self, "验证失败", "自定义配置必须是JSON对象。")
+                return
             QMessageBox.information(self, "验证通过", "JSON格式正确。")
 
         except json.JSONDecodeError as e:
@@ -1685,7 +1691,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                                         "protocol": "tcp",
                                         "data_type": "股票行情",
                                         "description": description,
-                                        "response_time": server.get('response_time', 0),
+                                        "response_time": server.get('response_time'),
                                         "availability": server.get('status', 'unknown')
                                     })
                                 self.servers_fetched.emit(formatted_servers, progress)
@@ -2485,7 +2491,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
                                         "host": server.get("host", server.get("ip", "")),
                                         "port": server.get("port", 7709),
                                         "protocol": "tcp",
-                                        "description": description
+                                        "description": description,
+                                        "availability": server.get("status","unknown"),
+                                        "response_time": server.get("response_time"),
+                                        "verified": server.get("verified", False)
                                     })
                                 elif isinstance(server, (list, tuple)) and len(server) >= 2:
                                     formatted_servers.append({
@@ -2508,7 +2517,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                                 {"host": "180.153.18.171", "port": 7709, "protocol": "tcp", "description": "通达信备用站2"},
                                 {"host": "180.153.18.170", "port": 7709, "protocol": "tcp", "description": "通达信备用站3"},
                             ]
-                            self.logger.info("在线获取失败，使用已知可用的TDX服务器")
+                            self.logger.info("在线获取失败，使用未探活内置TDX服务器(未验证)")
                             self.servers_fetched.emit(fallback_servers, progress)
 
                     except Exception as e:
@@ -2628,14 +2637,13 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 return
             import json
             from pathlib import Path
-            cfg_path = Path("config") / "server_addresses.json"
+            cfg_path = Path(__file__).resolve().parents[2] / "config" / "server_addresses.json"
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             data = {}
             if cfg_path.exists():
-                try:
-                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                except Exception:
-                    data = {}
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError('server_addresses.json损坏(非对象),拒绝覆写丢其他数据源配置')
             data[str(self.source_id)] = [a.strip() for a in addresses_text.split(";") if a.strip()]
             tmp = cfg_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

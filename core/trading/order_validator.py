@@ -295,7 +295,8 @@ class OrderValidator:
 
     def _is_live(self, request) -> bool:
         meta = getattr(request, 'metadata', None) or {}
-        if self._config.get('live_mode') or meta.get('trading_mode') == 'live' or meta.get('live_mode'):
+        _sb = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool
+        if _sb(self._config.get('live_mode')) or meta.get('trading_mode') == 'live' or _sb(meta.get('live_mode')):
             return True
         # 单源:executor当前模式(此前无人置live_mode/metadata,实盘恒被当paper降级)
         _ex = getattr(self, '_executor_ref', None)
@@ -307,7 +308,9 @@ class OrderValidator:
                 # 模式未知不得当paper降级放行熔断/平仓豁免,fail-closed按live
                 return True
         if _ex is None:
-            return False
+            # 缺席未知同样fail-closed,仅明确paper配置才降级
+            _cfg_mode = str(self._config.get('trading_mode') or '').lower()
+            return _cfg_mode not in ('paper', 'simulated', 'simulation', 'mock', 'backtest')
         try:
             _mode = str(_ex.get_trading_mode()).lower()
         except Exception:
@@ -449,8 +452,11 @@ class OrderValidator:
                             continue
                         _rem = (int(_o.order_quantity or 0)
                                 - int(_o.filled_quantity or 0))
-                        if _rem <= 0 or not _o.order_price:
+                        if _rem <= 0:
                             continue
+                        if not _o.order_price:
+                            return _unavail("在途委托价格未知, 无法核验仓位限额",
+                                            "PENDING_ORDERS_UNKNOWN")
                         if not math.isfinite(float(_o.order_price)):
                             return _unavail("在途委托价格非有限, 无法核验仓位限额",
                                             "PENDING_ORDERS_UNKNOWN")
@@ -532,17 +538,17 @@ class OrderValidator:
             when = (getattr(order, 'fill_time', None) or getattr(order, 'filled_time', None)
                     or getattr(order, 'update_time', None) or getattr(order, 'create_time', None))
             is_today = when is not None and when >= start_of_day
-            if side == 'buy':
+            if side in ('buy', 'open_long', 'long') :
                 book = long_book.setdefault(code, [0.0, 0.0])
                 total_cost = book[0] * book[1] + qty * price + commission
                 book[0] += qty
                 book[1] = total_cost / book[0] if book[0] else 0.0
-            elif side == 'short':
+            elif side in ('short', 'open_short'):
                 book = short_book.setdefault(code, [0.0, 0.0])
                 total_entry = book[0] * book[1] + qty * price - commission
                 book[0] += qty
                 book[1] = total_entry / book[0] if book[0] else 0.0
-            elif side == 'sell':
+            elif side in ('sell', 'close_long', 'close', 'reduce'):
                 book = long_book.get(code, [0.0, 0.0])
                 if qty > book[0] + 1e-9:
                     unknown = True
@@ -555,7 +561,7 @@ class OrderValidator:
                 if book[0] == 0:
                     book[1] = 0.0
                 long_book[code] = book
-            elif side == 'cover':
+            elif side in ('cover', 'close_short'):
                 book = short_book.get(code, [0.0, 0.0])
                 if qty > book[0] + 1e-9:
                     unknown = True
@@ -568,6 +574,8 @@ class OrderValidator:
                 if book[0] == 0:
                     book[1] = 0.0
                 short_book[code] = book
+            elif qty > 0:
+                unknown = True
         return realized, unknown
 
     def _validate_daily_loss_limit(self, request: OrderRequest) -> ValidationResult:
@@ -646,7 +654,7 @@ class OrderValidator:
                              OrderStatus.CANCELLED, OrderStatus.EXPIRED]
                 _today = repo.iter_orders(OrderQuery(
                     account_id=request.account_id, order_statuses=_statuses,
-                    end_time=now, updated_since=start_of_day))
+                    end_time=now, updated_since=start_of_day, sort_order='asc'))
                 _close_codes = []
                 for _o in _today:
                     _side = str(getattr(getattr(_o, 'order_type', None), 'value',
@@ -661,7 +669,7 @@ class OrderValidator:
                 for _code in _close_codes:
                     orders.extend(repo.iter_orders(OrderQuery(
                         account_id=request.account_id, order_statuses=_statuses,
-                        stock_code=_code, end_time=now)))
+                        stock_code=_code, end_time=now, sort_order='asc')))
                 daily_pnl, unknown_cost = self._realized_pnl_today(orders, start_of_day)
                 pnl_source = 'realized_cost_carryover'
                 filled_count = len(orders)

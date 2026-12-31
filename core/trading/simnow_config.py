@@ -118,7 +118,7 @@ class SimNowAccountCreator:
         account = Account(
             account_id=f"simnow_{environment.value}_{investor_id.strip()}",
             account_name=account_name,
-            account_type="futures",
+            account_type="期货账户",  # 迭代127: 与account_manager枚举对齐
             status=AccountStatus.INACTIVE,  # 未登录未同步不冒充激活 (迭代112)
             balance=0.0,  # 未同步不编造资金
             available_balance=0.0,

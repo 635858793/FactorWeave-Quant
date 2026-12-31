@@ -168,7 +168,7 @@ class StrategyTemplateManager:
 
     @classmethod
     def get_template(cls, template_name: str) -> Optional[Dict[str, Any]]:
-        return cls.TEMPLATES.get(template_name)
+        import copy as _c; return _c.deepcopy(cls.TEMPLATES.get(template_name))
 
     @classmethod
     def get_template_display_names(cls) -> Dict[str, str]:
@@ -337,7 +337,7 @@ class StrategyEditorWidget(QWidget):
                 self.params_edit.setPlainText(str(params))
         if 'weight_config' in self.strategy_data:
             weight_config = self.strategy_data['weight_config']
-            self.equal_weight_check.setChecked(weight_config.get('equal_weight', True))
+            from core.bool_parsing import strict_bool as _sb; self.equal_weight_check.setChecked(_sb(weight_config.get('equal_weight', True), default=True))
             if 'custom_weights' in weight_config:
                 self.weight_edit.setPlainText(json.dumps(weight_config['custom_weights'], indent=2, ensure_ascii=False))
         if 'risk_config' in self.strategy_data:
@@ -760,8 +760,8 @@ class StrategyManagerDialog(BaseDialog):
             if hasattr(self, 'backtest_status_label'): self.backtest_status_label.setText(f"回测运行中: {strategy_id}")
             if hasattr(self, 'backtest_progress_bar'): self.backtest_progress_bar.setRange(0, 0)
         elif status == "stopped":
-            if hasattr(self, 'backtest_status_label'): self.backtest_status_label.setText(f"回测完成: {strategy_id}")
-            if hasattr(self, 'backtest_progress_bar'): self.backtest_progress_bar.setRange(0, 100); self.backtest_progress_bar.setValue(100)
+            if hasattr(self, 'backtest_status_label'): self.backtest_status_label.setText(f"回测已停止(原因未知): {strategy_id}")
+            if hasattr(self, 'backtest_progress_bar'): self.backtest_progress_bar.setRange(0, 100)
 
     def _show_performance_notification(self, performance):
         try:
@@ -769,10 +769,9 @@ class StrategyManagerDialog(BaseDialog):
                 value_label = getattr(self.total_return_card, 'value_label', None)
                 if value_label:
                     total_return = performance.total_return
-                    if hasattr(total_return, 'iloc'): total_return = float(total_return.iloc[0]) if len(total_return) > 0 else 0.0
+                    if hasattr(total_return, 'iloc'): total_return = float(total_return.iloc[0]) if len(total_return) > 0 else None
                     elif total_return is not None: total_return = float(total_return)
-                    else: total_return = 0.0
-                    value_label.setText(f"{total_return*100:.2f}%")
+                    value_label.setText(f"{total_return*100:.2f}%" if total_return is not None and total_return==total_return and abs(total_return)!=float('inf') else "--")
         except Exception as e:
             logger.warning(f"更新性能指标失败: {e}")
 
@@ -1196,7 +1195,7 @@ class StrategyManagerDialog(BaseDialog):
         progress_layout = QVBoxLayout(self.opt_progress_group)
         self.opt_progress_bar = QProgressBar(); self.opt_progress_bar.setRange(0, 100)
         self.opt_iteration_label = QLabel("当前迭代：0/100"); self.opt_iteration_label.setAlignment(Qt.AlignCenter)
-        self.opt_best_value_label = QLabel("最佳值：0.0000"); self.opt_best_value_label.setAlignment(Qt.AlignCenter)
+        self.opt_best_value_label = QLabel("最佳值：--"); self.opt_best_value_label.setAlignment(Qt.AlignCenter)
         self.cancel_optimization_button = QPushButton("取消"); self.cancel_optimization_button.clicked.connect(self._cancel_optimization); self.cancel_optimization_button.setEnabled(False)
         progress_layout.addWidget(self.opt_progress_bar); progress_layout.addWidget(self.opt_iteration_label)
         progress_layout.addWidget(self.opt_best_value_label); progress_layout.addWidget(self.cancel_optimization_button)
@@ -1377,12 +1376,10 @@ class StrategyManagerDialog(BaseDialog):
         if self.theme_manager: self.theme_manager.apply_theme(self)
 
     def _load_data(self):
-        self._load_strategies()
-        self._update_stat_cards()
+        self._load_strategies()  # 迭代129: 不再恒零覆盖真实统计
 
     def _update_stat_cards(self):
-        for card in [self.total_strategy_card, self.running_strategy_card, self.configured_strategy_card, self.error_strategy_card]:
-            card.set_value("0", trend_percent=0, trend_data=[0] * 7)
+        pass  # 真实统计由_update_home_stats写入,无历史不画假趋势
 
     def _load_strategies(self):
         if self.strategy_service:
@@ -1507,7 +1504,7 @@ class StrategyManagerDialog(BaseDialog):
     def _update_card_value(self, card: QWidget, value: str):
         try:
             if card is None: return
-            value_label = card.findChild(QLabel, "value_label")
+            value_label = card.findChild(QLabel, "cardValue")
             if value_label: value_label.setText(value)
         except Exception as e: logger.warning(f"更新卡片值失败: {e}")
 
@@ -2052,11 +2049,13 @@ class StrategyManagerDialog(BaseDialog):
             if self.strategy_service:
                 status_info = self.strategy_service.get_backtest_status(self.current_backtest_id)
                 if status_info:
-                    progress = status_info.get('progress', 0); self.backtest_progress_bar.setValue(int(progress * 100))
-                    status = status_info.get('status', 'running')
+                    _p = status_info.get('progress')
+                    progress = _p if isinstance(_p,(int,float)) and _p==_p and abs(_p)!=float('inf') else None
+                    if progress is not None: self.backtest_progress_bar.setValue(int(max(0,min(1,progress)) * 100))
+                    status = status_info.get('status') or 'unknown'
                     if status == 'running':
                         elapsed = int(time.time() - self.backtest_start_time) if hasattr(self, 'backtest_start_time') else 0
-                        self.backtest_status_label.setText(f"回测进行中... {int(progress * 100)}% (已运行{elapsed}秒)")
+                        self.backtest_status_label.setText(f"回测进行中... {int(progress * 100) if progress is not None else '--'}% (已运行{elapsed}秒)")
                     elif status == 'completed':
                         self.backtest_status_label.setText("回测完成"); self.backtest_progress_bar.setValue(100); self._reset_backtest_ui(); self._load_backtest_results(self.current_backtest_id); self.backtest_timer.stop()
                     elif status in ('error', 'failed'): self.backtest_status_label.setText("回测失败"); self._reset_backtest_ui(); self.backtest_timer.stop()
@@ -2064,6 +2063,9 @@ class StrategyManagerDialog(BaseDialog):
                         if status == 'cancelled': self.backtest_status_label.setText("回测已取消"); self._reset_backtest_ui(); self.backtest_timer.stop()
                         else: self.backtest_status_label.setText("取消中，等待停止…")
                     elif status == 'partial': self.backtest_status_label.setText("回测部分完成"); self._reset_backtest_ui(); self.backtest_timer.stop()
+                    elif status not in ('running',): self.backtest_status_label.setText(f"回测状态未知/已结束: {status}"); self._reset_backtest_ui(); self.backtest_timer.stop()
+                else:
+                    self.backtest_status_label.setText("回测状态不可用（陈旧进度已清）"); self.backtest_progress_bar.setValue(0); self._reset_backtest_ui(); self.backtest_timer.stop()
         except Exception as e: logger.error(f"检查回测状态失败: {e}")
 
     def _monitor_batch_backtest_progress(self, backtest_ids: List[str]):
@@ -2077,11 +2079,15 @@ class StrategyManagerDialog(BaseDialog):
             if not hasattr(self, 'current_batch_backtest_ids') or not self.current_batch_backtest_ids: return
             if self.strategy_service:
                 status_list = self.strategy_service.get_batch_backtest_status(self.current_batch_backtest_ids)
+                if not status_list:
+                    self.backtest_status_label.setText("批量回测状态不可用"); self._reset_backtest_ui(); self.batch_backtest_timer.stop(); return
                 if status_list:
-                    total_progress = sum(s.get('progress', 0) for s in status_list) / len(status_list); self.backtest_progress_bar.setValue(int(total_progress * 100))
+                    _ps=[s.get('progress') for s in status_list]
+                    _ps=[p for p in _ps if isinstance(p,(int,float)) and p==p and abs(p)!=float('inf')]
+                    if _ps: self.backtest_progress_bar.setValue(int(max(0,min(1,sum(_ps)/len(_ps))) * 100))
                     completed = sum(1 for s in status_list if s.get('status') == 'completed')
-                    running = sum(1 for s in status_list if s.get('status') == 'running')
-                    errors = sum(1 for s in status_list if s.get('status') in ('failed', 'cancelled'))
+                    running = sum(1 for s in status_list if s.get('status') in ('running','cancelling'))
+                    errors = sum(1 for s in status_list if s.get('status') not in ('running','cancelling','completed','pending','queued'))
                     self.backtest_status_label.setText(f"批量回测进度: {completed}/{len(status_list)} 完成, {running} 运行中, {errors} 错误")
                     if completed + errors == len(status_list):
                         self._reset_backtest_ui(); self.batch_backtest_timer.stop()
@@ -2141,7 +2147,7 @@ class StrategyManagerDialog(BaseDialog):
 
     def _update_metric_card(self, card: QWidget, value: str):
         try:
-            value_label = card.findChild(QLabel, "value_label")
+            value_label = card.findChild(QLabel, "cardValue")
             if value_label: value_label.setText(value)
         except Exception as e: logger.error(f"更新指标卡片失败: {e}")
 
@@ -2227,7 +2233,7 @@ class StrategyManagerDialog(BaseDialog):
             context = StrategyContext(symbol='000001', timeframe=timeframe, start_date=_sd, end_date=_ed, initial_capital=100000, commission_rate=0.0003)
             optimization_params = {'algorithm': algorithm, 'target_metric': target_metric, 'max_iterations': max_iterations, 'param_ranges': param_ranges}
             self.opt_progress_bar.setValue(0); self.opt_iteration_label.setText(f"当前迭代：0/{max_iterations}")
-            self.opt_best_value_label.setText("最佳值：0.0000"); self.cancel_optimization_button.setEnabled(True); self.start_optimization_button.setEnabled(False)
+            self.opt_best_value_label.setText("最佳值：--"); self.cancel_optimization_button.setEnabled(True); self.start_optimization_button.setEnabled(False)
             if self.strategy_service:
                 loop = asyncio.get_event_loop()
                 optimization_id = loop.run_until_complete(self.strategy_service.run_optimization(strategy_id, optimization_params, market_data, context))
@@ -2260,14 +2266,18 @@ class StrategyManagerDialog(BaseDialog):
             if self.strategy_service:
                 status_info = self.strategy_service.get_optimization_status(self.current_optimization_id)
                 if status_info:
-                    progress = status_info.get('progress', 0); self.opt_progress_bar.setValue(int(progress * 100))
+                    _p = status_info.get('progress')
+                    if isinstance(_p,(int,float)) and _p==_p and abs(_p)!=float('inf'): self.opt_progress_bar.setValue(int(max(0,min(1,_p)) * 100))
                     iterations = status_info.get('iterations_completed', 0); elapsed = int(time.time() - self.optimization_start_time) if hasattr(self, 'optimization_start_time') else 0
                     self.opt_iteration_label.setText(f"已完成迭代：{iterations} (已运行{elapsed}秒)")
-                    best = status_info.get('best_performance', 0)
-                    if best: self.opt_best_value_label.setText(f"最佳值：{best:.4f}")
-                    status = status_info.get('status', 'running')
+                    best = status_info.get('best_performance')
+                    self.opt_best_value_label.setText(f"最佳值：{best:.4f}" if isinstance(best,(int,float)) and best==best and abs(best)!=float('inf') else "最佳值：--")
+                    status = status_info.get('status') or 'unknown'
                     if status == 'completed': self.opt_iteration_label.setText("优化完成"); self.opt_progress_bar.setValue(100); self._reset_optimization_ui(); self._load_optimization_results(self.current_optimization_id); self.optimization_timer.stop()
-                    elif status in ('error', 'failed'): self.opt_iteration_label.setText("优化失败"); self._reset_optimization_ui(); self.optimization_timer.stop()
+                    elif status in ('error', 'failed', 'cancelled', 'not_found'): self.opt_iteration_label.setText(f"优化已结束: {status}"); self._reset_optimization_ui(); self.optimization_timer.stop()
+                    elif status not in ('running','cancelling','pending','queued'): self.opt_iteration_label.setText(f"优化状态未知: {status}"); self._reset_optimization_ui(); self.optimization_timer.stop()
+                else:
+                    self.opt_iteration_label.setText("优化状态不可用（陈旧进度已清）"); self.opt_progress_bar.setValue(0); self._reset_optimization_ui(); self.optimization_timer.stop()
         except Exception as e: logger.error(f"检查优化状态失败: {e}")
 
     def _load_optimization_results(self, optimization_id: str):

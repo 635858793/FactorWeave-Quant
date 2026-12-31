@@ -30,7 +30,7 @@ class SectorFlowTab(SectorFlowTabPro):
         try:
             self.hide_loading()
             if isinstance(results, dict) and results.get('error'):
-                self.status_label.setText("分析失败")
+                self._clear_stale_display(); self.status_label.setText("分析失败")
                 self.error_occurred.emit(results['error'])
                 return
             self.status_label.setText("分析完成")
@@ -45,8 +45,14 @@ class SectorFlowTab(SectorFlowTabPro):
         except Exception as e:
             logger.error(f"分析完成处理失败: {e}")
 
+    def _clear_stale_display(self):
+        for _n in ('ranking_table','rotation_table','smart_money_table','monitor_table'):
+            _t=getattr(self,_n,None)
+            if _t is not None: _t.setRowCount(0)
+        if hasattr(self,'prediction_text'): self.prediction_text.clear()
     def _update_flow_display(self, results):
-        """更新资金流显示"""
+        """更新资金流显示;先清旧,缺键不残留冒充当前。"""
+        self._clear_stale_display()
         # 更新排行表格
         if 'ranking_data' in results:
             self._update_ranking_table(results['ranking_data'])

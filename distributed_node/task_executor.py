@@ -148,6 +148,14 @@ class TaskExecutor:
         if self._scheduler_task is None or self._scheduler_task.done():
             self._scheduler_task = asyncio.create_task(self._priority_scheduler())
             logger.info("优先级任务调度器已启动")
+        elif self._scheduler_task.cancelling():
+            # stop->start竞态:旧调度器取消中未done,挂回调续建防任务假PENDING
+            _old = self._scheduler_task
+            def _restart(_t, _self=self):
+                if not _self._stopping and _self._scheduler_task is _t:
+                    _self._scheduler_task = None
+                    _self.start_scheduler()
+            _old.add_done_callback(_restart)
     
     def stop_scheduler(self):
         """停止调度器: 取消子任务/排队等待者, 不假报已停(子任务终态由其回调落)"""
@@ -532,6 +540,16 @@ class TaskExecutor:
                                 failed_symbols.append(symbol)
                                 logger.warning(f"导入{symbol}标的不一致拒绝: {_syms}")
                                 continue
+                        _at=getattr(kdata,'attrs',{}) or {}
+                        from core.bool_parsing import strict_bool as _sb
+                        if _at.get('error') or _sb(_at.get('degraded')) or _sb(_at.get('partial')) or _sb(_at.get('stale')) or _at.get('complete') is False:
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}降级数据拒绝completed: {_at}"); continue
+                        _tc=next((c for c in ('datetime','date','timestamp') if c in kdata.columns),None)
+                        _times=pd.to_datetime(kdata[_tc],errors='coerce') if _tc else (pd.Series(kdata.index) if isinstance(kdata.index,pd.DatetimeIndex) else None)
+                        _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
+                        import numpy as _np
+                        if _times is None or _times.isna().any() or _times.duplicated().any() or (_times>pd.Timestamp.now()+pd.Timedelta(days=1)).any() or len(_ohlc)<4 or any(not (pd.to_numeric(kdata[c],errors='coerce').notna() & _np.isfinite(pd.to_numeric(kdata[c],errors='coerce')) & (pd.to_numeric(kdata[c],errors='coerce')>0)).all() for c in _ohlc) or (_sc is not None and not _syms):
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}坏行/未来/重复拒绝"); continue
                         kdata_with_meta = kdata.copy()
                         kdata_with_meta['symbol'] = symbol
                         kdata_with_meta['data_source'] = data_source
@@ -737,13 +755,14 @@ class TaskExecutor:
             info = self.running_tasks[task_id]
             _st = info.get('status')
             _status = (TaskStatus.TIMEOUT_UNKNOWN if _st == 'timeout_unknown'
+                       else TaskStatus.CANCELLING if _st == 'cancelling'
                        else TaskStatus.RUNNING)
             return TaskResult(
                 task_id=task_id,
                 status=_status,
                 started_at=info["started_at"],
                 completed_at=None,
-                execution_time=(datetime.now() - info["started_at"]).total_seconds()
+                execution_time=max(0.0, (datetime.now() - info["started_at"]).total_seconds())
             )
         elif task_id in self.queued_tasks:
             info = self.queued_tasks[task_id]

@@ -1102,9 +1102,10 @@ class PluginManagerDialogUnified(BaseDialog):
 
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
-                        self.db_service.update_plugin_status(
+                        if self.db_service.update_plugin_status(
                             plugin_name, DbPluginStatus.ENABLED, "\u7528\u6237\u624b\u52a8\u542f\u7528"
-                        )
+                        ) is not True:
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
 
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.ENABLED)
                     QTimer.singleShot(100, self.refresh_plugins)
@@ -1134,9 +1135,10 @@ class PluginManagerDialogUnified(BaseDialog):
 
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
-                        self.db_service.update_plugin_status(
+                        if self.db_service.update_plugin_status(
                             plugin_name, DbPluginStatus.DISABLED, "\u7528\u6237\u624b\u52a8\u7981\u7528"
-                        )
+                        ) is not True:
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
 
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.DISABLED)
                     QTimer.singleShot(100, self.refresh_plugins)
@@ -1209,9 +1211,10 @@ class PluginManagerDialogUnified(BaseDialog):
                         raise RuntimeError('插件管理器启用失败')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
-                        self.db_service.update_plugin_status(
+                        if self.db_service.update_plugin_status(
                             plugin_name, DbPluginStatus.ENABLED, "\u6279\u91cf\u542f\u7528\u64cd\u4f5c"
-                        )
+                        ) is not True:
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
 
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.ENABLED)
                     success_count += 1
@@ -1259,9 +1262,10 @@ class PluginManagerDialogUnified(BaseDialog):
                         raise RuntimeError('插件管理器禁用失败')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
-                        self.db_service.update_plugin_status(
+                        if self.db_service.update_plugin_status(
                             plugin_name, DbPluginStatus.DISABLED, "\u6279\u91cf\u7981\u7528\u64cd\u4f5c"
-                        )
+                        ) is not True:
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
 
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.DISABLED)
                     success_count += 1

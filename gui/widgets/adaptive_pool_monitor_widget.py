@@ -281,7 +281,10 @@ class AdaptivePoolMonitorWidget(QWidget):
         self.usage_rate_label.setText(usage_str)
 
         try:
-            usage_value = float(usage_str.replace('%', ''))
+            usage_value = float(str(usage_str).replace('%', ''))
+            import math as _m121
+            if not _m121.isfinite(usage_value):
+                raise ValueError('usage not finite')
             self.usage_progress.setValue(int(usage_value))
 
             # 根据使用率设置颜色
@@ -306,7 +309,16 @@ class AdaptivePoolMonitorWidget(QWidget):
             """)
             self.usage_rate_label.setStyleSheet(f"font-weight: bold; color: {color};")
         except Exception:
-            pass
+            # 迭代121: 解析失败不得保留旧进度条冒充当前
+            self.usage_progress.setValue(0)
+            self.usage_progress.setStyleSheet(
+                "QProgressBar { border: 1px solid #bdc3c7; border-radius: 5px;"
+                " text-align: center; height: 20px; }"
+                " QProgressBar::chunk { background-color: #95a5a6;"
+                " border-radius: 5px; }")
+            self.usage_rate_label.setText("--")
+            self.usage_rate_label.setStyleSheet(
+                "font-weight: bold; color: #95a5a6;")
 
         # Connections (需要从连接池状态获取)
         if self.adaptive_manager:

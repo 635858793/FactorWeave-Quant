@@ -186,7 +186,7 @@ class ErrorCollector:
             errors = [e for e in errors if e.stock_code == stock_code]
         
         if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
-            errors = errors[-limit:]
+            errors = errors[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []
         elif limit is not None:
             errors = []
         

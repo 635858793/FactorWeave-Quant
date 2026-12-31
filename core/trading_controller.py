@@ -139,12 +139,25 @@ class TradingController(QObject):
         except Exception as e:
             self.log_updated.emit(f"处理交易信号失败: {str(e)}")
 
+    @staticmethod
+    def _signal_field(signal, *names):
+        for _n in names:
+            _v = signal.get(_n) if isinstance(signal, dict) else getattr(signal, _n, None)
+            if _v is not None:
+                return _v
+        return None
+
     def check_risk(self, signal) -> bool:
-        """风险控制检查"""
+        """风险控制检查。平仓类信号永不被敞口门拦截(防重仓锁死亏损仓);
+        开仓按现有市值+信号金额计敞口。"""
         try:
             if not self._trading_service:
                 self.log_updated.emit("风险检查失败: 交易服务不可用")
                 return False
+            from core.quant_rules import is_closing_order
+            _side = self._signal_field(signal, 'side', 'signal_type', 'type', 'action', 'direction')
+            if is_closing_order(_side):
+                return True
 
             # 获取当前风险状态:组合未知/资产非正一律 fail-closed,
             # 查询故障不得当作风险通过
@@ -165,7 +178,15 @@ class TradingController(QObject):
                     or not math.isfinite(market_value_f) or market_value_f < 0:
                 self.log_updated.emit("风险检查失败: 总资产非正或市值无效,拒绝信号")
                 return False
-            exposure = market_value_f / total_assets_f
+            # 开仓信号自身金额计入敞口:79%时任意大买单不得放行
+            _qty = self._signal_field(signal, 'quantity', 'volume', 'amount', 'shares')
+            _px = self._signal_field(signal, 'price', 'limit_price')
+            _sig_value = 0.0
+            if isinstance(_qty, (int, float)) and not isinstance(_qty, bool) \
+                    and isinstance(_px, (int, float)) and not isinstance(_px, bool) \
+                    and math.isfinite(_qty) and math.isfinite(_px) and _qty > 0 and _px > 0:
+                _sig_value = float(_qty) * float(_px)
+            exposure = (market_value_f + _sig_value) / total_assets_f
             if exposure > 0.8:
                 self.log_updated.emit("风险警告: 仓位超过80%")
                 self.risk_updated.emit({

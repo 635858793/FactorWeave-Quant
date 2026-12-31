@@ -535,7 +535,7 @@ class AnalysisThread(QThread):
                     'pattern_prediction': pattern_prediction,
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
-                    'ai_model_used': bool(pattern_prediction.get('real_model_used')),
+                    'ai_model_used': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pattern_prediction.get('real_model_used')),
                     'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }
@@ -2857,7 +2857,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     'pattern_prediction': pattern_prediction,
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
-                    'ai_model_used': bool(pattern_prediction.get('real_model_used')),
+                    'ai_model_used': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pattern_prediction.get('real_model_used')),
                     'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }

@@ -1090,6 +1090,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"更新热点分析统计失败: {str(e)}")
+            self.hotspot_statistics = {}
+            for _attr in ('hotspot_count_label','leading_count_label',
+                          'theme_count_label','market_heat_label'):
+                _lab = getattr(self, _attr, None)
+                if _lab is not None:
+                    try: _lab.setText("--")
+                    except Exception: pass
 
     def clear_hotspot(self):
         """清除热点分析结果"""

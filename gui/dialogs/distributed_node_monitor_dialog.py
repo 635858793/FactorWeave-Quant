@@ -257,12 +257,12 @@ class DistributedNodeMonitorDialog(BaseDialog):
                     f"{mem_usage:.1f}%" if isinstance(mem_usage,(int,float)) and not isinstance(mem_usage,bool) and mem_usage==mem_usage else "--"))
 
                 # 当前任务数
-                current_tasks = node.get('current_tasks', 0)
-                self.nodes_table.setItem(row, 6, QTableWidgetItem(str(current_tasks)))
+                current_tasks = node.get('current_tasks')
+                self.nodes_table.setItem(row, 6, QTableWidgetItem(str(current_tasks) if isinstance(current_tasks,int) and not isinstance(current_tasks,bool) and current_tasks>=0 else "--"))
 
                 # 运行时间
-                uptime = node.get('uptime_seconds', 0)
-                uptime_str = self._format_uptime(uptime)
+                uptime = node.get('uptime_seconds')
+                uptime_str = self._format_uptime(uptime) if isinstance(uptime,(int,float)) and not isinstance(uptime,bool) and uptime==uptime and uptime>=0 else "--"
                 self.nodes_table.setItem(row, 7, QTableWidgetItem(uptime_str))
 
                 # 最后心跳

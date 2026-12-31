@@ -293,6 +293,7 @@ class PredictionAccuracyDialog(BaseDialog):
         """加载预测记录"""
         try:
             if not self.tracking_service:
+                self.records_table.setRowCount(0)  # 无服务不清旧表=旧值冒充当前
                 return
 
             model_version_id = self._get_selected_version_id(self.record_model_combo)
@@ -353,6 +354,7 @@ class PredictionAccuracyDialog(BaseDialog):
             self._update_model_version_combo()
 
         except Exception as e:
+            self.records_table.setRowCount(0)
             self.logger.error(f"加载预测记录失败: {e}")
 
     def update_trend_chart(self):

@@ -864,7 +864,7 @@ class OrderManagementDialog(BaseDialog):
             def _fmt(v, fmt):
                 return format(v, fmt) if isinstance(v, (int, float)) and v == v else "--"
             execution_analysis = self.order_service.analyze_orders(period="day")
-            if execution_analysis and not execution_analysis.get('error') and execution_analysis.get('assessed', True):
+            if execution_analysis and not execution_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(execution_analysis.get('assessed')):
                 self.avg_execution_time_label.setText(_fmt(execution_analysis.get('avg_execution_time'), '.2f') + "秒")
                 self.avg_fill_ratio_label.setText(_fmt(execution_analysis.get('avg_fill_ratio'), '.2%'))
                 self.total_filled_value_label.setText(_fmt(execution_analysis.get('filled_value'), '.2f'))
@@ -874,7 +874,7 @@ class OrderManagementDialog(BaseDialog):
                            self.total_filled_value_label, self.total_commission_label):
                     _l.setText("--")
             slippage_analysis = self.order_service.analyze_slippage(period="day")
-            if slippage_analysis and not slippage_analysis.get('error') and slippage_analysis.get('assessed', True):
+            if slippage_analysis and not slippage_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(slippage_analysis.get('assessed')):
                 self.avg_slippage_label.setText(_fmt(slippage_analysis.get('avg_slippage'), '.4f'))
                 self.max_slippage_label.setText(_fmt(slippage_analysis.get('max_slippage'), '.4f'))
                 self.min_slippage_label.setText(_fmt(slippage_analysis.get('min_slippage'), '.4f'))
@@ -885,7 +885,8 @@ class OrderManagementDialog(BaseDialog):
                            self.min_slippage_label, self.positive_slippage_count_label,
                            self.negative_slippage_count_label):
                     _l.setText("--")
-            if (execution_analysis and not execution_analysis.get('error')) or (slippage_analysis and not slippage_analysis.get('error')):
+            _assessed = any(_a and not _a.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_a.get('assessed')) for _a in (execution_analysis, slippage_analysis))
+            if _assessed:
                 self.status_label.setText("分析刷新完成")
             else:
                 self.status_label.setText("分析未评估: 无数据或分析失败")
