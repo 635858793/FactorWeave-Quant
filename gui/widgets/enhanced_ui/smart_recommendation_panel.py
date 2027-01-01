@@ -6,6 +6,8 @@
 """
 
 import asyncio
+import csv
+import math
 import traceback
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
@@ -13,7 +15,7 @@ from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTableWidget, QTableWidgetItem,
     QFrame, QPushButton, QComboBox, QSlider, QTextEdit, QScrollArea,
     QGroupBox, QGridLayout, QProgressBar, QSplitter, QTabWidget,
-    QListWidget, QListWidgetItem, QCheckBox, QSpinBox, QDialog, QMessageBox, QSizePolicy
+    QListWidget, QListWidgetItem, QCheckBox, QSpinBox, QDialog, QMessageBox, QSizePolicy, QFileDialog
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize
 from PyQt5.QtGui import QFont, QColor, QPalette, QPixmap, QIcon, QPainter, QMovie
@@ -93,6 +95,8 @@ class RecommendationCard(QFrame):
         self.setMaximumHeight(105)
         self.setCursor(Qt.PointingHandCursor)
         self.init_ui()
+        self._apply_loaded_settings_to_controls()
+        self._refresh_feedback_table()
 
     def init_ui(self):
         """初始化UI（精简版）"""
@@ -228,11 +232,11 @@ class UserBehaviorChart(FigureCanvas):
         plt.rcParams['axes.unicode_minus'] = False
 
         # 使用频率
-        self.ax1.set_title('功能使用频率', fontsize=10, fontweight='bold')
-        self.ax1.set_ylabel('使用次数', fontsize=10, fontweight='bold')
+        self.ax1.set_title('推荐统计', fontsize=10, fontweight='bold')
+        self.ax1.set_ylabel('数量', fontsize=10, fontweight='bold')
 
         # 偏好分析
-        self.ax2.set_title('用户偏好分析', fontsize=10, fontweight='bold')
+        self.ax2.set_title('数据规模', fontsize=10, fontweight='bold')
 
         # 时间分布
         self.ax3.set_title('使用时间分布', fontsize=10, fontweight='bold')
@@ -244,71 +248,59 @@ class UserBehaviorChart(FigureCanvas):
 
         self.fig.tight_layout()
 
-    def update_behavior_data(self, behavior_data: Dict[str, Any]):
-        """更新用户行为数据"""
+    @staticmethod
+    def _clean_metrics(value, upper=None):
+        if not isinstance(value,dict): return {}
+        out={}
+        for k,v in value.items():
+            if isinstance(v,bool) or not isinstance(v,(int,float)): continue
+            v=float(v)
+            if math.isfinite(v) and v>=0 and (upper is None or v<=upper): out[str(k)]=v
+        return out
+    @staticmethod
+    def _show_no_data(ax,msg='暂无数据'):
+        ax.text(.5,.5,msg,ha='center',va='center',transform=ax.transAxes,fontsize=10,color='#7F8C8D')
+        ax.set_xticks([]); ax.set_yticks([])
+    def update_behavior_data(self, behavior_data):
+        """真实统计绘图；缺失维度显示暂无数据/未评估，不用演示常量。"""
         try:
-            # 清空之前的图表
-            for ax in [self.ax1, self.ax2, self.ax3, self.ax4]:
-                ax.clear()
-
-            self.setup_charts()
-
-            # 功能使用频率
-            functions = ['图表分析', '技术指标', '形态识别', '基本面分析', '数据导入']
-            usage_counts = [45, 38, 25, 20, 15]
-
-            bars1 = self.ax1.bar(functions, usage_counts, color='#3498DB', alpha=0.8)
-            self.ax1.tick_params(axis='both', rotation=45, labelsize=8)
-
-            # 在柱子上显示数值
-            for bar, count in zip(bars1, usage_counts):
-                height = bar.get_height()
-                self.ax1.text(bar.get_x() + bar.get_width()/2., height + 0.5,
-                              str(count), ha='center', va='bottom', fontweight='bold', fontsize=8)
-
-            # 用户偏好分析（饼图）
-            preferences = ['技术分析', '基本面分析', '量化策略', '风险管理']
-            pref_values = [40, 25, 20, 15]
-            colors = ['#3498DB', '#E74C3C', '#27AE60', '#F39C12']
-
-            wedges, texts, autotexts = self.ax2.pie(pref_values, labels=preferences,
-                                                    colors=colors, autopct='%1.1f%%',
-                                                    startangle=90)
-
-            for autotext in autotexts:
-                autotext.set_color('white')
-                autotext.set_fontweight('bold')
-                autotext.set_fontsize(8)
-            # 使用时间分布
-            hours = list(range(24))
-            activity = [2, 1, 0, 0, 0, 0, 1, 3, 5, 8, 12, 15, 18, 20, 22, 25, 28, 30, 25, 20, 15, 10, 6, 3]
-
-            self.ax3.plot(hours, activity, 'b-o', linewidth=1, markersize=4)
-            self.ax3.fill_between(hours, activity, alpha=0.3, color='#3498DB')
-            self.ax3.set_xlim(0, 23)
-            self.ax3.set_xticks(range(0, 24, 4))
-
-            # 推荐效果统计
-            metrics = ['点击率', '转化率', '满意度', '准确率']
-            values = [0.75, 0.45, 0.85, 0.68]
-
-            bars4 = self.ax4.barh(metrics, values, color=['#27AE60', '#E74C3C', '#F39C12', '#9B59B6'])
-
-            # 在柱子上显示百分比
-            for bar, value in zip(bars4, values):
-                width = bar.get_width()
-                self.ax4.text(width + 0.01, bar.get_y() + bar.get_height()/2.,
-                              f'{value:.1%}', ha='left', va='center', fontweight='bold', fontsize=8)
-
-            self.ax4.set_xlim(0, 1)
-
-            self.fig.tight_layout()
-            self.draw()
-
-        except (ValueError, TypeError, KeyError) as e:
-            logger.error(f"更新用户行为图表失败: {e}")
+            for ax in (self.ax1,self.ax2,self.ax3,self.ax4): ax.clear()
+            self.setup_charts(); data=behavior_data if isinstance(behavior_data,dict) else {}
+            usage=self._clean_metrics(data.get('usage_frequency'))
+            if usage:
+                bars=self.ax1.bar(list(usage),list(usage.values()),color='#3498DB',alpha=.8)
+                self.ax1.tick_params(axis='both',rotation=30,labelsize=8)
+                for bar,v in zip(bars,usage.values()):
+                    self.ax1.text(bar.get_x()+bar.get_width()/2,bar.get_height(),f'{v:g}',ha='center',va='bottom',fontsize=8,fontweight='bold')
+            else: self._show_no_data(self.ax1)
+            scale={k:v for k,v in self._clean_metrics(data.get('preferences')).items() if v>0}
+            if scale: self.ax2.pie(list(scale.values()),labels=list(scale),autopct='%1.1f%%',startangle=90)
+            else: self._show_no_data(self.ax2)
+            raw=data.get('time_distribution'); vals={}
+            if isinstance(raw,dict):
+                for h,v in raw.items():
+                    try: h=int(h)
+                    except (TypeError,ValueError): continue
+                    c=self._clean_metrics({'v':v})
+                    if 0<=h<=23 and 'v' in c: vals[h]=c['v']
+            elif isinstance(raw,(list,tuple)) and len(raw)==24:
+                for h,v in enumerate(raw):
+                    c=self._clean_metrics({'v':v})
+                    if 'v' in c: vals[h]=c['v']
+            if len(vals)==24:
+                act=[vals[h] for h in range(24)]; self.ax3.plot(range(24),act,'b-o',linewidth=1,markersize=4)
+                self.ax3.fill_between(range(24),act,alpha=.3,color='#3498DB'); self.ax3.set_xlim(0,23); self.ax3.set_xticks(range(0,24,4))
+            else: self._show_no_data(self.ax3,'暂无完整24小时数据')
+            eff=self._clean_metrics(data.get('recommendation_effectiveness'),upper=1)
+            if eff:
+                bars=self.ax4.barh(list(eff),list(eff.values()),color='#27AE60')
+                for bar,v in zip(bars,eff.values()):
+                    self.ax4.text(v+.01,bar.get_y()+bar.get_height()/2,f'{v:.1%}',va='center',fontsize=8,fontweight='bold')
+                self.ax4.set_xlim(0,1)
+            else: self._show_no_data(self.ax4,'未评估')
+            self.fig.tight_layout(); self.draw(); return True
         except Exception as e:
-            logger.error(f"更新用户行为图表发生未知错误: {e}")
+            logger.error(f'更新用户行为图表失败: {e}'); return False
 
 
 class SmartRecommendationPanel(QWidget):
@@ -942,7 +934,7 @@ class SmartRecommendationPanel(QWidget):
         layout = QVBoxLayout(widget)
 
         # 推荐算法设置
-        algorithm_group = QGroupBox("推荐算法设置")
+        algorithm_group = QGroupBox("推荐算法设置（未接入推荐引擎）")
         algorithm_layout = QGridLayout(algorithm_group)
 
         # 算法权重配置
@@ -959,7 +951,8 @@ class SmartRecommendationPanel(QWidget):
 
             slider = QSlider(Qt.Horizontal)
             slider.setRange(0, 100)
-            slider.setValue(int(default_value * 100))
+            slider.setValue(int(default_value * 100)); slider.setEnabled(False)
+            slider.setToolTip('未接入推荐引擎，暂不可调')
             slider.valueChanged.connect(lambda v, k=key: self._on_algorithm_weight_changed(k, v))
             algorithm_layout.addWidget(slider, i, 1)
 
@@ -977,21 +970,20 @@ class SmartRecommendationPanel(QWidget):
         # 过滤选项
         self.filter_options = {}
         filter_items = [
-            ("最低评分阈值", "min_score_threshold"),
-            ("相似度阈值", "similarity_threshold"),
-            ("新鲜度权重", "freshness_weight"),
-            ("多样性权重", "diversity_weight")
+            ("最低评分阈值（未接入）", "min_score_threshold", 0.0, False),
+            ("相似度阈值", "similarity_threshold", 0.1, True),
+            ("新鲜度权重（未接入）", "freshness_weight", 0.5, False),
+            ("多样性权重（未接入）", "diversity_weight", 0.5, False)
         ]
 
-        for i, (label, key) in enumerate(filter_items):
+        for i, (label, key, default_value, supported) in enumerate(filter_items):
             filter_layout.addWidget(QLabel(f"{label}:"), i, 0)
-
-            slider = QSlider(Qt.Horizontal)
-            slider.setRange(0, 100)
-            slider.setValue(50)
+            slider = QSlider(Qt.Horizontal); slider.setRange(0, 100)
+            slider.setValue(int(default_value*100)); slider.setEnabled(supported)
+            if not supported: slider.setToolTip('未接入推荐引擎，暂不可调')
+            slider.valueChanged.connect(lambda v,k=key:self._on_filter_changed(k,v))
             filter_layout.addWidget(slider, i, 1)
-
-            value_label = QLabel("0.5")
+            value_label = QLabel(f"{default_value:.2f}")
             filter_layout.addWidget(value_label, i, 2)
 
             self.filter_options[key] = (slider, value_label)
@@ -999,7 +991,7 @@ class SmartRecommendationPanel(QWidget):
         layout.addWidget(filter_group)
 
         # 个性化设置
-        personalization_group = QGroupBox("个性化设置")
+        personalization_group = QGroupBox("个性化设置（未接入推荐引擎）")
         personalization_layout = QVBoxLayout(personalization_group)
 
         # 个性化选项
@@ -1013,8 +1005,8 @@ class SmartRecommendationPanel(QWidget):
         ]
 
         for label, key in personalization_items:
-            checkbox = QCheckBox(label)
-            checkbox.setChecked(True)
+            checkbox = QCheckBox(label); checkbox.setChecked(True); checkbox.setEnabled(False)
+            checkbox.setToolTip('未接入推荐引擎，暂不可调')
             checkbox.toggled.connect(lambda checked, k=key: self._on_personalization_changed(k, checked))
             personalization_layout.addWidget(checkbox)
 
@@ -1091,11 +1083,13 @@ class SmartRecommendationPanel(QWidget):
         filter_layout.addWidget(QLabel("反馈类型:"))
         self.feedback_type_filter = QComboBox()
         self.feedback_type_filter.addItems(["全部", "正面", "负面", "中性"])
+        self.feedback_type_filter.currentIndexChanged.connect(lambda _i:self._refresh_feedback_table())
         filter_layout.addWidget(self.feedback_type_filter)
 
         filter_layout.addWidget(QLabel("推荐类型:"))
         self.feedback_rec_type_filter = QComboBox()
         self.feedback_rec_type_filter.addItems(["全部", "股票", "策略", "指标"])
+        self.feedback_rec_type_filter.currentIndexChanged.connect(lambda _i:self._refresh_feedback_table())
         filter_layout.addWidget(self.feedback_rec_type_filter)
 
         filter_layout.addStretch()
@@ -2747,37 +2741,28 @@ class SmartRecommendationPanel(QWidget):
         logger.info(f"成功格式化 {len(formatted)} 个推荐")
         return formatted
 
-    def _get_real_behavior_data(self) -> Optional[Dict[str, Any]]:
-        """获取真实用户行为数据"""
+    def _get_real_behavior_data(self):
+        """真实引擎统计；未统计维度不填演示值。"""
         try:
-            if not self.recommendation_engine:
-                return None
-
-            stats = self.recommendation_engine.get_recommendation_stats()
-
-            # 构建行为数据
-            behavior_data = {
-                'usage_frequency': {
-                    '推荐总数': stats.get('total_recommendations', 0),
-                    '缓存命中': stats.get('cache_hits', 0),
-                    '缓存未命中': stats.get('cache_misses', 0),
-                },
-                'preferences': {
-                    '用户总数': stats.get('total_users', 0),
-                    '内容项总数': stats.get('total_items', 0),
-                    '交互总数': stats.get('total_interactions', 0),
-                },
-                'recommendation_effectiveness': {
-                    '缓存命中率': stats.get('cache_hit_rate', 0.0),
-                    '模型已训练': 1.0 if stats.get('model_trained') else 0.0,
-                }
-            }
-
-            return behavior_data
-
+            if not self.recommendation_engine: return None
+            stats=self.recommendation_engine.get_recommendation_stats()
+            if not isinstance(stats,dict): return None
+            def count(k):
+                v=stats.get(k)
+                if isinstance(v,bool) or not isinstance(v,(int,float)): return None
+                v=float(v); return v if math.isfinite(v) and v>=0 else None
+            usage={}; scale={}
+            for label,key in [('推荐总数','total_recommendations'),('缓存命中','cache_hits'),('缓存未命中','cache_misses')]:
+                if count(key) is not None: usage[label]=count(key)
+            for label,key in [('用户总数','total_users'),('内容项总数','total_items'),('交互总数','total_interactions')]:
+                if count(key) is not None: scale[label]=count(key)
+            eff={}; hits,misses=count('cache_hits'),count('cache_misses')
+            if hits is not None and misses is not None and hits+misses>0: eff['缓存命中率']=hits/(hits+misses)
+            out={'usage_frequency':usage,'preferences':scale,'recommendation_effectiveness':eff}
+            if isinstance(stats.get('time_distribution'),(dict,list,tuple)): out['time_distribution']=stats['time_distribution']
+            return out
         except Exception as e:
-            logger.error(f"获取行为数据失败: {e}")
-            return None
+            logger.error(f'获取行为数据失败: {e}'); return None
 
     def _show_empty_state(self, message: str = ""):
         """显示空状态"""
@@ -2941,111 +2926,50 @@ class SmartRecommendationPanel(QWidget):
     # Mock函数已删除 - 使用 _get_real_behavior_data() 获取真实数据
 
     def _update_feedback_stats(self):
-        """更新反馈统计"""
+        """SQL 聚合反馈统计；无样本/失败显示未评估。"""
         try:
             if self._database_service is None:
                 from core.containers import get_service_container
-                container = get_service_container()
-                self._database_service = container.get_service('DatabaseService')
-            
+                self._database_service=get_service_container().get_service('DatabaseService')
             if self._database_service is None:
-                logger.warning("数据库服务不可用，使用默认统计数据")
-                self.feedback_data_source_label.setText("数据来源: 默认值（数据库不可用）")
-                self._use_default_feedback_stats()
-                return
-            
-            user_id = self._get_current_user_id()
-            
-            total_feedback = 0
-            positive_feedback = 0
-            negative_feedback = 0
-            total_rating = 0.0
-            rating_count = 0
-            
-            try:
-                feedback_sql = "SELECT rating, feedback_type FROM user_feedback WHERE user_id = ?"
-                feedback_result = self._database_service.fetch_all(feedback_sql, [user_id], pool_name="factorweave_system_sqlite")
-                
-                if feedback_result:
-                    total_feedback = len(feedback_result)
-                    
-                    for row in feedback_result:
-                        rating = row.get('rating', 0)
-                        feedback_type = row.get('feedback_type', '')
-                        
-                        if rating > 0:
-                            total_rating += rating
-                            rating_count += 1
-                        
-                        if rating >= 4:
-                            positive_feedback += 1
-                        elif rating <= 2:
-                            negative_feedback += 1
-                    
-                    logger.info(f"查询到 {total_feedback} 条反馈记录")
-                    self.feedback_data_source_label.setText("数据来源: 数据库（实时）")
-                else:
-                    logger.info("暂无反馈数据")
-                    self.feedback_data_source_label.setText("数据来源: 数据库（暂无数据）")
-            except Exception as e:
-                logger.error(f"查询反馈数据失败: {e}")
-                self.feedback_data_source_label.setText("数据来源: 查询失败")
-                self._use_default_feedback_stats()
-                return
-            
-            average_rating = total_rating / rating_count if rating_count > 0 else 0.0
-            satisfaction_rate = positive_feedback / total_feedback if total_feedback > 0 else 0.0
-            
-            accuracy_rate = None  # 无推荐命中实测,不拿满意度冒充准确率
-            
-            stats_data = {
-                'total_feedback': total_feedback,
-                'positive_feedback': positive_feedback,
-                'negative_feedback': negative_feedback,
-                'average_rating': average_rating,
-                'accuracy_rate': accuracy_rate,
-                'satisfaction_rate': satisfaction_rate
-            }
-            
-            for key, value in stats_data.items():
-                if key in self.feedback_stats:
-                    if value is None:
-                        self.feedback_stats[key].setText("--")
-                    elif isinstance(value, float):
-                        if key in ['accuracy_rate', 'satisfaction_rate']:
-                            self.feedback_stats[key].setText(f"{value:.1%}")
-                        else:
-                            self.feedback_stats[key].setText(f"{value:.1f}")
-                    else:
-                        self.feedback_stats[key].setText(str(value))
-            
-            logger.info(f"反馈统计更新成功: {stats_data}")
-            
+                self.feedback_data_source_label.setText('数据来源: 数据库不可用（未评估）')
+                self._use_default_feedback_stats(); return False
+            sql="""SELECT COUNT(*) AS total_feedback,
+              COALESCE(SUM(CASE WHEN rating>=4 THEN 1 ELSE 0 END),0) AS positive_feedback,
+              COALESCE(SUM(CASE WHEN rating<=2 THEN 1 ELSE 0 END),0) AS negative_feedback,
+              AVG(CASE WHEN rating>0 THEN rating END) AS average_rating,
+              COALESCE(SUM(CASE WHEN rating>0 THEN 1 ELSE 0 END),0) AS rating_count
+              FROM user_feedback WHERE user_id=?"""
+            rows=self._database_service.fetch_all(sql,[self._get_current_user_id()],pool_name='factorweave_system_sqlite')
+            if not isinstance(rows,list) or len(rows)!=1 or not isinstance(rows[0],dict): raise ValueError('反馈统计结果异常')
+            row=rows[0]
+            def nn(k):
+                v=row.get(k)
+                if isinstance(v,bool) or not isinstance(v,(int,float)): raise ValueError(k)
+                v=float(v)
+                if not math.isfinite(v) or v<0 or v!=int(v): raise ValueError(k)
+                return int(v)
+            total,positive,negative,rc=nn('total_feedback'),nn('positive_feedback'),nn('negative_feedback'),nn('rating_count')
+            if positive+negative>total or rc>total: raise ValueError('反馈计数不一致')
+            avg=row.get('average_rating')
+            if rc==0: avg=None
+            elif isinstance(avg,bool) or not isinstance(avg,(int,float)) or not math.isfinite(float(avg)) or not 0<float(avg)<=5: raise ValueError('平均评分异常')
+            else: avg=float(avg)
+            data={'total_feedback':total,'positive_feedback':positive,'negative_feedback':negative,
+                  'average_rating':avg,'accuracy_rate':None,
+                  'satisfaction_rate':positive/total if total else None}
+            for k,v in data.items():
+                label=self.feedback_stats.get(k)
+                if label is None: continue
+                label.setText('--' if v is None else f'{v:.1%}' if k=='satisfaction_rate' else f'{v:.1f}' if k=='average_rating' else str(v))
+            self.feedback_data_source_label.setText('数据来源: 数据库（实时）' if total else '数据来源: 数据库（暂无数据）')
+            return True
         except Exception as e:
-            logger.error(f"更新反馈统计失败: {e}")
-            self.feedback_data_source_label.setText("数据来源: 更新失败")
-            self._use_default_feedback_stats()
-    
+            logger.error(f'更新反馈统计失败: {e}')
+            if hasattr(self,'feedback_data_source_label'): self.feedback_data_source_label.setText('数据来源: 查询失败（未评估）')
+            self._use_default_feedback_stats(); return False
     def _use_default_feedback_stats(self):
-        """使用默认反馈统计数据（降级方案）"""
-        stats_data = {
-            'total_feedback': 0,
-            'positive_feedback': 0,
-            'negative_feedback': 0,
-            'average_rating': 0.0,
-            'accuracy_rate': 0.0,
-            'satisfaction_rate': 0.0
-        }
-        
-        for key, value in stats_data.items():
-            if key in self.feedback_stats:
-                if isinstance(value, float):
-                    if key in ['accuracy_rate', 'satisfaction_rate']:
-                        self.feedback_stats[key].setText(f"{value:.1%}")
-                    else:
-                        self.feedback_stats[key].setText(f"{value:.1f}")
-                else:
-                    self.feedback_stats[key].setText(str(value))
+        for label in getattr(self,'feedback_stats',{}).values(): label.setText('--')
 
     def _on_count_changed(self, count: int):
         """推荐数量变更"""
@@ -3089,27 +3013,77 @@ class SmartRecommendationPanel(QWidget):
             _, value_label = self.preference_sliders[key]
             value_label.setText(f"{value}%")
 
-        self.user_preferences[key] = value / 100.0
-        logger.debug(f"用户偏好 {key} 已调整为: {value}%")
-        
-        # 保存持久化数据
-        self._save_persistent_data()
+        self.user_preferences[key]=value/100.0
+        self.preferences_updated.emit(dict(self.user_preferences))
+        return self._save_persistent_data()
 
-    def _on_algorithm_weight_changed(self, key: str, value: int):
-        """算法权重变更"""
-        weight_value = value / 100.0
-        if key in self.algorithm_weights:
-            _, value_label = self.algorithm_weights[key]
-            value_label.setText(f"{weight_value:.1f}")
-
-        logger.debug(f"算法权重 {key} 已调整为: {weight_value:.1f}")
-        
-        # 保存持久化数据
-        self._save_persistent_data()
-
-    def _on_personalization_changed(self, key: str, checked: bool):
-        """个性化设置变更"""
-        logger.debug(f"个性化设置 {key}: {checked}")
+    @staticmethod
+    def _persisted_float(value,default):
+        if isinstance(value,bool): return default
+        try: v=float(value)
+        except (TypeError,ValueError): return default
+        return v if math.isfinite(v) and 0<=v<=1 else default
+    @staticmethod
+    def _persisted_bool(value,default=True):
+        if isinstance(value,bool): return value
+        if isinstance(value,str):
+            if value.strip().lower() in ('true','1'): return True
+            if value.strip().lower() in ('false','0'): return False
+        return default
+    def _apply_loaded_settings_to_controls(self):
+        prefs=self.user_preferences if isinstance(self.user_preferences,dict) else {}
+        for key,(slider,label) in getattr(self,'preference_sliders',{}).items():
+            v=self._persisted_float(prefs.get(key),.5); slider.blockSignals(True); slider.setValue(round(v*100)); slider.blockSignals(False); label.setText(f'{round(v*100)}%')
+        defaults={'collaborative_weight':.4,'content_weight':.3,'behavior_weight':.2,'popularity_weight':.1}
+        for key,(slider,label) in getattr(self,'algorithm_weights',{}).items():
+            v=self._persisted_float(prefs.get('algorithm.'+key),defaults.get(key,0)); slider.blockSignals(True); slider.setValue(round(v*100)); slider.blockSignals(False); label.setText(f'{v:.1f}')
+        defaults={'min_score_threshold':0,'similarity_threshold':.1,'freshness_weight':.5,'diversity_weight':.5}
+        for key,(slider,label) in getattr(self,'filter_options',{}).items():
+            v=self._persisted_float(prefs.get('filter.'+key),defaults.get(key,.5)); slider.blockSignals(True); slider.setValue(round(v*100)); slider.blockSignals(False); label.setText(f'{v:.2f}')
+            if key=='similarity_threshold' and self.recommendation_engine is not None: self.recommendation_engine.similarity_threshold=v
+        for key,box in getattr(self,'personalization_options',{}).items():
+            box.blockSignals(True); box.setChecked(self._persisted_bool(prefs.get('personalization.'+key),True)); box.blockSignals(False)
+    def _on_algorithm_weight_changed(self,key,value):
+        v=value/100
+        if key in getattr(self,'algorithm_weights',{}): self.algorithm_weights[key][1].setText(f'{v:.1f}')
+        self.user_preferences['algorithm.'+key]=v; logger.warning(f'算法权重 {key} 未接入推荐引擎，仅保存设置')
+        return self._save_persistent_data()
+    def _on_filter_changed(self,key,value):
+        v=value/100
+        if key in getattr(self,'filter_options',{}): self.filter_options[key][1].setText(f'{v:.2f}')
+        self.user_preferences['filter.'+key]=v
+        if key=='similarity_threshold' and self.recommendation_engine is not None: self.recommendation_engine.similarity_threshold=v
+        elif key!='similarity_threshold': logger.warning(f'过滤设置 {key} 未接入推荐引擎，仅保存设置')
+        self.preferences_updated.emit(dict(self.user_preferences)); return self._save_persistent_data()
+    def _on_personalization_changed(self,key,checked):
+        self.user_preferences['personalization.'+key]=bool(checked); logger.warning(f'个性化设置 {key} 未接入推荐引擎，仅保存设置')
+        return self._save_persistent_data()
+    @staticmethod
+    def _feedback_category(row):
+        r=row.get('rating')
+        if isinstance(r,bool) or not isinstance(r,(int,float)): return '未知'
+        return '正面' if r>=4 else '负面' if r<=2 else '中性' if r==3 else '未知'
+    @staticmethod
+    def _feedback_rec_category(row):
+        raw=str(row.get('recommendation_type') or row.get('type') or '').lower(); rid=str(row.get('recommendation_id') or '').lower()
+        if raw in ('stock','asset') or rid.startswith('stock_'): return '股票'
+        if raw=='strategy' or rid.startswith('strategy_'): return '策略'
+        if raw=='indicator' or rid.startswith('indicator_'): return '指标'
+        return '未知'
+    def _filtered_feedback_rows(self):
+        rows=[r for r in getattr(self,'feedback_history',[]) if isinstance(r,dict)][-1000:]
+        tf=self.feedback_type_filter.currentText() if hasattr(self,'feedback_type_filter') else '全部'
+        rf=self.feedback_rec_type_filter.currentText() if hasattr(self,'feedback_rec_type_filter') else '全部'
+        return [r for r in rows if (tf=='全部' or self._feedback_category(r)==tf) and (rf=='全部' or self._feedback_rec_category(r)==rf)]
+    def _refresh_feedback_table(self):
+        if not hasattr(self,'feedback_table'): return False
+        rows=self._filtered_feedback_rows(); self.feedback_table.setRowCount(len(rows))
+        for i,row in enumerate(rows):
+            ts=row.get('timestamp','')
+            if hasattr(ts,'isoformat'): ts=ts.isoformat(sep=' ',timespec='seconds')
+            vals=[ts,row.get('recommendation_id',''),row.get('feedback_type',''),row.get('rating',''),row.get('comment',''),'已保存' if row.get('id') is not None else '本地']
+            for j,v in enumerate(vals): self.feedback_table.setItem(i,j,QTableWidgetItem(str(v)))
+        return True
 
     def _on_recommendation_clicked(self, recommendation_data: Dict[str, Any]):
         """
@@ -3387,7 +3361,7 @@ class SmartRecommendationPanel(QWidget):
             # 检查数据库服务是否可用
             if self._database_service is None:
                 logger.warning("数据库服务不可用，无法加载持久化数据")
-                return
+                return False
             
             # 步骤 2: 跳过表创建（已在 DatabaseService 中创建）
             # user_preferences 和 user_feedback 表现在由 DatabaseService 统一管理
@@ -3434,12 +3408,12 @@ class SmartRecommendationPanel(QWidget):
                     self.feedback_history = feedback_result
                     logger.info(f"反馈历史加载成功: {len(self.feedback_history)} 条记录")
                 else:
-                    logger.info("反馈历史为空")
+                    self.feedback_history=[]; logger.info("反馈历史为空")
             except Exception as e:
-                logger.error(f"加载反馈历史失败: {e}")
-                
+                logger.error(f"加载反馈历史失败: {e}"); return False
+            self._refresh_feedback_table(); return True
         except Exception as e:
-            logger.error(f"加载持久化数据失败: {e}")
+            logger.error(f"加载持久化数据失败: {e}"); return False
 
     def _create_recommendation_tables(self):
         """
@@ -3478,7 +3452,7 @@ class SmartRecommendationPanel(QWidget):
                     UNIQUE(user_id, preference_key, asset_type)
                 )
             """
-            self._database_service.execute_query(create_prefs_sql)
+            self._database_service.execute_query(create_prefs_sql,pool_name='factorweave_system_sqlite')
             
             # 步骤 2: 创建用户反馈表
             # 用户反馈表存储用户对推荐的反馈，如评分、评论等
@@ -3496,138 +3470,102 @@ class SmartRecommendationPanel(QWidget):
                     rating INTEGER NOT NULL,
                     comment TEXT,
                     asset_type VARCHAR(50) DEFAULT 'stock_a',
-                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_user_feedback_user_id_timestamp (user_id, timestamp),
-                    INDEX idx_user_feedback_recommendation_id (recommendation_id),
-                    INDEX idx_user_feedback_feedback_type (feedback_type),
-                    INDEX idx_user_feedback_asset_type (asset_type)
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """
-            self._database_service.execute_query(create_feedback_sql)
-            
-            logger.info("推荐相关表创建成功")
+            self._database_service.execute_query(create_feedback_sql,pool_name='factorweave_system_sqlite')
+            for idx in ('idx_user_feedback_user_id_timestamp ON user_feedback(user_id,timestamp)',
+                        'idx_user_feedback_recommendation_id ON user_feedback(recommendation_id)',
+                        'idx_user_feedback_feedback_type ON user_feedback(feedback_type)',
+                        'idx_user_feedback_asset_type ON user_feedback(asset_type)'):
+                self._database_service.execute_query('CREATE INDEX IF NOT EXISTS '+idx,pool_name='factorweave_system_sqlite')
+            logger.info("推荐相关表创建成功"); return True
         except Exception as e:
-            logger.error(f"创建推荐相关表失败: {e}")
+            logger.error(f"创建推荐相关表失败: {e}"); return False
 
     def _save_persistent_data(self):
-        """
-        保存持久化数据（到数据库）
-        
-        此方法将用户的持久化数据保存到数据库，包括：
-        1. 用户偏好设置（如技术分析偏好、基本面偏好等）
-        2. 用户反馈历史（如对推荐的评分、评论等）
-        
-        保存策略：
-        - 用户偏好：先删除旧数据，再插入新数据（全量更新）
-        - 用户反馈：先删除旧数据，再插入新数据（全量更新）
-        - 反馈历史限制：只保存最近的 1000 条反馈，防止数据膨胀
-        
-        注意：如果数据库服务不可用，此方法会返回并跳过保存
-        """
+        """事务化保存；校验/写入失败不删旧数据并返回结构化失败。"""
+        result={'success':False,'preferences_saved':0,'feedback_saved':0,'error':None}
         try:
-            # 步骤 1: 获取数据库服务
-            # 数据库服务是延迟初始化的，所以需要在这里检查并获取
             if self._database_service is None:
                 from core.containers import get_service_container
-                container = get_service_container()
-                self._database_service = container.get_service('DatabaseService')
-            
-            # 检查数据库服务是否可用
+                self._database_service=get_service_container().get_service('DatabaseService')
             if self._database_service is None:
-                logger.warning("数据库服务不可用，无法保存持久化数据")
-                return
-            
-            user_id = self._get_current_user_id()
-            
-            # 步骤 2: 保存用户偏好
-            # 采用全量更新策略：先删除旧数据，再插入新数据
-            # 这样可以确保数据一致性，避免出现重复或过时的数据
-            try:
-                # 步骤 2.1: 删除旧的用户偏好
-                # 性能优化：
-                # - 使用参数化查询防止 SQL 注入
-                # - 利用 UNIQUE(user_id, preference_key) 索引，快速定位并删除用户的偏好数据
-                delete_prefs_sql = "DELETE FROM user_preferences WHERE user_id = ?"
-                self._database_service.execute_query(delete_prefs_sql, [user_id], pool_name="factorweave_system_sqlite")
-                
-                # 步骤 2.2: 插入新的用户偏好
-                # 性能优化：
-                # - 使用参数化查询防止 SQL 注入
-                # - 利用 UNIQUE(user_id, preference_key) 索引，快速插入数据
-                # 注意：逐条插入可能影响性能，未来可以考虑使用批量插入
-                for key, value in self.user_preferences.items():
-                    insert_pref_sql = """
-                        INSERT INTO user_preferences (user_id, preference_key, preference_value)
-                        VALUES (?, ?, ?)
-                    """
-                    self._database_service.execute_query(insert_pref_sql, [user_id, key, str(value)], pool_name="factorweave_system_sqlite")
-                
-                logger.info(f"用户偏好保存成功: {len(self.user_preferences)} 条记录")
-            except Exception as e:
-                logger.error(f"保存用户偏好失败: {e}")
-            
-            # 步骤 3: 保存反馈历史
-            # 采用全量更新策略：先删除旧数据，再插入新数据
-            # 为了防止数据膨胀，只保存最近的 1000 条反馈
-            try:
-                # 步骤 3.1: 只保存最近的 1000 条反馈
-                # 使用切片操作，如果反馈历史超过 1000 条，只保留最近的 1000 条
-                recent_feedback = self.feedback_history[-1000:] if len(self.feedback_history) > 1000 else self.feedback_history
-                
-                # 步骤 3.2: 删除旧的反馈
-                # 性能优化：
-                # - 使用参数化查询防止 SQL 注入
-                # - 利用复合索引 (user_id, timestamp) 优化删除性能
-                delete_feedback_sql = "DELETE FROM user_feedback WHERE user_id = ?"
-                self._database_service.execute_query(delete_feedback_sql, [user_id], pool_name="factorweave_system_sqlite")
-                
-                # 步骤 3.3: 插入新的反馈
-                # 性能优化：
-                # - 使用参数化查询防止 SQL 注入
-                # - 利用复合索引 (user_id, timestamp) 优化插入性能
-                # 注意：逐条插入可能影响性能，未来可以考虑使用批量插入
-                for feedback in recent_feedback:
-                    insert_feedback_sql = """
-                        INSERT INTO user_feedback (user_id, recommendation_id, feedback_type, rating, comment, timestamp)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """
-                    self._database_service.execute_query(insert_feedback_sql, [
-                        user_id,
-                        feedback.get('recommendation_id', ''),
-                        feedback.get('feedback_type', ''),
-                        feedback.get('rating', 0),
-                        feedback.get('timestamp', datetime.now())
-                    ], pool_name="factorweave_system_sqlite")
-                
-                logger.info(f"反馈历史保存成功: {len(recent_feedback)} 条记录")
-            except Exception as e:
-                logger.error(f"保存反馈历史失败: {e}")
-                
-            logger.info("持久化数据保存成功")
+                result['error']='database_unavailable'; return result
+            user_id=self._get_current_user_id()
+            if not isinstance(user_id,str) or not user_id: raise ValueError('user_id无效')
+            if not isinstance(self.user_preferences,dict): raise ValueError('user_preferences格式异常')
+            pref_rows=[]
+            for k,v in self.user_preferences.items():
+                if not isinstance(k,str) or not k: raise ValueError('偏好键无效')
+                if isinstance(v,bool): stored='true' if v else 'false'
+                elif isinstance(v,(int,float)):
+                    if not math.isfinite(float(v)): raise ValueError('偏好值非有限数:'+k)
+                    stored=str(v)
+                elif isinstance(v,str): stored=v
+                else: raise ValueError('偏好值类型不支持:'+k)
+                pref_rows.append((user_id,k,stored))
+            if not isinstance(self.feedback_history,list): raise ValueError('feedback_history格式异常')
+            fb_rows=[]
+            for f in self.feedback_history[-1000:]:
+                if not isinstance(f,dict): raise ValueError('反馈记录格式异常')
+                rid,ft,rating=f.get('recommendation_id'),f.get('feedback_type'),f.get('rating')
+                comment=f.get('comment','') or ''; ts=f.get('timestamp',datetime.now())
+                if not isinstance(rid,str) or not rid: raise ValueError('recommendation_id无效')
+                if not isinstance(ft,str) or not ft: raise ValueError('feedback_type无效')
+                if isinstance(rating,bool) or not isinstance(rating,int) or not 0<=rating<=5: raise ValueError('rating无效')
+                if not isinstance(comment,str): raise ValueError('comment无效')
+                if hasattr(ts,'isoformat'): ts=ts.isoformat(sep=' ',timespec='seconds')
+                if not isinstance(ts,str) or not ts: raise ValueError('timestamp无效')
+                fb_rows.append((user_id,rid,ft,rating,comment,ts))
+            stmts=[('DELETE FROM user_preferences WHERE user_id=?',[(user_id,)]),
+                   ('INSERT INTO user_preferences (user_id,preference_key,preference_value) VALUES (?,?,?)',pref_rows),
+                   ('DELETE FROM user_feedback WHERE user_id=?',[(user_id,)]),
+                   ('INSERT INTO user_feedback (user_id,recommendation_id,feedback_type,rating,comment,timestamp) VALUES (?,?,?,?,?,?)',fb_rows)]
+            get_conn=getattr(self._database_service,'get_connection',None)
+            if callable(get_conn):
+                with get_conn(pool_name='factorweave_system_sqlite') as conn:
+                    try:
+                        conn.execute('BEGIN IMMEDIATE')
+                        for sql,rows in stmts:
+                            for params in rows: conn.execute(sql,list(params))
+                        conn.commit()
+                    except Exception:
+                        try: conn.rollback()
+                        except Exception as e: logger.error(f'持久化回滚失败:{e}')
+                        raise
+            else:
+                for sql,rows in stmts:
+                    for params in rows: self._database_service.execute_query(sql,list(params),pool_name='factorweave_system_sqlite')
+            result.update(success=True,preferences_saved=len(pref_rows),feedback_saved=len(fb_rows))
+            logger.info(f"持久化数据保存成功:偏好{len(pref_rows)}条,反馈{len(fb_rows)}条"); return result
         except Exception as e:
-            logger.error(f"保存持久化数据失败: {e}")
-
-    def _save_settings(self):
-        """保存设置"""
-        logger.info("保存推荐设置")
-        # 保存设置并持久化
-        self._save_persistent_data()
-
+            result['error']=str(e); logger.error(f'保存持久化数据失败:{e}'); return result
+    def _save_settings(self): return self._save_persistent_data()
     def _load_settings(self):
-        """加载设置"""
-        logger.info("加载推荐设置")
-        # 加载持久化数据
-        self._load_persistent_data()
-
+        loaded=self._load_persistent_data()
+        if loaded: self._apply_loaded_settings_to_controls(); self._refresh_feedback_table(); self._update_feedback_stats()
+        return loaded
     def _reset_settings(self):
-        """重置设置"""
-        logger.info("重置推荐设置")
-        # 实现设置重置逻辑
-
+        keys={'technical_preference','fundamental_preference','quantitative_preference','risk_management_preference'}
+        self.user_preferences={k:v for k,v in self.user_preferences.items() if k not in keys and not str(k).startswith(('algorithm.','filter.','personalization.'))}
+        if self.recommendation_engine is not None: self.recommendation_engine.similarity_threshold=.1
+        self._apply_loaded_settings_to_controls(); result=self._save_persistent_data()
+        self.preferences_updated.emit(dict(self.user_preferences)); return result
     def _export_feedback(self):
-        """导出反馈数据"""
-        logger.info("导出反馈数据")
-        # 实现反馈导出逻辑
+        rows=self._filtered_feedback_rows()
+        path,_=QFileDialog.getSaveFileName(self,'导出反馈','feedback.csv','CSV Files (*.csv)')
+        if not path: return {'success':False,'path':None,'count':0,'error':'cancelled'}
+        try:
+            with open(path,'w',newline='',encoding='utf-8-sig') as h:
+                w=csv.writer(h); w.writerow(['timestamp','recommendation_id','feedback_type','rating','comment','status'])
+                for r in rows:
+                    ts=r.get('timestamp','')
+                    if hasattr(ts,'isoformat'): ts=ts.isoformat(sep=' ',timespec='seconds')
+                    w.writerow([ts,r.get('recommendation_id',''),r.get('feedback_type',''),r.get('rating',''),r.get('comment',''),'saved' if r.get('id') is not None else 'local'])
+            return {'success':True,'path':path,'count':len(rows),'error':None}
+        except Exception as e:
+            logger.error(f'导出反馈失败:{e}'); return {'success':False,'path':path,'count':0,'error':str(e)}
 
     def submit_feedback(self, recommendation_id: str, feedback_type: str, rating: int, comment: str = ""):
         """提交用户反馈"""
@@ -3663,8 +3601,7 @@ class SmartRecommendationPanel(QWidget):
             )
             self.recommendation_engine.add_user_interaction(user_interaction)
         
-        # 保存持久化数据
-        self._save_persistent_data()
+        self._refresh_feedback_table(); return self._save_persistent_data()
 
     def get_user_preferences(self) -> Dict[str, Any]:
         """获取用户偏好"""

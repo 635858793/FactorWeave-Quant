@@ -1,4 +1,5 @@
 from loguru import logger
+from core.bool_parsing import strict_bool
 
 from core.plugin_types import AssetType
 """
@@ -66,10 +67,18 @@ class ErrorHandler:
                     logger.error(f"Error in registered error handler: {e}")
 
     def register_error_handler(self, error_type: str, callback):
-        """注册错误处理器"""
-        if error_type not in self.error_callbacks:
-            self.error_callbacks[error_type] = []
-        self.error_callbacks[error_type].append(callback)
+        """注册错误处理器(去重+上限)"""
+        if not isinstance(error_type,str) or not error_type or len(error_type)>128 or not callable(callback):
+            raise ValueError('error_type/callback非法')
+        lst=self.error_callbacks.setdefault(error_type, [])
+        if callback in lst: return False
+        if len(lst)>=64 or len(self.error_callbacks)>256: raise ValueError('错误处理器注册表已达上限')
+        lst.append(callback); return True
+
+    def unregister_error_handler(self, error_type: str, callback) -> bool:
+        lst=self.error_callbacks.get(error_type,[])
+        if callback in lst: lst.remove(callback); return True
+        return False
 
     def get_error_history(self):
         """获取错误历史"""
@@ -262,15 +271,29 @@ class ChartService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
+        # 先校验指标名:白名单或 MA<正整数周期>,未知/拼写拒绝不入状态
+        import re as _re_ind
+        if not isinstance(indicator, str) or not (
+                indicator in self.get_available_indicators()
+                or _re_ind.fullmatch(r'MA[1-9][0-9]{0,3}', indicator)):
+            logger.warning(f"未知指标拒绝: {indicator!r}")
+            return False
         try:
             if indicator not in self._current_indicators:
                 self._current_indicators.append(indicator)
+                try:
+                    if self._current_stock_code:
+                        event = StockSelectedEvent(
+                            stock_code=self._current_stock_code)
+                        _receipt = self.event_bus.publish(event)
+                        if _receipt is False or (isinstance(_receipt, dict) and (
+                                _receipt.get('success') is False
+                                or _receipt.get('published') is False)):
+                            raise RuntimeError(f"publish未确认: {_receipt!r}")
+                except Exception:
+                    self._current_indicators.remove(indicator)  # publish失败回滚,不部分应用
+                    raise
                 logger.info(f"Indicator added: {indicator}")
-                # 触发图表重新加载
-                if self._current_stock_code:
-                    event = StockSelectedEvent(
-                        stock_code=self._current_stock_code)
-                    self.event_bus.publish(event)
                 return True
             return False
         except Exception as e:
@@ -410,6 +433,35 @@ class ChartService(CacheableService, ConfigurableService):
                     'stale': True,
                 }
 
+            # 身份全列互核:错票数据不得贴请求标签返回
+            _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                        if c in kline_data.columns]
+            _want = str(stock_code).strip().upper()
+            _mismatch = []
+            for _c in _id_cols:
+                _vals = kline_data[_c].astype(str).str.strip().str.upper()
+                if (_vals != _want).any():
+                    _mismatch.append(_c)
+            for _ak in ('symbol', 'code', 'stock_code', 'ts_code'):
+                _av = (kline_data.attrs or {}).get(_ak)
+                if _av is not None and str(_av).strip().upper() != _want:
+                    _mismatch.append(f'attrs.{_ak}')
+            _info_code = None
+            if isinstance(stock_info, dict):
+                _info_code = next((stock_info.get(k) for k in ('symbol', 'code', 'stock_code', 'ts_code')
+                                   if stock_info.get(k) is not None), None)
+            else:
+                _info_code = next((getattr(stock_info, k) for k in ('symbol', 'code', 'stock_code', 'ts_code')
+                                   if getattr(stock_info, k, None) is not None), None)
+            if _info_code is not None and str(_info_code).strip().upper() != _want:
+                _mismatch.append('stock_info')
+            if _mismatch:
+                logger.error(f"Chart identity mismatch want={stock_code} cols={_mismatch}")
+                return {'stock_code': stock_code, 'stock_name': stock_name, 'kline_data': [],
+                        'indicators': {}, 'period': period,
+                        'error': f'identity_mismatch:{",".join(_mismatch)}',
+                        'stale': True, 'partial': False,
+                        'as_of': kline_data.attrs.get('as_of')}
             # 按日期过滤可见范围（向后兼容：不传日期参数则全量加载）
             if start_date is not None or end_date is not None:
                 kline_data = self._filter_kline_by_date(kline_data, start_date, end_date)
@@ -420,7 +472,11 @@ class ChartService(CacheableService, ConfigurableService):
                         'stock_name': stock_name,
                         'kline_data': [],
                         'indicators': {},
-                        'period': period
+                        'period': period,
+                        'error': 'no_kline_data_in_range',
+                        'stale': True,
+                        'partial': strict_bool(kline_data.attrs.get('partial')),
+                        'as_of': kline_data.attrs.get('as_of'),
                     }
 
             ohlcv_cols = ['open', 'high', 'low', 'close', 'volume']
@@ -445,9 +501,9 @@ class ChartService(CacheableService, ConfigurableService):
                 'kline_data': kline_list,
                 'indicators': indicators_data,
                 'period': period,
-                'stale': bool(kline_data.attrs.get('stale')),
+                'stale': strict_bool(kline_data.attrs.get('stale')),
                 'as_of': kline_data.attrs.get('as_of'),
-                'partial': bool(kline_data.attrs.get('partial')),
+                'partial': strict_bool(kline_data.attrs.get('partial')),
                 'error': kline_data.attrs.get('error'),
                 'last_update': kline_data.index[-1].strftime('%Y-%m-%d %H:%M:%S') if not kline_data.empty else None
             }

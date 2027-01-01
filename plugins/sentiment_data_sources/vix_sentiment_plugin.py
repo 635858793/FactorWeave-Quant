@@ -9,6 +9,7 @@ VIX恐慌指数插件
 import numpy as np
 import math
 import os
+import time
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 
@@ -452,8 +453,15 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                         result = data['chart']['result'][0]
                         meta = result.get('meta', {})
 
+                        if meta.get('symbol') != '^VIX':
+                            raise ValueError(f"VIX身份不符: {meta.get('symbol')!r}")
+                        _rmt = meta.get('regularMarketTime')
+                        if _rmt is not None and (isinstance(_rmt,bool) or not isinstance(_rmt,(int,float)) or _rmt!=_rmt or abs(_rmt)==float('inf') or _rmt > time.time()+3600 or _rmt <= 0):
+                            raise ValueError('VIX regularMarketTime非法/未来')
                         current_price = meta.get('regularMarketPrice')
                         previous_close = meta.get('previousClose')
+                        if isinstance(previous_close,bool) or (previous_close is not None and (not isinstance(previous_close,(int,float)) or previous_close!=previous_close or abs(previous_close)==float('inf') or previous_close<=0)):
+                            previous_close = None
 
                         if isinstance(current_price,(int,float)) and not isinstance(current_price,bool) and current_price==current_price and abs(current_price)!=float('inf') and current_price>0:
                             vix_value = float(current_price)

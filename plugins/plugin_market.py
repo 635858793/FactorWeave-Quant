@@ -30,7 +30,8 @@ if str(project_root) not in sys.path:
 # R240-P0: CWE-918 SSRF 防御接入 (L323 download_url 远端可控)
 try:
     from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv_assert
-except Exception as _ssrf_import_error:  # fail-closed: 校验器不可用时拒绝下载, 旧版放行=SSRF
+except Exception as _ssrf_exc:  # fail-closed: 校验器不可用时拒绝下载, 旧版放行=SSRF
+    _ssrf_import_error = str(_ssrf_exc)
     class SSRFBlockedError(Exception): pass
     def _uv_assert(url, **kw):
         raise SSRFBlockedError(f"SSRF校验器不可用,拒绝下载: {_ssrf_import_error}")
@@ -132,13 +133,34 @@ def _metadata_from_dict(data):
                   max_framework_version='',tags=[])
     defaults.update({k:v for k,v in d.items() if k in defaults or k in
                      ('icon_path','documentation_url','support_url','changelog_url')})
-    if not defaults['name']: raise ValueError('插件元数据缺少 name')
+    for _sk in ('name','version','description','author','email','website','license','min_framework_version','max_framework_version'):
+        if defaults.get(_sk) is not None and not isinstance(defaults[_sk],str):
+            raise ValueError(f'插件元数据{_sk}须字符串')
+    for _lk in ('dependencies','tags'):
+        _lv=defaults.get(_lk)
+        if _lv is None: defaults[_lk]=[]
+        elif isinstance(_lv,(list,tuple)): defaults[_lk]=__import__('copy').deepcopy(list(_lv))
+        else: raise ValueError(f'插件元数据{_lk}须列表')
+    if not defaults['name'] or not defaults['name'].strip(): raise ValueError('插件元数据缺少 name')
+    defaults['name']=defaults['name'].strip()
     try:
         return PluginMetadata(**defaults)
     except TypeError:
         obj=PluginMetadata.__new__(PluginMetadata)
         for k,v in defaults.items(): setattr(obj,k,v)
         return obj
+
+def _response_json_capped(response, cap=5*1024*1024):
+    # 迭代145: 市场响应体上限,服务端灌爆内存防护;mock 无 content 时回退 .json()
+    _cl=(getattr(response,'headers',{}) or {}).get('content-length')
+    try:
+        if _cl is not None and int(_cl)>cap: raise Exception('插件市场响应过大')
+    except (TypeError,ValueError): pass
+    _content=getattr(response,'content',None)
+    if isinstance(_content,(bytes,bytearray)):
+        if len(_content)>cap: raise Exception('插件市场响应过大')
+        return json.loads(bytes(_content).decode('utf-8'))
+    return response.json()
 
 def _sha256_file(path):
     h=hashlib.sha256()
@@ -163,6 +185,22 @@ class PluginInfo:
         from core.bool_parsing import strict_bool
         self.verified = strict_bool(self.verified, default=False)
         self.featured = strict_bool(self.featured, default=False)
+        # 迭代145: 市场响应数值/身份校验,坏值不得进对话框格式化崩溃或假展示
+        import math as _m, re as _re
+        if isinstance(self.rating,bool) or not isinstance(self.rating,(int,float)) or not _m.isfinite(float(self.rating)) or not (0<=float(self.rating)<=5):
+            raise ValueError(f'插件 rating 非法: {self.rating!r}')
+        self.rating=float(self.rating)
+        for _f in ('file_size','download_count','rating_count'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0:
+                raise ValueError(f'插件 {_f} 非法: {_v!r}')
+        _sha=str(self.sha256 or '').strip().lower()
+        if _sha and not _re.fullmatch(r'[0-9a-f]{64}',_sha):
+            raise ValueError('插件 sha256 格式非法')
+        self.sha256=_sha
+        if not isinstance(self.download_url,str): raise ValueError('插件 download_url 非字符串')
+        if not isinstance(self.screenshots,list): self.screenshots=[]
+        self.screenshots=[str(x)[:2000] for x in self.screenshots[:20]]
     readme: str = ''
     changelog: str = ''
     verified: bool = False
@@ -197,6 +235,22 @@ class PluginMarketAPI:
             'User-Agent': 'FactorWeave-Quant/2.0 Plugin Market Client'
         })
 
+    def _request_json(self, method, path, params=None, json_body=None):
+        """钉IP请求市场API(strict):session二次解析=DNS重绑定面;base_url可指向内网亦拦。"""
+        from core.security.url_validator import safe_http_request
+        from urllib.parse import urlencode as _ue2
+        _url = f"{self.base_url}{path}"
+        if params:
+            _url += '?' + _ue2(params)
+        _status, _body = safe_http_request(
+            _url, method,
+            {'User-Agent': 'FactorWeave-Quant/2.0 Plugin Market Client'},
+            json_body, 15, 'strict', 5*1024*1024)
+        if _status >= 400:
+            raise Exception(f'插件市场HTTP {_status}')
+        import json as _json
+        return _json.loads(_body.decode('utf-8'))
+
     def search_plugins(self,
                        query: str = "",
                        category: Optional[PluginCategory] = None,
@@ -218,10 +272,14 @@ class PluginMarketAPI:
         Returns:
             插件列表和总数
         """
-        page=page if isinstance(page,int) and not isinstance(page,bool) and page>0 else 1
-        per_page=per_page if isinstance(per_page,int) and not isinstance(per_page,bool) and per_page>0 else 20
-        params = {'q': str(query)[:200], 'sort': sort_by if sort_by in ('popularity','rating','updated','name') else 'popularity',
-                  'page': min(page,10000), 'per_page': min(per_page,100)}
+        if isinstance(page,bool) or not isinstance(page,int) or not (1<=page<=10000):
+            raise ValueError(f'page须1..10000正整数: {page!r}')
+        if isinstance(per_page,bool) or not isinstance(per_page,int) or not (1<=per_page<=100):
+            raise ValueError(f'per_page须1..100正整数: {per_page!r}')
+        if sort_by not in ('popularity','rating','updated','name'):
+            raise ValueError(f'sort_by非法: {sort_by!r}')
+        params = {'q': str(query)[:200], 'sort': sort_by,
+                  'page': page, 'per_page': per_page}
 
         if category:
             params['category'] = category.value
@@ -229,17 +287,24 @@ class PluginMarketAPI:
             params['type'] = plugin_type.value
 
         try:
-            response = self.session.get(f"{self.base_url}/search", params=params, timeout=15, allow_redirects=False)
-            response.raise_for_status()
-
-            data = response.json()
+            data = self._request_json('GET', '/search', params=params)
             _items=data.get('plugins') if isinstance(data,dict) else None
             if not isinstance(_items,list): raise Exception('插件市场响应格式无效')
-            plugins = [PluginInfo.from_dict(item) for item in _items[:100] if isinstance(item,dict)]
+            plugins=[]; _seen=set()
+            for item in _items[:100]:
+                if not isinstance(item,dict): continue
+                try: _pi=PluginInfo.from_dict(item)
+                except Exception: continue
+                if category is not None and getattr(_pi.metadata,'category',None) is not None and str(getattr(_pi.metadata.category,'value',_pi.metadata.category)) != category.value: continue
+                if plugin_type is not None and getattr(_pi.metadata,'plugin_type',None) is not None and str(getattr(_pi.metadata.plugin_type,'value',_pi.metadata.plugin_type)) != plugin_type.value: continue
+                _k=(_pi.metadata.name,str(_pi.metadata.version))
+                if _k in _seen: continue
+                _seen.add(_k); plugins.append(_pi)
             _total=data.get('total')
-            return plugins, _total if isinstance(_total,int) and not isinstance(_total,bool) and _total>=0 else len(plugins)
+            _total=_total if isinstance(_total,int) and not isinstance(_total,bool) and _total>=0 else len(plugins)
+            return plugins, max(_total,len(plugins))
 
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"搜索插件失败: {e}")
 
     def get_plugin_details(self, plugin_id: str) -> PluginInfo:
@@ -253,13 +318,14 @@ class PluginMarketAPI:
             插件信息
         """
         try:
-            response = self.session.get(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}", timeout=15, allow_redirects=False)
-            response.raise_for_status()
+            data = self._request_json('GET', f"/{_urlquote(str(plugin_id),safe='')}")
+            if not isinstance(data,dict): raise Exception('插件详情响应格式无效')
+            _info=PluginInfo.from_dict(data)
+            if _info.metadata.name!=str(plugin_id):
+                raise Exception(f'插件详情身份不符: 请求 {plugin_id!r} 返回 {_info.metadata.name!r}')
+            return _info
 
-            data = response.json()
-            return PluginInfo.from_dict(data)
-
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"获取插件详情失败: {e}")
 
     def get_featured_plugins(self) -> List[PluginInfo]:
@@ -270,13 +336,21 @@ class PluginMarketAPI:
             精选插件列表
         """
         try:
-            response = self.session.get(f"{self.base_url}/featured", timeout=15, allow_redirects=False)
-            response.raise_for_status()
+            data = self._request_json('GET', '/featured')
+            _items=data.get('plugins') if isinstance(data,dict) else None
+            if not isinstance(_items,list): raise Exception('精选插件响应格式无效')
+            _out=[]; _seen=set()
+            for item in _items[:100]:
+                if not isinstance(item,dict): continue
+                try: _pi=PluginInfo.from_dict(item)
+                except Exception: continue
+                if _pi.featured is not True: continue  # 服务端塞非精选不照单展示
+                _k=(_pi.metadata.name,str(_pi.metadata.version))
+                if _k in _seen: continue
+                _seen.add(_k); _out.append(_pi)
+            return _out
 
-            data = response.json()
-            return [PluginInfo.from_dict(item) for item in data['plugins']]
-
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"获取精选插件失败: {e}")
 
     def get_categories(self) -> List[Dict[str, Any]]:
@@ -287,12 +361,12 @@ class PluginMarketAPI:
             分类列表
         """
         try:
-            response = self.session.get(f"{self.base_url}/categories", timeout=15, allow_redirects=False)
-            response.raise_for_status()
+            data = self._request_json('GET', '/categories')
+            _cats=data.get('categories') if isinstance(data,dict) else None
+            if not isinstance(_cats,list): raise Exception('插件分类响应格式无效')
+            return [c for c in _cats[:200] if isinstance(c,dict)]
 
-            return response.json()['categories']
-
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"获取分类失败: {e}")
 
     def rate_plugin(self, plugin_id: str, rating: int, review: str = "") -> bool:
@@ -307,19 +381,17 @@ class PluginMarketAPI:
         Returns:
             是否成功
         """
-        if isinstance(rating,bool) or not (1<=int(rating)<=5): raise ValueError('rating 1-5')
+        if isinstance(rating,bool) or not isinstance(rating,int) or not (1<=rating<=5): raise ValueError('rating须严格int 1-5,拒绝4.9截断')
         data = {
             'rating': int(rating),
             'review': review
         }
 
         try:
-            response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/rate", json=data, timeout=15, allow_redirects=False)
-            response.raise_for_status()
+            _data = self._request_json('POST', f"/{_urlquote(str(plugin_id),safe='')}/rate", json_body=data)
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_data.get('success') if isinstance(_data,dict) else False)
 
-            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((response.json() or {}).get('success'))
-
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"评分失败: {e}")
 
     def report_plugin(self, plugin_id: str, reason: str, description: str = "") -> bool:
@@ -340,12 +412,10 @@ class PluginMarketAPI:
         }
 
         try:
-            response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/report", json=data, timeout=15, allow_redirects=False)
-            response.raise_for_status()
+            _data = self._request_json('POST', f"/{_urlquote(str(plugin_id),safe='')}/report", json_body=data)
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_data.get('success') if isinstance(_data,dict) else False)
 
-            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((response.json() or {}).get('success'))
-
-        except requests.RequestException as e:
+        except Exception as e:
             raise Exception(f"举报失败: {e}")
 
 class PluginDownloader(QThread):
@@ -375,59 +445,85 @@ class PluginDownloader(QThread):
             os.makedirs(self.download_dir, exist_ok=True)
 
             # 下载文件
-            filename = f"{os.path.basename(str(self.plugin_info.metadata.name))}-{os.path.basename(str(self.plugin_info.metadata.version))}.zip"
+            import hashlib as _hl
+            _pid = str(getattr(self.plugin_info, 'id', '') or getattr(self.plugin_info.metadata, 'name', ''))
+            _tag = _hl.sha256(_pid.encode()).hexdigest()[:12]
+            filename = f"{os.path.basename(str(self.plugin_info.metadata.name))}-{os.path.basename(str(self.plugin_info.metadata.version))}-{_tag}.zip"
             file_path = os.path.join(self.download_dir, filename)
 
             # R240-P0 + 批次4: SSRF 校验 download_url 且重定向逐跳复检
             # (此前 requests 自动跟随, 公网 URL 可 302 到内网)
-            from core.security.url_validator import validate_redirect
+            from core.security.url_validator import validate_redirect, safe_urlopen
+            import urllib.error as _ue
             _url = self.plugin_info.download_url
             _assert_download_url_safe(_url)
             response = None
             for _hop in range(6):
-                response = requests.get(_url, stream=True, timeout=30,
-                                        allow_redirects=False)
-                if response.status_code in (301, 302, 303, 307, 308):
-                    _loc = response.headers.get('Location', '')
-                    _ok, _reason, _url, _ = validate_redirect(
-                        _url, _loc, {}, dns_resolve=True, mode="strict")
-                    response.close()
-                    if not _ok:
-                        raise Exception(f"插件下载重定向被 SSRF 防御拦截: {_reason}")
-                    continue
+                try:
+                    # 钉IP下载(strict):requests二次解析=DNS重绑定面
+                    response = safe_urlopen(_url, timeout=30, mode='strict')
+                except _ue.HTTPError as _he:
+                    if _he.code in (301, 302, 303, 307, 308):
+                        _loc = _he.headers.get('Location', '') if _he.headers else ''
+                        _ok, _reason, _url, _ = validate_redirect(
+                            _url, _loc, {}, dns_resolve=True, mode="strict")
+                        if not _ok:
+                            raise Exception(f"插件下载重定向被 SSRF 防御拦截: {_reason}")
+                        continue
+                    raise
                 break
             else:
                 raise Exception("插件下载重定向次数超限")
-            response.raise_for_status()
+            if response.status >= 400:
+                response.close()
+                raise Exception(f"插件下载HTTP {response.status}")
 
-            total_size = int(response.headers.get('content-length', 0))
+            try: total_size = int(response.headers.get('content-length', 0))
+            except (TypeError,ValueError): total_size = 0
+            if total_size<0: total_size=0
             expected_sha=(getattr(self.plugin_info,'sha256','') or '').strip().lower()
             if not expected_sha:
+                response.close()
                 raise Exception('插件缺少 sha256, 拒绝下载安装(信任门禁)')
             downloaded = 0
-            part_path=file_path+'.part'
+            import uuid as _uuid
+            part_path=file_path+f'.{_uuid.uuid4().hex}.part'
+            self._part_path=part_path; self._response=response
             with open(part_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
+                while True:
+                    chunk = response.read(8192)
                     if self.cancelled:
-                        f.close(); os.path.exists(part_path) and os.remove(part_path); return
-
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if downloaded > 200*1024*1024: raise Exception('plugin download too large')
-
-                        if total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
-                            self.progress_updated.emit(progress)
-
+                        f.close(); response.close()
+                        if os.path.exists(part_path): os.remove(part_path)
+                        self._part_path = None
+                        self.download_failed.emit('下载已取消')
+                        return
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded > 200*1024*1024: raise Exception('plugin download too large')
+                    if total_size > 0:
+                        progress = max(0,min(100,int((downloaded / total_size) * 100)))
+                        self.progress_updated.emit(progress)
+            response.close()
             if total_size and downloaded!=total_size: raise Exception(f'下载大小不一致 {downloaded}!={total_size}')
             if _sha256_file(part_path)!=expected_sha:
                 os.remove(part_path); raise Exception('插件 sha256 校验失败, 已删除')
-            os.replace(part_path,file_path)
+            os.replace(part_path,file_path); self._part_path=None
             self.download_completed.emit(file_path)
 
         except Exception as e:
+            _pp=getattr(self,'_part_path',None)
+            if _pp and os.path.exists(_pp):
+                try: os.remove(_pp)
+                except OSError: pass
             self.download_failed.emit(str(e))
+        finally:
+            _r=getattr(self,'_response',None)
+            if _r is not None:
+                try: _r.close()
+                except Exception: pass
 
     def cancel(self):
         """取消下载"""
@@ -468,7 +564,8 @@ class PluginInstaller:
         return name
 
     def install_plugin(self, plugin_file: str, expected_sha256: str = None,
-                       require_hash: bool = True) -> bool:
+                       require_hash: bool = True, expected_name: str = None,
+                       expected_version: str = None, delete_source: bool = False) -> bool:
         """安装: 哈希门禁 + 暂存解压验证 + 原子替换(失败保留旧版)。"""
         import tempfile
         staging=None; backup=None
@@ -482,6 +579,10 @@ class PluginInstaller:
             with zipfile.ZipFile(plugin_file, 'r') as zip_ref:
                 metadata = self._read_plugin_metadata(zip_ref)
             plugin_name = self._sanitize_plugin_name(metadata.name)
+            if expected_name and plugin_name!=self._sanitize_plugin_name(str(expected_name)):
+                raise Exception(f'插件身份不符: 期望 {expected_name!r} 包内 {metadata.name!r}')
+            if expected_version and str(metadata.version)!=str(expected_version):
+                raise Exception(f'插件版本不符: 期望 {expected_version!r} 包内 {metadata.version!r}')
             os.makedirs(self.plugins_dir, exist_ok=True)
             resolved_plugins_dir = os.path.realpath(self.plugins_dir)
             plugin_dir = os.path.join(self.plugins_dir, plugin_name)
@@ -502,8 +603,19 @@ class PluginInstaller:
             except Exception:
                 if backup and os.path.exists(backup): os.replace(backup,plugin_dir); backup=None
                 raise
-            if backup and os.path.exists(backup): shutil.rmtree(backup)
-            os.remove(plugin_file)
+            self.last_install_warning = None
+            if backup and os.path.exists(backup):
+                try:
+                    shutil.rmtree(backup)
+                except Exception as _e:
+                    self.last_install_warning = f'backup_cleanup_failed:{_e}'
+                    logger.warning(f"插件已安装但备份清理失败: {_e}")
+            if delete_source:
+                try:
+                    os.remove(plugin_file)
+                except Exception as _e:
+                    self.last_install_warning = f'source_cleanup_failed:{_e}'
+                    logger.warning(f"插件已安装但源文件清理失败: {_e}")
             return True
         except Exception as e:
             logger.error(f"安装插件失败: {e}"); return False
@@ -584,8 +696,14 @@ class PluginInstaller:
             插件元数据
         """
         try:
+            _info=zip_ref.getinfo('plugin.json')
+            if _info.file_size>1024*1024:
+                raise Exception(f'plugin.json 过大 {_info.file_size} 字节,拒绝解析')
             with zip_ref.open('plugin.json') as f:
-                data = json.load(f)
+                _raw=f.read(1024*1024+1)
+                if len(_raw)>1024*1024: raise Exception('plugin.json 过大,拒绝解析')
+                data = json.loads(_raw.decode('utf-8'))
+                if not isinstance(data,dict): raise Exception('plugin.json 非对象')
                 return _metadata_from_dict(data)
 
         except Exception as e:
@@ -607,7 +725,8 @@ class PluginMarket:
         self.api = PluginMarketAPI()
         self.installer = PluginInstaller(plugins_dir)
         from collections import OrderedDict as _OD
-        self.cache = _OD()
+        import threading as _th
+        self.cache = _OD(); self._cache_lock=_th.RLock()
 
         # 创建必要目录
         os.makedirs(plugins_dir, exist_ok=True)
@@ -625,8 +744,10 @@ class PluginMarket:
         """
         cache_key = self._get_cache_key("search", kwargs)
 
-        if cache_key in self.cache:
-            cache_data = self.cache[cache_key]
+        with self._cache_lock:
+            cache_data = self.cache.get(cache_key)
+            if cache_data is not None: self.cache.move_to_end(cache_key)
+        if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
@@ -637,11 +758,9 @@ class PluginMarket:
         if not plugins:
             return plugins, total
         import copy as _c
-        self.cache[cache_key] = {
-            'data': _c.deepcopy((plugins, total)),
-            'timestamp': datetime.now()
-        }
-        while len(self.cache) > 256: self.cache.popitem(last=False)
+        with self._cache_lock:
+            self.cache[cache_key] = {'data': _c.deepcopy((plugins, total)),'timestamp': datetime.now()}
+            while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins, total
 
@@ -657,8 +776,10 @@ class PluginMarket:
         """
         cache_key = self._get_cache_key("details", {"plugin_id": plugin_id})
 
-        if cache_key in self.cache:
-            cache_data = self.cache[cache_key]
+        with self._cache_lock:
+            cache_data = self.cache.get(cache_key)
+            if cache_data is not None: self.cache.move_to_end(cache_key)
+        if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
@@ -668,11 +789,9 @@ class PluginMarket:
         if plugin_info is None:
             return None
         import copy as _c
-        self.cache[cache_key] = {
-            'data': _c.deepcopy(plugin_info),
-            'timestamp': datetime.now()
-        }
-        while len(self.cache) > 256: self.cache.popitem(last=False)
+        with self._cache_lock:
+            self.cache[cache_key] = {'data': _c.deepcopy(plugin_info),'timestamp': datetime.now()}
+            while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugin_info
 
@@ -685,8 +804,10 @@ class PluginMarket:
         """
         cache_key = self._get_cache_key("featured", {})
 
-        if cache_key in self.cache:
-            cache_data = self.cache[cache_key]
+        with self._cache_lock:
+            cache_data = self.cache.get(cache_key)
+            if cache_data is not None: self.cache.move_to_end(cache_key)
+        if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
@@ -696,11 +817,9 @@ class PluginMarket:
             return plugins
         # 缓存结果
         import copy as _c
-        self.cache[cache_key] = {
-            'data': _c.deepcopy(plugins),
-            'timestamp': datetime.now()
-        }
-        while len(self.cache) > 256: self.cache.popitem(last=False)
+        with self._cache_lock:
+            self.cache[cache_key] = {'data': _c.deepcopy(plugins),'timestamp': datetime.now()}
+            while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins
 
@@ -718,7 +837,7 @@ class PluginMarket:
         downloader = PluginDownloader(plugin_info, download_dir)
         return downloader
 
-    def install_plugin(self, plugin_file: str, expected_sha256: str = None, require_hash: bool = True) -> bool:
+    def install_plugin(self, plugin_file: str, expected_sha256: str = None, require_hash: bool = True, **kw) -> bool:
         """
         安装插件
 
@@ -728,7 +847,7 @@ class PluginMarket:
         Returns:
             是否安装成功
         """
-        return self.installer.install_plugin(plugin_file, expected_sha256=expected_sha256, require_hash=require_hash)
+        return self.installer.install_plugin(plugin_file, expected_sha256=expected_sha256, require_hash=require_hash, **kw)
 
     def uninstall_plugin(self, plugin_name: str) -> bool:
         """
@@ -753,7 +872,7 @@ class PluginMarket:
 
         if os.path.exists(self.plugins_dir):
             for item in os.listdir(self.plugins_dir):
-            if item.startswith('.'): continue
+                if item.startswith('.'): continue
                 plugin_dir = os.path.join(self.plugins_dir, item)
                 if os.path.isdir(plugin_dir):
                     # 检查是否有plugin.json文件
@@ -777,7 +896,7 @@ class PluginMarket:
 
     def clear_cache(self):
         """清理缓存"""
-        self.cache.clear()
+        with self._cache_lock: self.cache.clear()
 
     def _get_cache_key(self, operation: str, params: Dict[str, Any]) -> str:
         """
@@ -790,7 +909,11 @@ class PluginMarket:
         Returns:
             缓存键
         """
-        key_data = f"{operation}:{json.dumps(params, sort_keys=True, default=lambda o: getattr(o,'value',str(o)))}"
+        def _tag(o):
+            if hasattr(o,'value') and type(o).__module__ != 'builtins':
+                return {'__enum__': f"{type(o).__name__}:{o.value}"}
+            return {'__obj__': f"{type(o).__name__}:{o}"}
+        key_data = f"{getattr(self.api,'base_url','')}:{operation}:{json.dumps(params, sort_keys=True, default=_tag)}"
         return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()
 
     def _is_cache_valid(self, timestamp: datetime, max_age: int = 300) -> bool:

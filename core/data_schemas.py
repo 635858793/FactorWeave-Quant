@@ -46,9 +46,9 @@ class FieldMapping:
         """应用字段转换"""
         try:
             # 处理空值
-            if pd.isna(value) or value is None or value == "":
+            if value is None or (not isinstance(value,(list,dict)) and pd.isna(value)) or value == "":
                 if self.default_value is not None:
-                    return self.default_value
+                    return self.default_value() if callable(self.default_value) else self.default_value
                 elif self.is_required:
                     raise ValueError(f"必需字段 {self.source_field} 为空")
                 else:
@@ -80,18 +80,34 @@ class FieldMapping:
         elif self.data_type == "str":
             return str(value).strip()
         elif self.data_type == "int":
-            return int(float(value))  # 先转float再转int，处理"10.0"这种情况
+            if isinstance(value,bool): raise ValueError('bool不是数值')
+            _f=float(value)
+            if _f!=_f or _f in (float('inf'),float('-inf')): raise ValueError('非有限数值')
+            return int(_f)
         elif self.data_type == "float":
-            return float(value)
+            if isinstance(value,bool): raise ValueError('bool不是数值')
+            _f=float(value)
+            if _f!=_f or _f in (float('inf'),float('-inf')): raise ValueError('非有限数值')
+            return _f
         elif self.data_type == "decimal":
+            if isinstance(value,bool): raise ValueError('bool不是数值')
             from decimal import Decimal
-            return Decimal(str(value))
+            _d=Decimal(str(value))
+            if not _d.is_finite(): raise ValueError('非有限数值')
+            return _d
         elif self.data_type == "datetime":
             return self._convert_datetime(value)
         elif self.data_type == "bool":
+            if isinstance(value, bool):
+                return value
             if isinstance(value, str):
-                return value.lower() in ('true', '1', 'yes', 'on', 'y')
-            return bool(value)
+                _v=value.strip().lower()
+                if _v in ('true','1','yes','on','y'): return True
+                if _v in ('false','0','no','off','n'): return False
+                raise ValueError(f'无法解析bool: {value!r}')
+            if isinstance(value,(int,float)) and value in (0,1):
+                return bool(value)
+            raise ValueError(f'无法解析bool: {value!r}')
         else:
             return value
 
@@ -106,12 +122,15 @@ class FieldMapping:
                 return datetime.strptime(value, self.format_pattern)
             else:
                 return pd.to_datetime(value)
-        elif isinstance(value, (int, float)):
-            # 时间戳转换
-            if value > 1e10:  # 毫秒时间戳
+        elif isinstance(value, (int, float)) and not isinstance(value,bool):
+            _iv=int(value)
+            if 19000101 <= _iv <= 21001231 and len(str(_iv))==8:
+                return pd.to_datetime(str(_iv), format='%Y%m%d')
+            if value > 1e10:
                 return pd.to_datetime(value, unit='ms')
-            else:  # 秒时间戳
+            elif value > 1e8:
                 return pd.to_datetime(value, unit='s')
+            raise ValueError(f'数字日期无法判定格式: {value!r}')
         else:
             return pd.to_datetime(value)
 
@@ -334,19 +353,25 @@ class StandardDataSchemas:
         self.schemas["standard_sector_fund_flow"] = schema
 
     def get_schema(self, schema_id: str) -> Optional[StandardDataSchema]:
-        """获取数据模式"""
-        return self.schemas.get(schema_id)
+        """获取数据模式(深拷贝,防外部毒化全局)"""
+        import copy as _copy
+        _s=self.schemas.get(schema_id)
+        return _copy.deepcopy(_s) if _s is not None else None
 
     def get_schema_by_type(self, asset_type: AssetType, data_type: DataType) -> Optional[StandardDataSchema]:
         """根据资产类型和数据类型获取数据模式"""
+        import copy as _copy
         for schema in self.schemas.values():
-            if schema.data_type == data_type:
-                return schema
+            if schema.data_type == data_type and schema.asset_type == asset_type:
+                return _copy.deepcopy(schema)
         return None
 
     def register_schema(self, schema: StandardDataSchema):
-        """注册新的数据模式"""
-        self.schemas[schema.schema_id] = schema
+        """注册新的数据模式(拒绝静默覆盖内置)"""
+        if schema.schema_id in self.schemas:
+            raise ValueError(f"schema已存在拒绝覆盖: {schema.schema_id}")
+        import copy as _copy
+        self.schemas[schema.schema_id] = _copy.deepcopy(schema)
         logger.info(f"注册数据模式: {schema.schema_id} - {schema.name}")
 
     def list_schemas(self) -> List[str]:
@@ -360,7 +385,8 @@ class StandardDataSchemas:
             return False, [f"未找到数据模式: {schema_id}"]
 
         errors = []
-
+        if data is None or len(data)==0:
+            return False, ["数据为空,不得判有效"]
         # 检查必需字段
         required_fields = schema.get_required_fields()
         missing_fields = [field for field in required_fields if field not in data.columns]
@@ -370,13 +396,14 @@ class StandardDataSchemas:
         # 检查数据类型
         for field_map in schema.fields:
             if field_map.source_field in data.columns:
-                try:
-                    # 尝试转换一行数据验证
-                    if len(data) > 0:
-                        test_value = data[field_map.source_field].iloc[0]
+                _bad=0; _first=None
+                for test_value in data[field_map.source_field].tolist():
+                    try:
                         field_map.apply_transform(test_value)
-                except Exception as e:
-                    errors.append(f"字段 {field_map.source_field} 数据类型错误: {e}")
+                    except Exception as e:
+                        _bad+=1; _first=_first or e
+                if _bad:
+                    errors.append(f"字段 {field_map.source_field} {_bad}行数据类型错误: {_first}")
 
         # 应用自定义验证器
         for validator in schema.custom_validators:

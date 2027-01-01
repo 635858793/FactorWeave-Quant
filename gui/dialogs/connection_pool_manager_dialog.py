@@ -173,9 +173,13 @@ class ConnectionPoolListWidget(QWidget):
                     if source == 'FactorWeaveAnalyticsDB' and 'pool_status' in pool_info:
                         # 从FactorWeaveAnalyticsDB的pool_status获取信息
                         pool_status = pool_info['pool_status']
-                        total = pool_status.get('pool_size', 0)
-                        active = pool_status.get('checked_out', 0)
-                        idle = pool_status.get('checked_in', 0)
+                        total = pool_status.get('pool_size')
+                        active = pool_status.get('checked_out')
+                        idle = pool_status.get('checked_in')
+                        if not all(isinstance(v,int) and not isinstance(v,bool) and v>=0 for v in (total,active,idle)):
+                            self.pool_table.setItem(row, 2, QTableWidgetItem("未评估"))
+                            for _c in (3,4,5): self.pool_table.setItem(row, _c, QTableWidgetItem("--"))
+                            continue
                         
                         # 状态
                         if total == 0:
@@ -437,17 +441,16 @@ class ConnectionPoolConfigWidget(QWidget):
             logger.error(f"加载配置失败: {e}")
     
     def refresh_status(self):
-        """刷新当前状态"""
         if not self.db:
-            return
-        
+            self.status_label.setText("当前状态: 未评估（未接入数据库）"); return
         try:
             status = self.db.get_pool_status()
-            pool_size = status.get('pool_size', 'N/A')
-            checked_out = status.get('checked_out', 0)
+            pool_size = status.get('pool_size', '未评估')
+            checked_out = status.get('checked_out', '未评估')
             self.status_label.setText(f"当前状态: 池大小={pool_size}, 活跃连接={checked_out}")
         except Exception as e:
             logger.error(f"刷新状态失败: {e}")
+            self.status_label.setText("当前状态: 未评估（刷新失败）")
     
     def apply_config(self):
         """应用配置"""
@@ -473,15 +476,13 @@ class ConnectionPoolConfigWidget(QWidget):
                 QMessageBox.warning(self, "配置错误", msg)
                 return
             
-            saved_pool = self.config_manager.save_pool_config(pool_config)
-            
             opt_config = DuckDBOptimizationConfig(
                 memory_limit_gb=self.memory_spin.value() or None,
                 threads=self.threads_spin.value() or None
             )
-            saved_opt = self.config_manager.save_optimization_config(opt_config)
-            
             if self.db.reload_pool(pool_config):
+                saved_pool = self.config_manager.save_pool_config(pool_config)
+                saved_opt = self.config_manager.save_optimization_config(opt_config)
                 if saved_pool and saved_opt:
                     self.status_label.setText("配置已成功应用！")
                     QMessageBox.information(self, "成功", "连接池配置已更新并立即生效！")
@@ -489,8 +490,8 @@ class ConnectionPoolConfigWidget(QWidget):
                     self.status_label.setText("已热重载但保存失败，重启后将丢失")
                     QMessageBox.warning(self, "部分成功", "配置已热重载生效，但持久化保存失败，重启后将丢失")
             else:
-                self.status_label.setText("应用失败: 热重载失败")
-                QMessageBox.critical(self, "应用失败", "连接池热重载失败")
+                self.status_label.setText("应用失败: 热重载失败（未落盘）")
+                QMessageBox.critical(self, "应用失败", "连接池热重载失败，未落盘")
                 
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
@@ -511,9 +512,9 @@ class ConnectionPoolConfigWidget(QWidget):
                 from core.database.connection_pool_config import ConnectionPoolConfig
                 default_config = ConnectionPoolConfig()
                 
-                saved = self.config_manager.save_pool_config(default_config) if self.config_manager else False
-                
+                saved = False
                 if self.db and self.db.reload_pool(default_config):
+                    saved = self.config_manager.save_pool_config(default_config) if self.config_manager else False
                     self.load_config()
                     if saved:
                         self.status_label.setText("已重置为默认配置")
@@ -522,7 +523,7 @@ class ConnectionPoolConfigWidget(QWidget):
                         self.status_label.setText("已重置生效但保存失败，重启后将丢失")
                         QMessageBox.warning(self, "部分成功", "已重置并生效，但持久化保存失败，重启后将丢失")
                 else:
-                    QMessageBox.warning(self, "重置失败", "连接池热重载失败，未生效")
+                    QMessageBox.warning(self, "重置失败", "连接池热重载失败，未生效未落盘")
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
                 show_user_error(self, "错误", e, context='重置失败:', level='critical')

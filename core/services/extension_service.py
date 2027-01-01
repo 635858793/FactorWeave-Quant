@@ -203,8 +203,10 @@ class ExtensionService(BaseService):
         Returns:
             是否注册成功
         """
+        if getattr(self,'_disposed',False): return False
         try:
             with self._lock:
+                _old=[e for e in self._extensions[extension_point] if e.name==name]
                 extension = Extension(
                     name=name,
                     extension_point=extension_point,
@@ -215,6 +217,7 @@ class ExtensionService(BaseService):
                     metadata=metadata
                 )
 
+                if _old: extension.enabled=_old[0].enabled
                 _lst=self._extensions[extension_point]
                 _replaced=any(e.name==name for e in _lst)
                 _lst[:]=[e for e in _lst if e.name!=name]
@@ -254,8 +257,10 @@ class ExtensionService(BaseService):
         Returns:
             是否注册成功
         """
+        if getattr(self,'_disposed',False): return False
         try:
             with self._lock:
+                _oldh=[h for h in self._hooks[extension_point] if h.name==name]
                 hook = Hook(
                     name=name,
                     hook_type=hook_type,
@@ -265,6 +270,7 @@ class ExtensionService(BaseService):
                     metadata=metadata
                 )
 
+                if _oldh: hook.enabled=_oldh[0].enabled
                 _hl=self._hooks[extension_point]
                 _replaced=any(h.name==name for h in _hl)
                 _hl[:]=[h for h in _hl if h.name!=name]
@@ -302,7 +308,7 @@ class ExtensionService(BaseService):
             所有扩展的执行结果列表
         """
         results = []
-
+        if getattr(self,'_disposed',False): return results
         with self._lock:
             # 检查扩展点是否启用
             if not self._extension_point_enabled.get(extension_point, True):
@@ -445,17 +451,16 @@ class ExtensionService(BaseService):
             }
 
     def dispose(self) -> None:
-        """释放资源"""
         try:
             with self._lock:
-                # 清理扩展
-                self._extensions.clear()
-                self._hooks.clear()
-                self._extension_point_enabled.clear()
-
-                logger.info("ExtensionService disposed successfully")
-
+                self._extensions.clear(); self._hooks.clear()
+                # 禁用墓碑保留,不清启用表防默认复活
+                for _k in list(self._extension_point_enabled): self._extension_point_enabled[_k]=False
+            try: super().dispose()
+            except Exception: self._disposed=True; self._initialized=False
+            logger.info("ExtensionService disposed successfully")
         except Exception as e:
+            self._disposed=True; self._initialized=False
             logger.error(f"Error disposing ExtensionService: {e}")
 
 

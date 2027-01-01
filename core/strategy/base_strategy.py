@@ -67,8 +67,50 @@ class StrategySignal:
     position_size: Optional[float] = None
     confidence_calibrated: bool = False  # 全仓无概率校准,恒False除非真校准接入
 
+    def __post_init__(self):
+        import math as _m
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError('StrategySignal.timestamp须datetime')
+        _now=datetime.now(self.timestamp.tzinfo) if getattr(self.timestamp,'tzinfo',None) else datetime.now()
+        if (self.timestamp-_now).total_seconds()>300:
+            raise ValueError('StrategySignal.timestamp未来拒绝')
+        if not isinstance(self.signal_type, SignalType):
+            raise ValueError('StrategySignal.signal_type须SignalType枚举')
+        for _f,_lo in (('price',0),('confidence',None)):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v):
+                raise ValueError(f'StrategySignal.{_f}须有限数')
+        if self.price <= 0: raise ValueError('StrategySignal.price须>0,零价拒绝(与下游适配器同门)')
+        if not (0 <= self.confidence <= 1): raise ValueError('StrategySignal.confidence须[0,1]未校准评分')
+        if not isinstance(self.metadata, dict): raise ValueError('StrategySignal.metadata须dict')
+        for _f in ('stop_loss','take_profit'):
+            _v=getattr(self,_f)
+            if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0):
+                raise ValueError(f'StrategySignal.{_f}须有限正数')
+        # 方向门与下游适配器一致:错边止损/止盈本体即拒,不落库后才爆
+        if self.signal_type in (SignalType.BUY, SignalType.STRONG_BUY,
+                                SignalType.SELL, SignalType.STRONG_SELL, SignalType.CLOSE_LONG):
+            if self.stop_loss is not None and self.stop_loss >= self.price:
+                raise ValueError('StrategySignal止损不低于现价方向错误拒绝')
+            if self.take_profit is not None and self.take_profit <= self.price:
+                raise ValueError('StrategySignal止盈不高于现价方向错误拒绝')
+        if self.signal_type == SignalType.CLOSE_SHORT:
+            if self.stop_loss is not None and self.stop_loss <= self.price:
+                raise ValueError('StrategySignal平空止损不高于现价方向错误拒绝')
+            if self.take_profit is not None and self.take_profit >= self.price:
+                raise ValueError('StrategySignal平空止盈不低于现价方向错误拒绝')
+        _ps=self.position_size
+        if _ps is not None and (isinstance(_ps,bool) or not isinstance(_ps,(int,float))
+                or not _m.isfinite(_ps) or _ps < 1 or int(_ps) != _ps or _ps > 10**9):
+            raise ValueError('StrategySignal.position_size须1..1e9整数股数或None(未定仓位)')
+        if not isinstance(self.strategy_name, str) or not self.strategy_name.strip():
+            raise ValueError('StrategySignal.strategy_name须非空字符串')
+        from core.bool_parsing import strict_bool as _sb
+        self.confidence_calibrated=_sb(self.confidence_calibrated)
+
     def to_dict(self) -> Dict[str, Any]:
-        """转换为字典格式"""
+        """转换为字典格式;dataclass可变,序列化前复验防构造后篡改绕门"""
+        self.__post_init__()
         return {
             'timestamp': self.timestamp.isoformat() if isinstance(self.timestamp, datetime) else str(self.timestamp),
             'signal_type': self.signal_type.value if isinstance(self.signal_type, SignalType) else str(self.signal_type),
@@ -96,6 +138,12 @@ class StrategyParameter:
     choices: Optional[List[Any]] = None
     required: bool = True
     default_value: Any = None  # 注册时默认值; value 是当前值, 两者不可混回显
+
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool as _sb
+        self.required = _sb(self.required, default=True)
+        if self.choices is not None and not isinstance(self.choices, (list, tuple, set, frozenset)):
+            raise ValueError('choices须list/tuple/set,字符串子串匹配拒绝')
 
     def validate(self, value: Any) -> bool:
         """验证参数值"""
@@ -191,8 +239,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
             return False
         try:
             _receipt = bus.publish(f"strategy.{event_type}", **data)
-            if _receipt is False or (isinstance(_receipt, dict) and (_receipt.get('errors') or _receipt.get('published') is False)):
-                self.last_publish_error = f"{event_type}: {_receipt['errors']} handler(s) failed"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(_receipt):
+                self.last_publish_error = f"{event_type}: undelivered {_receipt}"
                 logger.error(f"发布策略事件部分失败: {self.last_publish_error}")
                 return False
             self.last_publish_error = None
@@ -201,6 +250,29 @@ class BaseStrategy(ABC, ModeAwareMixin):
             self.last_publish_error = str(e)
             logger.error(f"发布策略事件失败: {e}")
             return False
+
+    @staticmethod
+    def _event_receipt_ok(_r, none_ok=False):
+        if _r is None:
+            return bool(none_ok)
+        if _r is True:
+            return True
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if isinstance(_r, (list, tuple)):
+            return len(_r) > 0 and all(BaseStrategy._event_receipt_ok(_x, none_ok=False) for _x in _r)
+        if isinstance(_r, dict):
+            if _r.get('error') or _r.get('errors'):
+                return False
+            if 'success' in _r:
+                return _ivb(_r.get('success')) and _sb(_r.get('success'))
+            return str(_r.get('status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
+        if hasattr(_r, 'success') or hasattr(_r, 'error') or hasattr(_r, 'errors') or hasattr(_r, 'status'):
+            if getattr(_r, 'error', None) or getattr(_r, 'errors', None):
+                return False
+            if hasattr(_r, 'success'):
+                return _ivb(_r.success) and _sb(_r.success)
+            return str(getattr(_r, 'status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
+        return _ivb(_r) and _sb(_r)
 
     def subscribe_event(self, event_type: str, handler: Callable) -> str:
         """订阅事件
@@ -221,7 +293,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
             raise RuntimeError('同handler重复订阅拒绝,防事件双发')
         if sum(len(v) for v in self._event_handlers.values()) >= 1000:
             raise RuntimeError('事件订阅超上限拒绝')
-        bus.subscribe(f"strategy.{event_type}", handler)
+        _receipt = bus.subscribe(f"strategy.{event_type}", handler)
+        if not self._event_receipt_ok(_receipt, none_ok=True):
+            raise RuntimeError(f'订阅回执失败,拒绝假报订阅成功: {_receipt!r}')
         if event_type not in self._event_handlers:
             self._event_handlers[event_type] = []
         self._event_handlers[event_type].append((subscription_id, handler))
@@ -244,7 +318,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
                         return False  # 总线不可用不得假报取消成功
                     if bus is not None:
                         try:
-                            bus.unsubscribe(f"strategy.{event_type}", _h)
+                            _receipt = bus.unsubscribe(f"strategy.{event_type}", _h)
+                            if not self._event_receipt_ok(_receipt, none_ok=False):
+                                return False  # 回执strict失败保留记录可重试
                         except Exception as e:
                             logger.error(f"取消订阅失败: {e}")
                             return False
@@ -352,7 +428,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
         param = self.parameters[name]
         if param.validate(value):
+            _old=param.value
             param.value = float(value) if param.param_type is float else __import__('copy').deepcopy(value)
+            _ok,_errs=self.validate_parameters()
+            if not _ok:
+                param.value=_old; return False
             self.last_updated = datetime.now()
             self._clear_cache()
             return True
@@ -378,6 +458,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 errors.append(
                     f"Parameter '{name}' has invalid value: {param.value}")
 
+        for _a,_b in (('short_period','long_period'),('fast_period','slow_period')):
+            if _a in self.parameters and _b in self.parameters:
+                _va,_vb=self.parameters[_a].value,self.parameters[_b].value
+                if isinstance(_va,(int,float)) and isinstance(_vb,(int,float)) and not _va<_vb:
+                    errors.append(f"Parameter '{_a}' must be < '{_b}'")
         return len(errors) == 0, errors
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
@@ -399,7 +484,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
     def validate_data(self, data: pd.DataFrame) -> Tuple[bool, List[str]]:
         """验证输入数据"""
         errors = []
+        if data is None or not hasattr(data,'columns'):
+            return False, ["Data is None or not a DataFrame"]
         required_columns = self.get_required_columns()
+        if data.columns.has_duplicates:
+            return False, ["Duplicate column names"]
 
         for col in required_columns:
             if col not in data.columns:
@@ -411,6 +500,8 @@ class BaseStrategy(ABC, ModeAwareMixin):
             import numpy as _np
             for col in required_columns:
                 if col in data.columns:
+                    if col in ('open','high','low','close','volume') and (str(data[col].dtype)=='bool' or any(isinstance(_x,bool) for _x in data[col].tolist())):
+                        errors.append(f"Column '{col}' has bool values"); continue
                     _v = _np.asarray(data[col], dtype=float) if col in ('open','high','low','close','volume') else None
                     if _v is not None:
                         if not _np.all(_np.isfinite(_v)):
@@ -419,6 +510,29 @@ class BaseStrategy(ABC, ModeAwareMixin):
                             errors.append(f"Column '{col}' has non-positive prices")
                         elif col == 'volume' and _np.any(_v < 0):
                             errors.append("Column 'volume' has negative values")
+            if all(c in data.columns for c in ('open','high','low','close')):
+                try:
+                    _o,_h,_l,_c=(data[c].astype(float) for c in ('open','high','low','close'))
+                    if ((_h<_l)|(_h<_o)|(_h<_c)|(_l>_o)|(_l>_c)).any():
+                        errors.append("OHLC inconsistency (high/low vs open/close)")
+                except Exception as _e:
+                    errors.append(f"OHLC check failed: {_e}")
+            _id_seen=set()
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if _idc in data.columns:
+                    _raw=data[_idc]
+                    _ids=_raw.astype(str).str.strip()
+                    _bad=_raw.isna()|(_ids=='')|(_ids.str.lower().isin(('nan','none','<na>')))
+                    _ids=_ids[~_bad]
+                    if _bad.any() or len(_ids)==0 or _ids.nunique()!=1:
+                        errors.append(f"Identity column '{_idc}' missing or multi-symbol panel")
+                    else:
+                        _id_seen.add(_ids.iloc[0].upper())
+            if len(_id_seen)>1:
+                # 裸码与带市场后缀可匹配(600000 vs 600000.SH合法),双边带市场不一致才冲突
+                from core.symbol_identity import identity_conflict as _ic
+                if _ic(sorted(_id_seen)):
+                    errors.append(f"Identity columns conflict: {sorted(_id_seen)}")
             if data.index.has_duplicates:
                 errors.append("Index has duplicates")
             if not data.index.is_monotonic_increasing:
@@ -432,11 +546,50 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 _valid = _idx[_idx.notna()]
                 if len(_valid) and (_valid > _pd.Timestamp.now()).any():
                     errors.append("Index has future timestamps")
-                if _idx.isna().any() and len(_valid):
+                if _idx.isna().any():
                     errors.append(
                         f"Index has {int(_idx.isna().sum())} unparseable timestamps")
             except Exception as _e:
                 errors.append(f"Index timestamp check failed: {_e}")
+            # 多时间轴互核:索引与 date/datetime/timestamp 等列逐行相等,
+            # 陈旧列不得被新鲜索引掩盖(反之亦然)
+            try:
+                import pandas as _pd3
+                _axes = {}
+                if isinstance(data.index, _pd3.DatetimeIndex):
+                    _axes['index'] = _pd3.Series(data.index)
+                for _dc in ('date', 'datetime', 'timestamp', 'trade_date'):
+                    if _dc in data.columns:
+                        _col = data[_dc]
+                        if _pd3.api.types.is_numeric_dtype(_col) and not _pd3.api.types.is_bool_dtype(_col):
+                            _axes[_dc] = _pd3.to_datetime(_col.astype(str), format='%Y%m%d', errors='coerce')
+                        else:
+                            _axes[_dc] = _pd3.to_datetime(_col, errors='coerce')
+                _items = list(_axes.items())
+                for _an, _ax in _items:
+                    if _ax.isna().any():
+                        errors.append(f"Time axis '{_an}' has unparseable timestamps")
+                    elif _ax.duplicated().any() or not _ax.is_monotonic_increasing:
+                        errors.append(f"Time axis '{_an}' duplicated or not monotonic increasing")
+                    else:
+                        _mx = _pd3.Timestamp(_ax.max())
+                        _now = _pd3.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else _pd3.Timestamp.now()
+                        if _mx > _now:
+                            errors.append(f"Time axis '{_an}' has future timestamps")
+                if len(_items) > 1:
+                    _rn, _ref = _items[0]
+                    def _norm3(_s):
+                        _d = _pd3.DatetimeIndex(_s)
+                        return _d.tz_convert('UTC').tz_localize(None) if _d.tz is not None else _d
+                    for _an, _ax in _items[1:]:
+                        if _ref.isna().any() or _ax.isna().any():
+                            continue
+                        _a, _b = _pd3.DatetimeIndex(_ref), _pd3.DatetimeIndex(_ax)
+                        if (_a.tz is None) != (_b.tz is None) or len(_a) != len(_b) \
+                                or not (_norm3(_a).values == _norm3(_b).values).all():
+                            errors.append(f"Time axes conflict: '{_an}' vs '{_rn}'逐行不一致")
+            except Exception as _e:
+                errors.append(f"Time axes cross-check failed: {_e}")
         return len(errors) == 0, errors
 
     def get_strategy_info(self):
@@ -529,6 +682,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
             with open(filepath, 'r', encoding='utf-8') as f:
                 config = json.load(f)
 
+            if not isinstance(config, dict):
+                return False
+            _unk_top=set(config)-{'name','type','parameters','metadata','created_at','last_updated','version','description'}
+            if _unk_top:
+                logger.warning(f"load_config未知顶层键拒绝假应用: {sorted(_unk_top)}"); return False
             if config.get('name') not in (None, self.name) or config.get('type') not in (None, self.strategy_type.value):
                 logger.warning(f"load_config策略身份不匹配拒绝: {config.get('name')}/{config.get('type')}")
                 return False
@@ -545,13 +703,26 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 if name not in self.parameters:
                     logger.warning(f"load_config未知参数拒绝: {name}")
                     return False
+                if isinstance(param_config, dict):
+                    _unk_p=set(param_config)-{'value','min_value','max_value','choices','required','description','type','name'}
+                    if _unk_p:
+                        logger.warning(f"load_config参数{name}未知字段拒绝: {sorted(_unk_p)}"); return False
+                    for _rk in ('min_value','max_value'):
+                        if _rk in param_config and param_config[_rk] != getattr(self.parameters[name],_rk,None):
+                            logger.warning(f"load_config参数{name}.{_rk}与现行范围不一致拒绝假应用"); return False
                 _v = param_config.get('value') if isinstance(param_config, dict) else None
                 if not self.parameters[name].validate(_v):
                     logger.warning(f"load_config参数非法拒绝: {name}={_v!r}")
                     return False
                 _pending[name] = _v
+            _old={n:self.parameters[n].value for n in _pending}
             for name, _v in _pending.items():
                 self.parameters[name].value = _v
+            _ok,_errs=self.validate_parameters()
+            if not _ok:
+                for _n,_v in _old.items(): self.parameters[_n].value=_v
+                logger.warning(f"load_config跨参数校验失败原子拒绝: {_errs}")
+                return False
 
             # 加载元数据
             self.metadata.update(config.get('metadata', {}))
@@ -569,9 +740,10 @@ class BaseStrategy(ABC, ModeAwareMixin):
         # 基于数据哈希和参数生成缓存键
         _dims = f"{list(data.columns)}|{[str(d) for d in data.dtypes]}|{data.shape}|{data.index.dtype}|{list(data.index.astype(str))}"
         data_hash = hashlib.md5(
-            (_dims + str(data.values.tobytes())).encode(), usedforsecurity=False).hexdigest()[:16]
+            (_dims.encode()+pd.util.hash_pandas_object(data,index=True).values.tobytes()), usedforsecurity=False).hexdigest()[:16]
+        _ident = f"{sorted((str(k),str(v)) for k,v in (getattr(data,'attrs',{}) or {}).items())}|{sorted((str(k),str(v)) for k,v in (self.metadata or {}).items())}|{sorted((str(k),str(v)) for k,v in vars(self).items() if k not in ('_cache',) and not callable(v))}"
         params_hash = hashlib.md5(
-            str(self.get_parameters_dict()).encode(), usedforsecurity=False).hexdigest()
+            (str(self.get_parameters_dict())+_ident).encode(), usedforsecurity=False).hexdigest()
         return f"{type(self).__module__}.{type(self).__qualname__}:{self.name}_{data_hash}_{params_hash}"
 
     def _clear_cache(self):

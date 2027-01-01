@@ -135,7 +135,7 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
                 total=max_retries,
                 backoff_factor=retry_backoff_factor,
                 status_forcelist=[429, 500, 502, 503, 504],
-                method_whitelist=["HEAD", "GET", "OPTIONS", "POST"]
+                allowed_methods=["HEAD", "GET", "OPTIONS"]  # urllib3>=2已移除method_whitelist;POST非幂等不自动重试
             )
 
             adapter = HTTPAdapter(
@@ -419,9 +419,16 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         _p = {k: v for k, v in (params or {}).items()
               if str(k).lower() not in ('signature', 'sign', 'timestamp', 'recvwindow')}
         _h = _hl.sha256(_json.dumps(headers or {}, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        # 账户指纹:config api_key+session默认认证头哈希入键,切换账号不串缓存(不落明文)
+        _auth = {str(k).lower(): str(v) for k, v in dict(getattr(getattr(self, 'session', None), 'headers', {}) or {}).items()
+                 if str(k).lower() in ('x-api-key', 'authorization', 'api-key', 'apikey')}
+        _acct = _hl.sha256(_json.dumps(
+            {'api_key': str((getattr(self, 'config', {}) or {}).get('api_key') or ''),
+             'base_url': str((getattr(self, 'config', {}) or {}).get('base_url') or ''),
+             'auth_headers': _auth}, sort_keys=True).encode()).hexdigest()[:12]
         _b = _hl.sha256(_json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:12] if data else ''
-        param_str = '&'.join(f"{k}={v}" for k, v in sorted(_p.items()))
-        return f"{method.upper()} {url}?{param_str}#h={_h}#b={_b}"
+        param_str = _hl.sha256(_json.dumps(_p, sort_keys=True, default=str).encode()).hexdigest()[:16]  # 参数注入不碰撞
+        return f"{method.upper()} {url}?{param_str}#h={_h}#b={_b}#a={_acct}"
 
     def _generate_signature(self, message: str, secret: str) -> str:
         """

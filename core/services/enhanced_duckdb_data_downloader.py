@@ -327,6 +327,14 @@ class EnhancedDuckDBDataDownloader:
             Dict: 更新结果统计
         """
         logger.info("开始增量更新所有数据")
+        if isinstance(max_symbols,bool) or not isinstance(max_symbols,int) or not (1 <= max_symbols <= 10000):
+            return {'kline_updated':0,'fundamental_updated':0,'errors':[f'max_symbols须1..10000正整数: {max_symbols!r}']}
+        if symbols is not None:
+            if isinstance(symbols,str) or not isinstance(symbols,(list,tuple)):
+                return {'kline_updated':0,'fundamental_updated':0,'errors':['symbols须列表']}
+            if len(symbols)==0:
+                return {'kline_updated':0,'fundamental_updated':0,'errors':['symbols为空,no-op不扩全量'],'degraded':True}
+            symbols=list(symbols)[:max_symbols]
 
         # 获取股票列表
         if not symbols:
@@ -1006,10 +1014,13 @@ class EnhancedDuckDBDataDownloader:
             query = "SELECT DISTINCT code FROM stock_list WHERE market_filter IS NULL OR market_filter = 'all'"
 
             result = self.duckdb_operations.execute_query(db_path, query)
-            df = result.data if hasattr(result, 'data') else result
-            if getattr(result, 'success', True) is False:
-                logger.error(f"股票列表查询失败: {result.error_message}")
-                return pd.DataFrame()
+            df = result.data if hasattr(result, 'data') else (result.get('data') if isinstance(result, dict) else result)
+            _succ = result.get('success') if isinstance(result, dict) else getattr(result, 'success', None)
+            if not __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(_succ):
+                _err = getattr(result, 'error_message', None) or (result.get('error') if isinstance(result, dict) else None) or 'success_not_true'
+                logger.error(f"股票列表查询失败: {_err}")
+                _e = pd.DataFrame(); _e.attrs.update(error=str(_err), stale=True)
+                return _e
             return df if df is not None and not df.empty else pd.DataFrame()
 
         except Exception as e:
@@ -1098,17 +1109,26 @@ class EnhancedDuckDBDataDownloader:
             for field in required_fields:
                 data[field] = pd.to_numeric(data[field], errors='coerce')
 
-            # 异常值过滤
-            data = data.dropna(subset=required_fields)
-            data = data[(data['high'] >= data['low']) &
-                        (data['high'] >= data['open']) &
-                        (data['high'] >= data['close']) &
-                        (data['low'] <= data['open']) &
-                        (data['low'] <= data['close']) &
-                        (data['volume'] >= 0)]
-
-            # 添加股票代码
-            data['symbol'] = symbol
+            # 身份列已有须全行与请求一致,禁止覆写错票
+            from core.symbol_identity import symbols_match as _sm
+            for _idc in ('symbol','code','stock_code','ts_code'):
+                if _idc in data.columns:
+                    _raw=data[_idc]; _ids=_raw.astype(str).str.strip()
+                    if _raw.isna().any() or (_ids=='').any() or not all(_sm(_v, symbol) for _v in set(_ids)):
+                        logger.warning(f"下载身份列{_idc}与请求{symbol}冲突整批拒绝")
+                        return pd.DataFrame()
+            import numpy as _np
+            for _fc in required_fields+(['amount'] if 'amount' in data.columns else []):
+                data[_fc]=pd.to_numeric(data[_fc],errors='coerce')
+            _bad=data[required_fields].isna().any(axis=1)
+            for _fc in ('open','high','low','close'):
+                _bad|=(~_np.isfinite(data[_fc]))|(data[_fc]<=0)
+            _bad|=(~_np.isfinite(data['volume']))|(data['volume']<0)
+            if 'amount' in data.columns: _bad|=(~_np.isfinite(data['amount']))|(data['amount']<0)
+            _bad|=(data['high']<data['low'])|(data['high']<data['open'])|(data['high']<data['close'])|(data['low']>data['open'])|(data['low']>data['close'])
+            data=data[~_bad].copy()
+            if 'symbol' not in data.columns:
+                data['symbol'] = symbol
 
             return data
 
@@ -1362,6 +1382,29 @@ class EnhancedDuckDBDataDownloader:
             if 'adj_type' not in prepared.columns:
                 prepared['adj_type'] = 'none'  # R5: PK/冲突列必需
 
+            # 落库前硬门:身份/周期/时间/OHLC/量额与请求一致,错票不贴标
+            import numpy as _np2
+            from core.symbol_identity import symbols_match as _sm2
+            _raw=prepared['symbol']; _ids=_raw.astype(str).str.strip()
+            if _raw.isna().any() or (_ids=='').any() or not all(_sm2(_v, symbol) for _v in set(_ids)):
+                logger.warning(f"落库身份与请求{symbol}冲突整批拒绝"); return pd.DataFrame()
+            from ..plugin_types import Period as _Period
+            _want_freq=_Period.to_duckdb_frequency(period)
+            if set(prepared['frequency'].astype(str))!={str(_want_freq)}:
+                logger.warning(f"落库frequency与请求{period}冲突整批拒绝"); return pd.DataFrame()
+            _ts=pd.to_datetime(prepared['timestamp'],errors='coerce')
+            if _ts.isna().any() or _ts.duplicated().any() or (_ts>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                logger.warning("落库时间坏/重复/未来整批拒绝"); return pd.DataFrame()
+            prepared['timestamp']=_ts
+            for _fc in ('open','high','low','close','volume'):
+                if _fc not in prepared.columns: return pd.DataFrame()
+                prepared[_fc]=pd.to_numeric(prepared[_fc],errors='coerce')
+            _bad=prepared[['open','high','low','close','volume']].isna().any(axis=1)
+            for _fc in ('open','high','low','close'): _bad|=(~_np2.isfinite(prepared[_fc]))|(prepared[_fc]<=0)
+            _bad|=(~_np2.isfinite(prepared['volume']))|(prepared['volume']<0)
+            _bad|=(prepared['high']<prepared['low'])|(prepared['high']<prepared['open'])|(prepared['high']<prepared['close'])|(prepared['low']>prepared['open'])|(prepared['low']>prepared['close'])
+            if _bad.any():
+                logger.warning(f"落库OHLC/量坏行{int(_bad.sum())}整批拒绝"); return pd.DataFrame()
             # 3. 仅保留表结构存在的列
             kline_columns = {
                 'symbol', 'data_source', 'timestamp', 'frequency',
@@ -1531,6 +1574,20 @@ class EnhancedDuckDBDataDownloader:
             return not (isinstance(v,float) and not _math.isfinite(v))
         if not _finite(config):
             raise ValueError('config含非有限数值')
+        _known={'batch_size','max_workers','retry_count','retry_delay','timeout','skip_weekends','skip_holidays','conflict_resolution'}
+        if set(config)-_known:
+            raise ValueError(f'未知配置键拒绝假应用: {sorted(set(config)-_known)}')
+        for _k,_lo,_hi in (('batch_size',1,100000),('retry_count',0,20)):
+            if _k in config and (isinstance(config[_k],bool) or not isinstance(config[_k],int) or not (_lo<=config[_k]<=_hi)):
+                raise ValueError(f'{_k}须整数[{_lo},{_hi}]')
+        for _k in ('retry_delay','timeout'):
+            if _k in config and (isinstance(config[_k],bool) or not isinstance(config[_k],(int,float)) or not _math.isfinite(config[_k]) or config[_k]<=0 or config[_k]>3600):
+                raise ValueError(f'{_k}须有限正数<=3600')
+        for _k in ('skip_weekends','skip_holidays'):
+            if _k in config and not isinstance(config[_k],bool):
+                raise ValueError(f'{_k}须bool,字符串false不启用')
+        if 'conflict_resolution' in config and config['conflict_resolution'] not in ('replace','ignore','fail'):
+            raise ValueError('conflict_resolution须replace/ignore/fail')
         _new_executor=None
         if 'max_workers' in config:
             _mw=config['max_workers']
@@ -1679,6 +1736,11 @@ def get_enhanced_duckdb_downloader(uni_plugin_manager: UniPluginDataManager = No
     """获取增强DuckDB数据下载器实例"""
     global _enhanced_duckdb_downloader
 
+    if _enhanced_duckdb_downloader is not None:
+        if uni_plugin_manager is not None and \
+                _enhanced_duckdb_downloader.uni_plugin_manager is not uni_plugin_manager:
+            raise RuntimeError('EnhancedDuckDBDataDownloader单例已绑其他uni_plugin_manager,拒绝静默串绑')
+        return _enhanced_duckdb_downloader
     if _enhanced_duckdb_downloader is None:
         if uni_plugin_manager is None:
             raise ValueError("首次创建需要提供 uni_plugin_manager")
@@ -1715,6 +1777,17 @@ def get_enhanced_duckdb_downloader(uni_plugin_manager: UniPluginDataManager = No
 
 
 def cleanup_enhanced_duckdb_downloader():
-    """清理增强DuckDB数据下载器"""
+    """清理增强DuckDB数据下载器:真关停旧实例,不只置None留僵尸"""
     global _enhanced_duckdb_downloader
-    _enhanced_duckdb_downloader = None
+    _inst, _enhanced_duckdb_downloader = _enhanced_duckdb_downloader, None
+    if _inst is not None:
+        _cleanup = getattr(_inst, 'cleanup', None)
+        if callable(_cleanup):
+            _r = _cleanup()
+            if _r is not None and hasattr(_r, '__await__'):
+                import asyncio as _aio
+                try:
+                    _aio.get_running_loop()
+                    _aio.ensure_future(_r)
+                except RuntimeError:
+                    _aio.run(_r)

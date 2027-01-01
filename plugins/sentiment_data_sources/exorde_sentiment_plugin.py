@@ -270,10 +270,10 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 self._safe_log("info", f"成功获取 {len(sentiment_data)} 项Exorde情绪数据")
 
                 return SentimentResponse(
-                    success=True,
+                    success=composite_score is not None,
                     data=sentiment_data,
                     composite_score=composite_score,
-                    data_quality="real" if api_key and not use_free_tier else "simulated",
+                    data_quality=("real" if api_key and not use_free_tier else "simulated") if composite_score is not None else "degraded",
                     update_time=datetime.now()
                 )
             else:
@@ -326,16 +326,10 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     data = response.json()
                     if data and 'sentiment_data' in data:
                         for item in data['sentiment_data']:
-                            emotion_scores = {
-                                'joy': item.get('joy', 0.0),
-                                'anger': item.get('anger', 0.0),
-                                'fear': item.get('fear', 0.0),
-                                'sadness': item.get('sadness', 0.0),
-                                'surprise': item.get('surprise', 0.0),
-                                'disgust': item.get('disgust', 0.0),
-                                'trust': item.get('trust', 0.0),
-                                'anticipation': item.get('anticipation', 0.0)
-                            }
+                            _keys=('joy','anger','fear','sadness','surprise','disgust','trust','anticipation')
+                            if not isinstance(item,dict) or any(k not in item for k in _keys):
+                                continue
+                            emotion_scores = {k: item.get(k) for k in _keys}
 
                             sentiment_items = self._create_sentiment_data_from_emotions(emotion_scores, "Exorde-Real")
                             sentiment_data.extend(sentiment_items)
@@ -413,6 +407,11 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             logger.warning(f"Exorde情绪数据: emotion_scores为空(source={source})，无法创建情绪数据")
             return []
 
+        import math as _m
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) or not (0<=v<=1) for v in emotion_scores.values()):
+            return []
+        if all(v==0 for v in emotion_scores.values()):
+            return []
         sentiment_data = []
         emotion_threshold = self.get_config("emotion_threshold", 0.3)
 
@@ -425,12 +424,12 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             indicator_name="市场情绪光谱",
             value=round(dominant_score, 2),
             status=f"{status}({dominant_emotion})",
-            change=0.0,
+            change=None,
             signal=signal,
             suggestion=f"市场主导情绪为{dominant_emotion}({dominant_score:.1f}%)，建议{signal}",
             timestamp=datetime.now(),
             source=source,
-            score=0.75
+            score=round(max(0.0,min(1.0,dominant_score/100.0)),4)  # 未校准规则权重
         )
         sentiment_data.append(spectrum_data)
 
@@ -442,12 +441,12 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 indicator_name="情绪强度指数",
                 value=round(strong_emotion_score, 2),
                 status=f"检测到{len(strong_emotions)}种强情绪",
-                change=0.0,
+                change=None,
                 signal="情绪波动" if len(strong_emotions) >= 4 else "情绪稳定",
                 suggestion=f"市场情绪复杂度: {len(strong_emotions)}种强情绪",
                 timestamp=datetime.now(),
                 source=source,
-                score=0.70
+                score=round(max(0.0,min(1.0,strong_emotion_score/100.0)),4)
             )
             sentiment_data.append(intensity_data)
 

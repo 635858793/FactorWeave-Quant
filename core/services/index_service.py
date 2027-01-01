@@ -44,13 +44,15 @@ class IndexService(CacheableService, ConfigurableService):
             logger.warning(f"IndexService 初始化失败: {e}")
     
     def _ensure_initialized(self):
+        if getattr(self,'_disposed',False):
+            raise RuntimeError(f'{type(self).__name__}已dispose,普通读取不得隐式复活')
         if not self._initialized:
             self.initialize()
     
     def get_index_list(self, market: Optional[str] = None) -> List[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"index_list_{market}"
+        cache_key = "|".join(["index_list_", f"{len(str(market))}:{market}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)
@@ -102,9 +104,10 @@ class IndexService(CacheableService, ConfigurableService):
     
     def get_kline_data(self, index_code: str, period: str = 'D', 
                        count: int = 365) -> pd.DataFrame:
+        count = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(count, allow_zero=False)  # iter178
         self._ensure_initialized()
         
-        cache_key = f"index_kline_{index_code}_{period}_{count}"
+        cache_key = "|".join(["index_kline_", f"{len(str(index_code))}:{index_code}", f"{len(str(period))}:{period}", f"{len(str(count))}:{count}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             cached_result = cached_result.copy()
@@ -149,17 +152,22 @@ class IndexService(CacheableService, ConfigurableService):
     def get_index_info(self, index_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"index_info_{index_code}"
+        cache_key = "|".join(["index_info_", f"{len(str(index_code))}:{index_code}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)
         
         try:
             index_list = self.get_index_list()
-            for idx in index_list:
-                if idx.get('code') == index_code or idx.get('symbol') == index_code:
-                    self.set_to_cache(cache_key, idx)
-                    return idx
+            _cands=[idx for idx in index_list if isinstance(idx,dict) and (idx.get('code') == index_code or idx.get('symbol') == index_code)]
+            _markets={str(c.get('market')) for c in _cands if c.get('market')}
+            if len(_cands)>1 and len(_markets)>1:
+                self.last_error='index_identity_ambiguous'; return None
+            for idx in _cands:
+                if idx.get('degraded') or idx.get('partial') or idx.get('error'):
+                    continue
+                self.set_to_cache(cache_key, idx)
+                return __import__('copy').deepcopy(idx)
             
             for idx in self._get_default_index_list(None):
                 if idx.get('code') == index_code:
@@ -197,7 +205,7 @@ class IndexService(CacheableService, ConfigurableService):
     
     def get_index_components(self, index_code: str) -> List[Dict[str, Any]]:
         self._ensure_initialized()
-        cache_key = f"index_components_{index_code}"
+        cache_key = "|".join(["index_components_", f"{len(str(index_code))}:{index_code}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)
@@ -206,9 +214,9 @@ class IndexService(CacheableService, ConfigurableService):
         if self._unified_data_manager and hasattr(self._unified_data_manager, 'get_index_components'):
             try:
                 components = self._unified_data_manager.get_index_components(index_code)
-                if components:
-                    self.set_to_cache(cache_key, components)
-                    return components
+                if components and isinstance(components,list) and not any(not isinstance(c,dict) or c.get('degraded') or c.get('partial') or c.get('error') or (c.get('index_code') and str(c.get('index_code'))!=str(index_code)) for c in components):
+                    self.set_to_cache(cache_key, __import__('copy').deepcopy(components))
+                    return __import__('copy').deepcopy(components)
             except Exception as e:
                 logger.error(f"获取指数成分股失败: {index_code}, {e}")
                 self.last_error = str(e)
@@ -225,6 +233,11 @@ class IndexService(CacheableService, ConfigurableService):
             if kline_df is not None and not kline_df.empty:
                 latest = kline_df.iloc[-1]
                 _open = latest.get('open'); _close = latest.get('close')
+                import math as _m
+                try: _open=float(_open); _close=float(_close)
+                except (TypeError,ValueError): return None
+                if isinstance(latest.get('open'),bool) or isinstance(latest.get('close'),bool) or not (_m.isfinite(_open) and _m.isfinite(_close)) or _open<=0 or _close<=0:
+                    return None
                 return {
                     'code': index_code,
                     'name': self.get_index_info(index_code).get('name', index_code) if self.get_index_info(index_code) else index_code,
@@ -237,7 +250,7 @@ class IndexService(CacheableService, ConfigurableService):
                     'pct_change': ((_close - _open) / _open * 100) if _open else None,
                     'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
                     'is_realtime': False,
-                    'stale': bool(kline_df.attrs.get('stale')),
+                    'stale': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:

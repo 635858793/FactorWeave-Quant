@@ -323,7 +323,7 @@ class EnhancedBatchAnalysisMixin:
                 self._post_to_ui(self._on_enhanced_batch_analysis_finished)
 
             except Exception as e:
-                self._post_to_ui(lambda: self._add_batch_log(f"批量分析错误: {str(e)}"))
+                self._post_to_ui(lambda es=str(e): self._add_batch_log(f"批量分析错误: {es}"))
                 self._post_to_ui(self._reset_batch_ui_state)
 
         self._batch_analysis_running = True
@@ -765,6 +765,9 @@ class EnhancedBatchAnalysisMixin:
     def _update_batch_results_statistics(self):
         """更新批量分析结果统计"""
         if not self.enhanced_batch_results:
+            for _a in ('batch_total_combinations_label','batch_profitable_combinations_label','batch_best_return_label','batch_worst_return_label','batch_avg_return_label','batch_best_sharpe_label'):
+                _w=getattr(self,_a,None)
+                if _w is not None: _w.setText('--')
             return
 
         total_combinations = len(self.enhanced_batch_results)
@@ -782,22 +785,25 @@ class EnhancedBatchAnalysisMixin:
             self.batch_best_sharpe_label.setText("N/A")
             return
 
-        profitable_combinations = len(
-            [r for r in valid if r['return_rate'] > 0])
-
-        returns = [r['return_rate'] for r in valid]
-        sharpe_ratios = [r['sharpe_ratio'] for r in valid]
-
-        best_return = max(returns)
-        worst_return = min(returns)
+        import math as _m
+        def _fin(v): return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
+        returns = [r['return_rate'] for r in valid if _fin(r.get('return_rate'))]
+        sharpe_ratios = [r['sharpe_ratio'] for r in valid if _fin(r.get('sharpe_ratio'))]
+        if not returns:
+            self.batch_profitable_combinations_label.setText('--')
+            for _a in ('batch_best_return_label','batch_worst_return_label','batch_avg_return_label','batch_best_sharpe_label'):
+                getattr(self,_a).setText('N/A')
+            return
+        profitable_combinations = len([v for v in returns if v > 0])
+        best_return = max(returns); worst_return = min(returns)
         avg_return = sum(returns) / len(returns)
-        best_sharpe = max(sharpe_ratios)
+        best_sharpe = max(sharpe_ratios) if sharpe_ratios else None
 
         self.batch_profitable_combinations_label.setText(str(profitable_combinations))
         self.batch_best_return_label.setText(f"{best_return:.2%}")
         self.batch_worst_return_label.setText(f"{worst_return:.2%}")
         self.batch_avg_return_label.setText(f"{avg_return:.2%}")
-        self.batch_best_sharpe_label.setText(f"{best_sharpe:.2f}")
+        self.batch_best_sharpe_label.setText(f"{best_sharpe:.2f}" if best_sharpe is not None else "N/A")
 
     def _sort_batch_results(self, sort_key):
         """排序批量分析结果"""

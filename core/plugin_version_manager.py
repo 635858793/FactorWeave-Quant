@@ -34,7 +34,15 @@ class PluginVersion:
     is_compatible: bool = True
     
     def __post_init__(self):
-        if not self.is_valid_version(self.version):
+        from core.bool_parsing import strict_bool as _sb
+        self.is_compatible = _sb(self.is_compatible)
+        if not isinstance(self.changelog, list):
+            self.changelog = []
+        self.changelog = [str(x)[:500] for x in self.changelog[:100]]
+        if not isinstance(self.dependencies, dict):
+            self.dependencies = {}
+        self.dependencies = {str(k)[:100]: str(v)[:100] for k, v in list(self.dependencies.items())[:100]}
+        if not isinstance(self.version, str) or not self.is_valid_version(self.version):
             logger.warning(f"无效的版本格式: {self.version}")
     
     @staticmethod
@@ -364,10 +372,17 @@ class PluginVersionManager:
         try:
             storage_file = self._storage_dir / "versions.json"
             if storage_file.exists():
+                if storage_file.stat().st_size > 5*1024*1024:
+                    logger.error("versions.json超5MB拒绝加载")
+                    return
                 with open(storage_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                    if not isinstance(data, dict):
+                        logger.error("versions.json结构非法拒绝加载")
+                        return
                     
-                    for plugin_name, version_data in data.get('versions', {}).items():
+                    for plugin_name, version_data in list((data.get('versions') or {}).items())[:1000]:
+                        if not isinstance(version_data, dict): continue
                         version = PluginVersion(
                             plugin_name=plugin_name,
                             version=version_data.get('version', '1.0.0'),
@@ -379,9 +394,10 @@ class PluginVersionManager:
                         )
                         self._versions[plugin_name] = version
                     
-                    for plugin_name, history_data in data.get('history', {}).items():
+                    for plugin_name, history_data in list((data.get('history') or {}).items())[:1000]:
                         history = []
-                        for version_data in history_data:
+                        for version_data in (history_data[-10:] if isinstance(history_data, list) else []):
+                            if not isinstance(version_data, dict): continue
                             version = PluginVersion(
                                 plugin_name=plugin_name,
                                 version=version_data.get('version', '1.0.0'),

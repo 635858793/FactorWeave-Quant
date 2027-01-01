@@ -58,10 +58,15 @@ class TaskExecutor:
         self._task_queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=1000)
         self._seq=__import__('itertools').count()
         self._seen_ids={}  # 有序dict作幂等窗口,按入队序淘汰
-        self._max_workers = (
-            config.max_workers if config and hasattr(config, 'max_workers') else 4)
+        _mw = config.max_workers if config and hasattr(config, 'max_workers') else 4
+        if isinstance(_mw,bool) or not isinstance(_mw,int) or not (1<=_mw<=64):
+            raise ValueError(f'max_workers 须为1-64整数: {_mw!r}')
+        self._max_workers = _mw
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(self._max_workers)
         self._scheduler_task: Optional[asyncio.Task] = None
+        # 调度循环真心跳:未启动为 None(不编造),启动/每轮空闲等待都刷新,
+        # 健康端点 active 须有心跳才不 500。
+        self.last_heartbeat: Optional[datetime] = None
         self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
         # 排队任务原件: loop 更换 (如 TestClient 每请求新 loop / 服务重启
         # 同进程复用 executor) 时据此重建队列, 任务不丢不假 pending。
@@ -71,10 +76,13 @@ class TaskExecutor:
         from collections import OrderedDict as _OD
         self._cancel_requested=_OD()  # 有界墓碑,与_seen_ids同窗口防ID复用误杀
         self._stopping=False
+        import threading as _th
+        self._state_lock=_th.RLock()  # enqueue/stop串行,停机TOCTOU不假PENDING
         
         # 统计信息
         self.total_executed = 0
         self.total_failed = 0
+        self.total_cancelled = 0
         self.total_time = 0.0
         
         logger.info("任务执行器初始化完成")
@@ -93,6 +101,9 @@ class TaskExecutor:
         """终态统一写入+修剪:多路径直写曾绕过容量修剪无界增长"""
         if task_id not in self.completed_tasks:
             self.completed_tasks[task_id] = result
+            _st = getattr(result, 'status', None)
+            if str(getattr(_st,'value',_st)) == 'cancelled':
+                self.total_cancelled = getattr(self,'total_cancelled',0) + 1  # 终态恰好计一次,运行中取消不假零
         while len(self.completed_tasks) > cap:
             self.completed_tasks.pop(next(iter(self.completed_tasks)), None)
         # 按结果规模再修剪:大kdata结果不得按条数长期驻留
@@ -132,7 +143,6 @@ class TaskExecutor:
                         task_id=tid, status=TaskStatus.CANCELLED,
                         error="event loop replaced",
                         completed_at=datetime.now()))
-                    self.total_failed += 1
                 del self.running_tasks[tid]
             for tid, item in list(self._pending_items.items()):
                 if tid not in self.queued_tasks:
@@ -146,6 +156,7 @@ class TaskExecutor:
         self._bound_loop = loop
         self._stopping = False  # 真重启:旧子任务已在stop时取消登记
         if self._scheduler_task is None or self._scheduler_task.done():
+            self.last_heartbeat = datetime.now()  # 同步置心跳,健康端点不抢跑 500
             self._scheduler_task = asyncio.create_task(self._priority_scheduler())
             logger.info("优先级任务调度器已启动")
         elif self._scheduler_task.cancelling():
@@ -158,6 +169,10 @@ class TaskExecutor:
             _old.add_done_callback(_restart)
     
     def stop_scheduler(self):
+        with self._state_lock:
+            return self._stop_scheduler_locked()
+
+    def _stop_scheduler_locked(self):
         """停止调度器: 取消子任务/排队等待者, 不假报已停(子任务终态由其回调落)"""
         self._stopping=True
         for _t in list(self._child_tasks):
@@ -179,18 +194,22 @@ class TaskExecutor:
                      task_data: Dict[str, Any], priority: int = 5,
                      timeout: int = 300,
                      future: Optional["asyncio.Future"] = None) -> None:
+        task_id = task_id.strip() if isinstance(task_id, str) else task_id
+        with self._state_lock:
+            return self._enqueue_task_locked(task_id, task_type, task_data, priority, timeout, future)
+
+    def _enqueue_task_locked(self, task_id: str, task_type: TaskType,
+                     task_data: Dict[str, Any], priority: int = 5,
+                     timeout: int = 300,
+                     future: Optional["asyncio.Future"] = None) -> None:
         """
         同步校验并入队 (R8)。校验/重复/队列满当场抛错, 调用方不得假报
         已接收; 成功返回时任务已登记为 PENDING 且可查状态。
         """
-        if not isinstance(task_id, str) or not task_id or len(task_id) > MAX_TASK_ID_LEN:
+        if not isinstance(task_id, str) or not task_id.strip() or len(task_id) > MAX_TASK_ID_LEN:
             raise ValueError(f"duplicate/empty task_id: {task_id!r}")
-        if task_id not in self._seen_ids:
-            # ID已淘汰出幂等窗口合法复用:旧取消墓碑不得幽灵误杀
-            _cr = getattr(self, '_cancel_requested', None)
-            if _cr is not None:
-                _cr.pop(task_id, None)
-            self.completed_tasks.pop(task_id, None)
+        if not isinstance(task_type, TaskType):
+            raise ValueError(f"task_type 须为TaskType枚举: {task_type!r}")
         if task_id in self._seen_ids or task_id in self.queued_tasks \
                 or task_id in self.running_tasks:
             raise DuplicateTaskError(f"duplicate/empty task_id: {task_id!r}")
@@ -206,6 +225,11 @@ class TaskExecutor:
         task_data = copy.deepcopy(task_data)  # 入队快照,外部改写不得毒化执行
         if len(self.queued_tasks) >= MAX_QUEUED_TASKS:
             raise TaskQueueFullError("task queue full")
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if getattr(self, '_scheduler_task', None) is None:
+                raise RuntimeError('无运行事件循环且调度器未启动,拒绝入队假pending')
         self.start_scheduler()
         self._seen_ids[task_id]=True
         while len(self._seen_ids) > 10000:
@@ -217,6 +241,10 @@ class TaskExecutor:
         except asyncio.QueueFull:
             self._seen_ids.pop(task_id,None)
             raise TaskQueueFullError("task queue full") from None
+        # 校验全过且真入队后才清旧终态/墓碑,入队失败不销毁历史
+        _cr = getattr(self, '_cancel_requested', None)
+        if _cr is not None: _cr.pop(task_id, None)
+        self.completed_tasks.pop(task_id, None)
         self._pending_items[task_id] = item
         self.queued_tasks[task_id] = {
             "task_type": task_type,
@@ -237,9 +265,22 @@ class TaskExecutor:
 
     async def _priority_scheduler(self):
         """优先级调度器主循环"""
+        async def _heartbeat_loop():
+            while True:
+                self.last_heartbeat = datetime.now()
+                await asyncio.sleep(5.0)
+        _hb = asyncio.create_task(_heartbeat_loop())
+        try:
+            await self._scheduler_loop()
+        finally:
+            _hb.cancel()
+
+    async def _scheduler_loop(self):
         while True:
             try:
+                self.last_heartbeat = datetime.now()
                 priority, _seq, task_id, task_type, task_data, timeout, future = await self._task_queue.get()
+                self.last_heartbeat = datetime.now()
                 # 取消 tombstone:排队取消后item仍在队列,调度器不得再执行
                 if task_id in self._cancel_requested or task_id in self.completed_tasks \
                         or task_id not in self._pending_items:
@@ -260,7 +301,7 @@ class TaskExecutor:
                                 self.queued_tasks.pop(task_id,None); self._pending_items.pop(task_id,None)
                                 result=TaskResult(task_id=task_id,status=TaskStatus.CANCELLED,
                                     error='queue deadline expired',completed_at=datetime.now())
-                                self._store_completed(task_id,result); self.total_failed+=1
+                                self._store_completed(task_id,result)
                             else:
                                 result = await self._execute_task_internal(
                                     task_id, task_type, task_data, _remain
@@ -309,6 +350,8 @@ class TaskExecutor:
                                      task_data: Dict[str, Any],
                                      timeout: int = 300) -> TaskResult:
         """内部任务执行（被调度器调用）"""
+        if task_id in self.completed_tasks:
+            return self.completed_tasks[task_id]  # 已终态不执行副作用
         started_at = datetime.now()
         self.queued_tasks.pop(task_id, None)
         self._pending_items.pop(task_id, None)
@@ -357,11 +400,11 @@ class TaskExecutor:
                         self.running_tasks.pop(_tid,None)
                         logger.warning(f"僵尸任务真结束: {_tid}")
                     _inner.add_done_callback(_zombie_done)
-                    # 等真结束再释放信号量/落终态, 不假终止
-                    try:
-                        await _inner
-                    except Exception:
-                        pass
+                    # 等真结束再释放信号量/落终态, 不假终止;取消不得打断等待提前释放
+                    while not _inner.done():
+                        try: await asyncio.shield(_inner)
+                        except asyncio.CancelledError: continue
+                        except Exception: break
                 raise
 
             completed_at = datetime.now()
@@ -371,11 +414,14 @@ class TaskExecutor:
             # 非 completed 内层结果不得外层报 COMPLETED、不得计成功。
             inner_status = result.get("status") if isinstance(result, dict) else None
             inner_error = result.get("error") if isinstance(result, dict) else None
-            not_saved = isinstance(result, dict) and result.get("saved_to_db") is False
-            if inner_error or not_saved or (
+            _sv=result.get("saved_to_db") if isinstance(result,dict) else None
+            not_saved = isinstance(result, dict) and "saved_to_db" in result and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_sv)
+            _succ=result.get("success") if isinstance(result,dict) else None
+            _inner_failed=_succ is not None and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_succ)
+            if inner_error or not_saved or _inner_failed or (
                     inner_status is not None and inner_status != "completed"):
                 error_msg = str(inner_error or (
-                    "saved_to_db=False" if not_saved
+                    "saved_to_db=False" if not_saved else "inner success=False" if _inner_failed
                     else f"inner status: {inner_status}"))
                 task_result = TaskResult(
                     task_id=task_id,
@@ -386,7 +432,7 @@ class TaskExecutor:
                     completed_at=completed_at,
                     execution_time=execution_time
                 )
-                self.total_failed += 1
+                if task_id not in self.completed_tasks: self.total_failed += 1
                 logger.warning(f"任务内层未成功: {task_id}, {error_msg}")
             else:
                 task_result = TaskResult(
@@ -397,8 +443,9 @@ class TaskExecutor:
                     completed_at=completed_at,
                     execution_time=execution_time
                 )
-                self.total_executed += 1
-                self.total_time += execution_time
+                if task_id not in self.completed_tasks:
+                    self.total_executed += 1
+                    self.total_time += execution_time
                 logger.info(f"任务完成: {task_id}, 耗时: {execution_time:.2f}秒")
             
         except asyncio.TimeoutError:
@@ -408,15 +455,18 @@ class TaskExecutor:
             error_msg = f"任务执行超时（{timeout}秒）"
             logger.error(f"任务超时: {task_id}")
             
+            # 模型契约:timeout_unknown 不得带 completed_at(结果未知,非真完成时刻);
+            # 带 completed_at 会被校验器拒绝抛 ValidationError,finally 误落 CANCELLED
             task_result = TaskResult(
                 task_id=task_id,
                 status=TaskStatus.TIMEOUT_UNKNOWN,
                 error=error_msg+"(底层已结束,结果未知禁止自动重跑)",
                 started_at=started_at,
-                completed_at=completed_at,
+                completed_at=None,
                 execution_time=execution_time
             )
-            self.total_failed += 1
+            if task_id not in self.completed_tasks:
+                self.total_failed += 1
         except Exception as e:
             completed_at = datetime.now()
             execution_time = (completed_at - started_at).total_seconds()
@@ -433,8 +483,8 @@ class TaskExecutor:
                 completed_at=completed_at,
                 execution_time=execution_time
             )
-            
-            self.total_failed += 1
+            if task_id not in self.completed_tasks:
+                self.total_failed += 1
         
         finally:
             # 清理运行中的任务
@@ -484,7 +534,9 @@ class TaskExecutor:
             return {"task_type": "data_import", "status": "failed",
                     "error": "symbols须为代码列表", "imported_count": 0, "total_records": 0}
         # 去重保序:重复导入重复计数/重复行;上限防无界任务
-        symbols = list(dict.fromkeys(str(x).strip() for x in symbols if str(x).strip()))
+        if any(not isinstance(x,str) or not x.strip() for x in symbols):
+            return {"task_type":"data_import","status":"failed","error":"symbols须非空字符串列表拒绝字符串化造假","imported_count":0,"total_records":0}
+        symbols = list(dict.fromkeys(x.strip() for x in symbols))
         if len(symbols) > 5000:
             return {"task_type": "data_import", "status": "failed",
                     "error": f"symbols超上限5000: {len(symbols)}",
@@ -507,7 +559,9 @@ class TaskExecutor:
             
             imported_count = 0
             total_records = 0
+            total_cells = 0
             failed_symbols = []
+            partial_symbols = []
             all_kdata_list = []
             
             for symbol in symbols:
@@ -533,23 +587,95 @@ class TaskExecutor:
                         logger.warning(f"导入{symbol}超总行数上限200000拒绝物化")
                     else:
                         # 验标的:provider返错票不得覆写symbol列贴对票标签入库
-                        _sc = next((c for c in ('symbol', 'code', 'stock_code') if c in kdata.columns), None)
-                        if _sc is not None:
-                            _syms = {str(v).strip().split('.')[0].split('_')[0] for v in kdata[_sc].dropna().unique()}
-                            if _syms and _syms != {str(symbol).strip().split('.')[0].split('_')[0]}:
-                                failed_symbols.append(symbol)
-                                logger.warning(f"导入{symbol}标的不一致拒绝: {_syms}")
-                                continue
+                        _idcols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code') if c in kdata.columns]
+                        if not _idcols:
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}无标的列身份不可证拒绝"); continue
+                        from core.symbol_identity import symbols_match as _sm
+                        if any(not _sm(v, symbol) for c in _idcols for v in kdata[c]):
+                            failed_symbols.append(symbol)
+                            logger.warning(f"导入{symbol}身份列冲突/错票/无身份行拒绝")
+                            continue
+                        _numcols=[c for c in ('open','high','low','close','volume','amount','turnover') if c in kdata.columns]
+                        if any(str(kdata[c].dtype)=='bool' or any(isinstance(v,bool) for v in kdata[c]) for c in _numcols):
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}bool数值列拒绝冒充1.0"); continue
+                        if len(kdata.columns) > 64 or len(kdata) * len(kdata.columns) > 2_000_000 or total_cells + len(kdata)*len(kdata.columns) > 2_000_000:
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}列数/单元格超预算拒绝"); continue
                         _at=getattr(kdata,'attrs',{}) or {}
                         from core.bool_parsing import strict_bool as _sb
                         if _at.get('error') or _sb(_at.get('degraded')) or _sb(_at.get('partial')) or _sb(_at.get('stale')) or _at.get('complete') is False:
                             failed_symbols.append(symbol); logger.warning(f"导入{symbol}降级数据拒绝completed: {_at}"); continue
-                        _tc=next((c for c in ('datetime','date','timestamp') if c in kdata.columns),None)
-                        _times=pd.to_datetime(kdata[_tc],errors='coerce') if _tc else (pd.Series(kdata.index) if isinstance(kdata.index,pd.DatetimeIndex) else None)
+                        # 全时间列互核:datetime/date/timestamp/trade_date 与
+                        # DatetimeIndex 任一存在都须可解析且彼此一致,
+                        # 不只查首列放行其余列未来/错位
+                        _time_sources={}; _tz_sources=set()
+                        for _c in ('datetime','date','timestamp','trade_date'):
+                            if _c in kdata.columns:
+                                _parsed=pd.to_datetime(kdata[_c],errors='coerce')
+                                if getattr(_parsed.dtype,'tz',None) is not None:
+                                    _tz_sources.add(_c)
+                                    _parsed=_parsed.dt.tz_convert('UTC').dt.tz_localize(None)
+                                _time_sources[_c]=_parsed.reset_index(drop=True)
+                        if isinstance(kdata.index,pd.DatetimeIndex):
+                            _idx=pd.Series(kdata.index)
+                            if getattr(_idx.dtype,'tz',None) is not None:
+                                _tz_sources.add('__index__')
+                                _idx=_idx.dt.tz_convert('UTC').dt.tz_localize(None)
+                            _time_sources['__index__']=_idx.reset_index(drop=True)
+                        _tc=next((c for c in ('datetime','date','timestamp','trade_date') if c in _time_sources),None)
+                        _times=_time_sources.get(_tc) if _tc else _time_sources.get('__index__')
+                        _time_bad=False
+                        if not _time_sources or _times is None:
+                            _time_bad=True
+                        else:
+                            for _name,_src in _time_sources.items():
+                                if _src.isna().any() or _src.duplicated().any() or not _src.is_monotonic_increasing:
+                                    _time_bad=True; break
+                                # 未来容忍收紧至300s(仓内口径),不再容忍1天;
+                                # tz 源已归一 UTC naive 用 UTC now,naive 源用本地 now
+                                _now=pd.Timestamp.now(tz='UTC').tz_localize(None) if _name in _tz_sources else pd.Timestamp.now()
+                                if (_src>_now+pd.Timedelta(seconds=300)).any():
+                                    _time_bad=True; break
+                            if not _time_bad and len(_time_sources)>1:
+                                _ref=_times
+                                for _name,_src in _time_sources.items():
+                                    if _src is _ref:
+                                        continue
+                                    _ref_midnight=bool((_ref==_ref.dt.normalize()).all())
+                                    _src_midnight=bool((_src==_src.dt.normalize()).all())
+                                    if _ref_midnight or _src_midnight:
+                                        _same=(_ref.dt.normalize().values==_src.dt.normalize().values).all()
+                                    else:
+                                        _same=(_ref.values==_src.values).all()
+                                    if not _same:
+                                        _time_bad=True; break
                         _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
+                        _va=[c for c in ('volume','amount','turnover') if c in kdata.columns]
+                        if any(not (pd.to_numeric(kdata[c],errors='coerce').notna() & __import__('numpy').isfinite(pd.to_numeric(kdata[c],errors='coerce')) & (pd.to_numeric(kdata[c],errors='coerce')>=0)).all() for c in _va):
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}量额坏行拒绝"); continue
                         import numpy as _np
-                        if _times is None or _times.isna().any() or _times.duplicated().any() or (_times>pd.Timestamp.now()+pd.Timedelta(days=1)).any() or len(_ohlc)<4 or any(not (pd.to_numeric(kdata[c],errors='coerce').notna() & _np.isfinite(pd.to_numeric(kdata[c],errors='coerce')) & (pd.to_numeric(kdata[c],errors='coerce')>0)).all() for c in _ohlc) or (_sc is not None and not _syms):
+                        if _time_bad or _times is None or _times.isna().any() or _times.duplicated().any() or len(_ohlc)<4 or any(not (pd.to_numeric(kdata[c],errors='coerce').notna() & _np.isfinite(pd.to_numeric(kdata[c],errors='coerce')) & (pd.to_numeric(kdata[c],errors='coerce')>0)).all() for c in _ohlc):
                             failed_symbols.append(symbol); logger.warning(f"导入{symbol}坏行/未来/重复拒绝"); continue
+                        _o,_h,_l,_c=(pd.to_numeric(kdata[x],errors='coerce') for x in ('open','high','low','close'))
+                        if not ((_h>=_l)&(_h>=_o)&(_h>=_c)&(_l<=_o)&(_l<=_c)).all():
+                            failed_symbols.append(symbol); logger.warning(f"导入{symbol}OHLC关系坏行拒绝"); continue
+                        if start_date or end_date:
+                            _lo=pd.to_datetime(start_date,errors='coerce') if start_date else None
+                            _hi=pd.to_datetime(end_date,errors='coerce') if end_date else None
+                            if (start_date and pd.isna(_lo)) or (end_date and pd.isna(_hi)):
+                                failed_symbols.append(symbol); continue
+                            _mask=pd.Series(True,index=kdata.index)
+                            if _lo is not None: _mask &= (_times.values>=_lo)
+                            if _hi is not None: _mask &= (_times.values<=_hi+pd.Timedelta(days=1)-pd.Timedelta(seconds=1))
+                            if not _mask.all():
+                                kdata=kdata[_mask.values]; _times=_times[_mask.values]
+                                if kdata.empty:
+                                    failed_symbols.append(symbol); continue
+                        if start_date or end_date:
+                            _actual_lo=_times.min(); _actual_hi=_times.max()
+                            _gap_lo=(_actual_lo-_lo).days if _lo is not None and pd.notna(_lo) else 0
+                            _gap_hi=(_hi-_actual_hi).days if _hi is not None and pd.notna(_hi) else 0
+                            if _gap_lo>15 or _gap_hi>15:
+                                partial_symbols.append({'symbol':symbol,'requested_start':str(start_date),'requested_end':str(end_date),'actual_start':str(_actual_lo)[:10],'actual_end':str(_actual_hi)[:10]})
                         kdata_with_meta = kdata.copy()
                         kdata_with_meta['symbol'] = symbol
                         kdata_with_meta['data_source'] = data_source
@@ -563,6 +689,7 @@ class TaskExecutor:
                         all_kdata_list.append(kdata_with_meta)
                         imported_count += 1
                         total_records += len(kdata)
+                        total_cells += len(kdata) * len(kdata.columns)
                         logger.debug(f"导入 {symbol}: {len(kdata)}条记录")
                 
                 except Exception as e:
@@ -578,13 +705,21 @@ class TaskExecutor:
                 # 转换为dict列表（可JSON序列化）
                 # 注意：大数据量时可能需要分批返回或使用其他传输方式
                 serializable_data = combined_data.to_dict('records')
+                import math as _m
+                _nan_cleaned=0
+                for _row in serializable_data:
+                    for _k,_v in list(_row.items()):
+                        if isinstance(_v,float) and not _m.isfinite(_v):
+                            _row[_k]=None; _nan_cleaned+=1
+                if _nan_cleaned and not partial_symbols:
+                    partial_symbols.append({'symbol':'*','nonfinite_cells_cleaned':_nan_cleaned})
                 logger.info(f"准备返回{len(serializable_data)}条记录给主系统保存")
             
             # 无一导入成功=failed; 部分失败=degraded (外层传播为 FAILED,
             # 但 kdata 仍随结果返回供主系统保存已到手部分)。
             if not symbols or imported_count == 0:
                 inner_status = "failed"
-            elif failed_symbols:
+            elif failed_symbols or partial_symbols:
                 inner_status = "degraded"
             else:
                 inner_status = "completed"
@@ -595,6 +730,8 @@ class TaskExecutor:
                 "failed_count": len(failed_symbols),
                 "failed_symbols": failed_symbols[:100],
                 "failed_symbols_truncated": len(failed_symbols) > 100,
+                "partial_symbols": partial_symbols[:100],
+                "degraded": bool(failed_symbols or partial_symbols),
                 "total_records": total_records,
                 "data_source": data_source,
                 "status": inner_status,
@@ -628,7 +765,12 @@ class TaskExecutor:
     
     async def _execute_analysis(self, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
         """执行真实分析任务（节点侧）"""
-        stock_code = task_data.get("stock_code", task_data.get("symbol", "000001"))
+        _sc, _sy = task_data.get("stock_code"), task_data.get("symbol")
+        if _sc and _sy and str(_sc).strip().upper() != str(_sy).strip().upper():
+            return {"task_type":"analysis","status":"failed","error":"stock_code与symbol冲突拒绝","is_mock":False}
+        stock_code = _sc or _sy
+        if not isinstance(stock_code,str) or not stock_code.strip():
+            return {"task_type":"analysis","status":"failed","error":"缺stock_code拒绝编造默认标的","is_mock":False}  # iter178
         analysis_type = task_data.get("analysis_type", "technical")
 
         try:
@@ -657,7 +799,12 @@ class TaskExecutor:
     
     async def _execute_backtest(self, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
         """执行真实回测任务（节点侧）"""
-        stock_code = task_data.get("stock_code", "000001")
+        _sc, _sy = task_data.get("stock_code"), task_data.get("symbol")
+        if _sc and _sy and str(_sc).strip().upper() != str(_sy).strip().upper():
+            return {"task_type":"backtest","status":"failed","error":"stock_code与symbol冲突拒绝","is_mock":False}
+        stock_code = _sc or _sy
+        if not isinstance(stock_code,str) or not stock_code.strip():
+            return {"task_type":"backtest","status":"failed","error":"缺stock_code拒绝编造默认标的","is_mock":False}
         strategy = task_data.get("strategy", "ma_cross")
         period = task_data.get("period", "1y")
 
@@ -727,6 +874,9 @@ class TaskExecutor:
     def cancel_task(self, task_id: str) -> dict:
         """真取消: 排队移除落 cancelled; 运行中取消子任务标 cancelling,
         终态由执行路径落; 已终态/不存在如实返回不报成功。"""
+        if not isinstance(task_id, str) or not task_id.strip():
+            return {"cancelled": False, "status": "not_found", "reason": "unknown_task"}
+        task_id = task_id.strip()  # 首尾空格规范化,不因空格查无此任务
         if task_id in self.completed_tasks:
             return {"cancelled": False, "status": str(self.completed_tasks[task_id].status.value if hasattr(self.completed_tasks[task_id].status,'value') else self.completed_tasks[task_id].status), "reason": "already_terminal"}
         child=self._child_by_id.get(task_id)
@@ -751,6 +901,9 @@ class TaskExecutor:
 
     def get_task_status(self, task_id: str) -> Optional[TaskResult]:
         """获取任务状态"""
+        if not isinstance(task_id, str) or not task_id.strip():
+            return None
+        task_id = task_id.strip()  # 首尾空格规范化
         if task_id in self.running_tasks:
             info = self.running_tasks[task_id]
             _st = info.get('status')
@@ -783,8 +936,9 @@ class TaskExecutor:
         return {
             "total_executed": self.total_executed,
             "total_failed": self.total_failed,
-            "success_rate": self.total_executed / (self.total_executed + self.total_failed)
-                          if (self.total_executed + self.total_failed) > 0 else None,
+            "total_cancelled": getattr(self,'total_cancelled',0),
+            "success_rate": self.total_executed / (self.total_executed + self.total_failed + getattr(self,'total_cancelled',0))
+                          if (self.total_executed + self.total_failed + getattr(self,'total_cancelled',0)) > 0 else None,
             "average_time": self.total_time / self.total_executed
                           if self.total_executed > 0 else None,
             "active_tasks": len(self.running_tasks),

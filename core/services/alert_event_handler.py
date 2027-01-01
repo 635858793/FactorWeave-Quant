@@ -71,8 +71,11 @@ class AlertEventHandler:
             # 发送到所有外部告警渠道
             results = await self.external_alert_manager.send_alert(external_alert)
 
-            # 记录发送结果
-            success_count = sum(1 for success in results.values() if success)
+            # 记录发送结果:渠道回执 strict_bool,字符串"false"不算送达
+            from core.bool_parsing import strict_bool as _sb
+            if not isinstance(results, dict):
+                results = {}
+            success_count = sum(1 for success in results.values() if _sb(success))
             total_count = len(results)
             if total_count == 0 or success_count == 0:
                 logger.error(f"外部告警送达失败: {success_count}/{total_count} 渠道成功")
@@ -88,16 +91,48 @@ class AlertEventHandler:
             self.last_external_alert_error = str(e)
             return {'delivered': 0, 'error': str(e)}
 
-    def _coerce_timestamp(self, value: Any) -> datetime:
-        """将时间戳 (float/str/datetime) 统一为 datetime"""
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, (int, float)) and value:
-            try:
-                return datetime.fromtimestamp(value)
-            except (ValueError, OSError):
-                pass
-        return datetime.now()
+    def _coerce_timestamp(self, value: Any):
+        """时间戳统一为 datetime;不可解析/bool/非有限/未来/纪元零返 None。
+
+        坏戳不洗成 now 冒充新鲜,调用方以 stale_unknown 披露。"""
+        import math
+        from datetime import timedelta, timezone
+        _now = datetime.now()
+        _limit = _now + timedelta(seconds=300)  # 容忍小幅时钟偏差
+        try:
+            if isinstance(value, bool) or value is None:
+                return None
+            if isinstance(value, datetime):
+                if value != value:  # NaT
+                    return None
+                _v = value.replace(tzinfo=None) if value.tzinfo else value
+                # 带时区先转本地墙钟再比,避免直接剥 tz 误判未来
+                if value.tzinfo:
+                    _v = value.astimezone().replace(tzinfo=None)
+                return _v if _v <= _limit else None
+            if isinstance(value, (int, float)):
+                if not math.isfinite(value) or value <= 0:
+                    return None
+                _v = datetime.fromtimestamp(value)
+                return _v if _v <= _limit else None
+            if isinstance(value, str) and value.strip():
+                _s = value.strip()
+                try:
+                    _v = datetime.fromisoformat(_s.replace('Z', '+00:00'))
+                except ValueError:
+                    return None
+                if _v.tzinfo:
+                    _v = _v.astimezone().replace(tzinfo=None)
+                return _v if _v <= _limit else None
+        except (ValueError, OSError, OverflowError):
+            return None
+        return None
+
+    def _timestamp_meta(self, value: Any) -> Dict[str, Any]:
+        _ts = self._coerce_timestamp(value)
+        if _ts is None:
+            return {'timestamp': None, 'timestamp_status': 'stale_unknown'}
+        return {'timestamp': _ts.isoformat(), 'timestamp_status': 'ok'}
 
     def _send_external_alert_async(self, alert: AlertMessage) -> None:
         """异步发送外部告警 (R242-A-002 新增, 供新 handler 复用)"""
@@ -109,8 +144,15 @@ class AlertEventHandler:
             # RuntimeError, 被 except 吞掉 → 外部告警从未发出且每秒刷屏。
             # asyncio.run 为当前子线程临时创建并关闭 loop, 不依赖既有循环;
             # 告警为低频事件, 每次创建 loop 开销可忽略。
-            asyncio.run(self._send_external_alert(alert))
-            return True
+            _results = asyncio.run(self._send_external_alert(alert))
+            # 全渠道失败/零渠道/异常回执不得报 True(节流占位须回滚重试)
+            from core.bool_parsing import strict_bool as _sb
+            if isinstance(_results, dict) and _results and \
+                    any(_sb(v) for v in _results.values()):
+                return True
+            if not getattr(self, 'last_external_alert_error', None):
+                self.last_external_alert_error = 'external alert delivered 0 channels'
+            return False
         except Exception as e:
             logger.warning(f"发送外部告警失败: {e}")
             self.last_external_alert_error = str(e)
@@ -210,7 +252,7 @@ class AlertEventHandler:
             cpu = getattr(event_data, 'cpu_percent', None)
             memory = getattr(event_data, 'memory_percent', None)
             disk = getattr(event_data, 'disk_percent', None)
-            timestamp = self._coerce_timestamp(getattr(event_data, 'timestamp', None))
+            _ts_meta = self._timestamp_meta(getattr(event_data, 'timestamp', None))
 
             overruns = []
             if cpu is not None and float(cpu) > 80:
@@ -246,7 +288,7 @@ class AlertEventHandler:
                         'threshold_value': threshold,
                         'recommendation': self._get_resource_recommendation(
                             metric_name),
-                        'timestamp': timestamp.isoformat(),
+                        **_ts_meta,
                     }
                 )
         except Exception as e:
@@ -261,11 +303,29 @@ class AlertEventHandler:
         try:
             operation_name = getattr(event_data, 'operation_name', 'unknown')
             duration = getattr(event_data, 'duration', None)
-            was_successful = getattr(event_data, 'was_successful', True)
-            timestamp = self._coerce_timestamp(getattr(event_data, 'timestamp', None))
+            _ws_raw = getattr(event_data, 'was_successful', None)
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            # 缺失/歧义按未知(None)处理:不假报成功,也不假报失败
+            was_successful = _sb(_ws_raw) if _ivb(_ws_raw) else None
+            _ts_meta = self._timestamp_meta(getattr(event_data, 'timestamp', None))
 
-            # 执行失败告警不依赖消息解析, 直接分发
-            if not was_successful:
+            # 执行失败告警不依赖消息解析, 直接分发;未知状态单独披露
+            if was_successful is None:
+                self._dispatch_alert(
+                    level=AlertLevel.WARNING,
+                    category="应用性能",
+                    message=f"操作 '{operation_name}' 执行状态未知(缺was_successful)",
+                    source="MetricsAggregationService",
+                    metadata={
+                        'metric_name': operation_name,
+                        'current_value': 0.0,
+                        'threshold_value': 0.0,
+                        'was_successful': None,
+                        'recommendation': self._get_application_recommendation(operation_name),
+                        **_ts_meta,
+                    }
+                )
+            elif not was_successful:
                 self._dispatch_alert(
                     level=AlertLevel.ERROR,
                     category="应用性能",
@@ -276,7 +336,7 @@ class AlertEventHandler:
                         'current_value': 0.0,
                         'threshold_value': 0.0,
                         'recommendation': self._get_application_recommendation(operation_name),
-                        'timestamp': timestamp.isoformat(),
+                        **_ts_meta,
                     }
                 )
 
@@ -296,7 +356,7 @@ class AlertEventHandler:
                         'threshold_value': threshold_value,
                         'recommendation': self._get_application_recommendation(
                             'response_time'),
-                        'timestamp': timestamp.isoformat(),
+                        **_ts_meta,
                     }
                 )
         except Exception as e:
@@ -314,7 +374,7 @@ class AlertEventHandler:
                 logger.warning("ResourceAlertEvent 缺少 alert 字段, 跳过")
                 return
 
-            timestamp = self._coerce_timestamp(getattr(alert, 'timestamp', None))
+            _ts_meta = self._timestamp_meta(getattr(alert, 'timestamp', None))
             resource_type = getattr(alert, 'resource_type', None)
             metric_name = self._resource_type_metric_name(resource_type)
             current_value = getattr(alert, 'current_value', 0.0)
@@ -337,7 +397,7 @@ class AlertEventHandler:
                     'threshold_value': float(threshold_value),
                     'recommendation': self._get_resource_recommendation(metric_name),
                     'alert_id': getattr(alert, 'alert_id', ''),
-                    'timestamp': timestamp.isoformat(),
+                    **_ts_meta,
                 }
             )
         except Exception as e:

@@ -46,7 +46,10 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         self.logger = logger.bind(plugin_id=self.plugin_id)
 
         self._is_connected = False
+        self._disconnected = False  # 显式断开墓碑,健康检查不得自动复活
         self._probe_ok_at = None
+        self.last_error = None
+        self.last_partial = False
         self._last_activity = None
         self.session = requests.Session()
 
@@ -109,19 +112,24 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         )
 
     def connect(self, **kwargs) -> bool:
+        self._disconnected = False
         self.logger.info(f"尝试连接到 {self.plugin_id} 统一数据服务...")
 
         try:
             # R248: 原实现仅验证官网首页（首页可达 ≠ 数据接口可用，与 R247 验证标准不一致）。
             # 改为验证真实行情数据接口（ulist.np/get 返回 600000 实时行情）。
             test_url = self.api_endpoints['realtime_quotes']
-            params = {'secids': '1.600000', 'fields': 'f2,f3,f4', 'fltt': '2'}
+            params = {'secids': '1.600000', 'fields': 'f2,f3,f4,f12', 'fltt': '2'}
             response = self.session.get(test_url, params=params, timeout=10)
 
             if response.status_code == 200:
                 try:
                     payload = response.json()
-                    if payload.get('data'):
+                    _diff=((payload.get('data') or {}).get('diff') or []) if isinstance(payload,dict) else []
+                    _row=_diff[0] if _diff and isinstance(_diff[0],dict) else {}
+                    try: _f2=float(_row.get('f2'))
+                    except (TypeError,ValueError): _f2=float('nan')
+                    if str(_row.get('f12'))=='600000' and _f2==_f2 and abs(_f2)!=float('inf') and _f2>0:
                         self._is_connected = True
                         self._probe_ok_at = datetime.now()
                         self._last_activity = self._probe_ok_at
@@ -152,6 +160,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         self.session.close()
         self.session = requests.Session()
         self._is_connected = False
+        self._disconnected = True
         self.logger.info(f"已从 {self.plugin_id} 统一数据服务断开。")
         return True
 
@@ -172,6 +181,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     def health_check(self) -> HealthCheckResult:
         try:
+            if getattr(self,'_disconnected',False):
+                return HealthCheckResult(is_healthy=False, message="已显式断开,不自动复活")
             if not self._is_connected:
                 self.connect()
 
@@ -180,13 +191,17 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             # 不可用数据源永远无法被熔断。复用 connect 的真实行情接口探测
             # （ulist.np/get 返回 600000 实时行情），数据接口不可达视为不健康。
             test_url = self.api_endpoints['realtime_quotes']
-            params = {'secids': '1.600000', 'fields': 'f2,f3,f4', 'fltt': '2'}
+            params = {'secids': '1.600000', 'fields': 'f2,f3,f4,f12', 'fltt': '2'}
             response = self.session.get(test_url, params=params, timeout=5)
 
             if response.status_code == 200:
                 try:
                     payload = response.json()
-                    if payload.get('data'):
+                    _diff=((payload.get('data') or {}).get('diff') or []) if isinstance(payload,dict) else []
+                    _row=_diff[0] if _diff and isinstance(_diff[0],dict) else {}
+                    try: _f2=float(_row.get('f2'))
+                    except (TypeError,ValueError): _f2=float('nan')
+                    if str(_row.get('f12'))=='600000' and _f2==_f2 and abs(_f2)!=float('inf') and _f2>0:
                         self._is_connected = True
                         self._probe_ok_at = datetime.now()
                         self._last_activity = self._probe_ok_at
@@ -207,6 +222,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         self.logger.info(f"通过统一接口获取数据: {query.symbol} - {query.data_type.value}")
 
         try:
+            if getattr(self,'_disconnected',False):
+                self.last_error='disconnected'; return _empty_marked('disconnected')
             if not self._is_connected:
                 self.connect()
 
@@ -244,12 +261,14 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 return self._get_money_flow_data(query.symbol, query.start_date, query.end_date, query.asset_type)
 
             else:
+                self.last_error=f'not_implemented:{query.data_type}'
                 self.logger.warning(f"不支持的数据类型: {query.data_type}")
-                return None
+                return _empty_marked(self.last_error)
 
         except Exception as e:
+            self.last_error=str(e)
             self.logger.error(f"获取数据失败: {e}")
-            return None
+            return _empty_marked(str(e))
 
     def get_real_time_quotes(self, symbols: List[str]) -> pd.DataFrame:
         return self._get_realtime_quotes(symbols, AssetType.STOCK_A)
@@ -264,26 +283,25 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
     def _get_realtime_quotes(self, symbols: List[str], asset_type: AssetType) -> pd.DataFrame:
         """获取实时行情数据"""
         try:
-            # 构建请求参数
+            if isinstance(symbols,(str,bytes)) or not isinstance(symbols,(list,tuple)) or not symbols or len(symbols)>500:
+                self.last_error='symbols须1..500列表'; return _empty_marked(self.last_error)
+            symbols=list(dict.fromkeys(symbols))
             symbols_str = ','.join([self._format_symbol(symbol, asset_type) for symbol in symbols])
             params = {
                 'fltt': '2',
                 'invt': '2',
-                'fields': 'f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18',
+                'fields': 'f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f124',
                 'secids': symbols_str
             }
-
             response = self.session.get(self.api_endpoints['realtime_quotes'], params=params, timeout=10)
-
             if response.status_code == 200:
                 data = response.json()
                 if data and 'data' in data and 'diff' in data['data']:
-                    return self._parse_realtime_quotes(data['data']['diff'])
-
+                    return self._parse_realtime_quotes(data['data']['diff'], symbols, asset_type)
+            self.last_error=f'http_{response.status_code}'
         except Exception as e:
-            self.logger.error(f"获取实时行情失败: {e}")
-
-        return _empty_marked()
+            self.last_error=str(e); self.logger.error(f"获取实时行情失败: {e}")
+        return _empty_marked(getattr(self,'last_error',None) or 'empty')
 
     def _get_level2_data(self, symbols: List[str], asset_type: AssetType) -> List[Dict]:
         """获取Level-2数据"""
@@ -293,8 +311,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             try:
                 params = {
                     'secid': self._format_symbol(symbol, asset_type),
-                    'fields1': 'f1,f2,f3,f4',
-                    'fields2': 'f51,f52,f53,f54,f55'
+                    'fields1': 'f1,f2,f3,f4,f57,f58,f124',
+                    'fields2': ','.join(f'f{i}' for i in list(range(51,56))+list(range(61,66))+list(range(71,76))+list(range(81,86)))
                 }
 
                 response = self.session.get(self.api_endpoints['level2_data'], params=params, timeout=10)
@@ -342,8 +360,14 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         (2026-12-29 以 600519.SH 实测字段存在), 公告日透传供 PIT 使用。
         """
         try:
-            code = ''.join(ch for ch in str(symbol) if ch.isdigit())[-6:]
-            market = 'SH' if code[:1] in '69' else ('BJ' if code[:1] in '48' or code.startswith('920') else 'SZ')
+            if report_type not in ('income_statement','balance_sheet','cash_flow'):
+                self.last_error=f'unknown_report_type:{report_type}'; return []
+            if isinstance(periods,bool) or not isinstance(periods,int) or not (1<=periods<=40):
+                self.last_error='periods须1..40整数'; return []
+            from core.symbol_identity import a_share_market_code
+            market, code = a_share_market_code(symbol)
+            if market is None:
+                self.last_error=f'invalid_symbol:{symbol}'; return []
             params = {
                 'type': 'RPT_F10_FINANCE_MAINFINADATA',
                 'sty': 'APP_F10_MAINFINADATA',
@@ -366,56 +390,93 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     # 工具方法
     def _format_symbol(self, symbol: str, asset_type: AssetType) -> str:
-        """格式化股票代码为东方财富格式"""
-        if asset_type == AssetType.STOCK_A:
-            if symbol.startswith('6'):
-                return f"1.{symbol}"  # 上海
-            elif symbol.startswith(('0', '3')):
-                return f"0.{symbol}"  # 深圳
-            elif symbol.startswith(('4', '8', '9')):
-                return f"2.{symbol}"  # 北京
-        return f"1.{symbol}"  # 默认上海
+        """格式化为东财 secid:身份门校验,禁止猜市场/默认沪市/保留后缀。"""
+        from core.symbol_identity import a_share_market_code, parse_symbol
+        _mkt, _code = a_share_market_code(symbol)
+        if _mkt is None:
+            # 指数等代码段与市场不一致但后缀明确时按后缀(000001.SH 上证指数)
+            _pm, _pc = parse_symbol(symbol)
+            if asset_type == AssetType.INDEX and _pm in ('SH','SZ','BJ') and len(_pc)==6 and _pc.isdigit():
+                _mkt, _code = _pm, _pc
+            else:
+                raise ValueError(f'东财标的身份无效拒绝猜市场: {symbol!r}')
+        return f"{ {'SH':'1','SZ':'0','BJ':'2'}[_mkt] }.{_code}"
 
-    def _parse_realtime_quotes(self, raw_data: List[Dict]) -> pd.DataFrame:
-        """解析实时行情数据"""
-        quotes = []
-
-        for item in raw_data:
-            quote = {
-                'symbol': item.get('f12', ''),
-                'name': item.get('f14', ''),
-                'price': self._safe_float(item.get('f2')),
-                'change': self._safe_float(item.get('f4')),
-                'pct_change': self._safe_float(item.get('f3')),
-                'volume': self._safe_float(item.get('f5')),
-                'amount': self._safe_float(item.get('f6')),
-                'high': self._safe_float(item.get('f15')),
-                'low': self._safe_float(item.get('f16')),
-                'open': self._safe_float(item.get('f17')),
-                'pre_close': self._safe_float(item.get('f18')),
-                'timestamp': item.get('f124'),
-                'received_at': datetime.now().isoformat(),
-                'stale_unknown': item.get('f124') is None,
-                'source': self.plugin_id
-            }
-            quotes.append(quote)
-
-        return pd.DataFrame(quotes)
+    def _parse_realtime_quotes(self, raw_data: List[Dict], requested=None, asset_type=None) -> pd.DataFrame:
+        """解析实时行情:身份/市场互核,坏价坏量剔除,缺失/额外标partial。"""
+        from core.symbol_identity import a_share_market_code, symbols_match
+        quotes=[]; _bad=0; _seen=set()
+        _mkt_id={'1':'SH','0':'SZ','2':'BJ'}
+        for item in raw_data or []:
+            if not isinstance(item,dict): _bad+=1; continue
+            _code=str(item.get('f12') or '').strip()
+            _fm=_mkt_id.get(str(item.get('f13')).strip()) if item.get('f13') is not None else None
+            _mkt,_bare=a_share_market_code(_code)
+            if _mkt is None or (_fm and _fm!=_mkt):
+                _bad+=1; continue
+            _sym=f"{_bare}.{_mkt}"
+            if requested and not any(symbols_match(_sym,r) for r in requested):
+                _bad+=1; continue
+            _price=self._safe_float(item.get('f2')); _vol=self._safe_float(item.get('f5')); _amt=self._safe_float(item.get('f6'))
+            if _price is None or _price<=0 or (_vol is not None and _vol<0) or (_amt is not None and _amt<0):
+                _bad+=1; continue
+            _ts=item.get('f124')
+            _stale=True
+            if _ts is not None:
+                try:
+                    _t=float(_ts)
+                    import time as _time
+                    _stale=not (0 <= _time.time()-_t < 86400)
+                    if _t> _time.time()+3600: _bad+=1; continue
+                except (TypeError,ValueError): _ts=None
+            _seen.add(_bare)
+            quotes.append({'symbol':_sym,'code':_bare,'market':_mkt,'name':item.get('f14',''),
+                'price':_price,'change':self._safe_float(item.get('f4')),'pct_change':self._safe_float(item.get('f3')),
+                'volume':_vol,'amount':_amt,'high':self._safe_float(item.get('f15')),'low':self._safe_float(item.get('f16')),
+                'open':self._safe_float(item.get('f17')),'pre_close':self._safe_float(item.get('f18')),
+                'timestamp':_ts,'received_at':datetime.now().isoformat(),'stale_unknown':_stale,'source':self.plugin_id})
+        df=pd.DataFrame(quotes)
+        _missing=[]
+        if requested:
+            for r in requested:
+                _m,_c=a_share_market_code(r)
+                if _c not in _seen: _missing.append(str(r))
+        if _bad or _missing:
+            df.attrs['partial']=True; df.attrs['degraded']=True
+            df.attrs['bad_rows']=_bad; df.attrs['missing_symbols']=_missing
+            self.last_partial=True
+        if df.empty:
+            df.attrs['error']='no_valid_quotes'; df.attrs['degraded']=True
+        return df
 
     def _parse_level2_data(self, raw_data: Dict, symbol: str) -> Optional[Dict]:
         """解析Level-2数据"""
         if not raw_data:
             return None
 
+        from core.symbol_identity import a_share_market_code
+        _mkt,_code=a_share_market_code(symbol)
+        if _mkt is None: return None
+        _resp_code=str(raw_data.get('f57') or raw_data.get('code') or '').strip()
+        if _resp_code and _resp_code!=_code:
+            self.last_error=f'level2_identity_mismatch:{_resp_code}!={_code}'; return None
+        _bids=[self._safe_float(raw_data.get(f'f{51+i}')) for i in range(5)]
+        _bidv=[self._safe_float(raw_data.get(f'f{61+i}')) for i in range(5)]
+        _asks=[self._safe_float(raw_data.get(f'f{71+i}')) for i in range(5)]
+        _askv=[self._safe_float(raw_data.get(f'f{81+i}')) for i in range(5)]
+        if any(v is not None and v<0 for v in _bids+_bidv+_asks+_askv):
+            self.last_error='level2_negative_value'; return None
+        _partial=all(v is None for v in _bidv+_asks+_askv)
         return {
-            'symbol': symbol,
+            'symbol': f'{_code}.{_mkt}',
+            'partial': _partial, 'degraded': _partial,
             'timestamp': raw_data.get('f124'),
             'received_at': datetime.now().isoformat(),
             'stale_unknown': raw_data.get('f124') is None,
-            'bid_prices': [self._safe_float(raw_data.get(f'f{51+i}')) for i in range(5)],
-            'bid_volumes': [self._safe_float(raw_data.get(f'f{61+i}')) for i in range(5)],
-            'ask_prices': [self._safe_float(raw_data.get(f'f{71+i}')) for i in range(5)],
-            'ask_volumes': [self._safe_float(raw_data.get(f'f{81+i}')) for i in range(5)],
+            'bid_prices': _bids,
+            'bid_volumes': _bidv,
+            'ask_prices': _asks,
+            'ask_volumes': _askv,
             'source': self.plugin_id
         }
 
@@ -451,9 +512,26 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         """解析财务数据"""
         financial_records = []
 
+        from core.symbol_identity import a_share_market_code, symbols_match
+        _mkt,_code=a_share_market_code(symbol)
+        if _mkt is None:
+            self.last_error=f'invalid_symbol:{symbol}'; return []
+        _today=datetime.now().date()
         for record in raw_data:
+            if not isinstance(record,dict): continue
+            _sec=str(record.get('SECUCODE') or '').strip()
+            _scode=str(record.get('SECURITY_CODE') or '').strip()
+            if _sec and not symbols_match(_sec, f'{_code}.{_mkt}'): continue
+            if _scode and _scode!=_code: continue
+            if not _sec and not _scode: continue
+            _rd=str(record.get('REPORT_DATE') or '')[:10]
+            _ad=str(record.get('NOTICE_DATE') or '')[:10]
+            try:
+                if not _rd or datetime.strptime(_rd,'%Y-%m-%d').date()>_today: continue
+                if _ad and datetime.strptime(_ad,'%Y-%m-%d').date()>_today: continue
+            except ValueError: continue
             parsed_record = {
-                'symbol': symbol,
+                'symbol': f'{_code}.{_mkt}',
                 'report_type': report_type,
                 'report_date': str(record.get('REPORT_DATE', ''))[:10],
                 # R5: 公告日透传(实测字段 NOTICE_DATE), 缺失为None不编造
@@ -463,12 +541,14 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'update_time': datetime.now().isoformat()
             }
 
+            if report_type not in ('income_statement','balance_sheet','cash_flow'):
+                self.last_error=f'unknown_report_type:{report_type}'; return []
             # 根据报表类型解析字段
             if report_type == 'income_statement':
                 parsed_record.update({
-                    'total_revenue': self._safe_float(record.get('TOTALOPERATEREVE') or record.get('TOTAL_OPERATE_INCOME')),
-                    'net_profit': self._safe_float(record.get('PARENTNETPROFIT') or record.get('NETPROFIT')),
-                    'eps': self._safe_float(record.get('EPSJB') or record.get('BASIC_EPS'))
+                    'total_revenue': self._safe_float((record.get('TOTALOPERATEREVE') if record.get('TOTALOPERATEREVE') is not None else record.get('TOTAL_OPERATE_INCOME'))),
+                    'net_profit': self._safe_float((record.get('PARENTNETPROFIT') if record.get('PARENTNETPROFIT') is not None else record.get('NETPROFIT'))),
+                    'eps': self._safe_float((record.get('EPSJB') if record.get('EPSJB') is not None else record.get('BASIC_EPS')))
                 })
             elif report_type == 'balance_sheet':
                 parsed_record.update({
@@ -494,6 +574,8 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     def _get_stock_list(self, asset_type: AssetType) -> List[Dict]:
         """获取股票列表"""
+        if asset_type != AssetType.STOCK_A:
+            self.last_error=f'asset_list_not_implemented:{asset_type}'; return []
         try:
             params = {
                 'pn': '1',
@@ -512,28 +594,30 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             if response.status_code == 200:
                 data = response.json()
                 if data and 'data' in data and 'diff' in data['data']:
-                    return self._parse_stock_list(data['data']['diff'])
-
+                    _rows=self._parse_stock_list(data['data']['diff'])
+                    _total=(data.get('data') or {}).get('total')
+                    if len(data['data']['diff'])>=5000 or (isinstance(_total,(int,float)) and _total>len(_rows)):
+                        self.last_partial=True; self.last_error='stock_list_truncated_partial'
+                        for _r in _rows: _r['partial']=True; _r['degraded']=True
+                    return _rows
+            self.last_error=f'http_{response.status_code}'
         except Exception as e:
-            self.logger.error(f"获取股票列表失败: {e}")
-
+            self.last_error=str(e); self.logger.error(f"获取股票列表失败: {e}")
         return []
 
     def _parse_stock_list(self, raw_data: List[Dict]) -> List[Dict]:
         """解析股票列表"""
         stocks = []
 
+        from core.symbol_identity import a_share_market_code
         for item in raw_data:
-            stock = {
-                'symbol': item.get('f12', ''),
-                'name': item.get('f14', ''),
-                'price': self._safe_float(item.get('f2')),
-                'change_pct': self._safe_float(item.get('f3')),
-                'volume': self._safe_float(item.get('f5')),
-                'amount': self._safe_float(item.get('f6')),
-                'source': self.plugin_id
-            }
-            stocks.append(stock)
+            if not isinstance(item,dict): continue
+            _mkt,_code=a_share_market_code(item.get('f12'))
+            if _mkt is None: continue
+            _price=self._safe_float(item.get('f2')); _vol=self._safe_float(item.get('f5')); _amt=self._safe_float(item.get('f6'))
+            if (_price is not None and _price<0) or (_vol is not None and _vol<0) or (_amt is not None and _amt<0): continue
+            stocks.append({'symbol':f'{_code}.{_mkt}','code':_code,'market':_mkt,'name':item.get('f14',''),
+                'price':_price,'change_pct':self._safe_float(item.get('f3')),'volume':_vol,'amount':_amt,'source':self.plugin_id})
 
         return stocks
 
@@ -585,7 +669,16 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             if response.status_code == 200:
                 data = response.json()
                 if data and 'data' in data and 'klines' in data['data']:
-                    return self._parse_kline_data(data['data']['klines'], symbol, start_date, end_date)
+                    _resp_code=str((data['data'] or {}).get('code') or '').strip()
+                    from core.symbol_identity import a_share_market_code as _amc
+                    _m,_c=_amc(symbol)
+                    if _resp_code and _c and _resp_code!=_c:
+                        self.last_error=f'kline_identity_mismatch:{_resp_code}!={_c}'
+                        return _empty_marked(self.last_error)
+                    _df=self._parse_kline_data(data['data']['klines'], symbol, start_date, end_date)
+                    if len(data['data']['klines'])>=1000:
+                        _df.attrs['partial']=True; _df.attrs['truncated']=True; _df.attrs['degraded']=True
+                    return _df
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
@@ -593,31 +686,45 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
         return _empty_marked()
 
     def _parse_kline_data(self, klines: List[str], symbol: str, start_date: datetime, end_date: datetime) -> pd.DataFrame:
-        """解析K线数据"""
-        kline_data = []
-
-        for kline in klines:
-            parts = kline.split(',')
-            if len(parts) >= 11:
-                try:
-                    kline_date = datetime.strptime(parts[0], '%Y-%m-%d')
-                    if start_date <= kline_date <= end_date:
-                        kline_item = {
-                            'symbol': symbol,
-                            'date': kline_date,
-                            'open': self._safe_float(parts[1]),
-                            'close': self._safe_float(parts[2]),
-                            'high': self._safe_float(parts[3]),
-                            'low': self._safe_float(parts[4]),
-                            'volume': self._safe_float(parts[5]),
-                            'amount': self._safe_float(parts[6]),
-                            'source': self.plugin_id
-                        }
-                        kline_data.append(kline_item)
-                except ValueError:
+        """解析K线:分钟/日线时间、身份、OHLC/量额、重复/未来整批校验。"""
+        from core.symbol_identity import a_share_market_code
+        _mkt,_code=a_share_market_code(symbol)
+        if _mkt is None:
+            return _empty_marked(f'invalid_symbol:{symbol}')
+        rows=[]; _bad=0; _seen=set()
+        _now=datetime.now()
+        for kline in klines or []:
+            parts=str(kline).split(',')
+            if len(parts)<7:
+                _bad+=1; continue
+            _dt=None
+            for _fmt in ('%Y-%m-%d %H:%M','%Y-%m-%d %H:%M:%S','%Y-%m-%d'):
+                try: _dt=datetime.strptime(parts[0].strip(),_fmt); break
+                except ValueError: pass
+            if _dt is None:
+                _bad+=1; continue
+            if start_date and _dt < (start_date.replace(hour=0,minute=0,second=0,microsecond=0) if _dt.hour==0 and _dt.minute==0 else start_date):
+                continue
+            if end_date and _dt > end_date:
+                # 日线 end_date 当日包含
+                if not (_dt.hour==0 and _dt.minute==0 and _dt.date()<=end_date.date()):
                     continue
-
-        return pd.DataFrame(kline_data)
+            if _dt>_now:
+                _bad+=1; continue
+            if _dt in _seen:
+                _bad+=1; continue
+            _o,_c,_h,_l=[self._safe_float(parts[i]) for i in (1,2,3,4)]
+            _v,_a=self._safe_float(parts[5]),self._safe_float(parts[6])
+            if any(x is None or x<=0 for x in (_o,_c,_h,_l)) or _h<max(_o,_c) or _l>min(_o,_c) or (_v is not None and _v<0) or (_a is not None and _a<0):
+                _bad+=1; continue
+            _seen.add(_dt)
+            rows.append({'symbol':f'{_code}.{_mkt}','date':_dt,'open':_o,'close':_c,'high':_h,'low':_l,'volume':_v,'amount':_a,'source':self.plugin_id})
+        df=pd.DataFrame(rows)
+        if _bad:
+            df.attrs['partial']=True; df.attrs['degraded']=True; df.attrs['bad_rows']=_bad
+        if df.empty:
+            df.attrs['error']='no_valid_klines'; df.attrs['degraded']=True
+        return df
 
     # 占位方法，用于其他数据类型
     def _get_order_book_data(self, symbols: List[str], asset_type: AssetType) -> List[Dict]:
@@ -632,7 +739,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     def _get_analyst_ratings(self, symbol: str, start_date: Optional[datetime], end_date: Optional[datetime]) -> List[Dict]:
         """获取分析师评级（占位方法）"""
-        self.logger.info("分析师评级数据获取功能开发中...")
+        self.last_error="not_implemented:分析师评级数据"; self.logger.warning("分析师评级数据未实现")
         return []
 
     def _get_macro_data(self, indicator_id: str, country: str, start_date: datetime, end_date: datetime) -> List[Dict]:

@@ -329,14 +329,14 @@ class TradingSignalPanel(QWidget):
             self.signals_table.setItem(row, 2, type_item)
             
             # 强度
-            strength_item = QTableWidgetItem(f"{signal.get('strength', 0):.2f}")
+            _st=signal.get('strength'); strength_item = QTableWidgetItem(f"{_st:.2f}" if isinstance(_st,(int,float)) and _st==_st and abs(_st)!=float('inf') else "—")
             self.signals_table.setItem(row, 3, strength_item)
             
             # 置信度
             _sc = signal.get('score')
             if not isinstance(_sc, (int, float)):
                 _sc = signal.get('confidence')
-            confidence_item = QTableWidgetItem(f"{_sc:.2f}" if isinstance(_sc, (int, float)) else "—")  # 未校准评分,None不崩
+            confidence_item = QTableWidgetItem(f"{_sc:.2f}" if isinstance(_sc, (int, float)) and _sc==_sc and abs(_sc)!=float('inf') else "—")  # 未校准评分,None不崩
             self.signals_table.setItem(row, 4, confidence_item)
             
             # 状态
@@ -360,15 +360,23 @@ class TradingSignalPanel(QWidget):
             self.strength_chart.setText("暂无信号数据")
             return
 
-        strong = sum(1 for s in self._signals_data if s.get('strength', 0) >= 0.7)
-        medium = sum(1 for s in self._signals_data if 0.4 <= s.get('strength', 0) < 0.7)
-        weak = total - strong - medium
+        def _fin(s):
+            v=s.get('strength'); return v if isinstance(v,(int,float)) and not isinstance(v,bool) and v==v and abs(v)!=float('inf') else None
+        strong = sum(1 for s in self._signals_data if (_fin(s) or -1) >= 0.7)
+        medium = sum(1 for s in self._signals_data if _fin(s) is not None and 0.4 <= _fin(s) < 0.7)
+        weak = sum(1 for s in self._signals_data if _fin(s) is not None and _fin(s) < 0.4)
 
         confirmed = sum(1 for s in self._signals_data if s.get('status') == '已确认')
         success_rate = (confirmed / total * 100) if total > 0 else 0.0
         self.success_rate_label.setText(f"{success_rate:.1f}%")
 
-        high_confidence = sum(1 for s in self._signals_data if isinstance(s.get('score') if isinstance(s.get('score'), (int, float)) else s.get('confidence'), (int, float)) and (s.get('score') if isinstance(s.get('score'), (int, float)) else s.get('confidence')) >= 0.7)  # 高分占比,非准确率
+        def _score(s):
+            for _k in ('score','confidence'):
+                _v=s.get(_k)
+                if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf'):
+                    return _v
+            return None
+        high_confidence = sum(1 for s in self._signals_data if (_score(s) or -1) >= 0.7)  # 高分占比,非准确率
         accuracy = (high_confidence / total * 100) if total > 0 else 0.0
         self.accuracy_label.setText(f"{accuracy:.1f}%")
 

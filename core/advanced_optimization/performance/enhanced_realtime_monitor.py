@@ -689,6 +689,7 @@ def get_enhanced_realtime_monitor() -> EnhancedRealtimeMonitor:
     """获取全局增强监控实例"""
     global _global_enhanced_monitor
     if _global_enhanced_monitor is None:
+        from .unified_performance_coordinator import get_unified_performance_coordinator
         coordinator = get_unified_performance_coordinator()
         _global_enhanced_monitor = EnhancedRealtimeMonitor(coordinator)
     return _global_enhanced_monitor

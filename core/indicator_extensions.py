@@ -280,7 +280,17 @@ class IIndicatorPlugin(ABC, INetworkConfigurable):
         """
         meta=self.get_indicator_metadata(indicator_name)
         if meta is None:
-            return (indicator_name.upper() in [x.upper() for x in self.get_supported_indicators()]), f'未知指标: {indicator_name}'
+            if indicator_name.upper() not in [x.upper() for x in self.get_supported_indicators()]:
+                return False, f'未知指标: {indicator_name}'
+            # iter169: 无元数据不等于参数免检, 通用参数名+数值域校验
+            import math as _m
+            _generic = {'timeperiod','fastperiod','slowperiod','signalperiod','nbdevup','nbdevdn','matype','acceleration','maximum','fastk_period','slowk_period','slowd_period','fastd_period'}
+            for k, v in (parameters or {}).items():
+                if k not in _generic:
+                    return False, f'未知参数: {k}'
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v) or v <= 0:
+                    return False, f'参数{k}应为有限正数'
+            return True, ''
         defs={p.name:p for p in meta.parameters}
         for k,v in (parameters or {}).items():
             if k not in defs: return False, f'未知参数: {k}'

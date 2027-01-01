@@ -27,14 +27,19 @@ from core.utils.user_error import show_user_error
 logger = logger
 
 def _pattern_score(d):
-    """形态未校准评分: score优先,旧confidence数值次之,None/缺失按0不崩。"""
+    """形态未校准评分: score优先;bool/NaN/Inf/越界0..1按0未评估,不生成信号。"""
+    import math as _m
+    def _ok(v):
+        return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) and 0 <= v <= 1
     if not isinstance(d, dict):
         v = getattr(d, 'score', None)
-        return float(v) if isinstance(v, (int, float)) else 0.0
+        return float(v) if _ok(v) else 0.0
     for k in ('score', 'confidence'):
         v = d.get(k)
-        if isinstance(v, (int, float)):
+        if _ok(v):
             return float(v)
+        if v is not None:
+            return 0.0
     return 0.0
 
 
@@ -304,7 +309,8 @@ class AnalysisThread(QThread):
                 if pattern_dict.get('success_rate') is None:
                     pattern_dict['success_rate_source'] = 'no_data'  # 缺失保持None，不补0.7编造
                 if not pattern_dict.get('risk_level'):
-                    pattern_dict['risk_level'] = 'medium'
+                    pattern_dict['risk_level'] = None  # iter178 缺失未评估不编medium
+                    pattern_dict['risk_level_source'] = 'no_data'
 
                 # 添加目标价和建议字段
                 pattern_name = pattern_dict.get('pattern_name', '')
@@ -386,7 +392,8 @@ class AnalysisThread(QThread):
         pattern['success_rate_source'] = pattern.get('success_rate_source') or 'no_data'
 
         if 'risk_level' not in pattern or pattern.get('risk_level') is None:
-            pattern['risk_level'] = 'medium'
+            pattern['risk_level'] = None
+            pattern['risk_level_source'] = 'no_data'
 
         if 'category' not in pattern and 'pattern_category' in pattern:
             pattern['category'] = pattern['pattern_category']
@@ -413,6 +420,12 @@ class AnalysisThread(QThread):
                 index = pattern.get('index', 0)
                 price = pattern.get('price', 0.0)
                 
+                # iter178: 负index取最后一根冒充触发日/坏价落库拒绝
+                import math as _mp
+                if isinstance(index,bool) or not isinstance(index,int) or index<0:
+                    continue
+                if isinstance(price,bool) or not isinstance(price,(int,float)) or not _mp.isfinite(price) or price<=0:
+                    continue
                 # 获取触发日期
                 trigger_date = None
                 if hasattr(self, 'kdata') and self.kdata is not None and index < len(self.kdata):
@@ -1569,9 +1582,12 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             btn.setMinimumWidth(100)
             return btn
 
-        # 创建操作按钮
-        export_btn = create_button("导出结果", "", "导出分析结果到文件", self.export_patterns)
-        detail_btn = create_button("查看详情", "", "查看选中形态的详细信息", self.show_pattern_detail)
+        # 创建操作按钮:export_patterns/show_pattern_detail 尚未接入(pass),
+        # 禁用+标注未接入,不承诺功能;接入真实现后再启用
+        export_btn = create_button("导出结果（未接入）", "", "导出功能未接入,暂不可用", self.export_patterns)
+        export_btn.setEnabled(False)
+        detail_btn = create_button("查看详情（未接入）", "", "查看详情功能未接入,暂不可用", self.show_pattern_detail)
+        detail_btn.setEnabled(False)
 
         buttons_layout.addWidget(export_btn)
         buttons_layout.addWidget(detail_btn)
@@ -2792,13 +2808,16 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
     def _calculate_pattern_confidence(self, pattern_name, info, sensitivity):
         """计算形态置信度"""
         base_confidence = info.get('success_rate')
-        if not isinstance(base_confidence, (int, float)):
+        import math as _m
+        if isinstance(base_confidence,bool) or not isinstance(base_confidence,(int,float)) or not _m.isfinite(base_confidence) or not (0 <= base_confidence <= 1):
             return None  # 无实测成功率不编造0.5置信度
+        if isinstance(sensitivity,bool) or not isinstance(sensitivity,(int,float)) or not _m.isfinite(sensitivity) or not (0 <= sensitivity <= 1):
+            return None
         adjusted_confidence = base_confidence * (0.5 + sensitivity * 0.5)
         success_factor = base_confidence
         final_confidence = adjusted_confidence * (0.7 + success_factor * 0.3)
 
-        return min(final_confidence, 1.0)
+        return min(final_confidence, 1.0) if _m.isfinite(final_confidence) else None
 
     def _generate_ml_predictions(self, patterns: List[Dict] = None) -> Dict:
         """生成机器学习预测"""

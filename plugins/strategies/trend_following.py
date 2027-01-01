@@ -541,6 +541,8 @@ class TrendFollowingManager:
 
     def get_consensus_signals(self, data: pd.DataFrame, min_agreement: int = 2) -> List[StrategySignal]:
         """获取一致性信号"""
+        if isinstance(min_agreement, bool) or not isinstance(min_agreement, int) or min_agreement < 1:
+            raise ValueError('min_agreement须为正整数')
         all_signals = self.generate_all_signals(data)
         consensus_signals = []
 
@@ -557,7 +559,10 @@ class TrendFollowingManager:
         for key, signals in signal_counts.items():
             if len(signals) >= min_agreement:
                 # 使用第一个信号作为代表，平均置信度
-                representative_signal = signals[0]
+                import copy as _copy, math as _math
+                if any(not (isinstance(s.confidence,(int,float)) and not isinstance(s.confidence,bool) and _math.isfinite(s.confidence)) for s in signals):
+                    continue  # 置信非有限不冒充共识
+                representative_signal = _copy.deepcopy(signals[0])
                 avg_confidence = sum(
                     s.confidence for s in signals) / len(signals)
                 representative_signal.confidence = avg_confidence

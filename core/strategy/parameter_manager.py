@@ -48,13 +48,31 @@ class ParameterRange:
                 raise ValueError('ParameterRange bound nonfinite')
         if self.min_value is not None and self.max_value is not None and self.min_value > self.max_value:
             raise ValueError('ParameterRange min>max')
+        if not self.values and (self.min_value is None or self.max_value is None):
+            raise ValueError('ParameterRange无values时min/max必填有限数值')
         if isinstance(count,bool) or not isinstance(count,int) or count<1 or count>100000: raise ValueError('count无效')
+        from core.bool_parsing import strict_bool as _sb
+        if not isinstance(deterministic,bool):
+            if isinstance(deterministic,str) and deterministic.strip().lower() in ('true','false','1','0'):
+                deterministic=_sb(deterministic)
+            else: raise ValueError('deterministic须bool')
+        if self.step is not None and self.step<=0: raise ValueError('step须为正')
         if self.values:
             import copy as _c, math as _m
             if any(isinstance(v,(int,float)) and not isinstance(v,bool) and not _m.isfinite(v) for v in self.values):
                 raise ValueError('ParameterRange values含非有限值')
+            for v in self.values:
+                if isinstance(v,bool) or not isinstance(v,(int,float)):
+                    raise ValueError(f'ParameterRange values类型非法: {v!r}')
+                if isinstance(v,(int,float)) and self.min_value is not None and self.max_value is not None and not (self.min_value<=v<=self.max_value):
+                    raise ValueError(f'ParameterRange values域外: {v!r}')
+            if len(set(map(repr,self.values)))!=len(self.values):
+                raise ValueError('ParameterRange values重复')
             vals=self.values
             if len(vals)<=count: return _c.deepcopy(vals)
+            if not deterministic:
+                import random as _r
+                return _c.deepcopy([_r.choice(vals) for _ in range(count)])
             step=len(vals)/count
             return _c.deepcopy([vals[int(i*step)] for i in range(count)])
 
@@ -81,8 +99,14 @@ class ParameterRange:
                 _vals = [min(self.max_value, self.min_value + round((v - self.min_value) / self.step) * self.step) for v in _vals]
             return _vals
         elif self.distribution == "normal":
+            if self.min_value==self.max_value:
+                return [self.min_value]*count
             mean = (self.min_value + self.max_value) / 2
             std = (self.max_value - self.min_value) / 6
+            if deterministic:
+                from scipy.stats import norm as _norm
+                _qs = [(i+0.5)/count for i in range(count)]
+                return list(np.clip(_norm.ppf(_qs, mean, std), self.min_value, self.max_value))
             values = np.random.normal(mean, std, count)
             return list(np.clip(values, self.min_value, self.max_value))
         elif self.distribution == "log_uniform":
@@ -90,7 +114,10 @@ class ParameterRange:
                 raise ValueError('log_uniform要求min/max为正')
             log_min = np.log(self.min_value)
             log_max = np.log(self.max_value)
-            log_values = np.random.uniform(log_min, log_max, count)
+            if deterministic:
+                log_values = np.linspace(log_min, log_max, count) if count>1 else np.array([log_min])
+            else:
+                log_values = np.random.uniform(log_min, log_max, count)
             return list(np.exp(log_values))
 
         raise ValueError(f'未知distribution拒绝静默空: {self.distribution!r}')
@@ -232,10 +259,12 @@ class ParameterValidator:
         return True
 
     def _validate_choices(self, param: StrategyParameter, value: Any) -> bool:
-        """验证选择"""
-        if param.choices is not None and value not in param.choices:
+        """验证选择:choices须list/tuple/set,字符串不做子串匹配"""
+        if param.choices is None:
+            return True
+        if not isinstance(param.choices, (list, tuple, set, frozenset)):
             return False
-        return True
+        return any(value is c or (type(value) is type(c) and value == c) for c in param.choices)
 
     def _validate_custom(self, param: StrategyParameter, value: Any) -> bool:
         """自定义验证:有validator必须真跑,无validator才放行"""
@@ -249,7 +278,10 @@ class ParameterValidator:
         """生成缓存键;带custom_validator不缓存(id复用/闭包状态串号)"""
         if getattr(param, 'custom_validator', None) is not None:
             return ''
-        key_data = (f"{param.name}_{param.param_type.__name__}_{type(value).__name__}:{value!r}_"
+        _pt = param.param_type
+        def _tn(_t): return f"{getattr(_t,'__module__','')}.{getattr(_t,'__qualname__',getattr(_t,'__name__',str(_t)))}"
+        _pt_name = _tn(_pt) if isinstance(_pt,type) else (','.join(_tn(t) for t in _pt) if isinstance(_pt,(tuple,list)) else str(_pt))
+        key_data = (f"{param.name}_{_pt_name}_{_tn(type(value))}:{value!r}_"
                     f"{param.min_value}_{param.max_value}_{getattr(param,'choices',None)!r}_"
                     f"{getattr(param,'required',None)}")
         return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()[:16]
@@ -499,8 +531,8 @@ class StrategyParameterManager:
             optimization_history=evaluation_history,
             total_evaluations=len(evaluation_history),
             failed_combinations=failed,
-            total_combinations=len(param_combinations),
-            partial=failed > 0,
+            total_combinations=getattr(self,'last_grid_true_total',len(param_combinations)),
+            partial=failed > 0 or bool(getattr(self,'last_grid_truncated',False)),
         )
 
     def _random_search_optimization(self, strategy: BaseStrategy, data: pd.DataFrame,
@@ -651,8 +683,15 @@ class StrategyParameterManager:
         int_mask = []
         for name in param_names:
             pr = parameter_ranges[name]
-            bounds.append((float(pr.min_value), float(pr.max_value)))
-            int_mask.append(isinstance(pr.min_value, int) and isinstance(pr.max_value, int))
+            if pr.values:
+                # 离散values域:搜索空间=索引,评估时投影回values,
+                # 最佳不得是域外连续值
+                pr.generate_values(1)  # 复用values合法性校验
+                bounds.append((0.0, float(len(pr.values) - 1)))
+                int_mask.append(True)
+            else:
+                bounds.append((float(pr.min_value), float(pr.max_value)))
+                int_mask.append(isinstance(pr.min_value, int) and isinstance(pr.max_value, int))
 
         evaluation_history = []
         best_score_val = float('-inf')
@@ -667,7 +706,12 @@ class StrategyParameterManager:
             params = {}
             for i, name in enumerate(param_names):
                 raw_val = float(x[i])
-                params[name] = int(round(raw_val)) if int_mask[i] else raw_val
+                _pr = parameter_ranges[name]
+                if _pr.values:
+                    _idx = min(len(_pr.values) - 1, max(0, int(round(raw_val))))
+                    params[name] = _pr.values[_idx]
+                else:
+                    params[name] = int(round(raw_val)) if int_mask[i] else raw_val
 
             score = float(self._evaluate_parameters(strategy, data, params, objective_function))
             evaluation_history.append({'parameters': params.copy(), 'score': score})
@@ -735,32 +779,45 @@ class StrategyParameterManager:
                     params[pn] = float(vals[0])
             return params
 
+        def _bounds(pr):
+            _lo = pr.min_value if pr.min_value is not None else min(pr.values)
+            _hi = pr.max_value if pr.max_value is not None else max(pr.values)
+            return float(_lo), float(_hi)
+
+        def _project(pn, value):
+            # values 离散域:投影回最近的合法 values(保留原值类型),
+            # 粒子连续位置不得以域外值评估/出参。
+            pr = parameter_ranges[pn]
+            if pr.values:
+                pr.generate_values(1)  # 复用 values 合法性校验
+                return min(pr.values, key=lambda v: (abs(float(v) - float(value)), float(v)))
+            _lo, _hi = _bounds(pr)
+            _v = float(np.clip(value, _lo, _hi))
+            if isinstance(pr.min_value, int) and isinstance(pr.max_value, int):
+                return int(round(_v))
+            return _v
+
         def _random_velocity():
             velocity = {}
             for pn, pr in parameter_ranges.items():
-                scale = float(pr.max_value - pr.min_value) * 0.1
-                velocity[pn] = np.random.uniform(-scale, scale)
+                _lo, _hi = _bounds(pr)
+                scale = (_hi - _lo) * 0.1
+                velocity[pn] = np.random.uniform(-scale, scale) if scale else 0.0
             return velocity
 
         def _clip_params(params):
-            clipped = {}
-            for pn, pr in parameter_ranges.items():
-                clipped[pn] = float(np.clip(params[pn], pr.min_value, pr.max_value))
-            return clipped
+            return {pn: _project(pn, params[pn]) for pn in parameter_ranges}
 
         def _evaluate_particle(params):
-            int_params = {}
-            for pn, pr in parameter_ranges.items():
-                if isinstance(pr.min_value, int):
-                    int_params[pn] = int(round(params[pn]))
-                else:
-                    int_params[pn] = params[pn]
-            score = self._evaluate_parameters(strategy, data, int_params, objective_function)
-            evaluation_history.append({'parameters': int_params, 'score': score})
+            projected = {pn: _project(pn, params[pn])
+                         for pn in parameter_ranges}
+            score = self._evaluate_parameters(strategy, data, projected, objective_function)
+            evaluation_history.append({'parameters': dict(projected), 'score': score})
             return score
 
         _failed = [0]
-        particles = [_random_params() for _ in range(n_particles)]
+        particles = [_clip_params(_random_params())
+                     for _ in range(n_particles)]
         velocities = [_random_velocity() for _ in range(n_particles)]
         personal_best = [p.copy() for p in particles]
         personal_best_scores = []
@@ -815,9 +872,22 @@ class StrategyParameterManager:
         _failed[0] += len(evaluation_history) - len(_finite) - sum(
             1 for h in evaluation_history if h['score'] is not None and not np.isfinite(h['score']))
         best = max(_finite, key=lambda x: x['score']) if _finite else {'parameters': {}, 'score': float('-inf')}
+        # best 出参域校验:values 域参数必须 ∈ values,连续参数必须在
+        # [min,max];评估已投影,此处兜底投影不让域外值冒充最优出参。
+        _best_params = {}
+        for _pn, _pv in dict(best['parameters']).items():
+            _pr = parameter_ranges.get(_pn)
+            if _pr is not None and _pr.values and _pv not in _pr.values:
+                _best_params[_pn] = _project(_pn, _pv)
+            elif _pr is not None and not _pr.values:
+                _lo, _hi = _bounds(_pr)
+                _best_params[_pn] = _project(_pn, _pv) \
+                    if not (_lo <= float(_pv) <= _hi) else _pv
+            else:
+                _best_params[_pn] = _pv
         _total = len(evaluation_history) + _failed[0]
         return ParameterOptimizationResult(
-            best_parameters=dict(best['parameters']),
+            best_parameters=_best_params,
             best_score=best['score'],
             optimization_history=evaluation_history,
             total_evaluations=len(evaluation_history),
@@ -838,15 +908,30 @@ class StrategyParameterManager:
         if not param_names:
             return [{}]
 
-        # 计算每个参数的值数量
-        values_per_param = max(
-            1, int(max_combinations ** (1.0 / len(param_names))))
-
-        # 生成每个参数的值列表
+        # 预算分配:贪心增配使乘积<=预算且尽量用满,避免一参截断一参浪费致重复组合
+        _caps = {}
+        for _n in param_names:
+            _r = parameter_ranges[_n]
+            _caps[_n] = len(_r.values) if _r.values else max_combinations
+        _counts = {n: 1 for n in param_names}
+        def _prod(cs):
+            _p=1
+            for v in cs.values(): _p*=v
+            return _p
+        while True:
+            _best=None
+            for _n in param_names:
+                if _counts[_n] < _caps[_n]:
+                    _trial=dict(_counts); _trial[_n]+=1
+                    if _prod(_trial) <= max_combinations:
+                        _ratio=_caps[_n]/_counts[_n]
+                        if _best is None or _ratio>_best[0]: _best=(_ratio,_n)
+            if _best is None: break
+            _counts[_best[1]]+=1
         param_values = {}
         for param_name, param_range in parameter_ranges.items():
             param_values[param_name] = param_range.generate_values(
-                values_per_param, deterministic=True)
+                _counts[param_name], deterministic=True)
 
         # 生成组合（简化版，避免笛卡尔积过大）
         import itertools
@@ -855,7 +940,19 @@ class StrategyParameterManager:
         _total=1
         for _l in value_lists: _total*=len(_l)
         self.last_grid_total=_total
-        self.last_grid_truncated=_total>max_combinations
+        _true=1
+        for _n in param_names:
+            _r=parameter_ranges[_n]
+            _true*=len(_r.values) if _r.values else len(param_values[_n])
+        self.last_grid_true_total=_true
+        _dropped=any(
+            (parameter_ranges[n].values and len(parameter_ranges[n].values)>len(param_values[n]))
+            or (not parameter_ranges[n].values and parameter_ranges[n].min_value is not None
+                and parameter_ranges[n].max_value is not None
+                and parameter_ranges[n].min_value!=parameter_ranges[n].max_value
+                and len(param_values[n])<2)
+            for n in param_names)
+        self.last_grid_truncated=_total>max_combinations or _dropped
         if self.last_grid_truncated:
             # stride index decode without materializing product
             _picked=[]
@@ -867,7 +964,11 @@ class StrategyParameterManager:
                 _picked.append(tuple(reversed(combo)))
         else:
             _picked=list(itertools.product(*value_lists))
+        _seen=set()
         for combination in _picked:
+            _key=repr(combination)
+            if _key in _seen: continue
+            _seen.add(_key)
             combinations.append(dict(zip(param_names, combination)))
         return combinations[:max_combinations]
 
@@ -875,9 +976,11 @@ class StrategyParameterManager:
                              parameters: Dict[str, Any], objective_function: Callable) -> float:
         """评估参数组合"""
         strategy_copy = copy.deepcopy(strategy)
+        data = data.copy(deep=True) if hasattr(data,'copy') else copy.deepcopy(data)
 
         for param_name, param_value in parameters.items():
-            if strategy_copy.set_parameter(param_name, param_value) is False:
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    strategy_copy.set_parameter(param_name, param_value)):
                 raise ValueError(f'参数未生效不归因评分: {param_name}={param_value!r}')
         signals = strategy_copy.generate_signals(data)
         score = objective_function(signals, data)

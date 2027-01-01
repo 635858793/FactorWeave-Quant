@@ -199,17 +199,7 @@ class BaseDialog(QDialog):
 
     def _connect_theme_support(self, enable_events: bool):
         """连接主题切换支持"""
-        # 方式1: 通过主题管理器信号
-        # stop all child timers + subclass hook (Esc/accept bypass closeEvent)
-        try:
-            from PyQt5.QtCore import QTimer as _QT
-            for _t in self.findChildren(_QT): _t.stop()
-        except Exception: pass
-        hook=getattr(self,'_on_exit_cleanup',None)
-        if callable(hook) and not getattr(self,'_exit_hook_done',False):
-            self._exit_hook_done=True
-            try: hook()
-            except Exception as e: logger.warning(f"exit cleanup hook failed: {e}")
+        # 方式1: 通过主题管理器信号(退出清理只在_cleanup_on_exit,构造期误触发会停定时器/提前跑钩子)
         if self._theme_manager and hasattr(self._theme_manager, 'theme_changed'):
             try:
                 self._theme_manager.theme_changed.connect(self._on_theme_changed_wrapper)

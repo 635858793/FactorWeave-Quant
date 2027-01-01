@@ -161,6 +161,11 @@ class RecommendationFusionEngine:
             融合后的推荐列表
         """
         try:
+            def _score_ok(r):
+                _v = r.get('score') if isinstance(r, dict) else None
+                return isinstance(_v, (int, float)) and not isinstance(_v, bool) and math.isfinite(float(_v))
+            _dropped = [r for r in (traditional_recs or []) if not _score_ok(r)]
+            traditional_recs = [r for r in (traditional_recs or []) if _score_ok(r)]
             # 将BettaFish信号转换为推荐格式
             bettafish_recs = self._convert_bettafish_signals_to_recommendations(bettafish_signals)
             
@@ -194,7 +199,10 @@ class RecommendationFusionEngine:
             
             # 按分数排序
             fused_recommendations.sort(key=lambda x: x.get('score', 0), reverse=True)
-            
+            if _dropped:
+                for _r in fused_recommendations:
+                    _r['degraded'] = True
+                    _r['dropped_bad_score'] = len(_dropped)
             return fused_recommendations
             
         except Exception as e:
@@ -221,7 +229,7 @@ class RecommendationFusionEngine:
                 'score': score,
                 'reason': f"BettaFish推荐: {signal.get('reasoning', '基于智能体分析')}",
                 'confidence': None,
-                'agreement_score': signal.get('score', signal.get('confidence')) or 0.0,
+                'agreement_score': (float(signal.get('score', signal.get('confidence'))) if isinstance(signal.get('score', signal.get('confidence')),(int,float)) and not isinstance(signal.get('score', signal.get('confidence')),bool) and math.isfinite(float(signal.get('score', signal.get('confidence')))) else 0.0),
                 'confidence_calibrated': False,
                 'recommendation_type': signal.get('signal_type') or signal.get('recommendation_type') or 'UNKNOWN',
                 'metadata': {
@@ -240,10 +248,12 @@ class RecommendationFusionEngine:
         """根据BettaFish信号计算推荐分数"""
         try:
             # 基础分数
-            base_score = signal.get('strength') or 0.0  # 缺失不补0.5
+            _bs = signal.get('strength')
+            base_score = float(_bs) if isinstance(_bs,(int,float)) and not isinstance(_bs,bool) and math.isfinite(float(_bs)) else 0.0
             
             # 未校准评分调整（缺失不编造）
-            confidence = signal.get('score', signal.get('confidence')) or 0.0
+            _cf = signal.get('score', signal.get('confidence'))
+            confidence = float(_cf) if isinstance(_cf,(int,float)) and not isinstance(_cf,bool) and math.isfinite(float(_cf)) else 0.0
             
             # 风险级别调整
             risk_level = signal.get('risk_level') or (signal.get('metadata') or {}).get('risk_level')
@@ -287,10 +297,11 @@ class RecommendationFusionEngine:
             reason = bettafish_rec.get('reason', traditional_rec.get('reason', ''))
             
             # 两路未校准评分加权平均（非置信度，缺失按0）
-            confidence = (
-                (traditional_rec.get('agreement_score', traditional_rec.get('confidence')) or 0.0) * self.weights['traditional'] +
-                (bettafish_rec.get('agreement_score', bettafish_rec.get('confidence')) or 0.0) * self.weights['bettafish']
-            )
+            def _agr(_rec):
+                _v = _rec.get('agreement_score', _rec.get('confidence'))
+                return float(_v) if not isinstance(_v, bool) and isinstance(_v, (int, float)) and __import__('math').isfinite(_v) else 0.0
+            confidence = (_agr(traditional_rec) * self.weights['traditional']
+                          + _agr(bettafish_rec) * self.weights['bettafish'])
             
             # 融合元数据
             metadata = {
@@ -300,7 +311,7 @@ class RecommendationFusionEngine:
                 'missing_scores': [k for sc, k in
                                    ((traditional_score, 'traditional'),
                                     (bettafish_score, 'bettafish'))
-                                   if not (isinstance(sc, (int, float)) and sc > 0)],
+                                   if not (not isinstance(sc, bool) and isinstance(sc, (int, float)) and __import__('math').isfinite(sc) and sc > 0)],
                 'traditional_metadata': __import__('copy').deepcopy(traditional_rec.get('metadata', {})),
                 'bettafish_metadata': __import__('copy').deepcopy(bettafish_rec.get('metadata', {}))
             }
@@ -404,9 +415,13 @@ class ResultComparisonAnalyzer:
             if not stock_code:
                 continue
                 
+            import math as _m
+            _sc = signal.get('strength')
+            if isinstance(_sc, bool) or not isinstance(_sc, (int, float)) or not _m.isfinite(_sc):
+                continue  # 坏分数不进一致性分析
             recommendation = {
                 'stock_code': stock_code,
-                'score': signal.get('strength') or 0.0,  # 缺失不补中性分
+                'score': float(_sc),
                 'recommendation_type': signal.get('signal_type', 'HOLD')
             }
             
@@ -421,9 +436,23 @@ class ResultComparisonAnalyzer:
             if not traditional_recs or not bettafish_recs:
                 return None  # 无数据不编造中性一致性
                 
-            # 获取排序后的股票列表
-            traditional_stocks = [rec['stock_code'] for rec in sorted(traditional_recs, key=lambda x: x.get('score', 0), reverse=True)]
-            bettafish_stocks = [rec['stock_code'] for rec in sorted(bettafish_recs, key=lambda x: x.get('score', 0), reverse=True)]
+            # 清洗坏分+去重(保留最高分)后排序,Inf/NaN/重复不扭曲top-N
+            import math as _m
+            def _clean(_recs):
+                _best = {}
+                for _r in _recs or []:
+                    if not isinstance(_r, dict):
+                        continue
+                    _code = _r.get('stock_code'); _sc = _r.get('score')
+                    if not _code or isinstance(_sc, bool) or not isinstance(_sc, (int, float)) or not _m.isfinite(_sc):
+                        continue
+                    if _code not in _best or float(_sc) > _best[_code]:
+                        _best[_code] = float(_sc)
+                return [c for c, _ in sorted(_best.items(), key=lambda kv: kv[1], reverse=True)]
+            traditional_stocks = _clean(traditional_recs)
+            bettafish_stocks = _clean(bettafish_recs)
+            if not traditional_stocks or not bettafish_stocks:
+                return None
             
             # 计算前10个股票的交集比例
             top_n = min(10, len(traditional_stocks), len(bettafish_stocks))
@@ -933,6 +962,7 @@ class HybridRecommendationEngine(BaseService):
         Returns:
             请求ID
         """
+        if not getattr(self,'_initialized',False): raise RuntimeError('hybrid engine not initialized or shut down')
         request_id = secrets.token_urlsafe(24)
         _now=time.time(); self.pending_requests={k:v for k,v in self.pending_requests.items() if is_fresh_ts(v.get('created',0),3600,now=_now)}
         if len(self.pending_requests)>=1000: raise RuntimeError('too many pending recommendations')
@@ -1097,6 +1127,8 @@ class HybridRecommendationEngine(BaseService):
             
             # 清空待处理请求
             self.pending_requests.clear()
+            self._initialized=False
+            self._results.clear()
             
             logger.info("混合推荐引擎已关闭")
             
@@ -1660,7 +1692,7 @@ class HybridRecommendationEngine(BaseService):
                 main_keys = await self.main_cache.get_keys()
                 for key in main_keys:
                     if pattern in key:
-                        if await self.main_cache.delete(key) is not False:
+                        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(await self.main_cache.delete(key)):
                             invalidated_count += 1
                         
             # 失效传统推荐缓存
@@ -1668,7 +1700,7 @@ class HybridRecommendationEngine(BaseService):
                 traditional_keys = await self.traditional_cache.get_keys()
                 for key in traditional_keys:
                     if pattern in key:
-                        if await self.traditional_cache.delete(key) is not False:
+                        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(await self.traditional_cache.delete(key)):
                             invalidated_count += 1
                         
             # 失效BettaFish缓存
@@ -1676,7 +1708,7 @@ class HybridRecommendationEngine(BaseService):
                 bettafish_keys = await self.bettafish_cache.get_keys()
                 for key in bettafish_keys:
                     if pattern in key:
-                        if await self.bettafish_cache.delete(key) is not False:
+                        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(await self.bettafish_cache.delete(key)):
                             invalidated_count += 1
                         
             # 失效融合缓存
@@ -1684,7 +1716,7 @@ class HybridRecommendationEngine(BaseService):
                 fusion_keys = await self.fusion_cache.get_keys()
                 for key in fusion_keys:
                     if pattern in key:
-                        if await self.fusion_cache.delete(key) is not False:
+                        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(await self.fusion_cache.delete(key)):
                             invalidated_count += 1
                         
             logger.info(f"根据模式 '{pattern}' 失效了 {invalidated_count} 个缓存项")
@@ -1843,7 +1875,7 @@ class HybridRecommendationEngine(BaseService):
                 if _c is None:
                     _results.append(False)  # 未初始化不报清空成功
                 else:
-                    _results.append(await _c.clear() is not False)
+                    _results.append(__import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(await _c.clear()))
             if not all(_results):
                 logger.error(f"混合缓存部分清空失败: {_results}")
                 return False
@@ -1872,7 +1904,7 @@ class HybridRecommendationEngine(BaseService):
             
             # 补充缓存基本信息
             result = {
-                "cache_status": "enabled" if self.cache_config.enable_multi_level else "disabled",
+                "cache_status": ("enabled" if any(getattr(self,a,None) for a in ('main_cache','traditional_cache','bettafish_cache','fusion_cache')) else ("unavailable" if self.cache_config.enable_multi_level else "disabled")),
                 "cache_config": {
                     "strategy": self.cache_config.strategy.value,
                     "enable_multi_level": self.cache_config.enable_multi_level,

@@ -6,6 +6,9 @@
 
 from loguru import logger
 import sys
+import os
+import json
+import re
 from typing import Dict, Any, List, Optional
 from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -405,8 +408,11 @@ class IndicatorParamsDialog(BaseDialog):
                 'parameters': self.get_params()
             }
 
-            # 保存到文件
-            filename = f"{name.strip().replace(' ', '_')}.json"
+            # 保存到文件:预设名消毒防../路径穿越
+            _safe = re.sub(r'[^0-9A-Za-z_\-\u4e00-\u9fff]+', '_', name.strip()).strip('._')
+            if not _safe:
+                raise ValueError('预设名称无效')
+            filename = f"{_safe}.json"
             filepath = os.path.join(preset_dir, filename)
 
             with open(filepath, 'w', encoding='utf-8') as f:

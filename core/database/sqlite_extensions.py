@@ -292,7 +292,7 @@ class SQLiteExtensionManager:
                         database_path=row['database_path'],
                         period=row['period'],
                         schema_version=row['schema_version'],
-                        is_active=bool(row['is_active']),
+                        is_active=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row['is_active']),
                         created_at=datetime.fromisoformat(row['created_at']) if row['created_at'] else None,
                         updated_at=datetime.fromisoformat(row['updated_at']) if row['updated_at'] else None,
                         row_count=row['row_count'],
@@ -448,7 +448,7 @@ class SQLiteExtensionManager:
                         config_name=row['config_name'],
                         config_data=config_data,
                         config_type=row['config_type'],
-                        is_active=bool(row['is_active']),
+                        is_active=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row['is_active']),
                         created_at=datetime.fromisoformat(row['created_at']) if row['created_at'] else None,
                         updated_at=datetime.fromisoformat(row['updated_at']) if row['updated_at'] else None
                     )
@@ -499,7 +499,7 @@ class SQLiteExtensionManager:
                         config_name=row['config_name'],
                         config_data=config_data,
                         config_type=row['config_type'],
-                        is_active=bool(row['is_active']),
+                        is_active=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row['is_active']),
                         created_at=datetime.fromisoformat(row['created_at']) if row['created_at'] else None,
                         updated_at=datetime.fromisoformat(row['updated_at']) if row['updated_at'] else None
                     )
@@ -634,7 +634,7 @@ class SQLiteExtensionManager:
                         operation_type=row['operation_type'],
                         execution_time=row['execution_time'],
                         row_count=row['row_count'],
-                        success=bool(row['success']),
+                        success=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row['success']),
                         error_message=row['error_message'],
                         timestamp=datetime.fromisoformat(row['timestamp']) if row['timestamp'] else None,
                         additional_info=additional_info

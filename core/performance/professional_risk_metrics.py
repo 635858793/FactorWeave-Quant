@@ -166,7 +166,7 @@ class ProfessionalRiskMetrics:
                 var_relative = -z_score * horizon_vol
 
                 # 组合键名
-                key = f'VaR_{int(conf*100)}%_{horizon}d'
+                key = f'VaR_{conf*100:g}%_{horizon}d'
 
                 results[key] = {
                     'relative_var': var_relative,
@@ -203,7 +203,7 @@ class ProfessionalRiskMetrics:
                     # 多日VaR：模拟持有期收益
                     if len(returns) >= horizon:
                         # 滚动窗口计算持有期收益
-                        rolling_returns = returns.rolling(window=horizon).sum()
+                        rolling_returns = (1 + returns).rolling(window=horizon).apply(lambda x: x.prod() - 1, raw=True)
                         rolling_returns = rolling_returns.dropna()
 
                         if len(rolling_returns) > 0:
@@ -215,7 +215,7 @@ class ProfessionalRiskMetrics:
                         # 样本不足，使用时间缩放
                         var_value = np.percentile(returns, percentile) * np.sqrt(horizon)
 
-                key = f'VaR_{int(conf*100)}%_{horizon}d'
+                key = f'VaR_{conf*100:g}%_{horizon}d'
 
                 # 有符号损失: 分位数为正(全盈利样本)时VaR为负,
                 # abs() 会把盈利编造成损失 (批次7)
@@ -272,16 +272,16 @@ class ProfessionalRiskMetrics:
                 else:
                     # 使用经验分布重采样
                     clean_values = clean_returns.values
-                    simulated_returns = rng.choice(
+                    simulated_returns = np.prod(1 + rng.choice(
                         clean_values,
                         size=(num_simulations, horizon),
                         replace=True
-                    ).sum(axis=1)
+                    ), axis=1) - 1
 
                 # 计算VaR
                 var_value = np.percentile(simulated_returns, alpha * 100)
 
-                key = f'VaR_{int(conf*100)}%_{horizon}d'
+                key = f'VaR_{conf*100:g}%_{horizon}d'
 
                 results[key] = {
                     'relative_var': float(-(var_value - daily_mean * horizon)),
@@ -321,9 +321,11 @@ class ProfessionalRiskMetrics:
         - 几何方法：考虑复利效应的几何平均
         - 加权方法：按交易规模加权计算
         """
+        if method not in ('arithmetic','geometric','weighted','all'):
+            raise ValueError(f'未知profit_factor method拒绝假零: {method!r}')
         # 输入验证
         self._validate_returns_input(returns)
-
+        returns = returns[np.isfinite(returns)]
         winning_trades = returns[returns > 0]
         losing_trades = returns[returns < 0]
 
@@ -336,7 +338,13 @@ class ProfessionalRiskMetrics:
         results['avg_win'] = winning_trades.mean() if len(winning_trades) > 0 else 0
         results['avg_loss'] = losing_trades.mean() if len(losing_trades) > 0 else 0
 
-        # 处理边界情况
+        # 处理边界情况:无赢无亏未评估,不报inf完美
+        if len(losing_trades) == 0 and len(winning_trades) == 0:
+            results.update({'profit_factor_arithmetic': None,
+                            'profit_factor_geometric': None,
+                            'profit_factor_weighted': None,
+                            'profit_factor': None, 'assessed': False})
+            return results
         if len(losing_trades) == 0:
             results['profit_factor_arithmetic'] = float('inf')
             results['profit_factor_geometric'] = float('inf')
@@ -384,7 +392,7 @@ class ProfessionalRiskMetrics:
 
             # 如果只计算单一方法，返回主要结果
             if method != 'all':
-                results['profit_factor'] = results.get(f'profit_factor_{method}', 0)
+                results['profit_factor'] = results.get(f'profit_factor_{method}')
 
             # 质量指标
             results['confidence_score'] = self._calculate_pf_confidence(winning_trades, losing_trades)
@@ -395,9 +403,10 @@ class ProfessionalRiskMetrics:
             logger.error(f"盈利因子计算失败: {e}")
             # 返回安全的默认值
             results.update({
-                'profit_factor_arithmetic': 1.0,
-                'profit_factor_geometric': 1.0,
-                'profit_factor_weighted': 1.0,
+                'profit_factor_arithmetic': None,
+                'profit_factor_geometric': None,
+                'profit_factor_weighted': None,
+                'profit_factor': None, 'assessed': False,
                 'confidence_score': 0.0
             })
 
@@ -451,15 +460,17 @@ class ProfessionalRiskMetrics:
             annualized_excess_return = excess_returns.mean() * frequency
             annualized_volatility = returns.std() * np.sqrt(frequency)
 
-            # Sharpe比率
-            if annualized_volatility > 1e-12:
+            # Sharpe比率:波动为零/非有限未评估,不报0 Poor
+            if annualized_volatility > 1e-12 and np.isfinite(annualized_volatility) and np.isfinite(annualized_excess_return):
                 sharpe_ratio = annualized_excess_return / annualized_volatility
             else:
-                sharpe_ratio = 0.0
+                sharpe_ratio = None
 
             # 计算置信区间 (基于统计推断)
             n = len(returns)
-            if n > 3:
+            if sharpe_ratio is None:
+                confidence_95 = None
+            elif n > 3:
                 # Q21: sharpe_ratio here is ANNUALISED (x sqrt(frequency)).
                 # Var(SR_daily) ~= (1 + SR_daily^2/2)/n, so
                 # Var(SR_ann) = frequency*Var(SR_daily)
@@ -485,7 +496,10 @@ class ProfessionalRiskMetrics:
             }
 
             # 解释性等级
-            if sharpe_ratio > 3.0:
+            if sharpe_ratio is None:
+                results['performance_rating'] = 'Unknown'
+                results['assessed'] = False
+            elif sharpe_ratio > 3.0:
                 results['performance_rating'] = 'Exceptional'
             elif sharpe_ratio > 2.0:
                 results['performance_rating'] = 'Very Good'
@@ -501,11 +515,11 @@ class ProfessionalRiskMetrics:
         except Exception as e:
             logger.error(f"Sharpe比率计算失败: {e}")
             results = {
-                'sharpe_ratio': 0.0,
-                'annualized_return': 0.0,
-                'annualized_excess_return': 0.0,
-                'annualized_volatility': 0.0,
-                'performance_rating': 'Unknown'
+                'sharpe_ratio': None,
+                'annualized_return': None,
+                'annualized_excess_return': None,
+                'annualized_volatility': None,
+                'performance_rating': 'Unknown', 'assessed': False
             }
 
         return results
@@ -550,8 +564,8 @@ class ProfessionalRiskMetrics:
 
             # 寻找回复点
             recovery_idx = None
-            if max_dd_idx in cumulative_returns.index:
-                peak_value = cumulative_returns[peak_idx]
+            if max_dd_idx in cumulative_returns.index and max_dd_abs > 0:
+                peak_value = float(rolling_max[max_dd_idx])  # 含初始净值1.0
                 post_trough = cumulative_returns[max_dd_idx:]
                 recovery_mask = post_trough >= peak_value
                 if recovery_mask.any():
@@ -597,7 +611,7 @@ class ProfessionalRiskMetrics:
                 'avg_drawdown': avg_drawdown,
                 'avg_drawdown_pct': avg_drawdown * 100,
                 'peak_to_trough_return': max_drawdown,
-                'num_drawdown_periods': len(negative_drawdowns)
+                'num_drawdown_periods': int(((drawdowns < 0) & ~(drawdowns < 0).shift(1, fill_value=False)).sum())
             }
 
             # 回撤严重程度评级
@@ -652,13 +666,13 @@ class ProfessionalRiskMetrics:
             # 计算VaR阈值
             var_threshold = np.percentile(returns, alpha * 100)
 
-            # 计算条件VaR (期望短缺)
+            # 计算条件VaR:质量加权尾部,并列值不整段吞入稀释
+            _sorted = np.sort(returns[np.isfinite(returns)].values)
+            _mass = alpha * len(_sorted)
+            _full = int(np.floor(_mass)); _frac = _mass - _full
+            _tail_sum = _sorted[:_full].sum() + (_frac * _sorted[_full] if _full < len(_sorted) else 0.0)
+            cvar = _tail_sum / _mass if _mass > 0 else var_threshold
             tail_losses = returns[returns <= var_threshold]
-
-            if len(tail_losses) > 0:
-                cvar = tail_losses.mean()
-            else:
-                cvar = var_threshold
             # 有符号损失: 尾部仍盈利时 CVaR 为负, 不 abs 编造
             cvar_signed = -float(cvar)
 
@@ -668,7 +682,7 @@ class ProfessionalRiskMetrics:
                 'var_threshold': -float(var_threshold),
                 'tail_expectation': cvar,
                 'tail_observations': len(tail_losses),
-                'tail_percentage': len(tail_losses) / len(returns) * 100,
+                'tail_percentage': alpha * 100,
                 'confidence': confidence
             }
 

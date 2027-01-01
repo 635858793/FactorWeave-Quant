@@ -412,6 +412,12 @@ class FeatureEngineer:
         Returns:
             选中的特征列表
         """
+        if X is None or y is None or len(X) != len(y) or not X.index.equals(y.index):
+            self.selected_features=[]; self.last_selection_error='xy_index_mismatch'
+            raise ValueError("X/y索引不一致,拒绝错位标签选特征")
+        if X.columns.duplicated().any():
+            self.selected_features=[]; self.last_selection_error='duplicate_columns'
+            raise ValueError("X列名重复,拒绝选特征")
         if isinstance(n_features,bool) or not isinstance(n_features,int) or n_features<=0:
             self.selected_features=[]; self.last_selection_error=f'invalid_n_features:{n_features!r}'
             raise ValueError(f"n_features须为正整数: {n_features!r}")

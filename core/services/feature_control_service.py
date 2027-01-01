@@ -56,6 +56,9 @@ class FeatureControlService:
         
         # 功能状态变更监听器
         self.status_change_listeners = []
+        self._listener_tasks = set()  # 异步监听器 task 强引用,防 GC 丢弃
+        self.last_listener_error = None
+        self.last_notify_receipt = None
         
         # 配置文件目录
         _dir = os.path.dirname(config_path)
@@ -253,9 +256,8 @@ class FeatureControlService:
         
         feature = self.features[feature_name]
         
-        # 核心功能始终启用
         if feature.level == FeatureLevel.CORE:
-            return True
+            return feature.status != FeatureStatus.UNAVAILABLE and self._check_dependencies(feature.dependencies)
         
         # 检查状态
         if feature.status != FeatureStatus.ENABLED:
@@ -373,7 +375,7 @@ class FeatureControlService:
                 "enabled": self.is_feature_enabled(name),
                 "description": feature.description,
                 "require_restart": feature.require_restart,
-                "dependencies": feature.dependencies
+                "dependencies": __import__('copy').deepcopy(feature.dependencies)
             }
         
         return summary
@@ -401,9 +403,14 @@ class FeatureControlService:
         return True
     
     def register_status_change_listener(self, listener_func):
-        """注册状态变更监听器"""
+        """注册状态变更监听器(同步/异步均可,通知时真调用)"""
+        if not callable(listener_func):
+            self.last_listener_error = 'listener not callable'
+            return False
         if listener_func not in self.status_change_listeners and len(self.status_change_listeners) < 128:
             self.status_change_listeners.append(listener_func)
+            return True
+        return listener_func in self.status_change_listeners
     
     def _notify_status_change(self, feature_name: str, old_status: FeatureStatus, 
                             new_status: FeatureStatus, user_id: str = None):
@@ -416,18 +423,60 @@ class FeatureControlService:
             "timestamp": time.time()
         }
         
-        # 调用所有监听器
-        for listener in self.status_change_listeners:
+        # 调用所有监听器:异步无 loop 同步跑完,有 loop 存引用+done 回调收异常
+        import inspect as _inspect
+        if not hasattr(self, '_listener_tasks'):
+            self._listener_tasks = set()
+        receipt = {'delivered': 0, 'failed': 0, 'async_pending': 0, 'errors': []}
+        for listener in list(self.status_change_listeners):
             try:
-                if asyncio.iscoroutinefunction(listener):
-                    asyncio.create_task(listener(change_event))
+                _result = listener(change_event)
+                if _inspect.iscoroutine(_result):
+                    try:
+                        _loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        _loop = None
+                    if _loop is None:
+                        asyncio.run(_result)  # 同步上下文真跑完,不假报已通知
+                        receipt['delivered'] += 1
+                    else:
+                        _task = _loop.create_task(_result)
+                        self._listener_tasks.add(_task)
+                        receipt['async_pending'] += 1
+
+                        def _done(_t, _receipt=receipt, _self=self):
+                            _self._listener_tasks.discard(_t)
+                            if _t.cancelled():
+                                _err = 'listener task cancelled'
+                            elif _t.exception() is not None:
+                                _err = str(_t.exception())
+                            else:
+                                _receipt['delivered'] += 1
+                                _receipt['async_pending'] -= 1
+                                return
+                            _receipt['failed'] += 1
+                            _receipt['async_pending'] -= 1
+                            _receipt['errors'].append(_err)
+                            _self.last_listener_error = _err
+                            _self.logger.error(f"Status change listener failed: {_err}")
+                        _task.add_done_callback(_done)
+                elif _inspect.isgenerator(_result) or _inspect.isasyncgen(_result):
+                    try:
+                        _result.close()
+                    except Exception:
+                        pass
+                    raise TypeError('listener returned generator, not consumed')
                 else:
-                    listener(change_event)
+                    receipt['delivered'] += 1
             except Exception as e:
+                receipt['failed'] += 1
+                receipt['errors'].append(str(e))
+                self.last_listener_error = str(e)
                 self.logger.error(f"Status change listener failed: {e}")
-        
-        # 发布事件到事件总线
-        # 这里可以集成到现有的事件系统中
+        if receipt['failed'] == 0 and receipt['async_pending'] == 0:
+            self.last_listener_error = None
+        self.last_notify_receipt = receipt
+        return receipt
     
     def reset_to_defaults(self, feature_name: str = None, user_id: str = None):
         """重置为默认配置"""
@@ -457,8 +506,11 @@ class FeatureControlService:
         return __import__('copy').deepcopy(self.user_overrides.get(user_id, {}))
     
     def set_user_preferences(self, user_id: str, preferences: Dict[str, Any]):
-        """设置用户偏好"""
-        self.user_overrides[user_id] = preferences
+        """设置用户偏好(易失内存语义,深拷贝+容量上限)"""
+        if not isinstance(user_id,str) or not user_id.strip() or len(user_id)>256: raise ValueError('user_id非法')
+        if not isinstance(preferences,dict) or len(preferences)>256: raise ValueError('preferences须dict且<=256项')
+        if user_id not in self.user_overrides and len(self.user_overrides)>=10000: raise ValueError('用户偏好注册表已达上限')
+        self.user_overrides[user_id] = __import__('copy').deepcopy(preferences)
         self.logger.info(f"User preferences updated for {user_id}")
     
     def create_feature_toggle_ui_config(self) -> Dict[str, Any]:

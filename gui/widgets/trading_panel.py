@@ -66,15 +66,11 @@ def _position_to_render_row(position):
         symbol=getattr(position, 'symbol', None) or getattr(position, 'stock_code', ''),
         symbol_name=getattr(position, 'symbol_name', None) or getattr(position, 'stock_name', ''),
         quantity=getattr(position, 'quantity', 0),
-        avg_cost=float(getattr(position, 'avg_cost', 0.0) or getattr(position, 'cost_price', 0.0) or 0.0),
-        current_price=float(getattr(position, 'current_price', 0.0) or 0.0),
-        market_value=float(getattr(position, 'market_value', 0.0) or 0.0),
-        profit_loss=float(getattr(position, 'profit_loss', 0.0) or 0.0),
-        profit_loss_pct=float(
-            getattr(position, 'profit_loss_pct', None)
-            if hasattr(position, 'profit_loss_pct')
-            else (getattr(position, 'profit_loss_ratio', 0.0) or 0.0)
-        ),
+        avg_cost=(float(getattr(position,'avg_cost')) if getattr(position,'avg_cost',None) is not None else (float(getattr(position,'cost_price')) if getattr(position,'cost_price',None) is not None else None)),
+        current_price=(float(position.current_price) if getattr(position,'current_price',None) is not None else None),
+        market_value=(float(position.market_value) if getattr(position,'market_value',None) is not None else None),
+        profit_loss=(float(position.profit_loss) if getattr(position,'profit_loss',None) is not None else None),
+        profit_loss_pct=(float(getattr(position,'profit_loss_pct')) if getattr(position,'profit_loss_pct',None) is not None else (float(getattr(position,'profit_loss_ratio')) if getattr(position,'profit_loss_ratio',None) is not None else None)),
     )
 
 
@@ -713,7 +709,8 @@ class TradingPanel(QWidget):
             size = monitor.calculate_position_size(
                 current_price=current_price,
                 stop_loss_price=stop_loss_price,
-                available_cash=available_cash)
+                available_cash=available_cash,
+                position_info=self._sizing_position_info())
 
             if size and size > 0:
                 self.buy_quantity_spin.setValue(int(size))
@@ -730,6 +727,18 @@ class TradingPanel(QWidget):
         except Exception as e:
             logger.error(f"建议数量计算失败: {e}")
             show_user_error(self, "建议数量", e, context='计算失败:', level='warning')
+
+
+    def _sizing_position_info(self):
+        pf=self._portfolio
+        if not pf: return {}
+        pos={}
+        try:
+            for code,p in (getattr(pf,'positions',{}) or {}).items():
+                pos[str(code)]={'quantity':getattr(p,'quantity',0),'current_price':float(getattr(p,'current_price',0) or 0)}
+        except Exception:
+            pos={}
+        return {'total_assets':float(getattr(pf,'total_assets',0) or 0) or None,'positions':pos}
 
     def _compute_exposure(self) -> Dict[str, float]:
         """R272: 计算多空敞口市值 (long/short/net), 供展示文本与预警比例共用。
@@ -862,7 +871,8 @@ class TradingPanel(QWidget):
             target = monitor.calculate_position_size(
                 current_price=current_price,
                 stop_loss_price=stop_loss_price,
-                available_cash=available_cash)
+                available_cash=available_cash,
+                position_info=self._sizing_position_info())
 
             if position.quantity > target:
                 reduce = position.quantity - target
@@ -1007,9 +1017,16 @@ class TradingPanel(QWidget):
                             # 批次4: 按 submit 结果如实渲染, 不再一律
                             # executed+下单成功。SUCCESS=券商已受理,
                             # SIMULATED=模拟, 其余走 error 通道。
-                            status_value = getattr(
-                                getattr(result, 'status', None), 'value', '')
-                            simulated = bool(getattr(result, 'simulated', False))
+                            _status = getattr(result, 'status', None)
+                            status_value = str(getattr(_status, 'value', _status) or '').strip().lower()
+                            from core.bool_parsing import strict_bool as _sb_sim
+                            simulated = _sb_sim(getattr(result, 'simulated', False))
+                            if status_value not in ('simulated', 'success'):
+                                # 失败优先: simulated 标记不得掩盖失败/未知状态
+                                self.error.emit(
+                                    f"下单未成功({status_value or 'unknown'}): "
+                                    f"{getattr(result, 'message', '')}")
+                                return
                             if status_value == 'simulated' or simulated:
                                 ui_status = 'simulated'
                             elif status_value == 'success':
@@ -1353,11 +1370,15 @@ class TradingPanel(QWidget):
             self._update_sell_button_state()
 
         except Exception as e:
+            self._refresh_error = str(e); self._portfolio=None; self._update_portfolio_display()
             logger.error(f"Failed to refresh trading data: {e}")
 
     def _update_portfolio_display(self) -> None:
         """更新投资组合显示"""
         if not self._portfolio:
+            for _a in ('available_cash_label','total_assets_label','total_profit_loss_label','profit_loss_pct_label','exposure_label'):
+                _w=getattr(self,_a,None)
+                if _w is not None: _w.setText('--')
             return
 
         try:
@@ -1484,7 +1505,7 @@ class TradingPanel(QWidget):
                         account_manager = resolve_am(AccountManager)
                         if account_manager is not None:
                             am_positions = account_manager.get_account_positions(account_id)
-                            if am_positions:
+                            if am_positions is not None:
                                 positions = [_position_to_render_row(p) for p in am_positions]
                     except Exception as e:
                         logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
@@ -1509,22 +1530,22 @@ class TradingPanel(QWidget):
                 self.position_table.setItem(row, 2, QTableWidgetItem(str(position.quantity)))
 
                 # 平均成本
-                self.position_table.setItem(row, 3, QTableWidgetItem(f"{position.avg_cost:.2f}"))
+                self.position_table.setItem(row, 3, QTableWidgetItem(f"{position.avg_cost:.2f}" if position.avg_cost is not None else "--"))
 
                 # 当前价格
-                self.position_table.setItem(row, 4, QTableWidgetItem(f"{position.current_price:.2f}"))
+                self.position_table.setItem(row, 4, QTableWidgetItem(f"{position.current_price:.2f}" if position.current_price is not None else "--"))
 
                 # 市值
-                self.position_table.setItem(row, 5, QTableWidgetItem(f"{position.market_value:.2f}"))
+                self.position_table.setItem(row, 5, QTableWidgetItem(f"{position.market_value:.2f}" if position.market_value is not None else "--"))
 
                 # 盈亏
-                profit_loss_item = QTableWidgetItem(f"{position.profit_loss:.2f}")
-                color = QColor("green") if position.profit_loss >= 0 else QColor("red")
+                profit_loss_item = QTableWidgetItem(f"{position.profit_loss:.2f}" if position.profit_loss is not None else "--")
+                color = QColor("green") if (position.profit_loss or 0) >= 0 else QColor("red")
                 profit_loss_item.setForeground(color)
                 self.position_table.setItem(row, 6, profit_loss_item)
 
                 # 盈亏比例
-                profit_loss_pct_item = QTableWidgetItem(f"{position.profit_loss_pct:.2f}%")
+                profit_loss_pct_item = QTableWidgetItem(f"{position.profit_loss_pct:.2f}%" if position.profit_loss_pct is not None else "--")
                 profit_loss_pct_item.setForeground(color)
                 self.position_table.setItem(row, 7, profit_loss_pct_item)
 
@@ -1638,7 +1659,7 @@ class TradingPanel(QWidget):
             if core_orders is not None and getattr(order_service, 'last_query_error', None) if order_service is not None else None:
                 logger.warning(f"OrderService 查询异常, 不以空结果冒充无成交: {order_service.last_query_error}")
                 core_orders = None
-            if core_orders is not None and len(core_orders) > 0:
+            if core_orders is not None:
                 self._render_core_history(core_orders)
                 return
 
@@ -1787,7 +1808,7 @@ class TradingPanel(QWidget):
                     logger.warning(f"解析 OrderService 失败, 回退内存订单路径: {e}")
                     core_orders = None
 
-            if core_orders is not None and len(core_orders) > 0:
+            if core_orders is not None and not getattr(order_service,'last_query_error',None):
                 self._render_core_orders(core_orders)
                 return
 

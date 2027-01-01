@@ -562,8 +562,11 @@ class EnhancedIndicatorService:
                         r for r in result_queue if symbol is None or getattr(r, 'symbol', None) == symbol)
                     
             # 按时间排序，取最新的limit个
+            from datetime import datetime as _dt
+            matching_results=[r for r in matching_results if getattr(r,'timestamp',None) is not None and r.timestamp<=_dt.now()]
             matching_results.sort(key=lambda x: x.timestamp, reverse=True)
-            return matching_results[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
+            import copy as _c
+            return _c.deepcopy(matching_results[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
             
     def get_error_statistics(self) -> Dict[str, int]:
         """获取错误统计"""
@@ -594,10 +597,10 @@ class EnhancedIndicatorService:
                     'name': name,
                     'category': definition.category.value,
                     'description': definition.description,
-                    'parameters': definition.parameters,
+                    'parameters': __import__('copy').deepcopy(definition.parameters),
                     'status': definition.status.value,
-                    'required_columns': definition.required_columns,
-                    'output_columns': definition.output_columns
+                    'required_columns': __import__('copy').deepcopy(definition.required_columns),
+                    'output_columns': __import__('copy').deepcopy(definition.output_columns)
                 })
             return indicators
 

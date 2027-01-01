@@ -1132,13 +1132,14 @@ class TrendAnalysisTab(BaseAnalysisTab):
             'upward_trends': 0,
             'downward_trends': 0,
             'sideways_trends': 0,
-            'avg_strength': 0,
-            'avg_confidence': 0,
+            'unknown_trends': 0,
+            'avg_strength': None,
+            'avg_confidence': None,
             'high_confidence_count': 0
         }
 
-        total_strength = 0
-        total_confidence = 0
+        total_strength = 0; _ns=0
+        total_confidence = 0; _nc=0
 
         for trend in trend_results:
             direction = trend.get('direction', '').lower()
@@ -1146,26 +1147,28 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 stats['upward_trends'] += 1
             elif '下降' in direction:
                 stats['downward_trends'] += 1
-            else:
+            elif '震荡' in direction or '横盘' in direction:
                 stats['sideways_trends'] += 1
+            else:
+                stats['unknown_trends'] += 1
 
             # 提取数值
-            strength_val = trend.get('strength', 0)
-            if isinstance(strength_val, str):
-                strength_val = float(strength_val.replace('%', ''))
-            total_strength += strength_val
+            import math as _m
+            def _num(v):
+                if isinstance(v,bool) or v is None: return None
+                try: v=float(str(v).replace('%','')) if isinstance(v,str) else float(v)
+                except (TypeError,ValueError): return None
+                return v if _m.isfinite(v) else None
+            strength_val=_num(trend.get('strength'))
+            if strength_val is not None: total_strength+=strength_val; _ns+=1
+            confidence_val=_num(trend.get('confidence'))
+            if confidence_val is not None:
+                total_confidence+=confidence_val; _nc+=1
+                if confidence_val > 70: stats['high_confidence_count'] += 1
 
-            confidence_val = trend.get('confidence', 0)
-            if isinstance(confidence_val, str):
-                confidence_val = float(confidence_val.replace('%', ''))
-            total_confidence += confidence_val
-
-            if confidence_val > 70:
-                stats['high_confidence_count'] += 1
-
-        if len(trend_results) > 0:
-            stats['avg_strength'] = total_strength / len(trend_results)
-            stats['avg_confidence'] = total_confidence / len(trend_results)
+        stats['strength_samples']=_ns; stats['confidence_samples']=_nc
+        if _ns: stats['avg_strength'] = total_strength / _ns
+        if _nc: stats['avg_confidence'] = total_confidence / _nc
 
         return stats
 
@@ -1606,10 +1609,12 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 try:
                     if v is None or (isinstance(v, str) and not v.strip()):
                         return '--'
+                    if isinstance(v,bool): return '--'
                     f = float(str(v).replace('%', '').replace('￥', '').replace(',', ''))
                 except (ValueError, TypeError):
                     return '--'
-                return f"{f:.2f}{suffix}" if f == f else '--'
+                import math as _m
+                return f"{f:.2f}{suffix}" if _m.isfinite(f) else '--'
             strength_str = _num(result.get('strength'), '%')
             confidence_str = _num(result.get('confidence'))  # 未校准评分非百分比
             _tp = result.get('target_price')
@@ -1649,29 +1654,29 @@ class TrendAnalysisTab(BaseAnalysisTab):
         """更新趋势统计显示"""
         try:
             # 安全获取并格式化统计数据
-            avg_strength = stats.get('avg_strength', 0)
-            avg_confidence = stats.get('avg_confidence', 0)
+            avg_strength = stats.get('avg_strength')
+            avg_confidence = stats.get('avg_confidence')
 
             # 确保是数值类型
             try:
                 avg_strength_val = float(avg_strength)
             except (ValueError, TypeError) as e:
                 logger.debug(f"强度转换失败: {avg_strength}, {e}")
-                avg_strength_val = 0
+                avg_strength_val = None
 
             try:
                 avg_confidence_val = float(avg_confidence)
             except (ValueError, TypeError) as e:
                 logger.debug(f"置信度转换失败: {avg_confidence}, {e}")
-                avg_confidence_val = 0
+                avg_confidence_val = None
 
             stats_text = (
                 f"趋势统计: 总计 {stats.get('total_trends', 0)} 个趋势, "
                 f"上升 {stats.get('upward_trends', 0)} 个, "
                 f"下降 {stats.get('downward_trends', 0)} 个, "
                 f"震荡 {stats.get('sideways_trends', 0)} 个 | "
-                f"平均强度 {avg_strength_val:.1f}%, "
-                f"平均未校准评分 {avg_confidence_val:.1f}"
+                f"平均强度 {avg_strength_val:.1f}% " if avg_strength_val is not None and __import__('math').isfinite(avg_strength_val) else "平均强度 -- "
+                f"平均未校准评分 {avg_confidence_val:.1f}" if avg_confidence_val is not None and __import__('math').isfinite(avg_confidence_val) else "平均未校准评分 --"
             )
             self.trend_stats_label.setText(stats_text)
         except Exception as e:
@@ -1686,16 +1691,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
         processed_results = []
         for result in multi_tf_results:
             # 安全格式化strength
-            strength_val = result.get('strength', 0)
+            strength_val = result.get('strength')
             try:
-                if isinstance(strength_val, str):
-                    strength_num = float(strength_val.replace('%', '')) if '%' in strength_val else float(strength_val)
-                else:
-                    strength_num = float(strength_val)
-                strength_str = f"{strength_num:.2f}%"
+                if isinstance(strength_val,bool) or strength_val is None: raise ValueError('missing')
+                strength_num = float(strength_val.replace('%', '')) if isinstance(strength_val,str) else float(strength_val)
+                strength_str = f"{strength_num:.2f}%" if __import__('math').isfinite(strength_num) else '--'
             except (ValueError, TypeError) as e:
-                logger.debug(f"强度格式化失败: {strength_val}, {e}")
-                strength_str = str(strength_val)
+                strength_str = '--'
 
             # 安全格式化其他数值字段
             try:

@@ -34,13 +34,20 @@ class MAStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成移动平均线信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
 
         short_period = self.get_parameter("short_period")
         long_period = self.get_parameter("long_period")
         min_confidence = self.get_parameter("min_confidence")
 
         if len(data) < long_period:
-            return signals
+            self.last_degraded='insufficient_data'; return signals
 
         # 计算移动平均线
         data = data.copy()
@@ -54,8 +61,8 @@ class MAStrategy(BaseStrategy):
         data.loc[~(data['ma_short'].notna() & data['ma_long'].notna()
                    & data['close'].notna()), 'signal'] = float('nan')
 
-        # 信号变化点
-        data['signal_change'] = data['signal'].diff()
+        # 信号变化点:预热NaN段按0处理,首个有效bar的0->1入场不漏
+        data['signal_change'] = data['signal'].fillna(0).diff()
 
         # R6: include warmup 0->1 first entry (change==1) / 0->-1.
         buy_mask = data['signal_change'].isin([1, 2])
@@ -87,7 +94,7 @@ class MAStrategy(BaseStrategy):
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
                     reason=f"短期MA({short_period})下穿长期MA({long_period})",
-                    stop_loss=row['close'] * 1.05, take_profit=row['close'] * 0.9))
+                    stop_loss=None, take_profit=None))
 
         return signals
 
@@ -138,6 +145,13 @@ class MACDStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成MACD信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
 
         fast_period = self.get_parameter("fast_period")
         slow_period = self.get_parameter("slow_period")
@@ -145,7 +159,7 @@ class MACDStrategy(BaseStrategy):
         min_confidence = self.get_parameter("min_confidence")
 
         if len(data) < slow_period + signal_period:
-            return signals
+            self.last_degraded='insufficient_data'; return signals
 
         # 计算MACD
         data = data.copy()
@@ -191,8 +205,8 @@ class MACDStrategy(BaseStrategy):
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
-                    reason="MACD死叉", stop_loss=row['close'] * 1.05,
-                    take_profit=row['close'] * 0.9))
+                    reason="MACD死叉", stop_loss=None,
+                    take_profit=None))
 
         return signals
 
@@ -239,6 +253,13 @@ class RSIStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成RSI信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
 
         period = self.get_parameter("period")
         oversold = self.get_parameter("oversold")
@@ -246,7 +267,7 @@ class RSIStrategy(BaseStrategy):
         min_confidence = self.get_parameter("min_confidence")
 
         if len(data) < period + 1:
-            return signals
+            self.last_degraded='insufficient_data'; return signals
 
         # 计算RSI
         data = data.copy()
@@ -280,7 +301,7 @@ class RSIStrategy(BaseStrategy):
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
                     reason=f"RSI从超买区({overbought})回落",
-                    stop_loss=row['close'] * 1.05, take_profit=row['close'] * 0.9))
+                    stop_loss=None, take_profit=None))
 
         return signals
 
@@ -331,6 +352,13 @@ class KDJStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成KDJ信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
 
         period = self.get_parameter("period")
         k_period = self.get_parameter("k_period")
@@ -340,7 +368,7 @@ class KDJStrategy(BaseStrategy):
         min_confidence = self.get_parameter("min_confidence")
 
         if len(data) < period + k_period + d_period:
-            return signals
+            self.last_degraded='insufficient_data'; return signals
 
         # 计算KDJ
         data = data.copy()
@@ -376,7 +404,7 @@ class KDJStrategy(BaseStrategy):
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
                     reason="KDJ死叉且处于超买区",
-                    stop_loss=row['close'] * 1.05, take_profit=row['close'] * 0.9))
+                    stop_loss=None, take_profit=None))
 
         return signals
 
@@ -422,13 +450,20 @@ class BollingerBandsStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成布林带信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
 
         period = self.get_parameter("period")
         std_dev = self.get_parameter("std_dev")
         min_confidence = self.get_parameter("min_confidence")
 
         if len(data) < period:
-            return signals
+            self.last_degraded='insufficient_data'; return signals
 
         # 计算布林带
         data = data.copy()
@@ -457,17 +492,26 @@ class BollingerBandsStrategy(BaseStrategy):
             prev_close = row['prev_close']
             prev_bb_lower = row['prev_bb_lower']
             if prev_close <= prev_bb_lower:
+                import math as _mb
+                if not (_mb.isfinite(close_price) and close_price > 0):
+                    continue
+                _stop = row['bb_lower'] * 0.98
+                if not (_mb.isfinite(_stop) and 0 < _stop < close_price):
+                    _stop = close_price * 0.98; self.last_degraded='boll_stop_clamped'
+                _tp = row['bb_middle']
+                if not (_mb.isfinite(_tp) and _tp > close_price):
+                    _tp = None; self.last_degraded='boll_tp_wrong_side_dropped'
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=close_price,
                     confidence=confidence, strategy_name=self.name,
                     reason="价格从下轨反弹",
-                    stop_loss=row['bb_lower'] * 0.98, take_profit=row['bb_middle']))
+                    stop_loss=_stop, take_profit=_tp))
             else:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=close_price,
                     confidence=confidence, strategy_name=self.name,
                     reason="价格从上轨回落",
-                    stop_loss=row['bb_upper'] * 1.02, take_profit=row['bb_middle']))
+                    stop_loss=None, take_profit=None))
 
         return signals
 
@@ -514,11 +558,17 @@ class PatternAnalysisStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成形态分析信号"""
         signals = []
+        self.last_degraded=None
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+            self.last_degraded='strategy_stopped'; return signals
+        _ok,_errs=self.validate_data(data)
+        _pok,_perrs=self.validate_parameters()
+        if not _ok or not _pok:
+            self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
         if 'code' not in data.columns:
             # 尝试从其他地方获取股票代码，但这应该是数据准备阶段的工作
             # logger.warning("K线数据缺少'code'列，形态分析可能不准确")
-            # 假设一个默认代码或跳过
-            return signals
+            self.last_degraded='code_missing'; return signals
 
         # R6: recognizer has recognize()/recognize_patterns(), not
         # recognize_all(); the AttributeError was swallowed upstream
@@ -530,25 +580,36 @@ class PatternAnalysisStrategy(BaseStrategy):
             pos = getattr(result, 'end_index', None)
             if pos is None:
                 pos = getattr(result, 'index', None)
-            if pos is None or not (0 <= int(pos) < len(data)):
-                continue
+            # 鸭子回执严格校验:end_index 须非 bool 整数(浮点不截断冒充)
+            import numbers as _numbers
+            if isinstance(pos, bool) or not isinstance(pos, _numbers.Integral) \
+                    or not (0 <= int(pos) < len(data)):
+                self.last_degraded = 'pattern_receipt_invalid'; continue
             pos = int(pos)
             raw = str(getattr(getattr(result, 'signal_type', ''), 'value',
-                              getattr(result, 'signal_type', ''))).lower()
-            sig_type = (SignalType.BUY if 'buy' in raw or 'bull' in raw else
-                        SignalType.SELL if 'sell' in raw or 'bear' in raw else SignalType.HOLD)
-            if sig_type == SignalType.HOLD:
+                              getattr(result, 'signal_type', ''))).strip().lower()
+            # 精确枚举白名单,子串不判方向(not_buy 不得→BUY)
+            _dir_map = {'buy': SignalType.BUY, 'strong_buy': SignalType.BUY,
+                        'bullish': SignalType.BUY,
+                        'sell': SignalType.SELL, 'strong_sell': SignalType.SELL,
+                        'bearish': SignalType.SELL}
+            if raw in ('hold', 'neutral', ''):
                 continue
+            sig_type = _dir_map.get(raw)
+            if sig_type is None:
+                self.last_degraded = 'pattern_receipt_invalid'; continue
             _px = float(data['close'].iloc[pos])
             _cf = getattr(result, 'confidence', 0.0)
             if not (_px == _px and abs(_px) != float('inf') and _px > 0):
-                continue
-            if isinstance(_cf, bool) or not isinstance(_cf, (int, float)) or _cf != _cf or abs(_cf) == float('inf'):
-                continue
+                self.last_degraded = 'pattern_receipt_invalid'; continue
+            # confidence 越界拒绝,不钳制冒充合法
+            if isinstance(_cf, bool) or not isinstance(_cf, (int, float)) or _cf != _cf \
+                    or abs(_cf) == float('inf') or not (0.0 <= float(_cf) <= 1.0):
+                self.last_degraded = 'pattern_receipt_invalid'; continue
             signals.append(StrategySignal(
                 timestamp=data.index[pos], signal_type=sig_type,
                 price=_px,
-                confidence=max(0.0, min(1.0, float(_cf))),
+                confidence=float(_cf),
                 strategy_name=self.name,
                 reason=str(getattr(result, 'pattern_name', '未知形态'))))
         return signals

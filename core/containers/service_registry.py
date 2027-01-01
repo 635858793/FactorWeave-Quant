@@ -8,6 +8,7 @@ from loguru import logger
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Type, Union
+import copy
 import threading
 
 
@@ -57,6 +58,51 @@ class ServiceRegistry:
         self._lock = threading.RLock()
         self._dependency_graph: Dict[Type, Set[Type]] = {}
 
+    @staticmethod
+    def _normalize_scope(scope) -> ServiceScope:
+        if isinstance(scope, ServiceScope):
+            return scope
+        if isinstance(scope, str):
+            return ServiceScope(scope.strip().lower())  # 非法值先抛错,未落表
+        raise TypeError(f"scope 须 ServiceScope 或其字符串值: {scope!r}")
+
+    def _check_name_conflict(self, service_type, effective_name):
+        existing = self._named_services.get(effective_name)
+        if existing is not None and existing.service_type is not service_type:
+            raise ValueError(
+                f"服务名 {effective_name!r} 已被 {existing.service_type.__name__} 占用,"
+                f"拒绝 {service_type.__name__} 同名覆盖")
+
+    @staticmethod
+    def _copy_info(info: ServiceInfo) -> ServiceInfo:
+        cp = copy.copy(info)
+        cp.dependencies = list(info.dependencies)
+        cp.tags = set(info.tags)
+        cp.metadata = copy.deepcopy(info.metadata)
+        return cp
+
+    def clear_instance_refs(self, disposed_ids) -> None:
+        with self._lock:
+            for info in list(self._services.values()) + list(self._named_services.values()):
+                if info.instance is not None and id(info.instance) in disposed_ids:
+                    info.instance = None
+                    info.initialized = False
+
+    def unregister_by_name(self, name: str) -> bool:
+        """按命名精确注销:只删该命名记录;它同时是默认记录才删类型映射"""
+        with self._lock:
+            info = self._named_services.get(name)
+            if info is None:
+                return False
+            del self._named_services[name]
+            if self._services.get(info.service_type) is info:
+                del self._services[info.service_type]
+                # 仍有同类型命名记录时保留依赖图
+                if not any(i.service_type is info.service_type
+                           for i in self._named_services.values()):
+                    self._dependency_graph.pop(info.service_type, None)
+            return True
+
     def register(self,
                  service_type: Type,
                  implementation: Union[Type, Callable, Any] = None,
@@ -82,7 +128,9 @@ class ServiceRegistry:
         Returns:
             服务注册表实例（支持链式调用）
         """
+        scope = self._normalize_scope(scope)  # 先校验后落表
         with self._lock:
+            self._check_name_conflict(service_type, name or service_type.__name__)
             # 如果没有提供实现，使用服务类型本身
             if implementation is None:
                 implementation = service_type
@@ -107,14 +155,12 @@ class ServiceRegistry:
             if _old is not None and _old.name and _old.name != service_info.name:
                 if self._named_services.get(_old.name) is _old:
                     del self._named_services[_old.name]
-            # 注册到类型映射
-            self._services[service_type] = service_info
-
-            # 如果有名称，注册到名称映射
+            # 类型映射只放默认注册;命名注册不覆盖默认(同类型多命名不串号),
+            # 无默认时命名注册同时作默认供 resolve(type)
+            if not name or name == service_type.__name__ or service_type not in self._services:
+                self._services[service_type] = service_info
             if service_info.name:
                 self._named_services[service_info.name] = service_info
-
-            # 更新依赖图
             self._dependency_graph[service_type] = set(dependencies)
 
             logger.debug(
@@ -144,6 +190,9 @@ class ServiceRegistry:
             服务注册表实例（支持链式调用）
         """
         with self._lock:
+            self._check_name_conflict(service_type, name or service_type.__name__)
+            if instance is None:
+                raise ValueError("register_instance: instance 不得为 None")
             service_info = ServiceInfo(
                 service_type=service_type,
                 implementation=instance,
@@ -156,8 +205,8 @@ class ServiceRegistry:
                 initialized=True
             )
 
-            self._services[service_type] = service_info
-
+            if not name or name == service_type.__name__ or service_type not in self._services:
+                self._services[service_type] = service_info
             if service_info.name:
                 self._named_services[service_info.name] = service_info
 
@@ -277,7 +326,11 @@ class ServiceRegistry:
             服务信息列表
         """
         with self._lock:
-            return list(self._services.values())
+            _seen, _out = set(), []
+            for _info in list(self._services.values()) + list(self._named_services.values()):
+                if id(_info) not in _seen:
+                    _seen.add(id(_info)); _out.append(self._copy_info(_info))
+            return _out
 
     def get_services_by_tag(self, tag: str) -> List[ServiceInfo]:
         """
@@ -290,7 +343,7 @@ class ServiceRegistry:
             匹配的服务信息列表
         """
         with self._lock:
-            return [info for info in self._services.values() if tag in info.tags]
+            return [self._copy_info(info) for info in self._services.values() if tag in info.tags]
 
     def get_dependency_order(self, service_type: Type) -> List[Type]:
         """

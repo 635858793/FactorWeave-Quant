@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QFrame, QSplitter, QScrollArea, QGroupBox,
     QProgressBar, QMessageBox, QHeaderView, QTreeWidget,
     QTreeWidgetItem, QCheckBox, QSpinBox, QInputDialog,
-    QWidget
+    QWidget, QFileDialog
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette, QIcon

@@ -30,6 +30,7 @@ class StockService(CacheableService, ConfigurableService):
 
     负责股票数据的获取、缓存和管理。
     """
+    CONFIG_KEYS = {'favorites'}  # iter178 update_config白名单
 
     def __init__(self, config: Optional[Dict[str, Any]] = None, cache_size: int = 100,
                  service_container=None, **kwargs):
@@ -614,7 +615,7 @@ class StockService(CacheableService, ConfigurableService):
         try:
             f = self._favorites_file()
             f.parent.mkdir(parents=True, exist_ok=True)
-            tmp = f.with_suffix('.tmp')
+            tmp = f.with_name(f.name+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp')
             tmp.write_text(json.dumps({'favorites': sorted(self._favorites)},
                                       ensure_ascii=False), encoding='utf-8')
             tmp.replace(f)
@@ -755,7 +756,7 @@ class StockService(CacheableService, ConfigurableService):
 
                     latest_price = asset_data.get('price')
                     # NaN 比较恒 False 会穿透全部筛选: 非有限价计缺失剔除
-                    if not isinstance(latest_price, (int, float)) or not np.isfinite(latest_price):
+                    if isinstance(latest_price, bool) or not isinstance(latest_price, (int, float)) or not np.isfinite(latest_price):
                         self._advanced_search_missing_realtime += 1
                         continue
                     if latest_price < conditions.get("min_price", 0) or latest_price > conditions.get("max_price", 10000):
@@ -764,25 +765,27 @@ class StockService(CacheableService, ConfigurableService):
                     metric_type = asset_data.get('metric_type', 'market_cap')
                     if metric_type == 'market_cap':
                         market_cap = asset_data.get('market_cap')
-                        if not isinstance(market_cap, (int, float)) or not np.isfinite(market_cap):
+                        if isinstance(market_cap, bool) or not isinstance(market_cap, (int, float)) or not np.isfinite(market_cap):
                             self._advanced_search_missing_realtime += 1
                             continue
-                        if market_cap < conditions.get("min_cap", 0) or market_cap > conditions.get("max_cap", 1000000):
+                        _maxcap=conditions.get("max_cap"); _maxcap=float("inf") if _maxcap is None else _maxcap
+                        if market_cap < (conditions.get("min_cap") or 0) or market_cap > _maxcap:
                             continue
                     else:
                         logger.debug(f"资产 {code} 使用替代指标: {metric_type}")
 
                     _vol = asset_data.get('volume')
-                    if not isinstance(_vol, (int, float)) or not np.isfinite(_vol):
+                    if isinstance(_vol, bool) or not isinstance(_vol, (int, float)) or not np.isfinite(_vol):
                         self._advanced_search_missing_realtime += 1
                         continue
-                    volume = _vol / 10000
-                    if volume < conditions.get("min_volume", 0) or volume > conditions.get("max_volume", 1000000):
+                    volume = _vol / 100  # 股->手,与对话框单位一致
+                    _maxvol=conditions.get("max_volume"); _maxvol=float("inf") if _maxvol is None else _maxvol
+                    if volume < (conditions.get("min_volume") or 0) or volume > _maxvol:
                         continue
 
                     if 'stock' in asset_type.value:
                         turnover_rate = asset_data.get('turnover_rate')
-                        if not isinstance(turnover_rate, (int, float)) or not np.isfinite(turnover_rate):
+                        if isinstance(turnover_rate, bool) or not isinstance(turnover_rate, (int, float)) or not np.isfinite(turnover_rate):
                             self._advanced_search_missing_realtime += 1
                             continue
                         if turnover_rate < conditions.get("min_turnover", 0) or turnover_rate > conditions.get("max_turnover", 100):

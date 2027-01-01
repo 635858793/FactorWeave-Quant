@@ -54,6 +54,7 @@ class RiskManager:
             return True
 
         except Exception as e:
+            self.initialized = False  # 重初始化失败不得保留旧initialized混合参数
             logger.info(f"风险管理器初始化失败: {str(e)}")
             return False
 
@@ -61,13 +62,23 @@ class RiskManager:
         """加载风险控制参数"""
         try:
             risk_config = config_manager.get('risk', {})
-
+            if risk_config is None:
+                risk_config = {}
+            if not isinstance(risk_config, dict):
+                raise ValueError(f"risk配置须dict,拒绝静默回退默认: {type(risk_config).__name__}")
+            _unknown = set(risk_config) - {'max_position_size','max_single_position','stop_loss','max_drawdown'}
+            if _unknown:
+                raise ValueError(f"risk配置未知键拒绝假应用: {_unknown}")
             import math as _m
+            # 原子化:先全量校验到临时dict,全过才应用;失败不半应用混合新旧
+            _new_params = {}
             for _k in ('max_position_size','max_single_position','stop_loss','max_drawdown'):
                 _v = risk_config.get(_k, getattr(self, _k))
                 if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0 < _v <= 1):
                     raise ValueError(f"风险参数非法拒绝初始化: {_k}={_v!r}")
-                setattr(self, _k, float(_v))
+                _new_params[_k] = float(_v)
+            for _k, _v in _new_params.items():
+                setattr(self, _k, _v)
 
             logger.info(
                 f"风险控制参数加载成功: "
@@ -77,11 +88,10 @@ class RiskManager:
                 f"最大回撤={self.max_drawdown}"
             )
 
-        except ValueError:
-            raise  # 配置值非法不得静默回退默认冒充已加载
         except Exception as e:
+            # 配置后端异常与值非法同口径:拒绝初始化,不假健康用默认
             logger.error(f"加载风险控制参数失败: {str(e)}")
-            logger.warning("使用默认风险控制参数")
+            raise
 
     def reset(self) -> None:
         """Q32: clear per-run state (positions/equity/peak) so a reused
@@ -106,6 +116,22 @@ class RiskManager:
         """
         try:
             is_closing = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(is_closing)  # 字符串'false'不得冒充平仓放行
+            # 代码身份规范化:裸码与带后缀同标的合并查持仓/限额,错市场不合并
+            from core.symbol_identity import symbols_match as _sm
+            _matched=[_k for _k in list(self.current_positions) if _sm(str(_k),str(stock_code))]
+            if len(_matched)==1:
+                stock_code=_matched[0]
+            elif len(_matched)>1:
+                return False
+            import math as _mv
+            for _v in (signal, price, current_equity):
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _mv.isfinite(_v):
+                    return False
+            if amount is not None and (isinstance(amount, bool) or not isinstance(amount, (int, float))
+                                       or not _mv.isfinite(amount) or amount <= 0):
+                return False
+            if signal != 0 and price <= 0:
+                return False  # 负价/零价平仓豁免不放行
             if signal == 0:
                 return True
 
@@ -125,9 +151,18 @@ class RiskManager:
             # Q32: risk rules gate OPENING only. Blocking a close
             # (drawdown/stop-loss checks returning False on a sell)
             # traps the position in exactly the loss it must exit.
-            if is_closing or (signal < 0
-                              and stock_code in self.current_positions):
-                return True
+            if signal < 0 and stock_code in self.current_positions:
+                _pos = self.current_positions.get(stock_code)
+                _pos_amt = _pos.get('amount') if isinstance(_pos, dict) else _pos
+                if isinstance(_pos_amt, bool) or not isinstance(_pos_amt, (int, float)) \
+                        or not _mv.isfinite(_pos_amt) or _pos_amt <= 0:
+                    return False  # 持仓量未知不得把卖单当平仓全放行
+                if amount is None or amount <= _pos_amt * 1.000001:
+                    return True
+                # 超量部分是开空,按开仓限额核 excess
+                amount = amount - _pos_amt
+            elif is_closing and signal < 0:
+                return True  # 调用方明示平仓且无本地持仓记录(外部持仓)
 
             # signal<0 且无多头持仓 = 开空, 按 short 受限额 (旧版当 sell 全放行)
             if amount is None:
@@ -184,12 +219,16 @@ class RiskManager:
                 return _v
             if not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(amount)):
                 return False
+            for _lim in (self.max_position_size, self.max_single_position):
+                if isinstance(_lim,bool) or not isinstance(_lim,(int,float)) or not _m.isfinite(float(_lim)) or float(_lim)<=0:
+                    return False  # 限额NaN比较恒假不得放行
             total_existing = sum(_amt(pos) for pos in self.current_positions.values())
             if (total_existing + amount) / self.current_equity > self.max_position_size:
                 logger.warning("投后总仓超过最大持仓比例限制")
                 return False
             stock_code = signal['stock_code']
-            current_amount = _amt(self.current_positions.get(stock_code, 0))
+            from core.symbol_identity import symbols_match as _sm2
+            current_amount = sum(_amt(_p) for _k,_p in self.current_positions.items() if _sm2(str(_k),str(stock_code)))
             if (current_amount + amount) / self.current_equity > self.max_single_position:
                 logger.warning("投后单股超过最大持仓比例限制")
                 return False
@@ -209,9 +248,13 @@ class RiskManager:
             if signal['type'] in ('sell', 'cover'):
                 return True
             stock_code = signal['stock_code']
-            if stock_code not in self.current_positions:
+            from core.symbol_identity import symbols_match as _sm3
+            _mk=[_k for _k in self.current_positions if _sm3(str(_k),str(stock_code))]
+            if not _mk:
                 return True
-            pos_data = self.current_positions[stock_code]
+            if len(_mk)>1:
+                return False
+            pos_data = self.current_positions[_mk[0]]
             if isinstance(pos_data, dict):
                 avg_cost = pos_data.get('avg_cost', 0)
                 pos_amount = pos_data.get('amount', 0)

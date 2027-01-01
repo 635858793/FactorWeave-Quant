@@ -83,6 +83,7 @@ class BacktestResourceManager:
         """注册需要管理的资源"""
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if len(self._resources)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._resources.append({
                 'resource': resource,
                 'cleanup_func': cleanup_func,
@@ -93,21 +94,26 @@ class BacktestResourceManager:
         """注册临时文件"""
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if len(self._temp_files)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._temp_files.append(file_path)
 
     def register_thread(self, thread: threading.Thread):
         """注册线程"""
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if len(self._threads)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._threads.append(thread)
 
     def register_cleanup_callback(self, callback: Callable):
         """注册清理回调函数"""
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if len(self._cleanup_callbacks)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._cleanup_callbacks.append(callback)
 
     def cleanup_all(self, force_retry=False):
+        from core.bool_parsing import strict_bool as _sb
+        force_retry=_sb(force_retry)
         """清理所有资源;失败记last_cleanup_errors并返回False,不冒充完成;失败可重试"""
         with self._lock:
             if getattr(self,'_cleaned',False) and not force_retry:
@@ -149,12 +155,42 @@ class BacktestResourceManager:
         logger.info("资源清理完成")
         return True
 
+    @staticmethod
+    def _cleanup_receipt_ok(_r):
+        """cleanup回执strict语义:None/True/1/'true'成功;
+        False/0/'failed'/空list/NaN/dict或鸭子success假/未知形态失败保留重试。"""
+        if _r is None or _r is True:
+            return True
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if isinstance(_r, (list, tuple)):
+            return len(_r) > 0 and all(BacktestResourceManager._cleanup_receipt_ok(_x) for _x in _r)
+        if isinstance(_r, dict):
+            if _r.get('error') or _r.get('errors'):
+                return False
+            if 'success' in _r:
+                return _ivb(_r.get('success')) and _sb(_r.get('success'))
+            _st = str(_r.get('status', '')).strip().lower()
+            return _st in ('ok', 'success', 'succeeded', 'done', 'completed')
+        if hasattr(_r, 'success') or hasattr(_r, 'error') or hasattr(_r, 'errors') or hasattr(_r, 'status'):
+            if getattr(_r, 'error', None) or getattr(_r, 'errors', None):
+                return False
+            if hasattr(_r, 'success'):
+                return _ivb(_r.success) and _sb(_r.success)
+            return str(getattr(_r, 'status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
+        return _ivb(_r) and _sb(_r)
+
     def _cleanup_callbacks_safe(self):
         """安全执行清理回调"""
         _failed = []
         for callback in list(self._cleanup_callbacks):
             try:
-                if callback() is False: raise RuntimeError('callback returned False')
+                _r=callback()
+                import inspect as _insp
+                if _insp.iscoroutine(_r) or _insp.isgenerator(_r) or _insp.isasyncgen(_r):
+                    _r.close()
+                    raise RuntimeError('async清理回调未await,拒绝假成功(保留待重试)')
+                if not self._cleanup_receipt_ok(_r):
+                    raise RuntimeError(f'callback failed: {_r!r}')
             except Exception as e:
                 _failed.append(callback)
                 self.last_cleanup_errors.append(f'callback:{e}')
@@ -205,9 +241,12 @@ class BacktestResourceManager:
                 if cleanup_func: _r=cleanup_func(resource)
                 elif hasattr(resource, 'cleanup'): _r=resource.cleanup()
                 elif hasattr(resource, 'close'): _r=resource.close()
-                if _r is False: raise RuntimeError('cleanup returned False')
-                elif hasattr(resource, '__del__'):
-                    del resource
+                import inspect as _insp2
+                if _insp2.iscoroutine(_r) or _insp2.isgenerator(_r) or _insp2.isasyncgen(_r):
+                    _r.close(); raise RuntimeError('async资源cleanup未await,拒绝假成功')
+                if not self._cleanup_receipt_ok(_r): raise RuntimeError(f'cleanup returned failure: {_r!r}')
+                elif cleanup_func is None and not hasattr(resource, 'cleanup') and not hasattr(resource, 'close'):
+                    raise RuntimeError('资源无cleanup/close,无法证实清理(__del__恒存在不算成功)')
 
             except Exception as e:
                 _failed.append(resource_info)
@@ -270,19 +309,92 @@ class SmartDataManager:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _estimate_bytes(data) -> int:
+    def _estimate_bytes(data, _seen=None, _depth=0) -> int:
+        if _depth>50:
+            return 10**18
         if hasattr(data, 'memory_usage'):
             try:
-                return int(data.memory_usage(deep=True).sum())
+                _v=int(data.memory_usage(deep=True).sum())
+                if _v < 0:
+                    return 10**18
+                _attrs = getattr(data, 'attrs', None)
+                if _attrs:
+                    _v += SmartDataManager._estimate_bytes(_attrs, _seen, _depth+1)
+                return _v
             except Exception:
                 pass
+        _dt = getattr(data, 'dtype', None)
+        if _dt is not None and str(_dt) == 'object' and hasattr(data, 'flat'):
+            # object数组nbytes只是指针表,元素本体须递归估算防预算绕过
+            _seen=set() if _seen is None else _seen
+            if id(data) in _seen:
+                return 0
+            _seen.add(id(data))
+            _tot = int(getattr(data, 'nbytes', 0) or 0)
+            for _x in data.flat:
+                _tot += SmartDataManager._estimate_bytes(_x, _seen, _depth+1)
+                if _tot > 10**17:
+                    return 10**18
+            return _tot
         _nb = getattr(data, 'nbytes', None)
+        if isinstance(_nb, bool):
+            return 10**18
         if isinstance(_nb, int):
-            return _nb
-        if isinstance(data, (bytes, bytearray, str)):
+            return _nb if _nb>=0 else 10**18
+        if isinstance(data, str):
+            _extra = 0
+            _d = getattr(data, '__dict__', None)
+            if isinstance(_d, dict) and _d:
+                _extra = SmartDataManager._estimate_bytes(_d, _seen, _depth+1)
+            return len(data.encode('utf-8', errors='replace')) + _extra
+        if isinstance(data, (bytes, bytearray)):
             return len(data)
         import sys as _sys
-        return _sys.getsizeof(data)
+        if isinstance(data,(list,tuple,set,frozenset,dict)):
+            _seen=set() if _seen is None else _seen
+            if id(data) in _seen:
+                return 0  # 共享子结构只计一次,防DAG指数爆炸
+            if len(_seen) > 200000:
+                return 10**18
+            _seen.add(id(data))
+            if isinstance(data,dict):
+                return _sys.getsizeof(data)+sum(SmartDataManager._estimate_bytes(k,_seen,_depth+1)+SmartDataManager._estimate_bytes(v,_seen,_depth+1) for k,v in data.items())
+            return _sys.getsizeof(data)+sum(SmartDataManager._estimate_bytes(x,_seen,_depth+1) for x in data)
+        _base=max(0,_sys.getsizeof(data))
+        _closure = getattr(data, '__closure__', None)
+        if _closure:
+            _seen=set() if _seen is None else _seen
+            if id(data) in _seen: return 0
+            _seen.add(id(data))
+            _tot=_base
+            for _cell in _closure:
+                try: _tot+=SmartDataManager._estimate_bytes(_cell.cell_contents,_seen,_depth+1)
+                except Exception: return 10**18
+            return _tot
+        _slots=[]
+        for _cls in type(data).__mro__:
+            _s=_cls.__dict__.get('__slots__')
+            if _s: _slots.extend([_s] if isinstance(_s,str) else list(_s))
+        if _slots:
+            _seen=set() if _seen is None else _seen
+            if id(data) in _seen: return 0
+            _seen.add(id(data))
+            _tot=_base
+            for _sn in _slots:
+                if _sn in ('__dict__','__weakref__'): continue
+                try: _tot+=SmartDataManager._estimate_bytes(getattr(data,_sn),_seen,_depth+1)
+                except AttributeError: pass
+                except Exception: return 10**18
+            _d=getattr(data,'__dict__',None)
+            if isinstance(_d,dict): _tot+=SmartDataManager._estimate_bytes(_d,_seen,_depth+1)
+            return _tot
+        _d=getattr(data,'__dict__',None)
+        if isinstance(_d,dict) and _depth<50:
+            _seen=set() if _seen is None else _seen
+            if id(data) in _seen: return 0
+            _seen.add(id(data))
+            return _base+SmartDataManager._estimate_bytes(_d,_seen,_depth+1)
+        return _base
 
     def get_data_copy(self, data, copy_strategy: str = 'smart'):
         """
@@ -301,12 +413,12 @@ class SmartDataManager:
                 else:
                     return data.copy()  # 深复制
             else:
-                return data.copy()
+                return __import__('copy').deepcopy(data)
 
         elif copy_strategy == 'shallow':
-            return data.copy(deep=False)
+            return data.copy(deep=False) if hasattr(data,'copy') else __import__('copy').copy(data)
         elif copy_strategy == 'deep':
-            return data.copy(deep=True)
+            return data.copy(deep=True) if hasattr(data,'copy') and hasattr(data,'memory_usage') else __import__('copy').deepcopy(data)
         elif copy_strategy == 'view':
             # 尽可能返回视图而不是复制
             if hasattr(data, 'view'):
@@ -314,13 +426,20 @@ class SmartDataManager:
             else:
                 return data
         else:
-            return data.copy()
+            raise ValueError(f"未知copy_strategy拒绝静默回落: {copy_strategy!r}")
 
     def cache_data(self, key: str, data: Any):
         """缓存数据:条数+字节双上限"""
+        if not isinstance(key, str) or not key:
+            return False  # key类型门:1与True不得同槽串号
         _size = self._estimate_bytes(data)
         if _size > self._max_cache_bytes:
-            return  # 单条超预算不入缓存
+            return False  # 单条超预算不入缓存,回执披露
+        import copy as _copy
+        try:
+            _snapshot = _copy.deepcopy(data)  # 先复制成功再淘汰:失败不毁旧缓存
+        except Exception:
+            return False
         with self._lock:
             if key in self._cache:
                 self._cache_bytes -= self._entry_bytes.pop(key, 0)
@@ -331,14 +450,16 @@ class SmartDataManager:
                 self._cache_bytes -= self._entry_bytes.pop(least_used_key, 0)
                 del self._cache[least_used_key]
                 del self._access_count[least_used_key]
-            import copy as _copy
-            self._cache[key] = _copy.deepcopy(data)
+            self._cache[key] = _snapshot
             self._entry_bytes[key] = _size
             self._cache_bytes += _size
             self._access_count[key] = 0
+            return True
 
     def get_cached_data(self, key: str):
         """获取缓存数据"""
+        if not isinstance(key, str) or not key:
+            return None
         with self._lock:
             if key in self._cache:
                 self._access_count[key] = self._access_count.get(key, 0) + 1

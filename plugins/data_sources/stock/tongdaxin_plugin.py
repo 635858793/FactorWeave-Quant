@@ -178,7 +178,10 @@ class ConnectionPool:
             bool: IP地址格式是否有效
         """
         try:
-            # 使用socket.inet_aton验证IPv4地址格式
+            # 仅规范点分十进制:inet_aton会把0177等八进制段解成另一地址,拒绝非规范写法
+            import ipaddress as _ipa3
+            if str(_ipa3.ip_address(ip)) != ip:
+                return False
             socket.inet_aton(ip)
             # 进一步验证IP地址范围（排除0.0.0.0和255.255.255.255等特殊地址）
             parts = ip.split('.')
@@ -1914,30 +1917,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             )
 
     def _normalize_stock_code(self, symbol: str) -> str:
-        """标准化股票代码格式
-
-        通达信需要纯数字格式的股票代码，需要移除sz/sh前缀
-
-        Args:
-            symbol: 原始股票代码，如 'sz300110', 'sh000001', '000001'
-
-        Returns:
-            标准化后的股票代码，如 '300110', '000001'
-        """
-        if not symbol:
-            return symbol
-
-        # 转换为小写进行处理
-        symbol_lower = symbol.lower()
-
-        # 移除sz/sh前缀
-        if symbol_lower.startswith('sz'):
-            return symbol[2:]
-        elif symbol_lower.startswith('sh'):
-            return symbol[2:]
-
-        # 如果没有前缀，直接返回
-        return symbol
+        """身份校验后返裸码;冲突/未知返''。禁止先剥前缀猜市场。"""
+        from core.symbol_identity import a_share_market_code
+        return a_share_market_code(symbol)[1]
 
     def _convert_symbol_to_tdx_format(self, symbol: str) -> tuple:
         """股票代码 -> (tdx market, code)。市场判定单源 infer_market:
@@ -3472,8 +3454,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 logger.warning(f"无法连接到通达信服务器获取基本面数据: {symbol}")
                 return {}
 
-            normalized_symbol = symbol.split('.')[0] if '.' in symbol else symbol
-            market, code = self._convert_symbol_to_tdx_format(normalized_symbol)
+            market, code = self._convert_symbol_to_tdx_format(symbol)  # 原样校验,冲突拒绝
 
             fundamental_data = {}
 
@@ -3484,27 +3465,11 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     if quotes and len(quotes) > 0:
                         quote = quotes[0]
 
-                        if hasattr(quote, 'vol') and quote.vol:
-                            total_shares = quote.vol * 100
-                            fundamental_data['total_shares'] = float(total_shares)
-                            fundamental_data['circulating_shares'] = float(total_shares * 0.7)
-
-                        if hasattr(quote, 'amount') and quote.amount:
-                            fundamental_data['total_market_cap'] = float(quote.amount * 10000)
-                            fundamental_data['circulating_market_cap'] = float(quote.amount * 10000 * 0.7)
-
-                        if hasattr(quote, 'price') and quote.price:
-                            if 'total_market_cap' in fundamental_data and fundamental_data['total_market_cap'] > 0:
-                                fundamental_data['pe_ratio'] = fundamental_data['total_market_cap'] / (quote.price * 100000000)
-
+                        # 成交量/额不是股本/市值,禁止编造流通比例与PE/PB;无真实字段只报缺失降级
+                        fundamental_data['degraded'] = True
+                        fundamental_data['missing_fields'] = ['total_shares','circulating_shares','total_market_cap','circulating_market_cap','pe_ratio','pb_ratio']
                         if hasattr(quote, 'name') and quote.name:
                             fundamental_data['name'] = str(quote.name)
-
-                        if hasattr(quote, 'pre_close') and quote.pre_close and quote.pre_close > 0:
-                            if hasattr(quote, 'price') and quote.price:
-                                if quote.price > 0 and 'circulating_market_cap' in fundamental_data:
-                                    fundamental_data['pb_ratio'] = fundamental_data['circulating_market_cap'] / (quote.price * fundamental_data.get('circulating_shares', 0))
-
                         logger.debug(f"成功获取 {symbol} 基本面数据（实时行情估算）")
                         self.request_count += 1
                         return fundamental_data
@@ -3515,11 +3480,15 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             try:
                 stock_list_df = self.get_stock_list()
                 if not stock_list_df.empty:
-                    stock_info = stock_list_df[stock_list_df['code'] == normalized_symbol]
+                    stock_info = stock_list_df[stock_list_df['code'].astype(str).str.strip().str.zfill(6) == str(code).zfill(6)] if 'code' in stock_list_df.columns else stock_list_df.iloc[0:0]
                     if not stock_info.empty:
                         row = stock_info.iloc[0]
                         if 'total_shares' not in fundamental_data and 'shares' in stock_list_df.columns:
-                            fundamental_data['total_shares'] = float(row.get('shares', 0)) * 100000000
+                            _sh = row.get('shares')
+                            if isinstance(_sh,(int,float)) and not isinstance(_sh,bool) and _sh>0:
+                                fundamental_data['total_shares'] = float(_sh)
+                                fundamental_data['total_shares_unit'] = 'source_raw_unverified'
+                                fundamental_data['degraded'] = True
                         if 'industry' not in fundamental_data and 'industry' in stock_list_df.columns:
                             fundamental_data['industry'] = row.get('industry', '')
                         logger.debug(f"成功获取 {symbol} 基本面数据（股票列表）")
@@ -3641,7 +3610,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
     def _update_server_status(self):
         """更新服务器状态缓存;逐台成败,全成功才返True推进新鲜戳"""
-        _all_ok=True
+        _all_ok = len(self.server_list) <= 512  # 超512未全测不得报全OK
         for server in list(self.server_list)[:512]:
             host, port = server
             server_key = f"{host}:{port}"
@@ -3669,15 +3638,34 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return "较慢"
 
     def add_server(self, host: str, port: int) -> bool:
-        """添加服务器"""
+        """添加服务器:规范化校验+容量上限,质量不可用不报成功"""
         try:
+            if not isinstance(host, str) or not host.strip():
+                return False
+            host = host.strip()
+            if isinstance(port, bool):
+                return False
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return False
+            if not (1 <= port <= 65535) or not self._validate_ip_address(host):
+                return False
+            if len(self.server_list) >= 512:
+                logger.warning("服务器列表已达512上限拒绝添加")
+                return False
             new_server = (host, port)
             if new_server not in self.server_list:
                 self.server_list.append(new_server)
                 logger.info(f"添加服务器: {host}:{port}")
-                # 立即测试新服务器
-                self._update_server_status()
-                return True
+                try:
+                    _st = self._test_server_quality(new_server)
+                    _st['last_test'] = datetime.now().isoformat()
+                    self._server_status_cache[f"{host}:{port}"] = _st
+                    from core.bool_parsing import strict_bool as _sb
+                    return _sb(_st.get('available'))
+                except Exception:
+                    return False
             else:
                 logger.warning(f"服务器已存在: {host}:{port}")
                 return False
@@ -4016,11 +4004,30 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
             if not endpoints:
                 return []
-
-            # 修复：大幅减少超时时间，避免阻塞插件加载
-            # 从60秒减少到5秒，快速失败，避免卡顿
-            fetch_timeout = int(self.config.get('endpoint_fetch_timeout', 5)) if hasattr(self, 'config') else 5
-            max_results = int(self.config.get('endpoint_max_results', 200)) if hasattr(self, 'config') else 200
+            if isinstance(endpoints, (str, bytes)) or not isinstance(endpoints, (list, tuple)):
+                logger.warning("server_endpoints须URL列表拒绝")
+                return []
+            endpoints = list(endpoints)[:20]
+            def _url_ok(_u):
+                # SSRF门:复用url_validator strict(非标准IP编码/userinfo/敏感端口/
+                # 私网字面量全拒);抓取走safe_urlopen钉IP防DNS重绑定
+                try:
+                    from core.security.url_validator import validate_url as _vu
+                    return _vu(str(_u), dns_resolve=False, mode='strict')[0]
+                except Exception:
+                    return False
+            endpoints = [u for u in endpoints if _url_ok(u)]
+            if not endpoints:
+                logger.warning("server_endpoints全被SSRF门拒绝")
+                return []
+            _ft = self.config.get('endpoint_fetch_timeout', 5) if hasattr(self, 'config') else 5
+            _mr = self.config.get('endpoint_max_results', 200) if hasattr(self, 'config') else 200
+            if isinstance(_ft, bool) or not isinstance(_ft, (int, float)) or not (0 < _ft <= 30):
+                _ft = 5
+            if isinstance(_mr, bool) or not isinstance(_mr, int) or not (1 <= _mr <= 512):
+                _mr = 200
+            fetch_timeout = _ft
+            max_results = _mr
             
             # 修复：使用并发请求，而不是串行，提高速度
             from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -4035,23 +4042,31 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             max_total_timeout = 10  # 总体超时10秒，避免长时间阻塞
             
             def fetch_url(url):
-                """获取单个URL的内容"""
+                """获取单个URL内容:safe_urlopen钉IP(strict),流式限读1MB,不跟随重定向"""
                 try:
-                    resp = requests.get(url, timeout=fetch_timeout)
-                    if resp.status_code == 200 and resp.text:
-                        return resp.text
-                    return None
+                    from core.security.url_validator import safe_urlopen as _suo
+                    _resp = _suo(url, timeout=fetch_timeout, mode='strict')
+                    try:
+                        if _resp.status != 200:
+                            return None
+                        _buf = _resp.read(1024*1024 + 1)
+                        if len(_buf) > 1024*1024:
+                            logger.warning(f"endpoint响应超1MB拒绝 {url}")
+                            return None
+                        return _buf.decode('utf-8', errors='replace') or None
+                    finally:
+                        _resp.close()
                 except Exception as e:
                     logger.debug(f"获取endpoint失败 {url}: {e}")
                     return None
-            
+
             # 并发请求所有endpoint
             url_texts = {}
-            with ThreadPoolExecutor(max_workers=min(len(endpoints), 5)) as executor:
+            executor = ThreadPoolExecutor(max_workers=min(len(endpoints), 5))
+            try:
                 future_to_url = {executor.submit(fetch_url, url): url for url in endpoints}
                 for future in as_completed(future_to_url, timeout=max_total_timeout):
                     if time.time() - start_time > max_total_timeout:
-                        logger.debug(f"endpoint请求总体超时（{max_total_timeout}秒），停止等待")
                         break
                     url = future_to_url[future]
                     try:
@@ -4060,6 +4075,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             url_texts[url] = text
                     except Exception as e:
                         logger.debug(f"处理endpoint结果失败 {url}: {e}")
+            except Exception:
+                pass
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)  # 总超时为硬上限
             
             # 处理获取到的内容
             for url, text in url_texts.items():
@@ -4076,7 +4095,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
                     if isinstance(parsed_json, list):
                         # 支持多种JSON结构：[{ip,port}], [{"host": "...", "port": 7709}], [{"server":"1.2.3.4:7709"}]
-                        for item in parsed_json:
+                        for item in parsed_json[:max_results*5]:
                             try:
                                 if isinstance(item, dict):
                                     if 'ip' in item and 'port' in item:
@@ -4104,14 +4123,14 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                 continue
 
                     # 2) 解析Python hosts.py风格的('ip', port)元组
-                    for m in tuple_pattern.finditer(text):
+                    for m in list(tuple_pattern.finditer(text))[:max_results*5]:
                         host = m.group(1)
                         port = int(m.group(2))
                         if 0 < port <= 65535:
                             servers.append((host, port))
 
                     # 3) 再用通用 ip:port 模式兜底
-                    for m in ip_port_pattern.finditer(text):
+                    for m in list(ip_port_pattern.finditer(text))[:max_results*5]:
                         host = m.group(1)
                         port = int(m.group(2))
                         # 基础合法性过滤
@@ -4127,9 +4146,19 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 key = f"{host}:{port}"
                 if key in seen:
                     continue
-                # 验证IP地址格式
-                if not self._validate_ip_address(host):
-                    logger.debug(f"跳过无效IP地址: {host}:{port}")
+                # 端点返回的服务器不可信:仅公网IPv4+TDX端口白名单,
+                # 私网/回环/链路本地(云元数据)与任意端口一律拒绝(防内网扫描面)
+                if port not in (7709, 80) or not self._validate_ip_address(host):
+                    logger.debug(f"跳过非公网/非TDX端口服务器: {host}:{port}")
+                    continue
+                try:
+                    import ipaddress as _ipa2
+                    _ip2 = _ipa2.ip_address(host)
+                    if (_ip2.is_private or _ip2.is_loopback or _ip2.is_link_local
+                            or _ip2.is_reserved or _ip2.is_multicast or _ip2.is_unspecified):
+                        logger.debug(f"跳过非公网服务器: {host}:{port}")
+                        continue
+                except ValueError:
                     continue
                 seen.add(key)
                 deduped.append((host, port))
@@ -4138,7 +4167,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
             logger.info(f"从端点共解析到 {len(servers)} 个候选地址，去重并验证后 {len(deduped)} 个（最大返回 {max_results}）")
             return deduped
-        except Exception:
+        except Exception as e:
             self.last_error = str(e)
             return []
 
@@ -4154,7 +4183,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """
         try:
             import socket
-            # 使用socket.inet_aton验证IPv4地址格式
+            # 仅规范点分十进制:inet_aton会把0177等八进制段解成另一地址,拒绝非规范写法
+            import ipaddress as _ipa3
+            if str(_ipa3.ip_address(ip)) != ip:
+                return False
             socket.inet_aton(ip)
             # 进一步验证IP地址范围（排除0.0.0.0和255.255.255.255等特殊地址）
             parts = ip.split('.')

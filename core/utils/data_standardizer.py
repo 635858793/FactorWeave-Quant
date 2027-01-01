@@ -62,6 +62,62 @@ class DataStandardizer:
         return df
     
     @classmethod
+    def standardize_kline_data(cls, data, symbol: str = "", period: str = "D") -> pd.DataFrame:
+        """标准化 K 线:列名/数值/时间索引/身份互核。
+
+        不填充、不删 3σ 异常值(validate_dataframe 的清洗会静默删合法
+        极端 bar);坏行(非有限/非正价/OHLC 倒挂/负量/未来 bar/重复
+        时间戳)剔除并在 attrs 标 partial/degraded 与剔除计数。
+        身份列与 symbol 冲突整批拒绝(防错票贴标签)。
+        """
+        if data is None:
+            raise ValueError("standardize_kline_data: data is None")
+        if not isinstance(data, pd.DataFrame):
+            data = cls.from_kdata_to_dataframe(data)
+        if len(data) == 0:
+            raise ValueError("standardize_kline_data: empty data")
+        from core.symbol_identity import validate_identity_columns
+        validate_identity_columns(data, expected=symbol or None)
+        df = cls._standardize_columns(data.copy())
+        missing = set(cls.REQUIRED_COLUMNS) - set(df.columns)
+        if missing:
+            raise ValueError(f"缺少必要列: {missing}")
+        df = cls._convert_data_types(df)
+        # 时间索引:datetime 列优先,否则索引须可解析为时间
+        if 'datetime' in df.columns:
+            df['datetime'] = pd.to_datetime(df['datetime'], errors='coerce')
+            df = df[df['datetime'].notna()].set_index('datetime')
+        else:
+            idx = pd.to_datetime(df.index, errors='coerce')
+            if idx.isna().all():
+                raise ValueError("standardize_kline_data: 无可解析时间索引/列")
+            df = df[~idx.isna()]
+            df.index = idx[~idx.isna()]
+        df = df.sort_index()
+        n0 = len(df)
+        dup = df.index.duplicated(keep='last')
+        df = df[~dup]
+        _now = pd.Timestamp.now(tz=df.index.tz) if getattr(df.index, 'tz', None) else pd.Timestamp.now()
+        future = df.index > _now
+        df = df[~future]
+        ok = (np.isfinite(df[['open','high','low','close','volume']]).all(axis=1)
+              & (df['open'] > 0) & (df['high'] > 0) & (df['low'] > 0) & (df['close'] > 0)
+              & (df['low'] <= df['open']) & (df['low'] <= df['close'])
+              & (df['high'] >= df['open']) & (df['high'] >= df['close'])
+              & (df['volume'] >= 0))
+        df = df[ok]
+        dropped = n0 - len(df)
+        if len(df) == 0:
+            raise ValueError("standardize_kline_data: 全部行未过数值门")
+        df.attrs['symbol'] = symbol
+        df.attrs['period'] = period
+        if dropped:
+            df.attrs['partial'] = True
+            df.attrs['degraded'] = True
+            df.attrs['dropped_rows'] = int(dropped)
+        return df
+
+    @classmethod
     def to_numpy_arrays(cls, df: pd.DataFrame) -> Dict[str, np.ndarray]:
         """转换为numpy数组供TA-Lib使用
         

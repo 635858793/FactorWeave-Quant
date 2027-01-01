@@ -15,11 +15,10 @@ class PureLoguruConfig:
         self.handlers: Dict[str, int] = {}
         self.initialized = False
 
-        # 创建日志目录
-        self.log_dir = Path("logs")
-        self.log_dir.mkdir(exist_ok=True)
+        self.log_dir = Path("logs")  # 导入期不建目录,setup时建
 
     def setup_pure_loguru(self, level: str = "INFO", async_logging: bool = True):
+        self.log_dir.mkdir(exist_ok=True)
         if self.initialized:
             self.reset()
 
@@ -88,5 +87,4 @@ def initialize_loguru(level: str = "INFO", async_logging: bool = True):
     return logger
 
 
-# 默认初始化，确保Loguru在模块导入时即可用
-initialize_loguru()
+# 导入期零副作用:不自动初始化(不清宿主handler/不建logs),显式调initialize_loguru()

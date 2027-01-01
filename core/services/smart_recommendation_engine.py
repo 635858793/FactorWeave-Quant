@@ -526,14 +526,17 @@ class SmartRecommendationEngine:
                         created_at=datetime.fromisoformat(row[10]) if isinstance(row[10], str) else row[10],
                         updated_at=datetime.fromisoformat(row[11]) if isinstance(row[11], str) else row[11]
                     )
-                    if content_item.item_id not in self.content_items and len(self.content_items) >= 50000:
-                        self.content_items.pop(next(iter(self.content_items)))
+                    if content_item.item_id in self.content_items:
+                        _failed+=1; continue
+                    if len(self.content_items) >= 50000:
+                        self.content_items.pop(next(iter(self.content_items))); _failed+=1
                     self.content_items[content_item.item_id] = content_item
                     loaded_count += 1
                 except Exception as e:
-                    logger.warning(f"解析内容项记录失败: {e}")
+                    _failed+=1; logger.warning(f"解析内容项记录失败: {e}")
                     continue
             
+            self.last_load_partial=bool(_failed); loaded_count=len(self.content_items)
             logger.info(f"成功从数据库加载 {loaded_count} 条内容项数据")
             
             self._model_trained = False
@@ -585,7 +588,7 @@ class SmartRecommendationEngine:
             
             self.user_profiles={}; self.recommendation_cache.clear(); self.last_load_partial=False
             # 转换为 UserProfile 对象
-            loaded_count = 0
+            loaded_count = 0; _failed=0
             for row in result:
                 try:
                     user_profile = UserProfile(
@@ -598,14 +601,17 @@ class SmartRecommendationEngine:
                         risk_tolerance=row[6] or "medium",
                         investment_horizon=row[7] or "medium"
                     )
-                    if user_profile.user_id not in self.user_profiles and len(self.user_profiles) >= 50000:
-                        self.user_profiles.pop(next(iter(self.user_profiles)))
+                    if user_profile.user_id in self.user_profiles:
+                        _failed+=1; continue
+                    if len(self.user_profiles) >= 50000:
+                        self.user_profiles.pop(next(iter(self.user_profiles))); _failed+=1
                     self.user_profiles[user_profile.user_id] = user_profile
                     loaded_count += 1
                 except Exception as e:
-                    logger.warning(f"解析用户画像记录失败: {e}")
+                    _failed+=1; logger.warning(f"解析用户画像记录失败: {e}")
                     continue
             
+            self.last_load_partial=bool(_failed); loaded_count=len(self.user_profiles)
             logger.info(f"成功从数据库加载 {loaded_count} 条用户画像数据")
             self._model_trained = False
             self.recommendation_cache.clear()
@@ -679,6 +685,9 @@ class SmartRecommendationEngine:
     async def get_recommendations(self, user_id: str, recommendation_type: RecommendationType = None,
                                   count: int = 10, asset_type: AssetType = None) -> List[Recommendation]:
         """获取推荐结果（支持资产类型）"""
+        if isinstance(count,bool) or not isinstance(count,int) or count<=0:
+            self.last_recommendation_status='invalid_count'; return []
+        count=min(count,500)
         # 每调用重置状态, 旧error/degraded不残留冒充本次
         self.last_recommendation_status = None
         self.last_recommendation_error = None
@@ -692,7 +701,8 @@ class SmartRecommendationEngine:
                 recommendation_type = asset_type_to_recommendation_type(asset_type)
 
             # 检查缓存
-            cache_key = f"{user_id}_{recommendation_type}_{count}_p{getattr(self, '_profile_version', 0)}_m{getattr(self,'_model_version',0)}_d{getattr(self,'_data_version',0)}"
+            import hashlib as _hl
+            cache_key = _hl.sha256(repr((str(user_id),str(recommendation_type),count,getattr(self,'_profile_version',0),getattr(self,'_model_version',0),getattr(self,'_data_version',0))).encode()).hexdigest()
             cached_recommendations = self._get_cached_recommendations(cache_key)
 
             if cached_recommendations:
@@ -1353,8 +1363,9 @@ class SmartRecommendationEngine:
                 if not recommendations:
                     del self.recommendation_cache[cache_key]; return None
                 # 检查是否过期
-                if recommendations and recommendations[0].expires_at:
-                    if datetime.now() < recommendations[0].expires_at:
+                _exps=[r.expires_at for r in recommendations]
+                if recommendations and all(_exps):
+                    if datetime.now() < min(_exps):
                         return __import__('copy').deepcopy(recommendations)
                     else:
                         del self.recommendation_cache[cache_key]

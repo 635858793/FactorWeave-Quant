@@ -30,6 +30,12 @@ def convert_strategy_to_trading_signal(
       - asset_type: 默认为 AssetType.STOCK_A
     """
     import copy as _copy, math as _m0
+    if strategy_signal.metadata is not None and not isinstance(strategy_signal.metadata, dict):
+        raise ValueError('metadata须dict')
+    if not isinstance(strategy_signal.strategy_name, str) or not strategy_signal.strategy_name.strip():
+        raise ValueError('strategy_name须非空字符串')
+    if symbol is not None and not isinstance(symbol, str):
+        raise ValueError('symbol须字符串,拒绝强转身份')
     enriched_metadata: Dict[str, Any] = _copy.deepcopy(strategy_signal.metadata) if strategy_signal.metadata else {}
     from core.trading.order_models import INTERNAL_ORDER_METADATA_KEYS as _IK
     for _k in _IK:
@@ -91,19 +97,37 @@ def convert_strategy_to_trading_signal(
     symbol = str(symbol).strip()
     if not symbol:
         raise ValueError("StrategySignal 转 TradingSignal 失败: symbol 为空拒绝转换,不以 asset_type 冒充标的")
-    _md_code = enriched_metadata.get('stock_code') or enriched_metadata.get('symbol')
-    if _md_code and str(_md_code).strip() != symbol:
-        raise ValueError(f"metadata标的与显式symbol冲突拒绝转换: {_md_code!r}!={symbol!r}")
+    from core.symbol_identity import identity_conflict as _ic
+    _md_codes = [enriched_metadata.get(k) for k in ('stock_code','symbol','code','ts_code')
+                 if enriched_metadata.get(k)]
+    if _md_codes and _ic([symbol] + _md_codes):
+        raise ValueError(f"metadata标的身份冲突拒绝转换: {_md_codes!r} vs {symbol!r}")
+    _uids = [v for v in (getattr(strategy_signal,'user_id',None), enriched_metadata.get('user_id'))
+             if v is not None and str(v).strip() != '']
+    if len({str(v) for v in _uids}) > 1:
+        raise ValueError(f"user_id身份冲突拒绝转换: {_uids!r}")
     if strategy_signal.signal_type in (SignalType.BUY, SignalType.STRONG_BUY):
         if strategy_signal.stop_loss is not None and strategy_signal.stop_loss >= _price:
             raise ValueError("BUY止损不低于现价拒绝转换(方向错误)")
         if strategy_signal.take_profit is not None and strategy_signal.take_profit <= _price:
             raise ValueError("BUY止盈不高于现价拒绝转换(方向错误)")
+    if strategy_signal.signal_type in (SignalType.SELL, SignalType.STRONG_SELL, SignalType.CLOSE_LONG):
+        if strategy_signal.stop_loss is not None and strategy_signal.stop_loss >= _price:
+            raise ValueError("SELL止损不低于现价拒绝转换(方向错误)")
+        if strategy_signal.take_profit is not None and strategy_signal.take_profit <= _price:
+            raise ValueError("SELL止盈不高于现价拒绝转换(方向错误)")
+    if strategy_signal.signal_type == SignalType.CLOSE_SHORT:
+        if strategy_signal.stop_loss is not None and strategy_signal.stop_loss <= _price:
+            raise ValueError("CLOSE_SHORT止损不高于现价拒绝转换(方向错误)")
+        if strategy_signal.take_profit is not None and strategy_signal.take_profit >= _price:
+            raise ValueError("CLOSE_SHORT止盈不低于现价拒绝转换(方向错误)")
     _ps = strategy_signal.position_size
     import math as _m
     if (isinstance(_ps, bool) or not isinstance(_ps, (int, float))
             or not _m.isfinite(_ps) or _ps < 1 or int(_ps) != _ps):
         raise ValueError(f"StrategySignal 转 TradingSignal 失败: position_size 非整数股数拒绝编造100股: {_ps!r}")
+    if _ps > 10**9:
+        raise ValueError('position_size超上限拒绝')
     volume = int(_ps)
 
     reason_parts = [strategy_signal.reason] if strategy_signal.reason else []
@@ -168,10 +192,22 @@ class SignalToOrderConverter:
             logger.warning(f"SignalToOrderConverter: 价格非法拒绝转换: {_price!r}")
             return None
 
-        stock_code = signal.metadata.get('stock_code', signal.metadata.get('symbol', ''))
-        if not stock_code:
-            stock_code = getattr(signal, 'stock_code', None)
-        stock_code = str(stock_code).strip() if stock_code else ''
+        if signal.metadata is not None and not isinstance(signal.metadata, dict):
+            logger.warning("SignalToOrderConverter: metadata非dict拒绝转换"); return None
+        _md = signal.metadata or {}
+        _codes=[]
+        for _v in (_md.get('stock_code'),_md.get('symbol'),_md.get('code'),_md.get('ts_code'),getattr(signal,'stock_code',None),getattr(signal,'symbol',None),getattr(signal,'code',None),getattr(signal,'ts_code',None)):
+            if _v is None or _v=='' : continue
+            if isinstance(_v,bool) or not isinstance(_v,str):
+                logger.warning(f"SignalToOrderConverter: 标的身份非字符串拒绝: {_v!r}"); return None
+            _codes.append(_v.strip())
+        from core.symbol_identity import identity_conflict as _ic2
+        if _codes and _ic2(_codes):
+            logger.warning(f"SignalToOrderConverter: 标的身份冲突拒绝: {_codes}"); return None
+        _uids=[v for v in (getattr(signal,'user_id',None),_md.get('user_id')) if v is not None and str(v).strip()!='']
+        if len({str(v) for v in _uids})>1:
+            logger.warning(f"SignalToOrderConverter: user_id身份冲突拒绝: {_uids}"); return None
+        stock_code = _codes[0] if _codes else ''
         if not stock_code:
             logger.warning("SignalToOrderConverter: 无股票代码拒绝转换,不以策略名冒充")
             return None
@@ -183,11 +219,16 @@ class SignalToOrderConverter:
             _v = getattr(signal,_f)
             if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0):
                 logger.warning(f"SignalToOrderConverter: {_f}非法拒绝: {_v!r}"); return None
-        if signal.signal_type in (SignalType.BUY, SignalType.STRONG_BUY):
+        if signal.signal_type in (SignalType.BUY, SignalType.STRONG_BUY, SignalType.SELL, SignalType.STRONG_SELL, SignalType.CLOSE_LONG):
             if signal.stop_loss is not None and signal.stop_loss >= _price:
-                logger.warning("SignalToOrderConverter: BUY止损不低于现价拒绝"); return None
+                logger.warning("SignalToOrderConverter: 止损不低于现价拒绝"); return None
             if signal.take_profit is not None and signal.take_profit <= _price:
-                logger.warning("SignalToOrderConverter: BUY止盈不高于现价拒绝"); return None
+                logger.warning("SignalToOrderConverter: 止盈不高于现价拒绝"); return None
+        if signal.signal_type == SignalType.CLOSE_SHORT:
+            if signal.stop_loss is not None and signal.stop_loss <= _price:
+                logger.warning("SignalToOrderConverter: CLOSE_SHORT止损不高于现价拒绝"); return None
+            if signal.take_profit is not None and signal.take_profit >= _price:
+                logger.warning("SignalToOrderConverter: CLOSE_SHORT止盈不低于现价拒绝"); return None
         _at_raw = (signal.metadata or {}).get('asset_type')
         _asset = AssetType.STOCK_A
         if _at_raw is not None:
@@ -195,11 +236,23 @@ class SignalToOrderConverter:
                 _asset = _at_raw if isinstance(_at_raw, AssetType) else AssetType(str(_at_raw).lower())
             except Exception:
                 logger.warning(f"SignalToOrderConverter: asset_type非法拒绝: {_at_raw!r}"); return None
-        _acct = getattr(signal, 'account_id', None) or (signal.metadata or {}).get('account_id')
+        _accts=[]
+        for _v in (getattr(signal,'account_id',None),(signal.metadata or {}).get('account_id')):
+            if _v is None or _v=='': continue
+            if isinstance(_v,bool) or not isinstance(_v,str):
+                logger.warning(f"SignalToOrderConverter: 账户身份非字符串拒绝: {_v!r}"); return None
+            _accts.append(_v.strip())
+        if len(set(_accts))>1:
+            logger.warning(f"SignalToOrderConverter: 账户身份冲突拒绝: {_accts}"); return None
+        _acct = _accts[0] if _accts else None
         if not str(_acct or '').strip():
             logger.warning("SignalToOrderConverter: 无account_id拒绝转换,不落default账户")
             return None
-        strategy_id = strategy_name or signal.strategy_name or "default"
+        if strategy_name and signal.strategy_name and str(strategy_name) != str(signal.strategy_name):
+            logger.warning("SignalToOrderConverter: strategy_name与信号策略身份冲突拒绝"); return None
+        strategy_id = strategy_name or signal.strategy_name
+        if not str(strategy_id or '').strip():
+            logger.warning("SignalToOrderConverter: 无strategy身份拒绝,不编造default"); return None
         from core.bool_parsing import strict_bool as _sb2
         # 迭代101: 信号新鲜度闸。此前convert不校验timestamp, 行情断更后
         # 几天前的旧信号被当新信号市价发出。未来戳拒绝; 年龄上限默认4天
@@ -224,12 +277,23 @@ class SignalToOrderConverter:
         # 迭代101: 确定性幂等键。此前剥掉client_order_id且不生成, 自动
         # 下单去重只靠进程内存集合, 重启/集合清空后重复建单报单。
         import hashlib as _hl
-        _idem_src = '|'.join([str(strategy_id), _ts_dt.isoformat(), str(stock_code),
+        _meta_retained = {k: v for k, v in (dict(signal.metadata) if signal.metadata else {}).items()
+                          if k not in ('client_order_id', 'max_signal_age_days')}
+        try:
+            _meta_src = __import__('json').dumps(_meta_retained, sort_keys=True, default=str)
+        except Exception:
+            _meta_src = repr(sorted(_meta_retained.items()))
+        _idem_parts = [str(strategy_id), _ts_dt.isoformat(), str(stock_code).strip().upper(), _meta_src,
                               str(_acct), order_type_str, str(quantity),
                               str(getattr(signal, 'price', None)),
                               str(getattr(signal, 'stop_loss', None)),
-                              str(_asset), str((signal.metadata or {}).get('user_id')), str(getattr(signal,'take_profit',None)), str(getattr(signal,'signal_type',getattr(signal,'strength',None)))])  # reason文案不入幂等键,微变不重复建单
+                              str(_asset), str((signal.metadata or {}).get('user_id')), str(getattr(signal,'take_profit',None)), str(getattr(signal,'signal_type',getattr(signal,'strength',None)))]  # reason文案不入幂等键,微变不重复建单
+        _idem_src = ''.join(f'{len(_p)}:{_p}' for _p in _idem_parts)
         _client_order_id = 'sig-' + _hl.sha256(_idem_src.encode()).hexdigest()[:32]
+        _uid = (signal.metadata or {}).get('user_id') or getattr(signal,'user_id',None)
+        if _uid is None or isinstance(_uid, bool) or not isinstance(_uid, (str,int)) or not str(_uid).strip():
+            logger.warning("SignalToOrderConverter: user_id缺失/非法拒绝,不编造system豁免归属校验")
+            return None
         return OrderRequest(
             client_order_id=_client_order_id,
             strategy_id=strategy_id,
@@ -241,9 +305,8 @@ class SignalToOrderConverter:
             order_quantity=quantity,
             account_id=str(_acct),
             stop_price=signal.stop_loss,
-            metadata={**{k: __import__('copy').deepcopy(v) for k, v in (dict(signal.metadata) if signal.metadata else {}).items()
-                      if k not in ('reserved_amount','reserved_released','funds_reserved_verified','reserved_settled',
-                                   'exchange_order_id','cancel_requested','persist_pending',
-                                   'client_order_id','reconciliation_required','account_id','trading_mode','live_mode','is_live')},
-                  'score': float(signal.confidence), 'confidence_calibrated': _sb2(getattr(signal, 'confidence_calibrated', False))},
+            user_id=str(_uid),
+            metadata={**__import__('core.trading.order_models',fromlist=['strip_internal_order_metadata']).strip_internal_order_metadata(
+                        {k: v for k, v in (dict(signal.metadata) if signal.metadata else {}).items() if k != 'client_order_id'}),
+                  'score': float(signal.confidence), 'confidence_calibrated': _sb2(getattr(signal, 'confidence_calibrated', False)), 'take_profit': getattr(signal,'take_profit',None)},
         )

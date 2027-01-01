@@ -14,7 +14,8 @@ from PyQt5.QtWidgets import (
     QTabWidget, QLabel, QLineEdit, QTextEdit, QTableWidget,
     QTableWidgetItem, QPushButton, QComboBox, QFrame,
     QGroupBox, QMessageBox, QHeaderView, QAbstractItemView,
-    QMenu, QAction, QSplitter, QDoubleSpinBox, QSpinBox, QWidget, QSizePolicy
+    QMenu, QAction, QSplitter, QDoubleSpinBox, QSpinBox, QWidget, QSizePolicy,
+    QDialog, QDialogButtonBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QColor
@@ -407,7 +408,8 @@ class AccountManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载持仓失败: {e}")
-            self.status_label.setText(f"加载失败: {str(e)}")
+            self.positions=[]; self.position_table.setRowCount(0)
+            self.status_label.setText(f"加载失败(旧持仓已清除): {str(e)}")
 
     def update_position_table(self):
         """更新持仓表格"""
@@ -426,14 +428,16 @@ class AccountManagementDialog(BaseDialog):
                 self.position_table.setItem(row, 5, QTableWidgetItem(position.side.value))
                 self.position_table.setItem(row, 6, QTableWidgetItem(str(position.quantity)))
                 self.position_table.setItem(row, 7, QTableWidgetItem(str(position.available_quantity)))
-                self.position_table.setItem(row, 8, QTableWidgetItem(f"{position.open_price:.2f}"))
-                self.position_table.setItem(row, 9, QTableWidgetItem(f"{position.current_price:.2f}"))
-                self.position_table.setItem(row, 10, QTableWidgetItem(f"{position.market_value:.2f}"))
-                self.position_table.setItem(row, 11, QTableWidgetItem(f"{position.profit_loss:.2f}"))
-                self.position_table.setItem(row, 12, QTableWidgetItem(f"{position.profit_loss_ratio:.2%}"))
+                self.position_table.setItem(row, 8, QTableWidgetItem((f"{position.open_price:.2f}" if isinstance(position.open_price,(int,float)) and not isinstance(position.open_price,bool) and position.open_price==position.open_price else "--")))
+                self.position_table.setItem(row, 9, QTableWidgetItem((f"{position.current_price:.2f}" if isinstance(position.current_price,(int,float)) and not isinstance(position.current_price,bool) and position.current_price==position.current_price else "--")))
+                self.position_table.setItem(row, 10, QTableWidgetItem((f"{position.market_value:.2f}" if isinstance(position.market_value,(int,float)) and not isinstance(position.market_value,bool) and position.market_value==position.market_value else "--")))
+                self.position_table.setItem(row, 11, QTableWidgetItem((f"{position.profit_loss:.2f}" if isinstance(position.profit_loss,(int,float)) and not isinstance(position.profit_loss,bool) and position.profit_loss==position.profit_loss else "--")))
+                self.position_table.setItem(row, 12, QTableWidgetItem((f"{position.profit_loss_ratio:.2%}" if isinstance(position.profit_loss_ratio,(int,float)) and not isinstance(position.profit_loss_ratio,bool) and position.profit_loss_ratio==position.profit_loss_ratio else "--")))
 
         except Exception as e:
             logger.error(f"更新持仓表格失败: {e}")
+            self.position_table.setRowCount(0)
+            self.status_label.setText(f"持仓数据异常,表格已清除: {e}")
 
     def load_funds(self):
         """加载资金信息"""
@@ -442,14 +446,18 @@ class AccountManagementDialog(BaseDialog):
 
             self.fund_infos = {}
 
+            _failed=[]
             for account in self.accounts:
                 fund_info = self.account_manager.get_fund_info(account.account_id)
-                if fund_info:
+                if fund_info and str(getattr(fund_info,'account_id',account.account_id))==str(account.account_id):
                     self.fund_infos[account.account_id] = fund_info
-
+                else:
+                    _failed.append(account.account_id)
             self.update_fund_table()
-
-            self.status_label.setText(f"加载完成，共 {len(self.fund_infos)} 个账户的资金信息")
+            if _failed:
+                self.status_label.setText(f"部分加载失败/身份不符: {_failed},成功 {len(self.fund_infos)}/{len(self.accounts)}")
+            else:
+                self.status_label.setText(f"加载完成，共 {len(self.fund_infos)} 个账户的资金信息")
 
         except Exception as e:
             logger.error(f"加载资金信息失败: {e}")
@@ -489,7 +497,7 @@ class AccountManagementDialog(BaseDialog):
         try:
             self.status_label.setText("正在强制同步持仓...")
             results = self.account_manager.force_sync_all_positions()
-            success_count = sum(1 for v in results.values() if v)
+            success_count = sum(1 for v in results.values() if v is True)
             self.status_label.setText(f"强制同步完成: {success_count}/{len(results)} 个账户成功")
             self.load_positions()
         except Exception as e:

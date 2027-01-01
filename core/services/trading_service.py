@@ -349,11 +349,18 @@ class TradingService(BaseService, ModeAwareMixin):
             if isinstance(_cr, bool) or not isinstance(_cr, (int, float)) or not math.isfinite(_cr) or not (0 <= _cr <= 0.01):
                 raise ValueError(f"commission_rate须为[0,0.01]有限数: {_cr!r}")
         _prev_context = self._current_mode_context
-        _prev_config = self._mode_config
-        _prev_trading_config = dict(self._trading_config)
+        _prev_config = copy.deepcopy(self._mode_config)
+        _prev_trading_config = copy.deepcopy(self._trading_config)
+        config = copy.deepcopy(config)  # 浅引用:调用方后续改dict不得毒化已应用配置
+        # ModeContext只收已知键(未知键拒绝假应用);全量config深拷贝留_mode_config
+        try:
+            from core.trading.trading_mode import _KNOWN_CONFIG_KEYS as _known_mk
+        except Exception:
+            _known_mk = frozenset(config)
         self._current_mode_context = ModeContext(
             mode=mode,
-            config=config,
+            config={k: copy.deepcopy(v) for k, v in config.items()
+                    if k in _known_mk},
             metadata={'service': 'TradingService'}
         )
         self._mode_config = config
@@ -371,7 +378,8 @@ class TradingService(BaseService, ModeAwareMixin):
             logger.info("模拟模式：启用风控但不实际下单")
             _sync_ok = self._sync_order_executor_trading_mode('paper')
         elif mode == TradingMode.BACKTEST:
-            self._trading_config["enable_risk_control"] = config.get("enable_risk_control", False)
+            self._trading_config["enable_risk_control"] = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get("enable_risk_control", False), default=True)
+            self._trading_config["commission_rate"] = config.get("commission_rate", 0.001)
             logger.info("回测模式：风控可选")
             _sync_ok = self._sync_order_executor_trading_mode('backtest')
         else:
@@ -401,19 +409,26 @@ class TradingService(BaseService, ModeAwareMixin):
         """
         try:
             from core.trading.order_executor import OrderExecutor
-            resolve_executor = getattr(
-                self._service_container, 'try_resolve', self._service_container.resolve)
+            resolve_executor = (getattr(self._service_container, 'try_resolve', None)
+                                or getattr(self._service_container, 'resolve', None))
+            if resolve_executor is None:
+                logger.error("OrderExecutor 不可解析, 交易模式同步失败")
+                return False
             executor = resolve_executor(OrderExecutor)
             if executor is not None and hasattr(executor, 'set_trading_mode'):
-                executor.set_trading_mode(
+                _set_receipt = executor.set_trading_mode(
                     mode,
-                    enable_risk_control=self._trading_config.get("enable_risk_control", True),
+                    enable_risk_control=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._trading_config.get("enable_risk_control", True), default=True),
                 )
-                # 回读确认闸门模式真的切过去, 不只信调用不抛错
+                # set回执strict(None=void合法,"false"/失败dict不算同步成功)
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_set_receipt, none_ok=True):
+                    logger.error(f"OrderExecutor set_trading_mode回执失败: {_set_receipt!r}")
+                    return False
+                # 回读须为字符串且等于目标;None/非字符串不得冒充已同步
                 getter = getattr(executor, 'get_trading_mode', None)
                 _readback = getter() if callable(getter) else None
-                if isinstance(_readback, str) and _readback != mode:
-                    logger.error(f"OrderExecutor 模式回读不一致: {_readback} != {mode}")
+                if not isinstance(_readback, str) or _readback != mode:
+                    logger.error(f"OrderExecutor 模式回读不一致: {_readback!r} != {mode}")
                     return False
                 return True
             logger.error("OrderExecutor 不可解析, 交易模式同步失败")
@@ -1265,17 +1280,18 @@ class TradingService(BaseService, ModeAwareMixin):
             
             ctp_interface = CTPTradingInterface(config, self._event_bus)
             
-            if not ctp_interface.connect():
+            from core.bool_parsing import receipt_ok as _rok_ctp
+            if not _rok_ctp(ctp_interface.connect()):
                 return False, f"CTP交易接口连接失败: {account_id}，请确保CTP SDK已安装"
-            
-            if not ctp_interface.login():
+
+            if not _rok_ctp(ctp_interface.login()):
                 return False, f"CTP交易接口登录失败: {account_id}，请检查账户配置"
             
             ctp_market_interface = CTPMarketInterface(config, self._event_bus)
             _market_ok = False
-            if not ctp_market_interface.connect():
+            if not _rok_ctp(ctp_market_interface.connect()):
                 logger.warning(f"CTP行情接口连接失败: {account_id}，将继续使用交易接口")
-            elif not ctp_market_interface.login():
+            elif not _rok_ctp(ctp_market_interface.login()):
                 logger.warning(f"CTP行情接口登录失败: {account_id}，将继续使用交易接口")
                 ctp_market_interface.disconnect()
             else:

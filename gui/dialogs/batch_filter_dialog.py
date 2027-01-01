@@ -331,7 +331,8 @@ class CompactAdvancedFilterDialog(BaseDialog):
         self.strength_combo.currentTextChanged.connect(self._on_filter_changed)
         strength_layout.addWidget(self.strength_combo)
 
-        self.min_strength_cb = QCheckBox("最低强度要求")
+        self.min_strength_cb = QCheckBox("最低强度要求（未接入）")
+        self.min_strength_cb.setEnabled(False)
         strength_layout.addWidget(self.min_strength_cb)
         signal_layout.addRow("信号强度:", strength_layout)
 
@@ -346,7 +347,7 @@ class CompactAdvancedFilterDialog(BaseDialog):
         layout = QVBoxLayout(widget)
 
         # 组合条件设置
-        combo_group = QGroupBox("组合条件")
+        combo_group = QGroupBox("组合条件（未接入）")
         combo_layout = QFormLayout(combo_group)
 
         # 条件组合逻辑
@@ -361,10 +362,11 @@ class CompactAdvancedFilterDialog(BaseDialog):
         self.custom_expr_edit.setPlaceholderText("如: (RSI > 70 AND MACD > 0) OR Volume > 1000000")
         combo_layout.addRow("自定义表达式:", self.custom_expr_edit)
 
+        combo_group.setEnabled(False)
         layout.addWidget(combo_group)
 
         # 排序设置
-        sort_group = QGroupBox("结果排序")
+        sort_group = QGroupBox("结果排序（未接入）")
         sort_layout = QFormLayout(sort_group)
 
         self.sort_column_combo = QComboBox()
@@ -389,6 +391,7 @@ class CompactAdvancedFilterDialog(BaseDialog):
         limit_layout.addWidget(self.limit_count_spin)
         sort_layout.addRow("结果限制:", limit_layout)
 
+        sort_group.setEnabled(False)
         layout.addWidget(sort_group)
         layout.addStretch()
 
@@ -615,11 +618,12 @@ class CompactAdvancedFilterDialog(BaseDialog):
         for row in range(self.indicator_table.rowCount()):
             enabled_item = self.indicator_table.cellWidget(row, 4)
             if enabled_item and enabled_item.isChecked():
+                # 行内是cellWidget不是QTableWidgetItem,item()恒None必崩
                 condition = {
-                    'indicator': self.indicator_table.item(row, 0).text(),
-                    'operator': self.indicator_table.item(row, 1).text(),
-                    'value': float(self.indicator_table.item(row, 2).text()),
-                    'logic': self.indicator_table.item(row, 3).text()
+                    'indicator': self.indicator_table.cellWidget(row, 0).currentText(),
+                    'operator': self.indicator_table.cellWidget(row, 1).currentText(),
+                    'value': float(self.indicator_table.cellWidget(row, 2).value()),
+                    'logic': self.indicator_table.cellWidget(row, 3).currentText()
                 }
                 indicator_conditions.append(condition)
         conditions['indicators'] = indicator_conditions
@@ -668,12 +672,20 @@ class CompactAdvancedFilterDialog(BaseDialog):
         # 删除按钮
         delete_btn = QPushButton("")
         delete_btn.setMaximumSize(30, 25)
-        delete_btn.clicked.connect(lambda: self._remove_indicator_condition(row))
+        # 动态定位按钮所在行,删前行后不错位
+        delete_btn.clicked.connect(
+            lambda _c=False, _b=delete_btn: self._remove_indicator_condition_by_button(_b))
         self.indicator_table.setCellWidget(row, 5, delete_btn)
 
     def _remove_indicator_condition(self, row):
         """删除指标条件"""
         self.indicator_table.removeRow(row)
+
+    def _remove_indicator_condition_by_button(self, btn):
+        for r in range(self.indicator_table.rowCount()):
+            if self.indicator_table.cellWidget(r, 5) is btn:
+                self.indicator_table.removeRow(r)
+                return
 
     def _clear_indicator_conditions(self):
         """清空所有指标条件"""
@@ -804,9 +816,7 @@ class CompactAdvancedFilterDialog(BaseDialog):
         
         <h4> 高级条件</h4>
         <ul>
-        <li><b>条件逻辑:</b> 设置多个筛选组之间的逻辑关系</li>
-        <li><b>自定义表达式:</b> 支持复杂的条件表达式</li>
-        <li><b>结果排序:</b> 按指定字段排序筛选结果</li>
+        <li>高级页组合逻辑/自定义表达式/排序/限制数量尚未接入,控件已禁用标注</li>
         </ul>
         
         <h4> 使用技巧</h4>

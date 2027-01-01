@@ -29,6 +29,69 @@ class DataValidationError(Exception):
     """数据验证错误"""
     pass
 
+class ConversionBatchResult(list):
+    """批量转换结果:list兼容,附partial/failed披露(失败不静默吞)。"""
+    def __init__(self, items=(), *, errors=(), total=None):
+        super().__init__(items)
+        self.errors = list(errors)
+        self.failed = len(self.errors)
+        self.succeeded = len(self)
+        self.total = total if total is not None else self.succeeded + self.failed
+        self.partial = self.failed > 0 and self.succeeded > 0
+        self.all_failed = self.failed > 0 and self.succeeded == 0
+    def disclosure(self):
+        return {'total': self.total, 'succeeded': self.succeeded,
+                'failed': self.failed, 'partial': self.partial,
+                'all_failed': self.all_failed, 'errors': list(self.errors)}
+
+def _apply_aliases(data, field_mappings):
+    """别名映射:新旧同现且值冲突拒绝,相等去旧。"""
+    for old_field, new_field in field_mappings.items():
+        if old_field in data:
+            if new_field in data:
+                if data[old_field] != data[new_field]:
+                    raise DataValidationError(
+                        f"别名冲突: {old_field}={data[old_field]!r} vs {new_field}={data[new_field]!r}")
+                del data[old_field]
+            else:
+                data[new_field] = data.pop(old_field)
+
+def _convert_decimal_fields(data, decimal_fields):
+    """Decimal转换:bool/NaN/inf/不可解析一律抛错披露,不静默置None。"""
+    import math as _m
+    for field in decimal_fields:
+        if field in data and data[field] is not None:
+            _v = data[field]
+            if isinstance(_v, bool) or type(_v).__name__ in ('bool_', 'bool'):
+                raise DataValidationError(f"字段 {field} bool不得转Decimal: {_v!r}")
+            if isinstance(_v, float) and not _m.isfinite(_v):
+                raise DataValidationError(f"字段 {field} 非有限(NaN/inf)转换失败: {_v!r}")
+            try:
+                _dec = Decimal(str(_v))
+            except (InvalidOperation, ValueError, TypeError) as e:
+                raise DataValidationError(f"字段 {field} 无法转Decimal: {_v!r} ({e})")
+            if not _dec.is_finite():
+                raise DataValidationError(f"字段 {field} 非有限(NaN/inf)转换失败: {_v!r}")
+            data[field] = _dec
+
+def _convert_datetime_fields(data, datetime_fields):
+    for field in datetime_fields:
+        if field in data and data[field] is not None and isinstance(data[field], str):
+            try:
+                data[field] = datetime.fromisoformat(data[field])
+            except ValueError:
+                raise DataValidationError(f"字段 {field} 时间解析失败: {data[field]!r}")
+
+def _convert_plugin_data(data):
+    if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):
+        try:
+            _parsed = json.loads(data['plugin_specific_data'])
+        except json.JSONDecodeError as e:
+            raise DataValidationError(f"plugin_specific_data JSON解析失败: {e}")
+        if not isinstance(_parsed, dict):
+            raise DataValidationError("plugin_specific_data须JSON对象")
+        data['plugin_specific_data'] = _parsed
+
 class FinancialStatementConverter:
     """财务报表数据转换器"""
 
@@ -48,19 +111,32 @@ class FinancialStatementConverter:
         """
         data = _copy.deepcopy(data)
         try:
+            if not isinstance(data, dict):
+                raise DataValidationError("财务报表data须dict")
+            _apply_aliases(data, {'stock_code': 'symbol', 'code': 'symbol', 'ts_code': 'symbol'})
             # 验证必需字段
             required_fields = ['symbol', 'report_date', 'report_type']
             for field in required_fields:
                 if field not in data or data[field] is None:
                     raise DataValidationError(f"缺少必需字段: {field}")
+            if not isinstance(data['symbol'], str) or not data['symbol'].strip():
+                raise DataValidationError(f"symbol须非空字符串: {data['symbol']!r}")
+            data['symbol'] = data['symbol'].strip()
 
             # 处理日期字段
+            if isinstance(data.get('report_date'), datetime):
+                data['report_date'] = data['report_date'].date()
             if isinstance(data.get('report_date'), str):
                 try:
                     data['report_date'] = datetime.fromisoformat(data['report_date']).date()
                 except ValueError:
                     # 尝试其他日期格式
                     data['report_date'] = datetime.strptime(data['report_date'], '%Y-%m-%d').date()
+
+            if not isinstance(data.get('report_date'), date):
+                raise DataValidationError(f"report_date须日期: {data.get('report_date')!r}")
+            if data['report_date'] > date.today() + __import__('datetime').timedelta(days=1):
+                raise DataValidationError(f"report_date为未来报告期拒绝: {data['report_date']}")
 
             # 处理枚举字段
             if isinstance(data.get('report_type'), str):
@@ -94,10 +170,7 @@ class FinancialStatementConverter:
                 'source': 'data_source',              # source映射到data_source
             }
 
-            for old_field, new_field in field_mappings.items():
-                if old_field in data and new_field not in data:
-                    data[new_field] = data[old_field]
-                    del data[old_field]
+            _apply_aliases(data, field_mappings)
 
             # 处理Decimal字段
             decimal_fields = [
@@ -123,30 +196,9 @@ class FinancialStatementConverter:
                 'data_quality_score'
             ]
 
-            for field in decimal_fields:
-                if field in data and data[field] is not None:
-                    try:
-                        _dec = Decimal(str(data[field]))
-                        data[field] = _dec if _dec.is_finite() else None
-                    except (InvalidOperation, ValueError) as e:
-                        logger.warning(f"无法转换字段 {field} 为Decimal: {data[field]}, 错误: {e}")
-                        data[field] = None
-
-            # 处理时间戳字段
-            datetime_fields = ['created_at', 'updated_at']
-            for field in datetime_fields:
-                if field in data and isinstance(data[field], str):
-                    try:
-                        data[field] = datetime.fromisoformat(data[field])
-                    except ValueError:
-                        data[field] = None  # 非法时间不补now冒充刚更新
-
-            # 处理JSON字段
-            if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):
-                try:
-                    data['plugin_specific_data'] = json.loads(data['plugin_specific_data'])
-                except json.JSONDecodeError:
-                    data['plugin_specific_data'] = {}
+            _convert_decimal_fields(data, decimal_fields)
+            _convert_datetime_fields(data, ['created_at', 'updated_at'])
+            _convert_plugin_data(data)
 
             # 只保留模型字段，未知键（如管理器 period）丢弃而非整条失败
             from dataclasses import fields as _dc_fields
@@ -305,15 +357,17 @@ class FinancialStatementConverter:
             财务报表对象列表
         """
         statements = []
-
-        for row_dict in df.to_dict('records'):
+        _errors = []
+        _records = df.to_dict('records')
+        for _i, row_dict in enumerate(_records):
             try:
-                statement = FinancialStatementConverter.from_dict(row_dict)
-                statements.append(statement)
+                statements.append(FinancialStatementConverter.from_dict(row_dict))
             except Exception as e:
+                _errors.append(f"第{_i+1}行: {e}")
                 logger.error(f"转换财务报表数据失败: {e}, 数据: {row_dict}")
-
-        return statements
+        if _errors:
+            logger.warning(f"财务报表批量转换partial: 成功{len(statements)} 失败{len(_errors)}/{len(_records)}")
+        return ConversionBatchResult(statements, errors=_errors, total=len(_records))
 
     @staticmethod
     def to_dataframe(statements: List[FinancialStatement]) -> pd.DataFrame:
@@ -341,11 +395,14 @@ class FinancialStatementConverter:
             计算完比率的财务报表对象
         """
         # 数据验证
-        if not statement.symbol:
+        if not isinstance(statement.symbol, str) or not statement.symbol.strip():
             raise DataValidationError("股票代码不能为空")
 
         if not statement.report_date:
             raise DataValidationError("报告日期不能为空")
+        _rd = statement.report_date.date() if isinstance(statement.report_date, datetime) else statement.report_date
+        if isinstance(_rd, date) and _rd > date.today() + __import__('datetime').timedelta(days=1):
+            raise DataValidationError(f"未来报告期拒绝: {_rd}")
 
         # 计算财务比率
         return calculate_financial_ratios(statement)
@@ -369,19 +426,13 @@ class MacroEconomicDataConverter:
         """
         data = _copy.deepcopy(data)
         try:
-            # 处理字段映射 (兼容不同数据源的字段名)
-            field_mappings = {
-                'source': 'data_source',              # source映射到data_source
-            }
-
-            for old_field, new_field in field_mappings.items():
-                if old_field in data and new_field not in data:
-                    data[new_field] = data[old_field]
-                    del data[old_field]
+            if not isinstance(data, dict):
+                raise DataValidationError("宏观数据data须dict")
+            _apply_aliases(data, {'source': 'data_source'})
 
             # 如果没有提供category，尝试从indicator_code推断
             if 'category' not in data or data['category'] is None:
-                indicator_code = data.get('indicator_code', '').upper()
+                indicator_code = str(data.get('indicator_code') or '').upper()
                 if 'GDP' in indicator_code:
                     data['category'] = 'GDP'
                 elif 'CPI' in indicator_code:
@@ -412,8 +463,14 @@ class MacroEconomicDataConverter:
                         try:
                             data[field] = datetime.strptime(data[field], '%Y-%m-%d').date()
                         except ValueError:
-                            logger.warning(f"无法解析日期字段 {field}: {data[field]}")
-                            data[field] = None
+                            raise DataValidationError(f"日期字段 {field} 解析失败: {data[field]!r}")
+            if not isinstance(data.get('data_date'), date):
+                raise DataValidationError(f"data_date须日期: {data.get('data_date')!r}")
+            if data['data_date'] > date.today() + __import__('datetime').timedelta(days=1):
+                raise DataValidationError(f"data_date为未来日期拒绝: {data['data_date']}")
+            for _f in ('indicator_code', 'indicator_name', 'frequency', 'unit', 'category'):
+                if not isinstance(data.get(_f), str) or not data[_f].strip():
+                    raise DataValidationError(f"{_f}须非空字符串: {data.get(_f)!r}")
 
             # 处理Decimal字段
             decimal_fields = [
@@ -422,36 +479,19 @@ class MacroEconomicDataConverter:
                 'qoq_change', 'data_quality_score'
             ]
 
-            for field in decimal_fields:
+            _convert_decimal_fields(data, decimal_fields)
+            if data.get('value') is None:
+                raise DataValidationError("value转换后为空拒绝")
+            _convert_datetime_fields(data, ['created_at', 'updated_at'])
+            _convert_plugin_data(data)
+
+            # 处理布尔字段:strict,歧义值拒绝不猜
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            for field in ('seasonally_adjusted', 'is_preliminary', 'is_revised'):
                 if field in data and data[field] is not None:
-                    try:
-                        _dec = Decimal(str(data[field]))
-                        data[field] = _dec if _dec.is_finite() else None
-                    except (InvalidOperation, ValueError) as e:
-                        logger.warning(f"无法转换字段 {field} 为Decimal: {data[field]}, 错误: {e}")
-                        data[field] = None
-
-            # 处理时间戳字段
-            datetime_fields = ['created_at', 'updated_at']
-            for field in datetime_fields:
-                if field in data and isinstance(data[field], str):
-                    try:
-                        data[field] = datetime.fromisoformat(data[field])
-                    except ValueError:
-                        data[field] = None  # 非法时间不补now冒充刚更新
-
-            # 处理JSON字段
-            if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):
-                try:
-                    data['plugin_specific_data'] = json.loads(data['plugin_specific_data'])
-                except json.JSONDecodeError:
-                    data['plugin_specific_data'] = {}
-
-            # 处理布尔字段
-            bool_fields = ['seasonally_adjusted', 'is_preliminary', 'is_revised']
-            for field in bool_fields:
-                if field in data and isinstance(data[field], str):
-                    data[field] = data[field].lower() in ['true', '1', 'yes', 'y']
+                    if not _ivb(data[field]):
+                        raise DataValidationError(f"布尔字段 {field} 非法: {data[field]!r}")
+                    data[field] = _sb(data[field])
 
             from dataclasses import fields as _dc_fields
             _allowed = {f.name for f in _dc_fields(MacroEconomicData)}
@@ -558,15 +598,17 @@ class MacroEconomicDataConverter:
             宏观经济数据对象列表
         """
         macro_data_list = []
-
-        for row_dict in df.to_dict('records'):
+        _errors = []
+        _records = df.to_dict('records')
+        for _i, row_dict in enumerate(_records):
             try:
-                macro_data = MacroEconomicDataConverter.from_dict(row_dict)
-                macro_data_list.append(macro_data)
+                macro_data_list.append(MacroEconomicDataConverter.from_dict(row_dict))
             except Exception as e:
+                _errors.append(f"第{_i+1}行: {e}")
                 logger.error(f"转换宏观经济数据失败: {e}, 数据: {row_dict}")
-
-        return macro_data_list
+        if _errors:
+            logger.warning(f"宏观数据批量转换partial: 成功{len(macro_data_list)} 失败{len(_errors)}/{len(_records)}")
+        return ConversionBatchResult(macro_data_list, errors=_errors, total=len(_records))
 
     @staticmethod
     def to_dataframe(macro_data_list: List[MacroEconomicData]) -> pd.DataFrame:
@@ -651,7 +693,7 @@ class BatchDataConverter:
         if errors:
             logger.warning(f"批量转换完成，成功: {len(statements)}, 失败: {len(errors)}")
 
-        return statements
+        return ConversionBatchResult(statements, errors=errors, total=len(data_list))
 
     @staticmethod
     def convert_macro_economic_data_batch(data_list: List[Dict[str, Any]]) -> List[MacroEconomicData]:
@@ -680,7 +722,7 @@ class BatchDataConverter:
         if errors:
             logger.warning(f"批量转换完成，成功: {len(macro_data_list)}, 失败: {len(errors)}")
 
-        return macro_data_list
+        return ConversionBatchResult(macro_data_list, errors=errors, total=len(data_list))
 
     @staticmethod
     def prepare_for_duckdb_insert(data_objects: List[Union[FinancialStatement, MacroEconomicData]]) -> List[Tuple]:
@@ -694,20 +736,19 @@ class BatchDataConverter:
             DuckDB插入记录列表
         """
         records = []
-
-        for obj in data_objects:
+        _errors = []
+        for _i, obj in enumerate(data_objects):
             try:
                 if isinstance(obj, FinancialStatement):
                     record = FinancialStatementConverter.to_duckdb_record(obj)
                 elif isinstance(obj, MacroEconomicData):
                     record = MacroEconomicDataConverter.to_duckdb_record(obj)
                 else:
+                    _errors.append(f"第{_i+1}条不支持的数据类型: {type(obj).__name__}")
                     logger.warning(f"不支持的数据类型: {type(obj)}")
                     continue
-
                 records.append(record)
-
             except Exception as e:
+                _errors.append(f"第{_i+1}条: {e}")
                 logger.error(f"准备DuckDB插入记录失败: {e}")
-
-        return records
+        return ConversionBatchResult(records, errors=_errors, total=len(data_objects))

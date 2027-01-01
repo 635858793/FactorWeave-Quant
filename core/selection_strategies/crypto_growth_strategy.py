@@ -117,6 +117,9 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
                     "total_assets": len(fundamental_data_list),
                     "filtered_assets": len(filtered_scores),
                     "selected_assets": len(selected_assets),
+                    "failed_assets": len(getattr(self,'last_failed_scores',[])),
+                    "failed_symbols": list(getattr(self,'last_failed_scores',[])),
+                    "degraded": bool(getattr(self,'last_failed_scores',[])),
                     "market_weight": self._market_weight,
                     "network_health_weight": self._network_health_weight,
                     "development_weight": self._development_weight,
@@ -146,8 +149,8 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否有效
         """
-        if criteria.asset_type != AssetType.CRYPTO:
-            logger.error(f"资产类型不匹配: 期望{AssetType.CRYPTO.value}, 实际{criteria.asset_type.value}")
+        if criteria is None or getattr(criteria,'asset_type',None) != AssetType.CRYPTO:
+            logger.error(f"资产类型不匹配: 期望{AssetType.CRYPTO.value}, 实际{getattr(getattr(criteria,'asset_type',None),'value',None)}")
             return False
 
         if criteria.strategy_type != StrategyType.GROWTH:
@@ -162,6 +165,10 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
+        if not SelectionStrategyBase.validate_criteria(self, criteria):
+            return False
+        if criteria.custom_params and not self._validate_custom_criteria(criteria.custom_params, {'min_market_cap','min_volume_24h','min_active_addresses','min_transactions_per_day','min_community_score','min_developer_activity','min_network_growth','min_social_sentiment'}):
+            return False
         return True
 
     def get_description(self) -> str:
@@ -254,6 +261,8 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否符合标准
         """
+        if not self._validate_custom_criteria(custom_criteria, {'min_market_cap','min_volume_24h','min_active_addresses','min_transactions_per_day','min_community_score','min_developer_activity','min_network_growth','min_social_sentiment'}):
+            return False
         indicators = fundamental_data.get_key_indicators()
 
         if 'min_market_cap' in custom_criteria:
@@ -264,8 +273,12 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
             if _v < custom_criteria['min_market_cap']:
                 return False
 
-        if 'min_volume_24h' in custom_criteria and 'VOLUME_24H' in indicators:
-            if indicators['VOLUME_24H'] < custom_criteria['min_volume_24h']:
+        if 'min_volume_24h' in custom_criteria:
+            _v=indicators.get('VOLUME_24H')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False  # 缺流动性指标 fail-closed,不跳过门
+            if _v < custom_criteria['min_volume_24h']:
                 return False
 
         if 'min_active_addresses' in custom_criteria:

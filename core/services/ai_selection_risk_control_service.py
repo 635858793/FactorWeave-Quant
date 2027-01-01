@@ -313,6 +313,8 @@ class AISelectionRiskControlService:
         # 报告历史
         self._reports_history: List[RiskControlReport] = []
         self._reports_history_lock = threading.Lock()
+        self._mitigation_history = []
+        self._mitigation_history_lock = threading.Lock()
         
         # 线程池用于异步风险评估
         self._executor = ThreadPoolExecutor(
@@ -439,22 +441,65 @@ class AISelectionRiskControlService:
     
 
     def _rows(self, query, params):
-        """execute_query返list[dict],统一转tuple行;占位符两组参数自动补齐。
-        查不存在表/失败记last_risk_data_error并上抛由调用方fail-closed。"""
+        """execute_query返list[dict],统一转tuple行。
+        参数个数须与占位符严格相等(不自动补齐重复params串列);
+        dict行按SELECT列名取序,列名对不上拒绝(不按values顺序猜)。"""
         params = list(params or [])
         need = query.count('?')
-        while len(params) < need:
-            params = params + params[:need - len(params)] if params else params
-            if not params:
-                break
+        if len(params) != need:
+            self.last_risk_data_error = f'query_params_mismatch:{len(params)}!={need}'
+            raise ValueError(f'查询参数个数{len(params)}与占位符{need}不符,拒绝自动补齐')
         try:
             results = self._database_service.execute_query(query, params)
         except Exception as e:
             self.last_risk_data_error = str(e)
             raise
+        # 解析SELECT列名(顶层逗号切分,取别名/去表前缀)
+        _cols = None
+        try:
+            import re as _re7
+            _m7 = _re7.search(r'(?is)\bSELECT\b(.*?)\bFROM\b', query)
+            if _m7:
+                _parts, _depth, _cur = [], 0, ''
+                for _ch in _m7.group(1):
+                    if _ch == '(': _depth += 1
+                    elif _ch == ')': _depth -= 1
+                    if _ch == ',' and _depth == 0:
+                        _parts.append(_cur); _cur = ''
+                    else:
+                        _cur += _ch
+                if _cur.strip(): _parts.append(_cur)
+                _cols = []
+                for _part in _parts:
+                    _part = _part.strip()
+                    _am = _re7.search(r'(?i)\bAS\s+["\'`]?(\w+)["\'`]?\s*$', _part)
+                    if _am:
+                        _cols.append(_am.group(1))
+                    elif _re7.fullmatch(r'[\w.]+', _part):
+                        _cols.append(_part.rsplit('.', 1)[-1])
+                    else:
+                        _cols = None; break
+                if _cols and '*' in _cols:
+                    _cols = None
+        except Exception:
+            _cols = None
         out = []
         for row in results or []:
-            out.append(tuple(row.values()) if isinstance(row, dict) else tuple(row))
+            if isinstance(row, dict):
+                if not _cols:
+                    self.last_risk_data_error = 'dict_row_without_column_names'
+                    raise ValueError('dict行无查询列名信息,拒绝按values顺序串列')
+                _lower = {str(k).lower(): v for k, v in row.items()}
+                if any(c.lower() not in _lower for c in _cols):
+                    self.last_risk_data_error = 'dict_row_columns_mismatch'
+                    raise ValueError(f'dict行列名与查询不符: {sorted(row)} vs {_cols}')
+                out.append(tuple(_lower[c.lower()] for c in _cols))
+            else:
+                _t = tuple(row)
+                if _cols and len(_t) != len(_cols):
+                    self.last_risk_data_error = 'row_width_mismatch'
+                    raise ValueError(f'行宽{len(_t)}与查询列数{len(_cols)}不符')
+                out.append(_t)
         if not out:
             self.last_risk_data_error = 'risk_data_empty'
         return out
@@ -580,12 +625,12 @@ class AISelectionRiskControlService:
                   'data_quality_risk_score', 'correlation_risk'):
             v = getattr(m, f, None)
             # 缺失/非有限=未评估按最高风险,不以0掩盖
-            scores.append(float(v) if isinstance(v, (int, float)) and _m.isfinite(float(v)) else 1.0)
+            scores.append(float(v) if not isinstance(v, bool) and isinstance(v, (int, float)) and _m.isfinite(float(v)) else 1.0)
         return max(scores) if scores else 1.0
 
     def _determine_risk_level(self, score: float) -> str:
         import math as _m
-        if score is None or not _m.isfinite(float(score)):
+        if isinstance(score, bool) or score is None or not isinstance(score, (int, float)) or not _m.isfinite(float(score)):
             return 'CRITICAL'
         return ('CRITICAL' if score >= 0.8 else 'HIGH' if score >= 0.6
                 else 'MEDIUM' if score >= 0.35 else 'LOW')
@@ -639,7 +684,7 @@ class AISelectionRiskControlService:
                 # 市值风险
                 market_caps = [data.get('market_cap', 0) for data in market_data]
                 if market_caps:
-                    small_cap_ratio = sum(1 for cap in market_caps if cap < 1e10) / len(market_caps)
+                    small_cap_ratio = sum(1 for cap in market_caps if not (isinstance(cap,(int,float)) and not isinstance(cap,bool) and cap == cap and abs(cap) != float('inf')) or cap < 1e10) / len(market_caps)  # 非有限市值按小市值最高风险
                     market_cap_risk = small_cap_ratio  # 小市值股票比例越高，市场风险越大
             
             # 综合市场风险
@@ -942,27 +987,35 @@ class AISelectionRiskControlService:
             
             bias_indicators = []
             
-            # 1. 行业偏见
+            # 1. 行业偏见(权重有限门;_get_sector_data已查覆盖)
             sector_data = self._get_sector_data(selected_stocks)
             if sector_data:
                 sector_weights = [data.get('weight', 0) for data in sector_data]
-                max_sector_weight = max(sector_weights) if sector_weights else 0
-                sector_bias = max(0, max_sector_weight - 0.3)  # 超过30%认为是偏见
-                bias_indicators.append(sector_bias)
-            
+                if any(isinstance(w, bool) or not isinstance(w, (int, float))
+                       or w != w or abs(w) == float('inf') or w < 0 or w > 1
+                       for w in sector_weights):
+                    bias_indicators.append(1.0)  # NaN权重未评估不报bias=0
+                else:
+                    max_sector_weight = max(sector_weights) if sector_weights else 0
+                    sector_bias = max(0, max_sector_weight - 0.3)
+                    bias_indicators.append(sector_bias)
             else: bias_indicators.append(1.0)
-            # 2. 市值偏见
+            # 2. 市值偏见(有限门+覆盖率:分母为selected全集,覆盖不足未评估)
             market_cap_data = self._get_market_cap_data(selected_stocks)
-            if market_cap_data:
-                market_caps = [data.get('market_cap', 0) for data in market_cap_data]
-                small_cap_ratio = sum(1 for cap in market_caps if cap < 1e10) / len(market_caps)
-                large_cap_ratio = sum(1 for cap in market_caps if cap > 1e11) / len(market_caps)
-                
-                # 过于偏向小盘或大盘都是偏见
-                market_cap_bias = abs(small_cap_ratio - large_cap_ratio)
-                bias_indicators.append(market_cap_bias)
-            
-            else: bias_indicators.append(1.0)
+            _cap_by_sym = {}
+            for _d in market_cap_data or []:
+                if isinstance(_d, dict) and _d.get('symbol') is not None:
+                    _cap_by_sym[str(_d['symbol'])] = _d.get('market_cap')
+            _want = {str(x) for x in selected_stocks}
+            _caps = [_cap_by_sym.get(x) for x in _want]
+            if not _want or len(_cap_by_sym.keys() & _want) < len(_want) or any(
+                    isinstance(c, bool) or not isinstance(c, (int, float))
+                    or c != c or abs(c) == float('inf') or c <= 0 for c in _caps):
+                bias_indicators.append(1.0)
+            else:
+                small_cap_ratio = sum(1 for cap in _caps if cap < 1e10) / len(_want)
+                large_cap_ratio = sum(1 for cap in _caps if cap > 1e11) / len(_want)
+                bias_indicators.append(abs(small_cap_ratio - large_cap_ratio))
             # 3. 个性化偏见（如果有用户画像）
             if user_profile:
                 preference_bias = self._assess_preference_bias(selected_stocks, user_profile)
@@ -995,13 +1048,13 @@ class AISelectionRiskControlService:
             WHERE symbol IN ({placeholders})
             AND date = (SELECT MAX(date) FROM stock_market_data WHERE symbol IN ({placeholders}))
             """
-            
-            results = self._rows(query, selected_stocks)
-            
+
+            results = self._rows(query, selected_stocks + selected_stocks)
+
             return [
                 {
                     'symbol': row[0],
-                    'market_cap': row[1] if row[1] else 0
+                    'market_cap': row[1]
                 }
                 for row in results
             ] if results else []
@@ -1082,9 +1135,9 @@ class AISelectionRiskControlService:
             WHERE symbol IN ({placeholders})
             AND date = (SELECT MAX(date) FROM stock_market_data WHERE symbol IN ({placeholders}))
             """
-            
-            results = self._rows(query, selected_stocks)
-            
+
+            results = self._rows(query, selected_stocks + selected_stocks)
+
             if not results:
                 return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
@@ -2008,6 +2061,18 @@ class AISelectionRiskControlService:
                 recommendations=['系统错误，请联系技术支持']
             )
     
+    def _generate_compliance_recommendations(self, issues) -> List[str]:
+        recs = []
+        for issue in issues or []:
+            if not isinstance(issue, dict):
+                continue
+            name = issue.get('check_name') or 'compliance'
+            if issue.get('unimplemented'):
+                recs.append(f"{name}: 检查未实现,补齐真实检查前不得放行")
+            elif issue.get('issue'):
+                recs.append(f"{name}: {issue['issue']}")
+        return recs or ['合规未通过,复核 issues_found 后重试']
+
     def _execute_compliance_check(self, check_name: str, selected_stocks: List[str], 
                                  regulations: List[str]) -> Dict[str, Any]:
         """
@@ -2022,9 +2087,30 @@ class AISelectionRiskControlService:
             检查结果字典
         """
         try:
-            # 根据检查名称执行相应的检查
+            # 仅 market_manipulation 有真实实现;其余未实现明示
+            # passed=False/severity=high,不以 AttributeError 掩盖诊断
             if check_name == 'market_manipulation_check':
                 return self._check_market_manipulation(selected_stocks)
+            elif check_name in (
+                    'insider_trading_check', 'disclosure_check',
+                    'position_limit_check', 'liquidity_check',
+                    'strategy_approval_check', 'risk_limit_check',
+                    'position_concentration_check', 'investment_policy_check',
+                    'client_suitability_check', 'data_quality_check',
+                    'model_validation_check', 'performance_attribution_check',
+                    'calculation_accuracy_check', 'system_reliability_check',
+                    'bias_detection_check', 'fairness_check',
+                    'transparency_check', 'explainability_check',
+                    'stakeholder_interest_check'):
+                return {
+                    'passed': False,
+                    'issue': f'合规检查 {check_name} 未实现,未评估不得通过',
+                    'severity': 'high',
+                    'unimplemented': True,
+                    'affected_stocks': list(selected_stocks or []),
+                }
+            elif False:
+                pass
             elif check_name == 'insider_trading_check':
                 return self._check_insider_trading(selected_stocks)
             elif check_name == 'disclosure_check':
@@ -2590,10 +2676,22 @@ class AISelectionRiskControlService:
             if execution_constraints is None:
                 execution_constraints = {}
             
-            max_execution_budget = execution_constraints.get('max_execution_budget', 1000000)  # 默认100万
+            max_execution_budget = execution_constraints.get('max_execution_budget', 1000000)
             max_actions_per_category = execution_constraints.get('max_actions_per_category', 3)
-            allow_position_changes = execution_constraints.get('allow_position_changes', True)
+            from core.bool_parsing import strict_bool as _sb
+            allow_position_changes = _sb(execution_constraints.get('allow_position_changes', True))
             min_liquidity_threshold = execution_constraints.get('min_liquidity_threshold', 0.05)
+            import math as _m
+            if isinstance(max_actions_per_category, bool) or not isinstance(max_actions_per_category, int) or max_actions_per_category < 0:
+                return {'success': False, 'executed_actions': [], 'total_risk_reduction': None,
+                        'execution_errors': [{'recommendation': 'constraints', 'error': 'max_actions_per_category须非负整数'}],
+                        'execution_summary': '执行约束非法，未执行'}
+            _unused_constraints = []
+            if 'max_execution_budget' in execution_constraints:
+                _unused_constraints.append('max_execution_budget')
+            if 'min_liquidity_threshold' in execution_constraints:
+                _unused_constraints.append('min_liquidity_threshold')
+            _per_category = {}
 
             executed_actions = []
             total_risk_reduction = 0.0
@@ -2607,10 +2705,14 @@ class AISelectionRiskControlService:
                     actions = recommendation['actions']
                     expected_risk_reduction = recommendation['expected_risk_reduction']
 
-                    # 检查是否超出执行预算
-                    if len(executed_actions) >= max_actions_per_category:
+                    if not allow_position_changes:
+                        execution_errors.append({'recommendation': recommendation.get('title','Unknown'),
+                                                 'error': 'allow_position_changes=False,拒绝仓位变更类缓解'})
+                        continue
+                    if _per_category.get(category, 0) >= max_actions_per_category:
                         logger.info(f"达到类别 {category} 的最大执行数量限制")
                         continue
+                    _per_category[category] = _per_category.get(category, 0) + 1
 
                     # 执行具体的风险缓解措施
                     execution_result = self._execute_single_mitigation_action(
@@ -2663,7 +2765,9 @@ class AISelectionRiskControlService:
                 'execution_time_ms': execution_time_ms,
                 'recommendations_processed': len(recommendations),
                 'actions_successful': len(executed_actions),
-                'actions_failed': len(execution_errors)
+                'actions_failed': len(execution_errors),
+                'unused_constraints': _unused_constraints,
+                'constraints_note': '预算/流动性约束无真实执行引擎未生效,已披露' if _unused_constraints else None
             }
 
             logger.info(f"风险缓解措施执行完成 - 成功: {len(executed_actions)}, 失败: {len(execution_errors)}, 总风险降低: {total_risk_reduction:.3f}")

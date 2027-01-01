@@ -18,6 +18,7 @@
 - UI更新需要限制频率
 """
 
+import math
 import time
 import threading
 from abc import ABC, abstractmethod
@@ -86,6 +87,7 @@ class BaseAggregator(ABC, Generic[T]):
         self._lock = threading.RLock()
         self._handler: Optional[Callable[[AggregatedResult[T]], None]] = None
         self._enabled = True
+        self._shutdown = False
         self._stats = {
             'total_events': 0,
             'total_batches': 0,
@@ -93,15 +95,23 @@ class BaseAggregator(ABC, Generic[T]):
             'dropped_events': 0
         }
 
+    def _buffer_count(self) -> int:
+        n = len(self._events)
+        for attr in ('_keyed_events', '_signal_groups', '_tick_data'):
+            buf = getattr(self, attr, None)
+            if isinstance(buf, dict):
+                n += sum(len(v) for v in buf.values())
+        return n
+
     @property
     def is_empty(self) -> bool:
         with self._lock:
-            return len(self._events) == 0
+            return self._buffer_count() == 0
 
     @property
     def count(self) -> int:
         with self._lock:
-            return len(self._events)
+            return self._buffer_count()
 
     def set_handler(self, handler: Callable[[AggregatedResult[T]], None]) -> None:
         """设置事件批处理 handler"""
@@ -154,7 +164,7 @@ class BaseAggregator(ABC, Generic[T]):
                 'total_batches': self._stats['total_batches'],
                 'total_flushes': self._stats['total_flushes'],
                 'dropped_events': self._stats['dropped_events'],
-                'current_buffer': len(self._events),
+                'current_buffer': self._buffer_count(),
                 'aggregation_rate': (
                     self._stats['total_batches'] / self._stats['total_events']
                     if self._stats['total_events'] > 0 else 0
@@ -172,18 +182,32 @@ class BaseAggregator(ABC, Generic[T]):
             }
 
     def enable(self) -> None:
-        """启用聚合器"""
+        """启用聚合器;shutdown 为终态,不可复活"""
+        if getattr(self, '_shutdown', False):
+            raise RuntimeError("聚合器已 shutdown(终态),不可 enable 复活")
         self._enabled = True
 
+    def _clear_all_buffers(self) -> int:
+        dropped = self._buffer_count()
+        self._events.clear(); self._first_timestamp = None
+        for attr in ('_keyed_events', '_signal_groups', '_tick_data'):
+            buf = getattr(self, attr, None)
+            if isinstance(buf, dict):
+                buf.clear()
+        ts = getattr(self, '_first_timestamps', None)
+        if isinstance(ts, dict):
+            ts.clear()
+        return dropped
+
     def disable(self) -> None:
-        """禁用聚合器并清缓冲,防旧事件与新批同 flush"""
+        """禁用聚合器并清全部缓冲(含 keyed),防旧事件与新批同 flush"""
         self._enabled = False
         with self._lock:
-            self._stats['dropped_events'] += len(self._events)
-            self._events.clear(); self._first_timestamp=None
+            self._stats['dropped_events'] += self._clear_all_buffers()
 
     def shutdown(self) -> None:
-        """关闭聚合器，刷新剩余事件"""
+        """关闭聚合器，刷新剩余事件;终态"""
+        self._shutdown = True
         self._enabled = False
         result = self.flush()
         if result and self._handler:
@@ -267,6 +291,7 @@ class EventAggregator(BaseAggregator[T]):
         self.event_type = event_type
         self.key_extractor = key_extractor
         self._keyed_events: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
+        self._first_timestamps: Dict[str, float] = {}
 
     def add(self, event: T) -> Optional[List[AggregatedResult[T]]]:
         """添加事件，按key分组聚合"""
@@ -280,6 +305,8 @@ class EventAggregator(BaseAggregator[T]):
 
             if self._first_timestamp is None:
                 self._first_timestamp = time.time()
+            if not self._keyed_events.get(key):
+                self._first_timestamps[key] = time.time()
 
             self._keyed_events[key].append(event)
 
@@ -302,9 +329,21 @@ class EventAggregator(BaseAggregator[T]):
                     count=len(events)
                 )
                 self._keyed_events[key].clear()
+                self._first_timestamps.pop(key, None)
                 return result
-            else:
+            # 无 key:刷新全部 keyed 事件(原 super().flush 只看空 _events 够不到)
+            all_events = []
+            for evs in self._keyed_events.values():
+                all_events.extend(evs)
+            if not all_events:
                 return super().flush()
+            self._stats['total_flushes'] += 1
+            duration_ms = (time.time() - self._first_timestamp) * 1000 if self._first_timestamp else 0
+            result = AggregatedResult(events=all_events, aggregation_key="all",
+                                      duration_ms=duration_ms, count=len(all_events))
+            self._keyed_events.clear(); self._first_timestamps.clear()
+            self._first_timestamp = None
+            return result
 
     def _default_key(self, event: T) -> str:
         """默认key提取"""
@@ -334,6 +373,13 @@ class EventAggregator(BaseAggregator[T]):
             should_flush = len(events) >= self.config.max_count
         elif self.config.strategy == AggregationStrategy.TIME_WINDOW:
             should_flush = duration_ms >= self.config.window_ms
+        elif self.config.strategy == AggregationStrategy.TIME_AND_COUNT:
+            should_flush = (duration_ms >= self.config.window_ms
+                            and len(events) >= self.config.max_count)
+        elif self.config.strategy == AggregationStrategy.CONDITIONAL:
+            should_flush = (bool(self.config.condition(events[-1]))
+                            if self.config.condition
+                            else len(events) >= self.config.max_count)
 
         if should_flush:
             self._stats['total_batches'] += 1
@@ -344,6 +390,7 @@ class EventAggregator(BaseAggregator[T]):
                 count=len(events)
             )
             self._keyed_events[key].clear()
+            self._first_timestamps.pop(key, None)
             return [result]
 
         return []
@@ -436,10 +483,45 @@ class SignalAggregator(BaseAggregator):
         self._update_stats(signal, strategy_id)
 
     def _are_similar(self, s1, s2) -> bool:
-        """判断两个信号是否相似"""
+        """判断两个信号是否相似:signal_type 与 symbol 必须双互核,缺身份不合并"""
         if not hasattr(s1, 'signal_type') or not hasattr(s2, 'signal_type'):
             return False
+        def _sym(s):
+            for attr in ('symbol', 'code', 'asset_code', 'stock_code'):
+                v = getattr(s, attr, None)
+                if v is not None and str(v).strip():
+                    return str(v).strip()
+            return None
+        sym1, sym2 = _sym(s1), _sym(s2)
+        if sym1 is None or sym2 is None or sym1 != sym2:
+            return False
         return s1.signal_type == s2.signal_type
+
+    def _check_aggregation(self) -> Optional[AggregatedResult]:
+        """按 _signal_groups 实际内容检查(原查空 _events 永不自动 flush)"""
+        total = sum(len(v) for v in self._signal_groups.values())
+        if total == 0:
+            return None
+        duration_ms = (time.time() - self._first_timestamp) * 1000 if self._first_timestamp else 0
+        strat = self.config.strategy
+        if strat == AggregationStrategy.TIME_WINDOW:
+            should = duration_ms >= self.config.window_ms
+        elif strat == AggregationStrategy.COUNT_THRESHOLD:
+            should = total >= self.config.max_count
+        elif strat == AggregationStrategy.TIME_AND_COUNT:
+            should = duration_ms >= self.config.window_ms and total >= self.config.max_count
+        else:  # TIME_OR_COUNT / CONDITIONAL 默认
+            should = duration_ms >= self.config.window_ms or total >= self.config.max_count
+        if not should:
+            return None
+        self._stats['total_batches'] += 1
+        all_signals = []
+        for signals in self._signal_groups.values():
+            all_signals.extend(signals)
+        self._signal_groups.clear()
+        self._first_timestamp = None
+        return AggregatedResult(events=all_signals, aggregation_key="signals",
+                                duration_ms=duration_ms, count=len(all_signals))
 
     def _update_stats(self, signal, strategy_id: str) -> None:
         """更新统计"""
@@ -524,59 +606,110 @@ class MarketDataAggregator(BaseAggregator):
         ))
         self._tick_data: Dict[str, List[Dict]] = defaultdict(list)
 
+    @staticmethod
+    def _valid_price(v) -> bool:
+        return (not isinstance(v, bool) and isinstance(v, (int, float))
+                and math.isfinite(v) and v > 0)
+
     def add_tick(self, symbol: str, tick_data: Dict) -> Optional[AggregatedResult]:
-        """添加Tick数据"""
+        """添加Tick数据;身份/价格域校验,坏 tick 拒绝入缓冲"""
         if not self._enabled:
             return None
-
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("add_tick: symbol 必须为非空字符串")
+        symbol = symbol.strip()
+        if not isinstance(tick_data, dict):
+            raise ValueError("add_tick: tick_data 必须为 dict")
+        for id_key in ('symbol', 'code', 'asset_code', 'stock_code'):
+            if tick_data.get(id_key) is not None and str(tick_data[id_key]).strip() != symbol:
+                raise ValueError(f"add_tick: tick 身份 {tick_data[id_key]!r} 与 symbol {symbol!r} 不一致")
+        price_fields = [k for k in ('price', 'open', 'high', 'low', 'close') if k in tick_data]
+        if not price_fields:
+            raise ValueError("add_tick: 缺价格字段(price/open/high/low/close)")
+        for k in price_fields:
+            if not self._valid_price(tick_data[k]):
+                raise ValueError(f"add_tick: {k} 必须为有限正数, got {tick_data[k]!r}")
+        if 'volume' in tick_data and tick_data['volume'] is not None:
+            v = tick_data['volume']
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"add_tick: volume 必须为有限非负数, got {v!r}")
         with self._lock:
             self._stats['total_events'] += 1
-            self._tick_data[symbol].append(tick_data)
-
+            self._tick_data[symbol].append(dict(tick_data))
             if self._first_timestamp is None:
                 self._first_timestamp = time.time()
-
             return self._check_aggregation()
 
+    def _check_aggregation(self) -> Optional[AggregatedResult]:
+        """按 _tick_data 实际内容检查(原查空 _events 永不自动 flush)"""
+        total = sum(len(v) for v in self._tick_data.values())
+        if total == 0:
+            return None
+        duration_ms = (time.time() - self._first_timestamp) * 1000 if self._first_timestamp else 0
+        if not (duration_ms >= self.config.window_ms or total >= self.config.max_count):
+            return None
+        self._stats['total_batches'] += 1
+        ticks = []
+        for v in self._tick_data.values():
+            ticks.extend(v)
+        self._tick_data.clear()
+        self._first_timestamp = None
+        return AggregatedResult(events=ticks, aggregation_key="market_data_all",
+                                duration_ms=duration_ms, count=len(ticks))
+
     def get_ohlcv(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """获取指定symbol的OHLCV数据"""
+        """获取指定symbol的OHLCV;缺价/坏价/身份不符 -> None 价格 + degraded,不盖假时间"""
         with self._lock:
             ticks = self._tick_data.get(symbol, [])
             if not ticks:
                 return None
-
-            open_val = None
-            high_val = None
-            low_val = None
-            close_val = None
+            degraded = False
+            reasons = []
+            open_val = high_val = low_val = close_val = None
             vol_sum = 0
-
+            vol_seen = False
+            last_ts = None
             for t in ticks:
-                price = t.get('price', 0)
-                o = t.get('open', price)
-                h = t.get('high', price)
-                l = t.get('low', price)
-                c = t.get('close', price)
-                v = t.get('volume', 0)
-
-                if open_val is None:
-                    open_val = o
-                if high_val is None or h > high_val:
-                    high_val = h
-                if low_val is None or l < low_val:
-                    low_val = l
-                close_val = c
-                vol_sum += v
-
+                if not isinstance(t, dict):
+                    degraded = True; reasons.append('tick_not_dict'); continue
+                for id_key in ('symbol', 'code', 'asset_code', 'stock_code'):
+                    if t.get(id_key) is not None and str(t[id_key]).strip() != str(symbol).strip():
+                        degraded = True; reasons.append('symbol_mismatch')
+                price = t.get('price')
+                o = t.get('open', price); h = t.get('high', price)
+                l = t.get('low', price); c = t.get('close', price)
+                for name, val in (('open', o), ('high', h), ('low', l), ('close', c)):
+                    if not self._valid_price(val):
+                        degraded = True; reasons.append(f'invalid_{name}')
+                if all(self._valid_price(x) for x in (o, h, l, c)):
+                    if open_val is None:
+                        open_val = o
+                    high_val = h if high_val is None else max(high_val, h)
+                    low_val = l if low_val is None else min(low_val, l)
+                    close_val = c
+                v = t.get('volume')
+                if v is None:
+                    degraded = True; reasons.append('missing_volume')
+                elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                    degraded = True; reasons.append('invalid_volume')
+                else:
+                    vol_sum += v; vol_seen = True
+                ts = t.get('timestamp', t.get('datetime', t.get('time')))
+                if ts is not None:
+                    last_ts = ts.isoformat() if hasattr(ts, 'isoformat') else str(ts)
+            if last_ts is None:
+                degraded = True; reasons.append('missing_timestamp')
+            if degraded and (open_val is None or 'symbol_mismatch' in reasons):
+                open_val = high_val = low_val = close_val = None
             return {
                 'symbol': symbol,
-                'open': open_val if open_val is not None else 0,
-                'high': high_val if high_val is not None else 0,
-                'low': low_val if low_val is not None else 0,
-                'close': close_val if close_val is not None else 0,
-                'volume': vol_sum,
+                'open': open_val, 'high': high_val, 'low': low_val, 'close': close_val,
+                'volume': vol_sum if vol_seen else None,
                 'tick_count': len(ticks),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': last_ts,
+                'degraded': degraded,
+                'data_quality': 'degraded' if degraded else 'ok',
+                'degraded_reasons': sorted(set(reasons)),
             }
 
     def flush(self, symbol: Optional[str] = None) -> AggregatedResult:

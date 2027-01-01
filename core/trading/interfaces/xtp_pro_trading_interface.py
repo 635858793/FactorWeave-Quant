@@ -917,7 +917,7 @@ class XTPProTradingInterface(TradingInterface):
         # 迭代129: 旧会话迟到回调不落账;未登录/已断开不处理
         if _generation is not None and _generation != getattr(self,'_session_generation',0):
             logger.warning("XTP旧会话订单回调丢弃"); return
-        if not getattr(self,'_logged_in',False) and not getattr(self,'is_simulated',True):
+        if getattr(self,'_logged_in',False) is not True and getattr(self,'is_simulated',True) is not True:
             logger.warning("XTP未登录订单回调丢弃"); return
         with self._order_lock:
             return self._on_order_event_locked(order_info)
@@ -967,6 +967,14 @@ class XTPProTradingInterface(TradingInterface):
                         'avg_price': getattr(order_info, 'avg_price', None)})
                     return
             order = self._orders[order_id]
+            # 已映射回报同样核标的:交易所号跨日复用/映射残留时错票不记账
+            _tk=getattr(order_info,'ticker',None)
+            if _tk:
+                from core.symbol_identity import symbols_match as _sm
+                if not _sm(str(_tk), str(getattr(order,'stock_code',''))):
+                    order.metadata['reconciliation_required']=True
+                    self.last_error=f"XTP订单回报标的不符拒绝记账:{_tk}!={getattr(order,'stock_code','')}"
+                    logger.error(self.last_error); return
             old_status = order.order_status
             
             # 映射XTP订单状态到系统订单状态
@@ -1068,7 +1076,7 @@ class XTPProTradingInterface(TradingInterface):
     def _on_trade_event(self, trade_info, _generation=None):
         if _generation is not None and _generation != getattr(self,'_session_generation',0):
             logger.warning("XTP旧会话成交回调丢弃"); return
-        if not getattr(self,'_logged_in',False) and not getattr(self,'is_simulated',True):
+        if getattr(self,'_logged_in',False) is not True and getattr(self,'is_simulated',True) is not True:
             logger.warning("XTP未登录成交回调丢弃"); return
         with self._order_lock:
             return self._on_trade_event_locked(trade_info)
@@ -1101,6 +1109,13 @@ class XTPProTradingInterface(TradingInterface):
                     'exec_id': getattr(trade_info, 'exec_id', None)})
                 return
             order = self._orders[order_id]
+            _tk=getattr(trade_info,'ticker',None)
+            if _tk:
+                from core.symbol_identity import symbols_match as _sm
+                if not _sm(str(_tk), str(getattr(order,'stock_code',''))):
+                    order.metadata['reconciliation_required']=True
+                    self.last_error=f"XTP成交回报标的不符拒绝记账:{_tk}!={getattr(order,'stock_code','')}"
+                    logger.error(self.last_error); return
 
             # 终态不复活:已撤/已拒/已成后迟到成交回报只登记对账
             if order.is_completed:
@@ -1109,8 +1124,11 @@ class XTPProTradingInterface(TradingInterface):
                 return
             # 成交去重:重连重报同一trade_id不双计
             _ri = getattr(trade_info, 'report_index', None)
-            _tid = (f"{getattr(trade_info,'market','')}:{_ri}" if _ri not in (None,'')
-                    else (getattr(trade_info, 'trade_id', None) or getattr(trade_info, 'exec_id', None) or None))
+            _stable = getattr(trade_info, 'trade_id', None) or getattr(trade_info, 'exec_id', None)
+            if _stable is not None and str(_stable).strip() in ('','0','0.0'): _stable=None
+            _tid = (str(_stable) if _stable is not None else
+                    (f"ri:{getattr(self,'_session_generation',0)}:{getattr(trade_info,'market','')}:{_ri}"
+                     if _ri not in (None,'',0) and str(getattr(trade_info,'market','') or '') else None))
             if _tid is not None:
                 _seen = getattr(self, '_seen_trade_ids', None)
                 if _seen is None:
@@ -1237,7 +1255,8 @@ class XTPProTradingInterface(TradingInterface):
         _done = 0
         for _item in list(_pend):
             try:
-                if _fcb(*_item) is not False:
+                from core.bool_parsing import strict_bool as _sb181
+                if _sb181(_fcb(*_item)):
                     _pend.remove(_item); _done += 1
             except Exception as e:
                 logger.warning(f"XTP成交落账重试失败保留: {_item[0]} {e}")
@@ -1295,9 +1314,10 @@ class XTPProTradingInterface(TradingInterface):
             time.sleep(5)
             
             # 重新连接
-            if self.connect():
+            from core.bool_parsing import receipt_ok as _rok_xtp
+            if _rok_xtp(self.connect()):
                 logger.info("XTP重新连接成功")
-                if self.login():
+                if _rok_xtp(self.login()):
                     logger.info("XTP重新登录成功")
             else:
                 logger.error("XTP重新连接失败")

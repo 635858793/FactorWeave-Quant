@@ -19,6 +19,25 @@ from pathlib import Path
 from core.system_adapters import get_config
 from .base_strategy import BaseStrategy, StrategyType
 
+
+def _valid_database_id(v):
+    """database_id须真实非空非bool:"false"/0/None/失败dict不算persisted。
+    dict回执须receipt_ok且含id/database_id,返回该id;否则返回None。"""
+    if isinstance(v, dict):
+        from core.bool_parsing import receipt_ok as _rok15
+        if not _rok15(v, payload_ok=True):
+            return None
+        v = v.get('database_id', v.get('id'))
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, str):
+        _s = v.strip()
+        return _s if _s and _s.lower() not in ('false', '0', 'none', 'null') else None
+    return None
+
+
 class StrategyInfo:
     """策略信息类，用于封装策略基本信息"""
 
@@ -104,9 +123,11 @@ class StrategyRegistry:
                         metadata['strategy_type'] = extracted_metadata['strategy_type']
 
                 # 确保元数据包含必要信息
+                if not isinstance(strategy_name,str) or not strategy_name.strip():
+                    raise ValueError('策略名须非空字符串')
                 metadata['name'] = strategy_name  # 强制一致防注销查不到重启复活
-                metadata.setdefault('class_name', strategy_class.__name__)
-                metadata.setdefault('module', strategy_class.__module__)
+                metadata['class_name'] = strategy_class.__name__
+                metadata['module'] = strategy_class.__module__
                 metadata.setdefault(
                     'registered_at', datetime.now().isoformat())
 
@@ -128,17 +149,19 @@ class StrategyRegistry:
                         _listed = self.database_service.list_strategies()
                         if _listed is None:
                             raise IOError('策略列表查询失败,禁用状态未知拒绝注册')
-                        for _info in _listed:
-                            if _info.get('name') == strategy_name:
-                                from core.bool_parsing import strict_bool as _sb
-                                try: _active = _sb(_info.get('is_active'))
-                                except Exception: _active = False
-                                if not _active:
-                                    raise IOError('策略已禁用,重注册不复活须显式启用')
-                                break
-                        strategy_id = self.database_service.register_strategy(
-                            strategy_class, metadata)
-                        if not strategy_id:
+                        _same = [_i for _i in _listed if _i.get('name') == strategy_name]
+                        if len(_same) > 1:
+                            raise IOError('同名策略多行身份歧义,拒绝注册待清理')
+                        for _info in _same:
+                            from core.bool_parsing import strict_bool as _sb
+                            try: _active = _sb(_info.get('is_active'))
+                            except Exception: _active = False
+                            if not _active:
+                                raise IOError('策略已禁用,重注册不复活须显式启用')
+                        strategy_id = _valid_database_id(
+                            self.database_service.register_strategy(
+                                strategy_class, metadata))
+                        if strategy_id is None:
                             raise IOError("数据库注册未返回ID")
                         metadata['database_id'] = strategy_id
                         metadata['persisted'] = True
@@ -172,7 +195,7 @@ class StrategyRegistry:
             self.logger.error(f"策略注册失败 {strategy_name}: {e}")
             return False
 
-    def unregister(self, strategy_name: str) -> bool:
+    def unregister(self, strategy_name: str, for_reload: bool = False) -> bool:
         """
         注销策略
 
@@ -183,10 +206,36 @@ class StrategyRegistry:
             是否注销成功
         """
         try:
+            from core.bool_parsing import strict_bool as _sb
+            if isinstance(for_reload, str) and for_reload.strip().lower() not in ('true','false','1','0','yes','no'):
+                return False
+            for_reload = _sb(for_reload)
             with self._lock:
                 if strategy_name not in self._strategies:
-                    self.logger.warning(f"策略不存在: {strategy_name}")
-                    return False
+                    if for_reload:
+                        return False
+                    # DB-only(重启后未回载)也须软删+墓碑,否则假失败后从DB复活
+                    try:
+                        self._ensure_database_service()
+                        _found=False
+                        if self.database_service:
+                            for info in (self.database_service.list_strategies() or []):
+                                if info.get('name') == strategy_name:
+                                    _found=True
+                                    if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.delete_strategy(info.get('id'))):
+                                        raise IOError('数据库删除返回失败')
+                        if not _found:
+                            self.logger.warning(f"策略不存在: {strategy_name}")
+                            return False
+                        if len(self._tombstones) >= 8192 and strategy_name not in self._tombstones:
+                            self.logger.error('策略墓碑容量耗尽,DB已删但墓碑未写')
+                            return False
+                        self._tombstones[strategy_name]=True
+                        self._notify_listeners('unregister', strategy_name, {})
+                        return True
+                    except Exception as e:
+                        self.logger.error(f"DB-only策略注销失败 {strategy_name}: {e}")
+                        return False
 
                 if (strategy_name not in self._tombstones
                         and len(self._tombstones) >= 8192):
@@ -195,20 +244,28 @@ class StrategyRegistry:
                     return False
                 strategy_class = self._strategies.pop(strategy_name)
                 metadata = self._metadata.pop(strategy_name)
+                if for_reload:
+                    # 热重载卸载只换类,不软删除DB active状态,否则重注册被禁用门拒
+                    self._notify_listeners('unregister', strategy_name, metadata)
+                    return True
                 self._tombstones[strategy_name] = True
                 try:
                     self._ensure_database_service()
-                    database_id = metadata.get('database_id')
+                    database_id = _valid_database_id(metadata.get('database_id'))
                     if self.database_service:
-                        if not database_id:
+                        if database_id is None:
                             # 无id时按名查DB,防删后从DB复活
                             for info in (self.database_service.list_strategies() or []):
                                 if info.get('name') == strategy_name:
                                     database_id = info.get('id'); break
-                        if database_id:
-                            if not self.database_service.delete_strategy(database_id):
+                        database_id = _valid_database_id(database_id)
+                        if database_id is not None:
+                            for info in (self.database_service.list_strategies() or []):
+                                if str(info.get('id')) == str(database_id) and info.get('name') != strategy_name:
+                                    raise IOError(f"数据库ID身份不符: id={database_id} 属 {info.get('name')!r} 非 {strategy_name!r},拒绝删除")
+                            if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.delete_strategy(database_id)):
                                 raise IOError("数据库删除返回失败")
-                    elif database_id or metadata.get('persisted'):
+                    elif database_id is not None or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(metadata.get('persisted')):
                         raise IOError("DatabaseService不可用，无法从数据库删除")
                 except Exception as e:
                     # 删除未确认:恢复内存+保留墓碑防DB回载,报失败
@@ -244,10 +301,12 @@ class StrategyRegistry:
             # 外部禁用复核:DB已初始化时查is_active,禁用驱逐缓存不复活
             if getattr(self, '_database_service_initialized', False) and self.database_service:
                 try:
-                    _lst = self.database_service.list_strategies()
+                    _lst = self.database_service.list_strategies(limit=5000)
                     if _lst is None:
                         return None  # 禁用状态未知fail-closed,不复活
                     if _lst is not None:
+                        if len(_lst) >= 5000 and all(_i.get('name') != strategy_name for _i in _lst):
+                            return None  # 分页截断禁用状态未知fail-closed
                         for _info in _lst:
                             if _info.get('name') == strategy_name and not strict_bool(_info.get('is_active')):
                                 self._strategies.pop(strategy_name, None)
@@ -604,6 +663,11 @@ class StrategyRegistry:
 
                 # 获取新的策略类
                 new_class = getattr(module, old_class.__name__)
+                # iter178: reload未核子类,任意对象可进注册表
+                from core.strategy.base_strategy import BaseStrategy as _BS
+                if not (isinstance(new_class,type) and issubclass(new_class,_BS)):
+                    self.logger.error(f"reload新类非BaseStrategy子类拒绝: {strategy_name}")
+                    return False
 
                 # 更新注册
                 new_metadata = self._extract_metadata(new_class)
@@ -611,9 +675,13 @@ class StrategyRegistry:
                     'name': strategy_name,
                     'reloaded_at': datetime.now().isoformat()
                 })
-                if old_metadata.get('database_id'):
-                    new_metadata['database_id'] = old_metadata['database_id']
-                new_metadata['persisted'] = old_metadata.get('persisted', False)
+                _old_db_id = _valid_database_id(old_metadata.get('database_id'))
+                if _old_db_id is not None:
+                    new_metadata['database_id'] = _old_db_id
+                new_metadata['persisted'] = bool(
+                    _old_db_id is not None and __import__(
+                        'core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                            old_metadata.get('persisted', False)))
 
                 self._strategies[strategy_name] = new_class
                 self._metadata[strategy_name] = new_metadata
@@ -622,12 +690,13 @@ class StrategyRegistry:
                 try:
                     self._ensure_database_service()
                     if self.database_service:
-                        sid = self.database_service.register_strategy(new_class, new_metadata)
-                        if not sid:
+                        sid = _valid_database_id(
+                            self.database_service.register_strategy(new_class, new_metadata))
+                        if sid is None:
                             raise IOError("数据库更新未返回ID")
                         new_metadata['database_id'] = sid
                         new_metadata['persisted'] = True
-                    elif old_metadata.get('database_id'):
+                    elif _valid_database_id(old_metadata.get('database_id')) is not None:
                         raise IOError("DatabaseService不可用，无法更新数据库")
                 except Exception as e:
                     self._strategies[strategy_name] = old_class
@@ -658,6 +727,8 @@ class StrategyRegistry:
             type_counts = {}
             for metadata in self._metadata.values():
                 strategy_type = metadata.get('strategy_type', 'CUSTOM')
+                if not isinstance(strategy_type,str):
+                    strategy_type='INVALID'  # iter178 list类型崩stats
                 type_counts[strategy_type] = type_counts.get(
                     strategy_type, 0) + 1
             stats['by_type'] = type_counts
@@ -666,6 +737,8 @@ class StrategyRegistry:
             category_counts = {}
             for metadata in self._metadata.values():
                 category = metadata.get('category', 'uncategorized')
+                if not isinstance(category,str):
+                    category='INVALID'
                 category_counts[category] = category_counts.get(
                     category, 0) + 1
             stats['by_category'] = category_counts
@@ -678,9 +751,12 @@ class StrategyRegistry:
                     stats['database'] = db_stats
                 else:
                     stats['database'] = {}
+                    stats['database_degraded'] = True  # iter178 与库为空区分
             except Exception as e:
                 self.logger.warning(f"获取数据库统计失败: {e}")
                 stats['database'] = {}
+                stats['database_degraded'] = True
+                stats['database_error'] = str(e)
 
             return stats
 
@@ -797,7 +873,24 @@ def get_strategy_registry() -> StrategyRegistry:
         with _registry_lock:
             if _strategy_registry is None:
                 _strategy_registry = StrategyRegistry()
-
+    # 排空延迟注册队列到同一单例(容器未就绪时装饰器只入队)
+    with _pending_registrations_lock:
+        _pending=list(_pending_registrations); _pending_registrations[:]=[]
+    _remain=[]
+    for _r in _pending:
+        try:
+            if not _strategy_registry.register(_r['strategy_name'],_r['strategy_class'],_r['metadata']):
+                # 已注册同名视为完成,不回队毒化
+                if _strategy_registry.get_strategy_class(_r['strategy_name']) is None:
+                    _r['attempts']=_r.get('attempts',0)+1
+                    if _r['attempts']<5: _remain.append(_r)
+        except Exception:
+            _r['attempts']=_r.get('attempts',0)+1
+            if _r['attempts']<5: _remain.append(_r)
+    if _remain:
+        with _pending_registrations_lock:
+            _names={r['strategy_name'] for r in _pending_registrations}
+            _pending_registrations.extend([r for r in _remain if r['strategy_name'] not in _names])
     return _strategy_registry
 
 def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = None):
@@ -854,7 +947,7 @@ def process_pending_registrations():
         try:
             from core.containers.service_container import get_service_container
             container = get_service_container()
-            registry = container.resolve(StrategyRegistry)
+            registry = container.resolve(StrategyRegistry) if container.is_registered(StrategyRegistry) else get_strategy_registry()
 
             remaining = []
             done = 0

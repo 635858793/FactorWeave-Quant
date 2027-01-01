@@ -186,20 +186,23 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             time_endpoint = self.config['api_endpoints']['time']
             time_response = self._request('GET', time_endpoint, use_cache=False)
 
-            if time_response and 'data' in time_response:
-                data = time_response['data']
-                if len(data) > 0:
-                    server_time = data[0].get('ts', 0)
-                    local_time = int(time.time() * 1000)
-                    time_diff = abs(int(server_time) - local_time)
-
-                    # 时间差应小于5秒
-                    if time_diff > 5000:
-                        self.logger.warning(f"服务器时间差异较大: {time_diff}ms")
-
-                    self.logger.info(f"OKX API连接成功，服务器时间: {server_time}")
-                    return True
-
+            if not isinstance(time_response, dict) or str(time_response.get('code')) != '0':
+                self.logger.error(
+                    f"OKX连接测试失败 code={time_response.get('code') if isinstance(time_response, dict) else type(time_response).__name__}")
+                return False
+            data = time_response.get('data')
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+                server_time = data[0].get('ts')
+                if isinstance(server_time, bool) or server_time is None:
+                    return False
+                local_time = int(time.time() * 1000)
+                time_diff = abs(int(server_time) - local_time)
+                # 时间差超5秒阈值:签名请求会被拒,连接测试判失败不假报成功
+                if time_diff > 5000:
+                    self.logger.warning(f"服务器时间差异较大: {time_diff}ms,连接测试失败")
+                    return False
+                self.logger.info(f"OKX API连接成功，服务器时间: {server_time}")
+                return True
             return False
 
         except Exception as e:
@@ -298,24 +301,25 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             if not instruments_info or 'data' not in instruments_info:
                 return _empty_error_df(self)
 
-            symbols_data = [
-                {
-                    'symbol': inst.get('instId', ''),
-                    'base_asset': inst.get('baseCcy', ''),
-                    'quote_asset': inst.get('quoteCcy', ''),
-                    'status': inst.get('state', ''),
-                    'inst_type': inst.get('instType', ''),
-                    'tick_size': float(inst.get('tickSz', 0)),
-                    'lot_size': float(inst.get('lotSz', 0)),
-                    'min_size': float(inst.get('minSz', 0)),
-                }
-                for inst in instruments_info['data']
-            ]
+            symbols_data = []; _bad=0
+            for inst in instruments_info['data']:
+                try:
+                    if not isinstance(inst,dict) or inst.get('state')!='live': _bad+=1; continue
+                    def _spec(k):
+                        v=inst.get(k)
+                        if v is None: return None
+                        fv=float(v)
+                        import math as _m
+                        return fv if _m.isfinite(fv) and fv>0 else None
+                    if not inst.get('instId'): _bad+=1; continue
+                    symbols_data.append({'symbol':inst.get('instId',''),'base_asset':inst.get('baseCcy',''),'quote_asset':inst.get('quoteCcy',''),'status':inst.get('state',''),'inst_type':inst.get('instType',''),'tick_size':_spec('tickSz'),'lot_size':_spec('lotSz'),'min_size':_spec('minSz')})
+                except Exception: _bad+=1
 
             if not symbols_data:
                 self.last_error = 'symbols_empty'
                 return _empty_error_df(self)
             df = pd.DataFrame(symbols_data)
+            if _bad: df.attrs['degraded']=True; df.attrs['skipped_count']=_bad
             self.logger.info(f"获取OKX交易对列表成功，共 {len(df)} 个交易对")
             return df
 
@@ -392,13 +396,20 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             # 设置索引
             df = df.set_index('datetime')
 
-            # 选择主要列并重命名
+            _unconfirmed = int((df['confirm'].astype(str) != '1').sum()) if 'confirm' in df.columns else 0
             df = df[['open', 'high', 'low', 'close', 'volume', 'volume_quote']]
             df = df.rename(columns={'volume_quote': 'quote_volume'})
 
             # OKX返回的数据是倒序的，需要反转
             df = df.sort_index()
 
+            from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
+            df = _vk(df, start_date, end_date, limit)
+            if _unconfirmed and not df.empty:
+                df.attrs['unconfirmed_bars']=_unconfirmed; df.attrs['degraded']=True
+                df.attrs['incomplete_last_bar']=True
+            if df.empty:
+                self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
             return df
 
@@ -460,6 +471,8 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 df['pct_change'] = ((df['price'] - df['open_24h']) / df['open_24h'] * 100)
                 df['change'] = df['price'] - df['open_24h']
 
+            from plugins.data_sources.crypto._kline_validation import clean_ticker_df as _ct
+            df = _ct(df)
             self.logger.info(f"获取24小时统计数据成功，共 {len(df)} 个交易对")
             return df
 
@@ -478,6 +491,8 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 实时价格数据
         """
         try:
+            from plugins.data_sources.crypto._kline_validation import validate_symbols_arg as _vsa, clean_ticker_df as _ct2
+            symbols = _vsa(symbols)
             if symbols and len(symbols) == 1:
                 # 单个交易对
                 endpoint = self.config['api_endpoints']['ticker']
@@ -489,13 +504,13 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                     if data:
                         df = pd.DataFrame(data)
                         df = df.rename(columns={'instId': 'symbol', 'last': 'price'})
-                        df['price'] = pd.to_numeric(df['price'], errors='coerce')
-                        return df
+                        return _ct2(df, symbols)
 
                 return _empty_error_df(self)
             else:
-                # 多个交易对，使用24hr ticker
-                return self.get_24hr_ticker()
+                # 多个交易对:24hr ticker后按请求过滤核覆盖,不返全市场
+                df = self.get_24hr_ticker()
+                return _ct2(df, symbols) if symbols else df
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
@@ -531,6 +546,8 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 return {'error': self.last_error, 'degraded': True}
 
             depth_item = data[0]
+            if depth_item.get('instId') and str(depth_item.get('instId')).upper()!=str(symbol).upper():
+                self.last_error='inst_id_mismatch'; return {'error':self.last_error,'degraded':True}
             depth_data = {
                 'symbol': symbol,
                 'bids': [[float(price), float(qty)] for price, qty, *_ in depth_item.get('bids', [])],

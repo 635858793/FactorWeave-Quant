@@ -152,15 +152,15 @@ class TemplateManager:
             key=lambda t: t.usage_count,
             reverse=True
         )
-        return sorted_templates[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
+        return __import__('copy').deepcopy(sorted_templates[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
 
     def use_template(self, template_id: str) -> Optional[ImportTemplate]:
         """使用模板"""
-        template = self.get_template(template_id)
-        if template:
-            template.usage_count += 1
-            template.last_used = datetime.now()
-        return template
+        _stored = self.templates.get(template_id)
+        if _stored is not None:
+            _stored.usage_count += 1
+            _stored.last_used = datetime.now()
+        return self.get_template(template_id)
 
     def save_template(self, template: ImportTemplate) -> bool:
         """保存模板"""
@@ -656,7 +656,7 @@ class ExecutionPage(QWizardPage):
 
         self.pause_btn = QPushButton("暂停（未接入）")
         self.pause_btn.setEnabled(False)
-        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn = QPushButton("取消（未接入）")
         self.cancel_btn.setEnabled(False)
 
         control_layout.addStretch()
@@ -878,7 +878,7 @@ class WorkflowManager(QObject):
             wizard.import_cancelled.connect(self._on_workflow_cancelled)
 
             # 记录活跃工作流
-            workflow_id = f"import_{len(self.active_workflows)}"
+            import uuid as _uuid; workflow_id = f"import_{_uuid.uuid4().hex[:12]}"
             self.active_workflows[workflow_id] = wizard
 
             # 显示向导
@@ -906,7 +906,7 @@ class WorkflowManager(QObject):
                 'type': 'import',
                 'result': result,
                 'completed_at': datetime.now(),
-                'success': bool(_success) and not _failed
+                'success': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_success) and not _failed
             })
             if len(self.workflow_history) > 200:
                 del self.workflow_history[:-200]
@@ -962,8 +962,9 @@ class WorkflowManager(QObject):
         """获取工作流统计"""
         try:
             total_workflows = len(self.workflow_history)
-            successful_workflows = sum(1 for w in self.workflow_history if w.get('success', False))
-            cancelled_workflows = sum(1 for w in self.workflow_history if w.get('cancelled', False))
+            from core.bool_parsing import strict_bool as _sb_stat
+            successful_workflows = sum(1 for w in self.workflow_history if isinstance(w, dict) and _sb_stat(w.get('success')))
+            cancelled_workflows = sum(1 for w in self.workflow_history if isinstance(w, dict) and _sb_stat(w.get('cancelled')))
 
             return {
                 'total_workflows': total_workflows,

@@ -261,17 +261,20 @@ class UnifiedBacktestEngine:
                 f"{max_participation_rate!r}")
         self.backtest_level = backtest_level
         self.risk_management_level = risk_management_level
-        self.use_vectorized_engine = use_vectorized_engine
-        self.auto_select_engine = auto_select_engine
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if not _ivb(enforce_risk_limits):
+            raise ValueError(f'enforce_risk_limits须布尔: {enforce_risk_limits!r}')
+        self.use_vectorized_engine = _sb(use_vectorized_engine)
+        self.auto_select_engine = _sb(auto_select_engine)
         self._execution_model = execution_model
-        self.enforce_risk_limits = enforce_risk_limits
+        self.enforce_risk_limits = _sb(enforce_risk_limits)
         self.signal_semantics = signal_semantics
         self.pending_expiry_bars = int(pending_expiry_bars)
         self.max_participation_rate = max_participation_rate
         # per-run resolved settings (run_backtest overrides)
         self._signal_semantics = signal_semantics
         self._pending_expiry_bars = int(pending_expiry_bars)
-        self._enforce_risk_limits = enforce_risk_limits
+        self._enforce_risk_limits = _sb(enforce_risk_limits)
         self._max_participation_rate = max_participation_rate
         self._risk_stats = {}
         self.logger = logger
@@ -371,7 +374,17 @@ class UnifiedBacktestEngine:
             self.risk_metrics_count = 25
             self.enable_parallel = True
 
-    def run_backtest(self,
+    def run_backtest(self, *args, **kwargs):
+        import threading as _th
+        _lock = self.__dict__.setdefault('_run_lock', _th.Lock())
+        if not _lock.acquire(blocking=False):
+            raise RuntimeError('同实例回测并发运行拒绝,per-run状态不得串扰')
+        try:
+            return self._run_backtest_impl(*args, **kwargs)
+        finally:
+            _lock.release()
+
+    def _run_backtest_impl(self,
                      data: pd.DataFrame,
                      signal_col: str = 'signal',
                      price_col: str = 'close',
@@ -1074,11 +1087,7 @@ class UnifiedBacktestEngine:
                     data['date'] = pd.to_datetime(data['date'])
                     data.set_index('date', inplace=True)
                 else:
-                    # 尝试将索引转换为日期类型
-                    try:
-                        data.index = pd.to_datetime(data.index)
-                    except Exception:
-                        raise ValueError("数据必须有日期索引或datetime/date列")
+                    raise ValueError("数据必须有日期索引或datetime/date列,整数索引拒绝伪造1970日期")
 
             # 检查日期索引是否有序
             if not data.index.is_monotonic_increasing:
@@ -1596,8 +1605,11 @@ class UnifiedBacktestEngine:
                 code = str(row[_c]); break
         if prev_close is None or prev_close <= 0:
             return None, None
-        return limit_prices(prev_close, code or '600000',
-                            parse_is_st(row.get('is_st', False)))
+        try:
+            return limit_prices(prev_close, code or '600000',
+                                parse_is_st(row.get('is_st', False)))
+        except ValueError:
+            return None, None
 
     def _exec_crosses_limit(self, results, i, exec_price, is_buy) -> bool:
         """Slippage-adjusted exec price beyond the daily limit cannot
@@ -2633,7 +2645,8 @@ def create_unified_backtest_engine(level: str = "professional", use_vectorized_e
         "investment_bank": BacktestLevel.INVESTMENT_BANK
     }
 
-    backtest_level = level_map.get(level.lower(), BacktestLevel.PROFESSIONAL)
+    backtest_level = level_map.get(str(level).lower())
+    if backtest_level is None: raise ValueError(f'未知backtest level: {level!r}')
     return UnifiedBacktestEngine(
         backtest_level=backtest_level,
         use_vectorized_engine=use_vectorized_engine,
@@ -2694,11 +2707,31 @@ class PortfolioBacktestEngine:
                 raise ValueError(
                     f"组合回测不支持日内K线({_sym}同日多根bar): "
                     "无T+1批次账本, 请用日线数据")
+        def _canon(_c):
+            _s=str(_c).strip().upper(); _s=_s.split('.')[0]
+            for _p in ('SH','SZ','BJ'):
+                if _s.startswith(_p) and _s[2:].isdigit(): _s=_s[2:]
+            return _s
+        _canons=[_canon(_c) for _c in portfolio_data]
+        if len(set(_canons))!=len(_canons) or any(not _c for _c in _canons):
+            raise ValueError('组合标的规范化后重复/空,拒绝重复计入')
+        _today=pd.Timestamp.now().normalize()
+        for _sym,_df in portfolio_data.items():
+            _days=pd.to_datetime(_df.index).normalize()
+            if (_days>_today).any(): raise ValueError(f'组合回测含未来bar({_sym})拒绝')
+            for _idc in ('symbol','code','stock_code','ts_code'):
+                if _idc in _df.columns:
+                    _raw=_df[_idc]; _ids=_raw.astype(str).str.strip()
+                    if _raw.isna().any() or (_ids=='').any() or _ids.str.lower().isin(('nan','none','<na>')).any():
+                        raise ValueError(f'组合身份列{_idc}含空行({_sym})拒绝')
+                    from core.symbol_identity import symbols_match as _sm170, identity_conflict as _ic170
+                    if _ic170(list(_ids)) or not all(_sm170(_v,_sym) for _v in _ids):
+                        raise ValueError(f'组合内层身份与key冲突({_sym}/{_idc})拒绝')
         _unknown = set(weights) - set(portfolio_data)
         if _unknown:
             raise ValueError(f"weights 含 portfolio_data 外标的: {_unknown}")
         for _k, _w in weights.items():
-            if not _math.isfinite(float(_w)) or not (0.0 <= float(_w) <= 1.0):
+            if isinstance(_w,(bool,str)) or not _math.isfinite(float(_w)) or not (0.0 <= float(_w) <= 1.0):
                 raise ValueError(f"weight[{_k}] must be in [0,1]: {_w!r}")
         _wsum = float(sum(float(w) for w in weights.values()))
         if _wsum <= 0 or _wsum > 1.0 + 1e-9:
@@ -3196,7 +3229,8 @@ def create_portfolio_backtest_engine(level: str = "professional") -> PortfolioBa
         "investment_bank": BacktestLevel.INVESTMENT_BANK
     }
 
-    backtest_level = level_map.get(level.lower(), BacktestLevel.PROFESSIONAL)
+    backtest_level = level_map.get(str(level).lower())
+    if backtest_level is None: raise ValueError(f'未知backtest level: {level!r}')
     return PortfolioBacktestEngine(backtest_level=backtest_level)
 
 

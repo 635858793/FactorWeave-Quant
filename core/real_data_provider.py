@@ -669,6 +669,9 @@ class RealDataProvider:
         Returns:
             股票代码列表
         """
+        if isinstance(limit,bool) or not isinstance(limit,int) or limit < 0:
+            self.last_error = f'invalid limit {limit!r}'
+            return []
         try:
             self.logger.info(f"获取真实股票列表: 市场={market}, 限制={limit}")
 

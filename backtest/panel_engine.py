@@ -75,12 +75,28 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     from core.bool_parsing import strict_bool as _sb
     use_volume_gate = _sb(use_volume_gate)
     prev_is_shifted_close = _sb(prev_is_shifted_close)
+    _ep = np.asarray(exec_price)
+    if _ep.dtype == bool or (_ep.dtype == object and any(isinstance(v,(bool,np.bool_)) for v in _ep.flat)):
+        raise ValueError("exec_price bool矩阵拒绝")
+    for _nm2, _arr2 in (("prev_close",prev_close),("volume",volume),("tradestatus",tradestatus),("no_limit",no_limit)):
+        if _arr2 is not None:
+            _a2 = np.asarray(_arr2)
+            if _a2.dtype == bool or (_a2.dtype == object and any(isinstance(v,(bool,np.bool_)) for v in _a2.flat)):
+                raise ValueError(f"{_nm2} bool矩阵拒绝")
     price = np.asarray(exec_price, dtype=np.float64)
     if price.ndim != 2:
         raise ValueError("exec_price must be a (T, N) panel")
     t_bars, n = price.shape
     if len(codes) != n:
         raise ValueError("codes length must match panel columns")
+    if len(set(map(str,codes)))!=len(codes): raise ValueError('codes重复拒绝')
+    if t_bars*n>50_000_000: raise ValueError('panel矩阵超预算')
+    for _code in codes:
+        _s=str(_code)
+        if '.' in _s:
+            _num,_suf=_s.split('.',1); _exp=infer_market(_num)
+            if _exp and _suf.upper() not in (_exp, 'SH' if _exp=='SSE' else _exp, 'SZ' if _exp=='SZSE' else _exp, 'BJ' if _exp=='BSE' else _exp):
+                raise ValueError(f'代码后缀与号段矛盾: {_code}')
     for _nm, _arr in (("prev_close",prev_close),("volume",volume),
                       ("tradestatus",tradestatus),("is_st",is_st),("no_limit",no_limit)):
         if _arr is not None and np.shape(_arr) != price.shape:
@@ -114,9 +130,7 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
            else np.asarray(volume, dtype=np.float64))
     # NaN volume suspends only when the column has any finite values
     # (all-NaN column = unknown upstream, scalar path passes None).
-    has_vol = np.isfinite(vol).any(axis=0) if (volume is not None
-                                               and use_volume_gate) \
-        else np.zeros(n, dtype=bool)
+    has_vol = np.ones(n,dtype=bool) if (volume is not None and use_volume_gate) else np.zeros(n, dtype=bool)  # 全NaN量未知阻断
     ts = (np.zeros((1, 1)) if tradestatus is None
           else np.asarray(tradestatus, dtype=np.float64))
     can_buy = np.zeros((t_bars, n), dtype=bool)
@@ -379,6 +393,7 @@ class PanelResult:
     cost_model: object = None
     stamp_rate_last: float = None     # stamp rate on final bar
     warnings: tuple = ()
+    notes: tuple = ()  # 说明性提示,不算降级
     last_mark_age_bars: np.ndarray = None  # 末bar距最后有效mark的bar数,陈旧估值披露
 
     @property
@@ -435,7 +450,7 @@ class PanelResult:
                     "total_return": _nan.copy(),
                     "mark_total_return": _nan.copy(),
                     "max_drawdown": _nan.copy(),
-                    "assessed": False, "warnings": list(self.warnings), "degraded": bool(self.warnings),
+                    "assessed": False, "warnings": list(self.warnings), "notes": list(getattr(self,"notes",())), "degraded": bool(self.warnings),
                     "trade_count": self.trade_count}
         max_dd = np.zeros(eq.shape[1])
         _max_drawdown_njit(np.ascontiguousarray(eq), max_dd,
@@ -458,7 +473,9 @@ class PanelResult:
                              else self.div_tax_paid.copy()),
             "last_mark_age_bars": (None if self.last_mark_age_bars is None else self.last_mark_age_bars.copy()),
             "position_semantics": "all_in_all_out",  # 无部分平仓/加仓,分批策略勿用此引擎冒充
-            "warnings": list(self.warnings), "degraded": bool(self.warnings), "assessed": True,
+            "warnings": list(self.warnings), "notes": list(getattr(self,"notes",())), "degraded": bool(self.warnings) or not np.isfinite(eq).all(),
+            "assessed": bool(np.isfinite(eq).all() and np.isfinite(liq).all()),
+            "assessed_columns": np.isfinite(eq).all(axis=0) & np.isfinite(liq),
         }
 
 
@@ -490,11 +507,23 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     """
     # 字节预算在拷贝前:多张float64矩阵+masks同时驻留,按格数放行2亿格可达十余GB
     _shape = np.shape(open_price)
+    for _arr in (close_price,signals,prev_close,volume,tradestatus,is_st,cash_div,bonus_ratio):
+        if _arr is not None and np.shape(_arr)!=_shape:
+            raise ValueError("panel matrices must share shape (pre-copy check)")
     if len(_shape) == 2:
         _cells = int(_shape[0]) * int(_shape[1])
         _est_bytes = _cells * 8 * 14  # 输入3+可选矩阵+masks+equity/positions/zeros等
         if _est_bytes > 2 * 1024 ** 3:
             raise ValueError(f"panel T*N={_cells}预估{_est_bytes//1024**2}MiB超2GiB字节预算,分块codes再跑")
+    def _reject_bool(_nm, _arr):
+        if _arr is None: return
+        _a = np.asarray(_arr)
+        if _a.dtype == bool or (_a.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in _a.flat)):
+            raise ValueError(f"{_nm} bool矩阵拒绝冒充价格/信号/量")
+    for _nm, _arr in (("open_price",open_price),("close_price",close_price),("signals",signals),
+                      ("prev_close",prev_close),("volume",volume),("tradestatus",tradestatus),
+                      ("cash_div",cash_div),("bonus_ratio",bonus_ratio)):
+        _reject_bool(_nm, _arr)
     open_price = np.ascontiguousarray(open_price, dtype=np.float64)
     close_price = np.ascontiguousarray(close_price, dtype=np.float64)
     signals = np.ascontiguousarray(signals, dtype=np.float64)
@@ -502,7 +531,8 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         raise ValueError("open/close/signals panels must share shape")
     if open_price.ndim != 2 or len(codes) != open_price.shape[1]:
         raise ValueError("codes length must match panel columns")
-    if len(set(map(str,codes))) != len(codes):
+    _norm=[__import__('re').sub(r'^(SH|SZ|BJ)','',str(c).strip().upper().split('.')[0]) for c in codes]
+    if len(set(_norm)) != len(codes) or any(not c for c in _norm):
         raise ValueError("codes重复列拒绝重复计资本")
     if open_price.shape[0] == 0 or open_price.shape[1] == 0:
         raise ValueError("empty panel (T=0 or N=0) not evaluable")
@@ -586,7 +616,7 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     if dates is not None and len(_date_ord)>1 and (np.diff(_date_ord) <= 0).any():
         raise ValueError('panel dates must be strictly increasing (duplicate dates double-count)')
     _warnings = []
-    if dates is not None and len(_date_ord) and int(_date_ord.max())>__import__('datetime').date.today().toordinal(): _warnings.append('future_dates_in_panel: 未来bar不得冒充历史回测')
+    if dates is not None and len(_date_ord) and int(_date_ord.max())>__import__('datetime').date.today().toordinal(): raise ValueError('future_dates_in_panel: 未来bar拒绝回测')
     _unknown = [c for c in codes if infer_market(c) is None]
     if _unknown:
         _warnings.append(f"unknown_market_codes_no_trade: {_unknown[:20]}")
@@ -594,9 +624,8 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         _warnings.append(
             "volume gate uses full-day volume (EOD-known); it only "
             "blocks fills, pass use_volume_gate=False for strict PIT")
-    _warnings.append(
-        "pending_semantics: gate-blocked signal carried up to 20 bars "
-        "then expires (vectorized/standard engines do not expire)")
+    _notes = ["pending_semantics: gate-blocked signal carried up to 20 bars "
+        "then expires (vectorized/standard engines do not expire)"]
     if dates is None:
         _warnings.append(
             "no dates: stamp tax not historically segmented, "
@@ -632,7 +661,7 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
                        cost_model=cm,
                        stamp_rate_last=float(_stamp_rates[-1])
                        if t_bars else cm.stamp_tax_pct,
-                       warnings=tuple(_warnings))
+                       warnings=tuple(_warnings), notes=tuple(_notes))
 
 
 @njit(cache=True, parallel=True)  # no fastmath: NaN checks are load-bearing

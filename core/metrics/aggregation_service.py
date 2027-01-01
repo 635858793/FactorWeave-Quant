@@ -1,4 +1,5 @@
 # core/metrics/aggregation_service.py
+import math
 import time
 from core.cache_freshness import is_fresh_ts
 import threading
@@ -53,6 +54,7 @@ class MetricsAggregationService:
         self.app_metrics: Dict[str, List[Dict[str, Any]]] = {}
 
         self._lock = Lock()
+        self._disposed = False
         self._stop_event = threading.Event()
         self._aggregation_thread: Optional[Thread] = None
 
@@ -70,7 +72,9 @@ class MetricsAggregationService:
                 'MetricsAggregated', source='metrics_aggregation_service')
 
     def start(self) -> None:
-        """启动聚合服务"""
+        """启动聚合服务;dispose 后终态拒绝复活"""
+        if getattr(self, '_disposed', False):
+            raise RuntimeError("MetricsAggregationService 已 dispose(终态),拒绝 start 复活")
         if self._aggregation_thread is not None and self._aggregation_thread.is_alive():
             logger.warning("指标聚合服务已在运行")
             return
@@ -94,85 +98,52 @@ class MetricsAggregationService:
             logger.error("指标聚合线程未真停"); return False
         logger.info("指标聚合服务已停止"); return True
 
-    def _handle_resource_update(self, event: SystemResourceUpdated) -> None:
-        """
-        处理系统资源更新事件
+    @staticmethod
+    def _valid_percent(v) -> bool:
+        return (not isinstance(v, bool) and isinstance(v, (int, float))
+                and math.isfinite(v) and 0.0 <= v <= 100.0)
 
-        Args:
-            event: 系统资源更新事件
-        """
+    def _handle_resource_update(self, event: SystemResourceUpdated) -> bool:
+        """处理资源更新;先全量校验后入缓存/落库,disk=None 跳过不崩,坏值整批拒绝无部分状态"""
+        cpu, mem, disk = event.cpu_percent, event.memory_percent, event.disk_percent
+        if not self._valid_percent(cpu) or not self._valid_percent(mem) or (disk is not None and not self._valid_percent(disk)):
+            logger.error(f"资源指标域外拒绝整批: cpu={cpu!r} memory={mem!r} disk={disk!r}")
+            return False
         with self._lock:
-            self.resource_metrics["cpu"].append({
-                "value": event.cpu_percent,
-                "timestamp": time.time()
-            })
-
-            self.resource_metrics["memory"].append({
-                "value": event.memory_percent,
-                "timestamp": time.time()
-            })
-
-            if event.disk_percent is not None:
-                self.resource_metrics["disk"].append({
-                    "value": event.disk_percent,
-                    "timestamp": time.time()
-                })
-
-            # 检查是否超过阈值
+            now = time.time()
+            self.resource_metrics["cpu"].append({"value": float(cpu), "timestamp": now})
+            self.resource_metrics["memory"].append({"value": float(mem), "timestamp": now})
+            if disk is not None:
+                self.resource_metrics["disk"].append({"value": float(disk), "timestamp": now})
             self._check_resource_thresholds(event)
-
-            # 存储到仓储
             if self.repository:
-                self.repository.store_metric(
-                    metric_name="cpu_usage",
-                    value=event.cpu_percent,
-                    category="system"
-                )
+                self.repository.store_metric(metric_name="cpu_usage", value=float(cpu), category="system")
+                self.repository.store_metric(metric_name="memory_usage", value=float(mem), category="system")
+                if disk is not None:
+                    self.repository.store_metric(metric_name="disk_usage", value=float(disk), category="system")
+        return True
 
-                self.repository.store_metric(
-                    metric_name="memory_usage",
-                    value=event.memory_percent,
-                    category="system"
-                )
-
-                self.repository.store_metric(
-                    metric_name="disk_usage",
-                    value=event.disk_percent,
-                    category="system"
-                )
-
-    def _handle_app_metric(self, event: ApplicationMetricRecorded) -> None:
-        """
-        处理应用指标记录事件
-
-        Args:
-            event: 应用指标记录事件
-        """
+    def _handle_app_metric(self, event: ApplicationMetricRecorded) -> bool:
+        """处理应用指标;duration 域校验+was_successful strict_bool,先校验后入缓存/落库"""
+        from core.bool_parsing import strict_bool
+        name, duration = event.operation_name, event.duration
+        if not isinstance(name, str) or not name.strip():
+            logger.error(f"应用指标拒绝空名: {name!r}")
+            return False
+        if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                or not math.isfinite(duration) or duration < 0):
+            logger.error(f"应用指标拒绝坏 duration: {duration!r}")
+            return False
+        success = strict_bool(event.was_successful)
         with self._lock:
-            operation_name = event.operation_name
-
-            if operation_name not in self.app_metrics:
-                self.app_metrics[operation_name] = []
-
-            self.app_metrics[operation_name].append({
-                "duration": event.duration,
-                "success": event.was_successful,
-                "timestamp": time.time()
-            })
-
-            # 检查是否超过阈值
+            self.app_metrics.setdefault(name, []).append(
+                {"duration": float(duration), "success": success, "timestamp": time.time()})
             self._check_app_thresholds(event)
-
-            # 存储到仓储
             if self.repository:
                 self.repository.store_metric(
-                    metric_name=f"operation.{operation_name}",
-                    value=event.duration,
-                    category="application",
-                    metadata={
-                        "success": str(event.was_successful)
-                    }
-                )
+                    metric_name=f"operation.{name}", value=float(duration),
+                    category="application", metadata={"success": str(success)})
+        return True
 
     def _aggregation_loop(self) -> None:
         """聚合循环"""
@@ -254,7 +225,8 @@ class MetricsAggregationService:
 
             # 计算平均响应时间、最大响应时间、错误率
             durations = [m["duration"] for m in metrics]
-            success_count = sum(1 for m in metrics if m["success"])
+            from core.bool_parsing import strict_bool as _sb
+            success_count = sum(1 for m in metrics if _sb(m["success"]))
 
             result[operation_name] = {
                 "avg_duration": sum(durations) / len(durations),
@@ -304,13 +276,13 @@ class MetricsAggregationService:
         # 告警判断现在由 AlertRuleEngine 统一处理
         # 这样可以避免重复告警，并支持更灵活的规则配置
 
-        logger.debug(f"资源指标更新: CPU={event.cpu_percent:.1f}%, "
-                 f"内存={event.memory_percent:.1f}%, "
-                 f"磁盘={event.disk_percent:.1f}%")
+        _disk = event.disk_percent
+        logger.debug(f"资源指标更新: CPU={event.cpu_percent}%, "
+                     f"内存={event.memory_percent}%, 磁盘={_disk}%")
 
         # 通过 EventBus 发出阈值超标告警事件，重新连通已废弃的告警调用链
         # 下游订阅者（如 AlertRuleEngine、UI通知组件）可监听这些事件进行处理
-        if event.cpu_percent > 80 or event.memory_percent > 80 or event.disk_percent > 90:
+        if event.cpu_percent > 80 or event.memory_percent > 80 or (event.disk_percent is not None and event.disk_percent > 90):
             if self.event_bus:
                 try:
                     self.event_bus.publish("ResourceThresholdExceeded",
@@ -319,8 +291,8 @@ class MetricsAggregationService:
                         disk_percent=event.disk_percent,
                         timestamp=time.time()
                     )
-                    logger.debug(f"发布资源阈值超标告警: CPU={event.cpu_percent:.1f}%, "
-                                f"内存={event.memory_percent:.1f}%, 磁盘={event.disk_percent:.1f}%")
+                    logger.debug(f"发布资源阈值超标告警: CPU={event.cpu_percent}%, "
+                                 f"内存={event.memory_percent}%, 磁盘={event.disk_percent}%")
                 except Exception as pub_error:
                     logger.error(f"发布资源告警事件失败: {pub_error}")
 
@@ -337,18 +309,19 @@ class MetricsAggregationService:
         # 移除硬编码的应用指标告警阈值检查逻辑
         # 应用指标告警判断现在由 AlertRuleEngine 统一处理
 
+        from core.bool_parsing import strict_bool as _sb2
+        _success = _sb2(event.was_successful)
         logger.debug(f"应用指标记录: 操作={event.operation_name}, "
-                 f"持续时间={event.duration:.2f}秒, "
-                 f"成功={event.was_successful}")
+                     f"持续时间={event.duration}秒, 成功={_success}")
 
         # 通过 EventBus 发出应用指标阈值超标告警事件，重新连通已废弃的告警调用链
-        if event.duration > 5.0 or not event.was_successful:
+        if (isinstance(event.duration, (int, float)) and not isinstance(event.duration, bool) and event.duration > 5.0) or not _success:
             if self.event_bus:
                 try:
                     self.event_bus.publish("ApplicationThresholdExceeded",
                         operation_name=event.operation_name,
                         duration=event.duration,
-                        was_successful=event.was_successful,
+                        was_successful=_success,
                         timestamp=time.time()
                     )
                     logger.info(f"发布应用阈值超标告警: 操作={event.operation_name}, "
@@ -425,9 +398,10 @@ class MetricsAggregationService:
                 "age_seconds": (_now - _oldest) if _oldest is not None else None,
             }
 
-    def dispose(self) -> None:
-        """释放资源"""
-        self.stop()
+    def dispose(self) -> bool:
+        """释放资源;终态,start 不得复活"""
+        self._disposed = True
+        _stopped = self.stop()
 
         # 取消事件订阅
         if self.event_bus:
@@ -438,3 +412,4 @@ class MetricsAggregationService:
                     ApplicationMetricRecorded, self._handle_app_metric)
             except Exception as e:
                 logger.error(f"取消事件订阅失败: {e}")
+        return _stopped

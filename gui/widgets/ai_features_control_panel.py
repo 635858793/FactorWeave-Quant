@@ -803,9 +803,11 @@ class PredictionDisplayWidget(QWidget):
             self.results_table.setItem(row, 2, result_item)
 
             # 置信度
+            import math as _m
+            _conf_ok = isinstance(prediction.confidence,(int,float)) and not isinstance(prediction.confidence,bool) and _m.isfinite(float(prediction.confidence))
             confidence_item = QTableWidgetItem(
-                f"{prediction.confidence:.3f}" if prediction.confidence is not None else "未校准/不适用")
-            if prediction.confidence is None:
+                f"{prediction.confidence:.3f}" if _conf_ok else "未校准/未评估")
+            if not _conf_ok:
                 pass
             elif prediction.confidence >= 0.9:
                 confidence_item.setBackground(QColor("#d4edda"))
@@ -1191,7 +1193,7 @@ class UserBehaviorWidget(QWidget):
                 # 没有用户画像，显示默认信息
                 self.samples_label.setText("0")
                 self.patterns_label.setText("0")
-                self.recommendation_accuracy_label.setText("0%")
+                self.recommendation_accuracy_label.setText("--/未评估")
                 self.last_update_label.setText("从未更新")
                 self.overall_progress.setValue(0)
                 self.preference_progress.setValue(0)
@@ -1202,6 +1204,13 @@ class UserBehaviorWidget(QWidget):
             logger.error(f"加载用户行为数据失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            self.samples_label.setText("--")
+            self.patterns_label.setText("--")
+            self.recommendation_accuracy_label.setText("--/未评估")
+            self.last_update_label.setText("加载失败(陈旧值已清)")
+            self.overall_progress.setValue(0)
+            self.preference_progress.setValue(0)
+            self.pattern_progress.setValue(0)
             self.insights_text.setText(f"加载数据失败: {str(e)}")
 
     def on_learning_mode_changed(self, mode_text: str):
@@ -1861,7 +1870,7 @@ class AIFeaturesControlPanel(QWidget):
                 expected_perf = recommendation.expected_performance
                 rationale = recommendation.optimization_rationale
 
-                if expected_perf and (expected_perf.get('is_default')
+                if expected_perf and (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(expected_perf.get('is_default'))
                                       or str(expected_perf.get('source', '')).startswith('default')):
                     result_lines.append("⚠️ 预期指标为经验估算（默认先验，非模型预测）\n")
                 # 添加：检查推荐是否基于真实数据（基于置信度判断）

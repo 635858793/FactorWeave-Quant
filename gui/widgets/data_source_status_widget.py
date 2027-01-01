@@ -14,6 +14,8 @@ from core.utils.user_error import sanitize
 """
 
 import time
+import traceback
+from core.services.unified_data_manager import get_unified_data_manager
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta
 from PyQt5.QtWidgets import (
@@ -84,10 +86,10 @@ class StatusUpdateWorker(QThread):
                     # 构建状态数据
                     status_data[source_id] = {
                         'name': plugin_info.name if plugin_info else source_id,
-                        'status': 'healthy' if health_result.is_healthy else 'error',
+                        'status': 'healthy' if health_result.is_healthy is True else 'error',
                         'last_update': datetime.now(),
                         'response_time': getattr(health_result, 'response_time', None),
-                        'health_score': 1.0 if health_result.is_healthy else 0.0,
+                        'health_score': 1.0 if health_result.is_healthy is True else 0.0,
                         'total_requests': adapter_stats.get('total_requests', 0),
                         'success_rate': adapter_stats.get('success_rate'),
                         'error_count': adapter_stats.get('error_count', 0)
@@ -674,7 +676,7 @@ class DataSourceStatusWidget(QWidget):
                                 try:
                                     health_result = plugin_instance.health_check()
                                     if hasattr(health_result, 'is_healthy'):
-                                        is_healthy = health_result.is_healthy
+                                        is_healthy = health_result.is_healthy is True
                                     if hasattr(health_result, 'response_time'):
                                         response_time = health_result.response_time
                                     elif hasattr(health_result, 'response_time_ms'):
@@ -1113,7 +1115,7 @@ class DataSourceStatusWidget(QWidget):
 
                     # 检查状态变化
                     old_status = self.source_status.get(source_id, "unknown")
-                    new_status = "healthy" if health_result.is_healthy else "error"
+                    new_status = "healthy" if health_result.is_healthy is True else "error"
 
                     if old_status != new_status:
                         self.source_status[source_id] = new_status

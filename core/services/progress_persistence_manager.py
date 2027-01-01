@@ -174,8 +174,17 @@ class ProgressDatabase:
         try:
             with self._lock:
                 db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
+                if any(getattr(c,'task_id',None) != progress.task_id for c in (progress.checkpoints or [])):
+                    logger.error("checkpoint task_id mismatch, refuse save")
+                    return False
                 with db.get_connection() as conn:
-                    # 保存任务进度
+                    _ex = conn.execute("SELECT status, updated_at FROM task_progress WHERE task_id=?", (progress.task_id,)).fetchone()
+                    if _ex is not None:
+                        _term = ('completed','failed','cancelled')
+                        if _ex[0] in _term and progress.status.value not in _term:
+                            return False
+                        if str(progress.updated_at) < str(_ex[1]):
+                            return False
                     conn.execute('''
                         INSERT OR REPLACE INTO task_progress 
                         (task_id, task_name, task_type, created_at, updated_at, status,
@@ -233,7 +242,7 @@ class ProgressDatabase:
                     # 加载检查点
                     checkpoints_cursor = conn.execute('''
                         SELECT * FROM progress_checkpoints 
-                        WHERE task_id = ? ORDER BY timestamp
+                        WHERE task_id = ? ORDER BY timestamp DESC LIMIT 1000
                     ''', (task_id,))
 
                     checkpoints = []
@@ -251,7 +260,7 @@ class ProgressDatabase:
                         )
                         checkpoints.append(checkpoint)
 
-                    # 创建进度对象
+                    checkpoints.reverse()
                     progress = TaskProgress(
                         task_id=row['task_id'],
                         task_name=row['task_name'],
@@ -285,7 +294,7 @@ class ProgressDatabase:
                 with db.get_connection() as conn:
                     conn.execute('DELETE FROM progress_checkpoints WHERE task_id = ?', (task_id,))
                     _c=conn.execute('DELETE FROM task_progress WHERE task_id = ?', (task_id,))
-                    self.active_progress.pop(task_id,None)
+                    getattr(self,'active_progress',{}).pop(task_id,None)
                     return _c.rowcount>0
 
         except Exception as e:
@@ -298,7 +307,7 @@ class ProgressDatabase:
             with self._lock:
                 db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
                 with db.get_connection() as conn:
-                    cursor = conn.execute('SELECT task_id FROM task_progress')
+                    cursor = conn.execute('SELECT task_id FROM task_progress ORDER BY updated_at DESC LIMIT 1000')
                     task_ids = [row['task_id'] for row in cursor.fetchall()]
 
                     return [x for x in (self.load_progress(t) for t in task_ids) if x]
@@ -309,6 +318,8 @@ class ProgressDatabase:
 
     def cleanup_old_progress(self, days: int = 30) -> int:
         """清理旧的进度记录"""
+        if isinstance(days,bool) or not isinstance(days,int) or not (1 <= days <= 3650):
+            return 0
         try:
             cutoff_date = (datetime.now() - timedelta(days=days)).isoformat()
 
@@ -477,7 +488,7 @@ class ProgressPersistenceManager(QObject):
                 return None
 
             progress = self.active_progress[task_id]
-            checkpoint_id = f"{task_id}_cp_{int(datetime.now().timestamp())}"
+            import uuid as _uuid; checkpoint_id = f"{task_id}_cp_{int(datetime.now().timestamp())}_{_uuid.uuid4().hex[:8]}"
 
             checkpoint = ProgressCheckpoint(
                 checkpoint_id=checkpoint_id,
@@ -609,6 +620,9 @@ class ProgressPersistenceManager(QObject):
                 return False
 
             progress = self.active_progress[task_id]
+            from core.bool_parsing import strict_bool as _sb; success = _sb(success)
+            if success and not getattr(progress,'total_items',0):
+                logger.error(f"complete_task拒绝: total=0不得COMPLETED假完成 {task_id}"); success=False
             if success and (getattr(progress, 'failed_items', 0) or
                             (getattr(progress, 'total_items', 0) and
                              getattr(progress, 'processed_items', 0) < progress.total_items)):

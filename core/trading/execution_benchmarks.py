@@ -16,6 +16,130 @@ class ExecutionBenchmarks:
 
     def __init__(self):
         self.logger = logger.bind(module=self.__class__.__name__)
+    _DUP_GUARD_COLS = frozenset((
+        'code', 'symbol', 'stock_code', 'ts_code',
+        'datetime', 'timestamp', 'time', 'trade_date', 'date',
+        'open', 'high', 'low', 'close', 'volume', 'amount'))
+
+    @staticmethod
+    def _identity_bad(kdata, symbol=None):
+        from core.symbol_identity import symbols_match, a_share_market_code
+        # 重复列名:df['close'] 变 DataFrame,身份/时间/价/量列重复
+        # 无法分辨哪列为准,入口整批拒绝不取首列。
+        try:
+            _cols = kdata.columns
+            if _cols.has_duplicates:
+                _dup = {c for c in _cols[_cols.duplicated()]}
+                if _dup & ExecutionBenchmarks._DUP_GUARD_COLS:
+                    return True
+        except Exception:
+            return True
+        _seen=set(); _has=False
+        for c in ('code','symbol','stock_code','ts_code'):
+            if c in kdata.columns:
+                _has=True
+                _raw=list(kdata[c])
+                vals=[str(v).strip().upper() for v in _raw if str(v).strip() and str(v).strip().lower() not in ('nan','none','<na>')]
+                if len(vals)!=len(_raw): return True  # NaN身份行不得参与计算报满覆盖
+                if len(set(vals))>1: return True
+                if vals: _seen.add(vals[0])
+        if not _has: return True  # 无身份列不可核,拒绝
+        _vals=list(_seen)
+        for _a in _vals:
+            for _b in _vals:
+                if not symbols_match(_a,_b): return True
+        if symbol:
+            # 裸码须推断市场后全等:000001(深)不得匹配000001.SH
+            _m,_code=a_share_market_code(symbol)
+            _expect=f"{_code}.{_m}" if _m else str(symbol).strip().upper()
+            if not all(symbols_match(_expect,v) and (('.' in v) or _m is None or True) for v in _vals):
+                return True
+            for v in _vals:
+                if '.' in v and _m and v.split('.',1)[1]!=_m: return True
+                if '.' not in v and _code and v!=_code: return True
+        return False
+    @staticmethod
+    def _ohlc_bad_mask(df):
+        if not all(c in df.columns for c in ('high','low','close')):
+            if 'close' in df.columns:
+                return df['close'].map(lambda x: isinstance(x,bool))
+            return pd.Series(False,index=df.index)
+        h=pd.to_numeric(df['high'],errors='coerce'); l=pd.to_numeric(df['low'],errors='coerce'); c=pd.to_numeric(df['close'],errors='coerce')
+        _bool = pd.Series(False,index=df.index)
+        for _col in ('open','high','low','close'):
+            if _col in df.columns:
+                _bool = _bool | df[_col].map(lambda x: isinstance(x,bool))
+        return _bool | ~(np.isfinite(h)&np.isfinite(l)&np.isfinite(c)&(h>0)&(l>0)&(c>0)&(l<=c)&(c<=h)&(l<=h))
+
+
+    @staticmethod
+    def _parse_time_value(_v):
+        """严格解析:numeric/str YYYYMMDD 按 %Y%m%d,裸 to_datetime 变1970拒绝。"""
+        import datetime as _dt
+        if isinstance(_v, bool) or _v is None:
+            raise ValueError(f'非法日期: {_v!r}')
+        if isinstance(_v, pd.Timestamp):
+            if pd.isna(_v):
+                raise ValueError('NaT日期拒绝')
+            return _v
+        if isinstance(_v, _dt.datetime):
+            return pd.Timestamp(_v)
+        if isinstance(_v, _dt.date):
+            return pd.Timestamp(_v)
+        if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+            _f = float(_v)
+            if not np.isfinite(_f) or _f != int(_f):
+                raise ValueError(f'非法numeric日期: {_v!r}')
+            _s = str(int(_f))
+            if len(_s) == 8:
+                return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d'))
+            if len(_s) == 14:
+                return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S'))
+            raise ValueError(f'numeric日期须YYYYMMDD: {_v!r}')
+        _s = str(_v).strip()
+        if not _s or _s.lower() in ('nan', 'none', 'nat', '<na>'):
+            raise ValueError(f'非法日期: {_v!r}')
+        if _s.isdigit() and len(_s) == 8:
+            return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d'))
+        if _s.isdigit() and len(_s) == 14:
+            return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S'))
+        _ts = pd.to_datetime(_s, errors='coerce')
+        if pd.isna(_ts):
+            raise ValueError(f'不可解析日期: {_v!r}')
+        return pd.Timestamp(_ts)
+
+    @classmethod
+    def _time_axes(cls, kdata):
+        """多时间列逐轴严格解析互核,返回 (primary_series, error)。
+        冲突陈旧 date 轴不得被新鲜 datetime 掩盖报满覆盖。"""
+        _axes = []
+        for _c in ('datetime', 'timestamp', 'time', 'trade_date', 'date'):
+            if _c in kdata.columns:
+                try:
+                    _vals = pd.DatetimeIndex(
+                        [cls._parse_time_value(_v) for _v in kdata[_c]])
+                except Exception:
+                    return None, f'invalid_time_axis:{_c}'
+                _axes.append((_c, pd.Series(_vals, index=kdata.index)))
+        if isinstance(kdata.index, pd.DatetimeIndex):
+            if kdata.index.isna().any():
+                return None, 'invalid_time_axis:index'
+            _axes.append(('index', pd.Series(kdata.index, index=kdata.index)))
+        if not _axes:
+            return None, 'missing_time'
+        for _i in range(len(_axes)):
+            for _j in range(_i + 1, len(_axes)):
+                _a = pd.DatetimeIndex(_axes[_i][1]); _b = pd.DatetimeIndex(_axes[_j][1])
+                try:
+                    _a_day, _b_day = _a.normalize(), _b.normalize()
+                    _conflict = bool((_a_day != _b_day).any())
+                    if not _conflict and not ((_a == _a_day).all() or (_b == _b_day).all()):
+                        _conflict = bool((np.abs((_a - _b).total_seconds()) > 1).any())
+                except Exception:
+                    _conflict = True
+                if _conflict:
+                    return None, f'time_axis_conflict:{_axes[_i][0]}!={_axes[_j][0]}'
+        return _axes[0][1], None
 
     def calculate_twap(self, kdata: pd.DataFrame, start_time: datetime,
                        end_time: datetime, expected_bars=None) -> Optional[float]:
@@ -32,22 +156,22 @@ class ExecutionBenchmarks:
             float: TWAP价格
         """
         try:
-            if kdata.empty:
-                return None
-
-            # 确保数据按时间排序
-            if 'datetime' in kdata.columns:
-                kdata = kdata.sort_values('datetime')
-                time_col = 'datetime'
-            elif 'date' in kdata.columns:
-                kdata = kdata.sort_values('date')
-                time_col = 'date'
-            else:
-                self.logger.warning("K线数据缺少时间字段")
-                return None
-
-            # 筛选时间范围内的数据
-            _times=pd.to_datetime(kdata[time_col],errors='coerce')
+            if expected_bars is not None:
+                import math as _mb
+                if isinstance(expected_bars,bool) or not isinstance(expected_bars,(int,float)) or not _mb.isfinite(expected_bars) or expected_bars<=0:
+                    self.last_twap_degraded='invalid_expected_bars'; return None
+            if kdata is None or kdata.empty:
+                self.last_twap_degraded='empty_data'; return None
+            if self._identity_bad(kdata):
+                self.last_twap_degraded='multi_symbol_identity'; return None
+            _times, _terr = self._time_axes(kdata)
+            if _terr:
+                self.logger.warning(f"K线时间轴不可信: {_terr}")
+                self.last_twap_degraded=_terr; self.last_twap_coverage=0.0; return None
+            _ord = np.argsort(_times.to_numpy(), kind='stable')
+            kdata = kdata.iloc[_ord]; _times = _times.iloc[_ord]
+            if pd.Timestamp(end_time) > pd.Timestamp.now()+pd.Timedelta(hours=1) or (_times > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
+                self.last_twap_degraded='future_window'; return None
             _raw_total=len(kdata)
             mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
             filtered_data = kdata[mask].copy(); filtered_data['_t']=_times[mask]
@@ -62,26 +186,39 @@ class ExecutionBenchmarks:
                 typical_prices = filtered_data['close']
             else:
                 self.logger.warning("K线数据缺少价格字段")
-                return None
+                self.last_twap_degraded='missing_price'; return None
 
             _total_bars = len(filtered_data)+_dup+int(_times.isna().sum())
             typical_prices = pd.to_numeric(typical_prices,errors='coerce')
-            typical_prices = typical_prices[np.isfinite(typical_prices) & (typical_prices > 0)]
+            _good = np.isfinite(typical_prices) & (typical_prices > 0) & ~self._ohlc_bad_mask(filtered_data)
+            typical_prices = typical_prices[_good]
             _span=(filtered_data['_t'].max()-filtered_data['_t'].min()).total_seconds()
             _win=max((pd.Timestamp(end_time)-pd.Timestamp(start_time)).total_seconds(),1)
             _span_cov=min(1.0,_span/_win) if len(filtered_data)>1 else 0.0
-            self.last_twap_coverage = min(len(typical_prices)/max(_total_bars,int(expected_bars) if expected_bars else 0) if _total_bars else 0.0,_span_cov if _win>86400*0.2 else 1.0)
+            _density = min(1.0, len(typical_prices)/max(1.0, min(20.0, _win/86400*0.5))) if _win>86400 else 1.0
+            self.last_twap_coverage = min(len(typical_prices)/max(_total_bars,int(expected_bars) if expected_bars else 0) if _total_bars else 0.0,_span_cov if _win>86400*0.2 else 1.0,_density)
+            if len(typical_prices)==1 and not expected_bars:
+                self.last_twap_coverage=min(self.last_twap_coverage,0.5); self.last_twap_degraded='single_bar_partial'
             if typical_prices.empty or self.last_twap_coverage < 0.5:
                 self.last_twap_degraded = 'insufficient_coverage'
                 return None
-            # 计算时间权重（假设每个K线时间段相等）
-            twap = typical_prices.mean()
+            # 真时间加权:权重=到下一根bar的时长,末根用中位间隔
+            _tt = filtered_data.loc[typical_prices.index,'_t']
+            if len(typical_prices)>1:
+                _diffs = _tt.diff().shift(-1).dt.total_seconds()
+                _med = _diffs.iloc[:-1].median()
+                _w = _diffs.fillna(_med if _med and np.isfinite(_med) and _med>0 else 1.0)
+                _w = _w.where(np.isfinite(_w)&(_w>0), 0.0)
+                twap = float((typical_prices*_w).sum()/_w.sum()) if _w.sum()>0 else float(typical_prices.mean())
+            else:
+                twap = float(typical_prices.mean())
 
             self.logger.debug(f"TWAP计算完成: {twap:.4f}, 数据点数: {len(filtered_data)}")
             return float(twap)
 
         except Exception as e:
             self.logger.error(f"TWAP计算失败: {e}")
+            self.last_twap_degraded = f'exception:{type(e).__name__}'
             return None
 
     def calculate_vwap(self, kdata: pd.DataFrame, start_time: datetime,
@@ -99,22 +236,23 @@ class ExecutionBenchmarks:
             float: VWAP价格
         """
         try:
-            if kdata.empty:
-                return None
-
-            # 确保数据按时间排序
-            if 'datetime' in kdata.columns:
-                kdata = kdata.sort_values('datetime')
-                time_col = 'datetime'
-            elif 'date' in kdata.columns:
-                kdata = kdata.sort_values('date')
-                time_col = 'date'
-            else:
-                self.logger.warning("K线数据缺少时间字段")
-                return None
-
-            # 筛选时间范围内的数据
-            _times=pd.to_datetime(kdata[time_col],errors='coerce')
+            if expected_bars is not None:
+                import math as _mb
+                if isinstance(expected_bars,bool) or not isinstance(expected_bars,(int,float)) or not _mb.isfinite(expected_bars) or expected_bars<=0:
+                    self.last_vwap_degraded='invalid_expected_bars'; return None
+            if kdata is None or kdata.empty:
+                self.last_vwap_degraded='empty_data'; return None
+            if self._identity_bad(kdata):
+                self.last_vwap_degraded='multi_symbol_identity'; return None
+            _times, _terr = self._time_axes(kdata)
+            if _terr:
+                self.logger.warning(f"K线时间轴不可信: {_terr}")
+                self.last_vwap_degraded=_terr; self.last_vwap_coverage=0.0
+                self.last_vwap_bar_coverage=0.0; return None
+            _ord = np.argsort(_times.to_numpy(), kind='stable')
+            kdata = kdata.iloc[_ord]; _times = _times.iloc[_ord]
+            if pd.Timestamp(end_time) > pd.Timestamp.now()+pd.Timedelta(hours=1) or (_times > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
+                self.last_vwap_degraded='future_window'; return None
             mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
             filtered_data = kdata[mask].copy(); filtered_data['_t']=_times[mask]
             _dup=int(filtered_data.duplicated(subset=['_t']).sum()); _nat=int(_times.isna().sum())
@@ -136,10 +274,10 @@ class ExecutionBenchmarks:
                 self.logger.warning("K线数据缺少价格字段"); self.last_vwap_degraded='missing_price'; return None
 
             # 计算VWAP = Σ(典型价格 × 成交量) / Σ(成交量)
-            volumes = pd.to_numeric(filtered_data['volume'],errors='coerce')
+            volumes = pd.to_numeric(filtered_data['volume'],errors='coerce').mask(filtered_data['volume'].map(lambda x: isinstance(x,bool)))
 
             # 过滤零成交量的数据
-            valid_mask = (volumes > 0) & np.isfinite(volumes) & np.isfinite(typical_prices) & (typical_prices > 0)
+            valid_mask = (volumes > 0) & np.isfinite(volumes) & np.isfinite(typical_prices) & (typical_prices > 0) & ~self._ohlc_bad_mask(filtered_data)
             if not valid_mask.any():
                 self.logger.warning("所有数据成交量为零,VWAP未评估不以TWAP冒充")
                 self.last_vwap_degraded = 'zero_volume'
@@ -148,6 +286,14 @@ class ExecutionBenchmarks:
             _pos_vol=volumes[(volumes>0)&np.isfinite(volumes)]
             self.last_vwap_coverage = float(volumes[valid_mask].sum()/_pos_vol.sum()) if len(_pos_vol) and _pos_vol.sum()>0 else 0.0
             self.last_vwap_bar_coverage = float(valid_mask.sum())/max(len(filtered_data)+_dup+_nat,int(expected_bars) if expected_bars else 0) if len(filtered_data) else 0.0
+            _span=(filtered_data['_t'].max()-filtered_data['_t'].min()).total_seconds()
+            _win=max((pd.Timestamp(end_time)-pd.Timestamp(start_time)).total_seconds(),1)
+            if _win>86400*0.2:
+                _span_cov=min(1.0,_span/_win) if len(filtered_data)>1 else 0.0
+                _density=min(1.0, float(valid_mask.sum())/max(1.0, min(20.0, _win/86400*0.5))) if _win>86400 else 1.0
+                self.last_vwap_bar_coverage=min(self.last_vwap_bar_coverage,_span_cov,_density)
+            if int(valid_mask.sum())==1 and not expected_bars:
+                self.last_vwap_bar_coverage=min(self.last_vwap_bar_coverage,0.5); self.last_vwap_degraded='single_bar_partial'
             if self.last_vwap_coverage < 0.5 or self.last_vwap_bar_coverage < 0.5:
                 self.last_vwap_degraded = 'insufficient_coverage'
                 return None
@@ -162,12 +308,15 @@ class ExecutionBenchmarks:
                 return None
 
             vwap = total_value / total_volume
-
+            if not np.isfinite(vwap):
+                self.last_vwap_degraded = 'overflow_not_finite'
+                return None
             self.logger.debug(f"VWAP计算完成: {vwap:.4f}, 总成交量: {total_volume}")
             return float(vwap)
 
         except Exception as e:
             self.logger.error(f"VWAP计算失败: {e}")
+            self.last_vwap_degraded = f'exception:{type(e).__name__}'
             return None
 
     def calculate_execution_deviation(self, execution_price: float,
@@ -183,12 +332,12 @@ class ExecutionBenchmarks:
             float: 执行偏差（百分比）
         """
         try:
-            if not benchmark_price or not np.isfinite(benchmark_price) or benchmark_price <= 0 \
+            if isinstance(benchmark_price,bool) or isinstance(execution_price,bool) or not benchmark_price or not np.isfinite(benchmark_price) or benchmark_price <= 0 \
                     or not np.isfinite(execution_price) or execution_price <= 0:
                 return None  # 无基准未知,不报0偏差完美执行
 
             deviation = ((execution_price - benchmark_price) / benchmark_price) * 100
-            return float(deviation)
+            return float(deviation) if np.isfinite(deviation) else None
 
         except Exception as e:
             self.logger.error(f"执行偏差计算失败: {e}")
@@ -196,7 +345,7 @@ class ExecutionBenchmarks:
 
     def calculate_implementation_shortfall(self, decision_price: float,
                                            execution_price: float,
-                                           shares: int) -> Dict[str, float]:
+                                           shares: int, side: str = 'buy') -> Dict[str, float]:
         """
         计算实施缺口 (Implementation Shortfall)
 
@@ -209,8 +358,8 @@ class ExecutionBenchmarks:
             Dict[str, float]: 实施缺口分析结果
         """
         try:
-            if not decision_price or not np.isfinite(decision_price) or decision_price <= 0 or not shares \
-                    or isinstance(shares, bool) or not np.isfinite(shares) or shares <= 0 \
+            if isinstance(decision_price,bool) or isinstance(execution_price,bool) or not decision_price or not np.isfinite(decision_price) or decision_price <= 0 or not shares \
+                    or isinstance(shares, bool) or not np.isfinite(shares) or shares <= 0 or float(shares)!=int(float(shares)) \
                     or not np.isfinite(execution_price) or execution_price <= 0:
                 return {
                     'implementation_shortfall': None,
@@ -218,8 +367,10 @@ class ExecutionBenchmarks:
                     'shortfall_amount': None
                 }
 
-            # 计算实施缺口
-            shortfall_per_share = execution_price - decision_price
+            if str(side).lower() not in ('buy','sell'):
+                return {'implementation_shortfall':None,'shortfall_bps':None,'shortfall_amount':None,'degraded':'unknown_side'}
+            # 成本口径:买入高于决策价为成本,卖出低于决策价为成本
+            shortfall_per_share = (execution_price - decision_price) if str(side).lower()=='buy' else (decision_price - execution_price)
             total_shortfall = shortfall_per_share * shares
 
             # 转换为基点 (basis points)
@@ -228,6 +379,9 @@ class ExecutionBenchmarks:
             # 计算百分比
             shortfall_pct = (shortfall_per_share / decision_price) * 100
 
+            if not all(np.isfinite(x) for x in (shortfall_pct, shortfall_bps, total_shortfall)):
+                return {'implementation_shortfall': None, 'shortfall_bps': None,
+                        'shortfall_amount': None, 'degraded': 'overflow_not_finite'}
             result = {
                 'implementation_shortfall': float(shortfall_pct),
                 'shortfall_bps': float(shortfall_bps),
@@ -248,7 +402,7 @@ class ExecutionBenchmarks:
     def calculate_market_impact(self, pre_trade_price: float,
                                 post_trade_price: float,
                                 trade_volume: int,
-                                avg_daily_volume: int) -> Dict[str, float]:
+                                avg_daily_volume: int, side: str = 'buy') -> Dict[str, float]:
         """
         计算市场冲击
 
@@ -262,8 +416,8 @@ class ExecutionBenchmarks:
             Dict[str, float]: 市场冲击分析结果
         """
         try:
-            if not pre_trade_price or not np.isfinite(pre_trade_price) or pre_trade_price <= 0 or not avg_daily_volume \
-                    or isinstance(trade_volume, bool) or not np.isfinite(trade_volume) or trade_volume < 0 \
+            if isinstance(pre_trade_price,bool) or isinstance(post_trade_price,bool) or not pre_trade_price or not np.isfinite(pre_trade_price) or pre_trade_price <= 0 or not avg_daily_volume \
+                    or isinstance(trade_volume, bool) or not np.isfinite(trade_volume) or trade_volume < 0 or float(trade_volume)!=int(float(trade_volume)) \
                     or isinstance(avg_daily_volume, bool) or not np.isfinite(avg_daily_volume) or avg_daily_volume <= 0 \
                     or not np.isfinite(post_trade_price) or post_trade_price <= 0:
                 return {
@@ -272,8 +426,10 @@ class ExecutionBenchmarks:
                     'participation_rate': None
                 }
 
-            # 计算价格冲击
-            price_impact = ((post_trade_price - pre_trade_price) / pre_trade_price) * 100
+            if str(side).lower() not in ('buy','sell'):
+                return {'market_impact':None,'impact_bps':None,'participation_rate':None,'degraded':'unknown_side'}
+            _sign = 1 if str(side).lower()=='buy' else -1
+            price_impact = _sign * ((post_trade_price - pre_trade_price) / pre_trade_price) * 100
 
             # 转换为基点
             impact_bps = price_impact * 100
@@ -281,6 +437,8 @@ class ExecutionBenchmarks:
             # 计算参与率
             participation_rate = (trade_volume / avg_daily_volume) * 100 if avg_daily_volume > 0 else 0
 
+            if not all(np.isfinite(x) for x in (price_impact,impact_bps,participation_rate)):
+                return {'market_impact':None,'impact_bps':None,'participation_rate':None}
             result = {
                 'market_impact': float(price_impact),
                 'impact_bps': float(impact_bps),
@@ -312,26 +470,25 @@ class ExecutionBenchmarks:
             Dict[str, float]: 基准价格字典
         """
         try:
+            from datetime import datetime as _dt, timedelta as _td
+            if end_time > _dt.now() + _td(minutes=5) or start_time > end_time:
+                self.last_twap_degraded='future_window'; self.last_vwap_degraded='future_window'
+                return {'twap':None,'vwap':None,'open':None,'close':None,'high':None,'low':None,'degraded':'future_window'}
             # 尝试从数据管理器获取K线数据
             from core.services.unified_data_manager import UnifiedDataManager, get_unified_data_manager
 
             data_manager = get_unified_data_manager()
-            kdata = data_manager.get_kdata(
-                symbol=symbol,
-                start_date=start_time.strftime('%Y-%m-%d'),
-                end_date=end_time.strftime('%Y-%m-%d'),
-                period='1m'  # 使用1分钟数据计算更精确的基准
-            )
+            _mins = max(1, int((end_time-start_time).total_seconds()//60)+1)
+            kdata = data_manager.get_kdata(symbol, period='1', count=min(_mins,200000))
 
+            if kdata is not None and not kdata.empty and self._identity_bad(kdata, symbol):
+                self.last_twap_degraded='identity_mismatch'; self.last_vwap_degraded='identity_mismatch'; return {'twap':None,'vwap':None,'open':None,'close':None,'high':None,'low':None,'degraded':'identity_mismatch'}
             if kdata is None or kdata.empty:
                 self.logger.warning(f"无法获取{symbol}的K线数据")
                 return {
-                    'twap': None,
-                    'vwap': None,
-                    'open': None,
-                    'close': None,
-                    'high': None,
-                    'low': None
+                    'twap': None, 'vwap': None, 'open': None,
+                    'close': None, 'high': None, 'low': None,
+                    'degraded': 'no_kdata',
                 }
 
             # 计算各种基准价格
@@ -340,17 +497,17 @@ class ExecutionBenchmarks:
             vwap = self.calculate_vwap(kdata, start_time, end_time, expected_bars=_exp)
 
             # 获取开高低收价格:与TWAP/VWAP同一时间窗,窗口外价格不污染基准
-            _win = kdata
-            for _tc in ('datetime','date','timestamp','time'):
-                if _tc in kdata.columns:
-                    _times = pd.to_datetime(kdata[_tc], errors='coerce')
-                    _win = kdata[(_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))].copy()
-                    _win = _win.assign(_t=_times[(_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))]).sort_values('_t')
-                    break
-            if _win is kdata and isinstance(kdata.index, pd.DatetimeIndex):
-                _win = kdata[(kdata.index >= pd.Timestamp(start_time)) & (kdata.index <= pd.Timestamp(end_time))].sort_index()
-            elif _win is kdata:
-                _win = kdata.iloc[0:0]  # 无时间轴不得拿全表冒充窗口基准
+            _times, _terr = self._time_axes(kdata)
+            if _terr:
+                _win = kdata.iloc[0:0]  # 时间轴冲突/缺失不得拿首轴冒充窗口基准
+                if not getattr(self, 'last_twap_degraded', None):
+                    self.last_twap_degraded = _terr
+                if not getattr(self, 'last_vwap_degraded', None):
+                    self.last_vwap_degraded = _terr
+            else:
+                _mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
+                _win = kdata[_mask].copy()
+                _win = _win.assign(_t=_times[_mask]).sort_values('_t')
             first_row = _win.iloc[0] if len(_win) > 0 else None
             last_row = _win.iloc[-1] if len(_win) > 0 else None
 
@@ -360,14 +517,20 @@ class ExecutionBenchmarks:
                 except (TypeError, ValueError):
                     return None
                 return v if np.isfinite(v) and v > 0 else None
-            open_price = _pos(first_row['open']) if first_row is not None and 'open' in first_row else None
-            close_price = _pos(last_row['close']) if last_row is not None and 'close' in last_row else None
-            high_price = _pos(_win['high'].max()) if 'high' in _win.columns and len(_win) else None
-            low_price = _pos(_win['low'].min()) if 'low' in _win.columns and len(_win) else None
+            _good=_win[~self._ohlc_bad_mask(_win)] if len(_win) else _win
+            _gf=_good.iloc[0] if len(_good) else None
+            _gl=_good.iloc[-1] if len(_good) else None
+            open_price = _pos(_gf['open']) if _gf is not None and 'open' in _gf and not isinstance(_gf['open'],bool) else None
+            close_price = _pos(_gl['close']) if _gl is not None and 'close' in _gl and not isinstance(_gl['close'],bool) else None
+            _dropped=int(len(_win)-len(_good))
+            high_price = _pos(_good['high'].max()) if 'high' in _good.columns and len(_good) else None
+            low_price = _pos(_good['low'].min()) if 'low' in _good.columns and len(_good) else None
 
             result = {
                 'twap': twap, 'twap_coverage': getattr(self,'last_twap_coverage',None), 'twap_degraded': getattr(self,'last_twap_degraded',None),
                 'vwap': vwap, 'vwap_coverage': getattr(self,'last_vwap_coverage',None), 'vwap_bar_coverage': getattr(self,'last_vwap_bar_coverage',None), 'vwap_degraded': getattr(self,'last_vwap_degraded',None),
+                'dropped_bad_rows': _dropped,
+                'degraded': getattr(self,'last_twap_degraded',None) or getattr(self,'last_vwap_degraded',None),
                 'open': open_price,
                 'close': close_price,
                 'high': high_price,
@@ -385,7 +548,9 @@ class ExecutionBenchmarks:
                 'open': None,
                 'close': None,
                 'high': None,
-                'low': None
+                'low': None,
+                'degraded': f'exception:{type(e).__name__}',
+                'error': str(e),
             }
 
 # 全局实例

@@ -114,7 +114,7 @@ class BreakpointResumeManager(QObject):
                 task_name=task_name,
                 data_type=data_type,
                 frequency=frequency,
-                symbols=list(dict.fromkeys(symbols)),
+                symbols=list(dict.fromkeys(symbols)) if isinstance(symbols,(list,tuple)) and all(isinstance(s,str) and s for s in symbols) and len(symbols)<=10000 else (_ for _ in ()).throw(ValueError('symbols须list[str]上限10000,字符串逐字拆分拒绝')),
                 strategy=strategy.value
             )
 
@@ -142,6 +142,11 @@ class BreakpointResumeManager(QObject):
 
             breakpoint_state = self.breakpoints[task_id]
 
+            from core.bool_parsing import strict_bool as _sb
+            try: resume_if_paused=_sb(resume_if_paused)
+            except Exception: return False
+            if breakpoint_state.status == "paused" and not resume_if_paused:
+                return False
             if breakpoint_state.status == "completed":
                 logger.info(f"任务已完成，无需启动: {task_id}")
                 return True
@@ -186,6 +191,9 @@ class BreakpointResumeManager(QObject):
                     breakpoint_state.status = "completed"
                 breakpoint_state.progress = 100.0 if breakpoint_state.status=="completed" else breakpoint_state.progress
                 breakpoint_state.metadata['progress_persisted'] = self._save_breakpoint(task_id)
+                if breakpoint_state.status != "completed":
+                    self.task_failed.emit(task_id, f"任务{breakpoint_state.status}: completed={_done} failed={_fail}")
+                    return
                 self.task_completed.emit(task_id, {
                     'completed': len(breakpoint_state.completed_symbols),
                     'failed': len(breakpoint_state.failed_symbols),
@@ -483,6 +491,16 @@ class BreakpointResumeManager(QObject):
             self.last_query_error=str(e)
             return None
 
+    def _breakpoint_path(self, task_id: str) -> str:
+        import re as _re
+        if not isinstance(task_id,str) or not _re.fullmatch(r'[A-Za-z0-9_.-]+', task_id) or '..' in task_id:
+            raise ValueError(f"非法task_id路径拒绝: {task_id!r}")
+        _base=os.path.realpath(self.storage_path)
+        _p=os.path.realpath(os.path.join(_base, f"{task_id}.json"))
+        if os.path.dirname(_p)!=_base:
+            raise ValueError("断点路径穿越拒绝")
+        return _p
+
     def _save_breakpoint(self, task_id: str) -> bool:
         """保存断点(原子写,返回是否落盘)。"""
         try:
@@ -493,7 +511,7 @@ class BreakpointResumeManager(QObject):
                 return False
 
             breakpoint_state = self.breakpoints[task_id]
-            file_path = os.path.join(self.storage_path, f"{task_id}.json")
+            file_path = self._breakpoint_path(task_id)
 
             # 序列化状态
             state_dict = {
@@ -517,7 +535,7 @@ class BreakpointResumeManager(QObject):
                 'resume_time': breakpoint_state.resume_time.isoformat() if breakpoint_state.resume_time else None
             }
 
-            _tmp = file_path + ".tmp"
+            _tmp = file_path + f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(state_dict, f, ensure_ascii=False, indent=2)
             os.replace(_tmp, file_path)
@@ -529,7 +547,7 @@ class BreakpointResumeManager(QObject):
     def _load_breakpoint(self, task_id: str) -> Optional[BreakpointState]:
         """加载断点"""
         try:
-            file_path = os.path.join(self.storage_path, f"{task_id}.json")
+            file_path = self._breakpoint_path(task_id)
 
             if not os.path.exists(file_path):
                 return None
@@ -547,12 +565,29 @@ class BreakpointResumeManager(QObject):
             if isinstance(_prog,bool) or not isinstance(_prog,(int,float)) or not _m.isfinite(_prog) or not (0.0 <= _prog <= 100.0):
                 raise ValueError(f"断点progress非法: {_prog!r}")
             _syms = state_dict.get('symbols')
-            if not isinstance(_syms, list) or not all(isinstance(s,str) for s in _syms):
-                raise ValueError("断点symbols非法")
+            if not isinstance(_syms, list) or not _syms or len(_syms)>10000 or not all(isinstance(s,str) and s for s in _syms) or len(set(_syms))!=len(_syms):
+                raise ValueError("断点symbols非法/空/重复/超限")
+            if state_dict.get('strategy','resume_from_failure') not in ('resume_from_failure','resume_from_next','full_restart','merge_existing'):
+                raise ValueError("断点strategy非法")
+            if not isinstance(state_dict.get('metadata',{}),dict):
+                raise ValueError("断点metadata须dict")
+            for _tf in ('created_at','last_updated','start_time','pause_time','resume_time'):
+                if state_dict.get(_tf):
+                    _dt=datetime.fromisoformat(state_dict[_tf])
+                    if _dt>datetime.now()+__import__('datetime').timedelta(minutes=5):
+                        raise ValueError("断点时间戳未来")
+            _sets={}
             for _k in ('completed_symbols','failed_symbols','skipped_symbols'):
                 _v = state_dict.get(_k, [])
-                if not isinstance(_v, list) or not set(_v).issubset(set(_syms)):
-                    raise ValueError(f"断点{_k}非symbols子集")
+                if not isinstance(_v, list) or not all(isinstance(s,str) for s in _v) or len(set(_v))!=len(_v) or not set(_v).issubset(set(_syms)):
+                    raise ValueError(f"断点{_k}非symbols子集/重复")
+                _sets[_k]=set(_v)
+            if _sets['completed_symbols']&_sets['failed_symbols'] or _sets['completed_symbols']&_sets['skipped_symbols'] or _sets['failed_symbols']&_sets['skipped_symbols']:
+                raise ValueError("断点完成/失败/跳过重叠")
+            _st=state_dict.get('status')
+            if _st=='completed' and (_sets['failed_symbols'] or _prog!=100.0): raise ValueError("断点completed与失败/progress矛盾")
+            if _st=='ready' and _prog not in (0,0.0): raise ValueError("断点ready progress矛盾")
+            if _st=='partial' and not _sets['failed_symbols']: raise ValueError("断点partial无失败")
             if state_dict.get('status') == 'completed' and set(state_dict.get('completed_symbols',[])) != set(_syms):
                 raise ValueError("断点completed但completed_symbols未覆盖全部symbols,拒绝假完成")
 
@@ -587,7 +622,7 @@ class BreakpointResumeManager(QObject):
 
     def _delete_breakpoint_file(self, task_id: str) -> bool:
         try:
-            file_path = os.path.join(self.storage_path, f"{task_id}.json")
+            file_path = self._breakpoint_path(task_id)
             if os.path.exists(file_path):
                 os.remove(file_path)
             return not os.path.exists(file_path)

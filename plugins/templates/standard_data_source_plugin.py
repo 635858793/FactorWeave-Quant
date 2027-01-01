@@ -237,20 +237,21 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             self.logger.info(f"断开数据源连接: {self.plugin_name}")
 
             result = self._internal_disconnect()
-
+            self._is_connected = False
+            self._last_connection_verify_time = None
+            self._connection_info = None
+            self._last_health_result = None
+            self._last_health_check = None
             if result:
-                self._is_connected = False
-                self._last_connection_verify_time = None
-                self._connection_info = None
-                self._last_health_result = None
-                self._last_health_check = None
                 self.logger.info(f"数据源断开成功: {self.plugin_name}")
             else:
-                self.logger.error(f"数据源断开失败: {self.plugin_name}")
-
+                self.logger.error(f"数据源断开失败(已标未连接): {self.plugin_name}")
             return result
-
         except Exception as e:
+            self._is_connected = False
+            self._last_connection_verify_time = None
+            self._last_health_result = None
+            self._last_health_check = None
             self.logger.error(f"数据源断开异常: {self.plugin_name} - {e}")
             return False
 
@@ -380,20 +381,27 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                     if isinstance(value, bool) or not isinstance(value, (int, float)) or not _math.isfinite(float(value)) or float(value) < 0:
                         self.logger.error(f"数值配置非法拒绝: {key}={value!r}")
                         return False
-                    if key in ('timeout', 'rate_limit_period') and float(value) <= 0:
+                    if key in ('timeout', 'rate_limit_period','rate_limit_requests','cache_ttl') and float(value) <= 0:
                         self.logger.error(f"配置{key}须>0拒绝"); return False
+                    if key in ('retry_count','rate_limit_requests') and not isinstance(value,int):
+                        self.logger.error(f"配置{key}须整数拒绝float截断"); return False
                     if key == 'min_data_quality_score' and float(value) > 1:
                         self.logger.error("min_data_quality_score须<=1拒绝"); return False
                 elif key in ('api_endpoint', 'api_key'):
                     if value is not None and not isinstance(value, str):
                         self.logger.error(f"配置{key}须字符串拒绝"); return False
                 elif key in ('supported_markets', 'supported_frequencies'):
-                    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-                        self.logger.error(f"配置{key}须字符串列表拒绝"); return False
+                    if not isinstance(value, list) or not value or not all(isinstance(x, str) and x.strip() for x in value):
+                        self.logger.error(f"配置{key}须非空字符串列表拒绝"); return False
                     value = list(value)
                 _validated[key] = value
+            _endpoint_changed = any(k in _validated and getattr(self.config,k,None) != _validated[k] for k in ('api_endpoint','api_key'))
             for key, value in _validated.items():
                 setattr(self.config, key, value)
+            if _endpoint_changed:
+                self._is_connected = False
+                self._last_connection_verify_time = None
+                self._connection_info = None
             self._last_health_check = None  # 配置变化失效健康缓存
             self._last_health_result = None
             self.logger.info(f"插件配置更新成功: {self.plugin_name}")
@@ -609,7 +617,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 is_healthy=is_healthy,
                 message=message,
                 details={
-                    "connection_status": _conn,
+                    "connection_status": bool(self.is_connected()),
                     "stats": self._stats.copy(),
                     "quality_stats": self._quality_stats.copy(),
                     "issues": health_issues,

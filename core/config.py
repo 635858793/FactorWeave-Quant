@@ -47,18 +47,20 @@ def validate_config(config: Dict[str, Any]) -> bool:
         配置是否有效
     """
     try:
-        # 验证版本信息
-        if 'version' not in config:
-            logger.error("配置缺少版本信息")
+        import math as _m, re as _re
+        if not isinstance(config, dict):
+            return False
+        if 'version' not in config or not isinstance(config['version'],str) or not _re.fullmatch(r'\d+\.\d+(\.\d+)?', config['version'].strip()):
+            logger.error("配置版本信息无效")
             return False
 
         # 验证必需的配置部分
         required_sections = {
-            'theme': ThemeConfig,
             'trading': TradingConfig,
             'data': DataConfig
-            # 移除复杂的logging配置验证，Loguru由代码直接管理
         }
+        if ThemeConfig is not None:
+            required_sections['theme'] = ThemeConfig  # 无头环境无Qt不要求theme
 
         for section, config_class in required_sections.items():
             if section not in config:
@@ -75,15 +77,13 @@ def validate_config(config: Dict[str, Any]) -> bool:
         # 验证交易配置
         if 'trading' in config:
             trading_config = config['trading']
-            if trading_config.get('commission_rate', 0) < 0:
-                logger.error("佣金率不能为负数")
-                return False
-            if trading_config.get('initial_cash', 0) <= 0:
-                logger.error("初始资金必须大于0")
-                return False
-            if not 0 <= trading_config.get('position_ratio', 0) <= 1:
-                logger.error("仓位比例必须在0到1之间")
-                return False
+            def _fin(v): return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
+            if not _fin(trading_config.get('commission_rate', 0)) or trading_config.get('commission_rate', 0) < 0:
+                logger.error("佣金率无效"); return False
+            if not _fin(trading_config.get('initial_cash', 0)) or trading_config.get('initial_cash', 0) <= 0:
+                logger.error("初始资金必须为有限正数"); return False
+            if not _fin(trading_config.get('position_ratio', 0)) or not 0 <= trading_config.get('position_ratio', 0) <= 1:
+                logger.error("仓位比例必须在0到1之间"); return False
 
         return True
 
@@ -257,7 +257,7 @@ def _ensure_config_initialized():
             logger.warning("配置验证失败，使用默认配置")
             default_config = {
                 'version': '1.3.0',
-                'theme': ThemeConfig().to_dict(),
+                'theme': ThemeConfig().to_dict() if ThemeConfig is not None else {},
                 'trading': TradingConfig().to_dict(),
                 'data': DataConfig().to_dict(),
                 'ui': {'theme': 'default', 'language': 'zh_CN'}

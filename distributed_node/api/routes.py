@@ -49,7 +49,7 @@ def _rate_limit_ok(client_ip: str) -> bool:
                 _oldest = min(_rate_store, key=lambda k: _rate_store[k][-1] if _rate_store[k] else 0)
                 del _rate_store[_oldest]
         hits = [t for t in _rate_store.get(client_ip, [])
-                if now - t < RATE_LIMIT_WINDOW]
+                if 0 <= now - t < RATE_LIMIT_WINDOW]
         if len(hits) >= RATE_LIMIT_MAX:
             _rate_store[client_ip] = hits
             return False
@@ -84,10 +84,17 @@ class _NodeSecurityMiddleware:
         if not _rate_limit_ok(str(client[0] if client else "unknown")):
             await self._send_json(send, 429, {"detail": "rate limit exceeded"})
             return
+        _cls = [v for k, v in scope.get("headers", []) if k.lower() == b"content-length"]
+        if len(_cls) > 1:
+            await self._send_json(send, 400, {"detail": "duplicate content-length"})
+            return
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         length = headers.get(b"content-length")
         if length is not None:
             try:
+                if int(length) < 0:
+                    await self._send_json(send, 400, {"detail": "invalid content-length"})
+                    return
                 if int(length) > MAX_REQUEST_BYTES:
                     await self._send_json(
                         send, 413, {"detail": "request body too large"})
@@ -96,14 +103,27 @@ class _NodeSecurityMiddleware:
                 await self._send_json(
                     send, 400, {"detail": "invalid content-length"})
                 return
-        parts, size = [], 0
+        parts, size, _chunks = [], 0, 0
+        import asyncio as _aio, time as _time
+        _deadline = _time.monotonic() + 60  # 总截止:逐块29s滴流不得无限占槽
         while True:
-            message = await receive()
+            _remain = _deadline - _time.monotonic()
+            if _remain <= 0:
+                await self._send_json(send, 408, {"detail": "request body total timeout"})
+                return
+            try:
+                message = await _aio.wait_for(receive(), timeout=min(30, _remain))
+            except _aio.TimeoutError:
+                await self._send_json(send, 408, {"detail": "request body timeout"})
+                return
             if message["type"] == "http.disconnect":
                 return
             if message["type"] != "http.request":
                 continue
             chunk = message.get("body", b"")
+            _chunks += 1
+            if _chunks > 10000:
+                await self._send_json(send, 413, {"detail": "too many body chunks"}); return
             size += len(chunk)
             if size > MAX_REQUEST_BYTES:
                 await self._send_json(
@@ -141,13 +161,18 @@ async def _validation_handler(request, exc):
 # 全局任务执行器
 _task_executor: TaskExecutor = None
 _node_start_time = datetime.now()
+_node_stopping = False  # shutdown 后心跳不得继续报 active
 
 
 _executor_lock = threading.Lock()
 def get_task_executor() -> TaskExecutor:
     global _task_executor
+    if _node_stopping and _task_executor is None:
+        raise HTTPException(status_code=503, detail="node shutting down")
     if _task_executor is None:
         with _executor_lock:
+            if _node_stopping and _task_executor is None:
+                raise HTTPException(status_code=503, detail="node shutting down")
             if _task_executor is None:
                 config = get_node_config()
                 _ex = TaskExecutor(config)
@@ -161,7 +186,7 @@ async def verify_api_key(x_api_key: str = Header(default="")):
     if not is_strong_api_key(config.api_key):
         # 弱 key 等同未配置, fail-closed (不给爆破面)
         raise HTTPException(status_code=503, detail="node api key not configured")
-    if not secrets.compare_digest(x_api_key or "", config.api_key):
+    if not secrets.compare_digest((x_api_key or "").encode('utf-8'), str(config.api_key).encode('utf-8')):
         raise HTTPException(status_code=401, detail="Invalid API key")
     return x_api_key
 
@@ -190,10 +215,17 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
     stats = executor.get_statistics()
 
     _sched = getattr(executor, '_scheduler_task', None)
-    _stopping = getattr(executor, '_stopping', False)
+    _stopping = bool(globals().get('_node_stopping')) or getattr(executor, '_stopping', False)
+    _hb = getattr(executor, 'last_heartbeat', None)
+    _hb_stale = _hb is None or not isinstance(_hb, datetime) or \
+        (datetime.now() - _hb.replace(tzinfo=None)).total_seconds() > 30 \
+        or (datetime.now() - _hb.replace(tzinfo=None)).total_seconds() < -300
     if _stopping or _sched is None or _sched.done():
         status = "unavailable"
-    elif cpu_percent > config.max_cpu_percent or memory_percent > 90:
+    elif _hb_stale:
+        status = "degraded"  # 无/陈旧心跳不报 active,也不 500
+    elif cpu_percent > config.max_cpu_percent or memory_percent > 90 or \
+            memory.used / (1024 * 1024) > config.max_memory_mb:
         status = "overloaded"
     elif stats["active_tasks"] >= config.max_workers:
         status = "busy"
@@ -226,6 +258,9 @@ async def execute_task(
     ValueError -> 422; 不再 create_task 后台吞错假报 RUNNING。
     节点繁忙不再拒收: 任务排队, 状态可查 pending->running->终态。
     """
+    if globals().get('_node_stopping'):
+        raise HTTPException(status_code=503, detail="node stopping, refuse new tasks")
+    config = get_node_config()
     logger.info(f"接收任务请求: {task_request.task_id} (类型: {task_request.task_type.value})")
     try:
         executor.enqueue_task(
@@ -233,7 +268,7 @@ async def execute_task(
             task_request.task_type,
             task_request.task_data,
             task_request.priority,
-            task_request.timeout,
+            min(task_request.timeout, config.task_timeout),  # 节点配置作上限真消费
         )
     except DuplicateTaskError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
@@ -256,10 +291,15 @@ async def get_statistics(api_key: str = Depends(verify_api_key), executor: TaskE
     """获取节点统计信息"""
     try:
         stats = executor.get_statistics()
+        _stopping = bool(globals().get('_node_stopping')) or getattr(executor, '_stopping', False)
+        _sched = getattr(executor, '_scheduler_task', None)
+        _dead = _sched is None or _sched.done()
+        _deg = _stopping or _dead
         return APIResponse(
-            success=True,
-            message="获取统计信息成功",
-            data=stats
+            success=not _deg,
+            message="节点停机/调度器不可用,统计降级" if _deg else "获取统计信息成功",
+            data={**stats, 'degraded': _deg,
+                  'scheduler_status': 'stopping' if _stopping else ('unavailable' if _dead else 'running')}
         )
     except Exception as e:
         logger.error(f"获取统计信息失败: {e}")
@@ -285,10 +325,16 @@ async def get_node_stats(api_key: str = Depends(verify_api_key), executor: TaskE
     config = get_node_config()
     stats = executor.get_statistics()
 
+    _stopping=bool(globals().get('_node_stopping')) or getattr(executor, '_stopping', False)
+    _sched = getattr(executor, '_scheduler_task', None)
+    _dead = _sched is None or _sched.done()
+    _deg = _stopping or _dead
     return APIResponse(
-        success=True,
-        message="获取统计信息成功",
+        success=not _deg,
+        message="节点停机/调度器不可用,统计降级" if _deg else "获取统计信息成功",
         data={
+            "scheduler_status": "stopping" if _stopping else ("unavailable" if _dead else "running"),
+            "degraded": _deg,
             "node_info": {
                 "node_id": config.node_id,
                 "node_name": config.node_name,
@@ -311,8 +357,10 @@ async def cancel_task(task_id: str, api_key: str = Depends(verify_api_key), exec
     result = executor.cancel_task(task_id)
     if result.get("status") == "not_found":
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
-    return APIResponse(success=bool(result.get("cancelled")) and result.get("status") != "cancelling",
-        message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if result.get("cancelled") else "任务已终态,未取消"),
+    from core.bool_parsing import strict_bool as _sb_cancel
+    _cancelled = _sb_cancel(result.get("cancelled"))
+    return APIResponse(success=_cancelled and result.get("status") != "cancelling",
+        message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if _cancelled else "任务已终态,未取消"),
         data=result)
 
 
@@ -320,6 +368,7 @@ async def cancel_task(task_id: str, api_key: str = Depends(verify_api_key), exec
 async def shutdown_node(api_key: str = Depends(verify_api_key)):
     """关闭节点（需要API密钥）"""
     logger.warning("接收到关闭节点请求")
+    globals()['_node_stopping'] = True
 
     # 这里可以添加优雅关闭的逻辑
     import asyncio

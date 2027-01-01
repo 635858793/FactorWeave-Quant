@@ -45,6 +45,8 @@ class BondService(CacheableService, ConfigurableService):
             logger.warning(f"BondService 初始化失败: {e}")
     
     def _ensure_initialized(self):
+        if getattr(self,'_disposed',False):
+            raise RuntimeError(f'{type(self).__name__}已dispose,普通读取不得隐式复活')
         if not self._initialized:
             self.initialize()
     
@@ -52,7 +54,7 @@ class BondService(CacheableService, ConfigurableService):
                      market: str = 'all') -> List[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"bond_list_{bond_type}_{market}"
+        cache_key = "|".join(["bond_list_", f"{len(str(bond_type))}:{bond_type}", f"{len(str(market))}:{market}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -68,7 +70,8 @@ class BondService(CacheableService, ConfigurableService):
                     if bond_list and __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs):
                         self.set_to_cache(cache_key, bond_list)
                     self._bond_list = bond_list
-                    _deg = bool(df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('error'))
+                    from core.bool_parsing import strict_bool as _sb_deg
+                    _deg = _sb_deg(df.attrs.get('partial')) or _sb_deg(df.attrs.get('degraded')) or bool(df.attrs.get('error'))
                     # partial/degraded透传:残缺列表不冒充完整(过滤后非空/为空同理)
                     self.last_error = (df.attrs.get('error') or 'partial_bond_list') if _deg else None
                     self.last_list_degraded = _deg
@@ -91,9 +94,10 @@ class BondService(CacheableService, ConfigurableService):
 
     def get_kline_data(self, bond_code: str, period: str = 'D',
                        count: int = 365) -> pd.DataFrame:
+        count = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(count, allow_zero=False)  # iter178
         self._ensure_initialized()
         
-        cache_key = f"bond_kline_{bond_code}_{period}_{count}"
+        cache_key = "|".join(["bond_kline_", f"{len(str(bond_code))}:{bond_code}", f"{len(str(period))}:{period}", f"{len(str(count))}:{count}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             cached_result = cached_result.copy()
@@ -143,7 +147,7 @@ class BondService(CacheableService, ConfigurableService):
     def get_bond_info(self, bond_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"bond_info_{bond_code}"
+        cache_key = "|".join(["bond_info_", f"{len(str(bond_code))}:{bond_code}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -152,13 +156,13 @@ class BondService(CacheableService, ConfigurableService):
             bond_list = self.get_bond_list()
             for bond in bond_list:
                 if bond.get('code') == bond_code:
-                    self.set_to_cache(cache_key, bond)
-                    return bond
+                    self.set_to_cache(cache_key, __import__('copy').deepcopy(bond))
+                    return __import__('copy').deepcopy(bond)
             
             for bond in self._get_default_bond_list(None):
                 if bond.get('code') == bond_code:
-                    self.set_to_cache(cache_key, bond)
-                    return bond
+                    self.set_to_cache(cache_key, __import__('copy').deepcopy(bond))
+                    return __import__('copy').deepcopy(bond)
             
             return None
         except Exception as e:
@@ -192,7 +196,7 @@ class BondService(CacheableService, ConfigurableService):
     def get_yield_curve(self, bond_type: Optional[str] = None) -> pd.DataFrame:
         self._ensure_initialized()
         
-        cache_key = f"yield_curve_{bond_type}"
+        cache_key = "|".join(["yield_curve_", f"{len(str(bond_type))}:{bond_type}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -271,13 +275,15 @@ class BondService(CacheableService, ConfigurableService):
                     'name': bond_info.get('name', bond_code) if bond_info else bond_code,
                     'price': _close,
                     'yield': bond_info.get('yield') if bond_info else None,
+                    # iter178: open冒充昨收口径明示;量额坏值置None不透传
                     'pct_change': ((_close - _open) / _open * 100) if _open else None,
-                    'volume': latest.get('volume'),
-                    'amount': latest.get('amount'),
+                    'pct_change_basis': 'open_not_pre_close',
+                    'volume': latest.get('volume') if isinstance(latest.get('volume'),(int,float)) and not isinstance(latest.get('volume'),bool) and _math.isfinite(float(latest.get('volume'))) and float(latest.get('volume'))>=0 else None,
+                    'amount': latest.get('amount') if isinstance(latest.get('amount'),(int,float)) and not isinstance(latest.get('amount'),bool) and _math.isfinite(float(latest.get('amount'))) and float(latest.get('amount'))>=0 else None,
                     # 日线收盘冒充实时须明示bar日期/陈旧
                     'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
                     'is_realtime': False,
-                    'stale': bool(kline_df.attrs.get('stale')),
+                    'stale': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:
@@ -287,6 +293,8 @@ class BondService(CacheableService, ConfigurableService):
     
     def calculate_bond_return(self, bond_code: str,
                             days: int = 30) -> Optional[Dict[str, Any]]:
+        if isinstance(days,bool) or not isinstance(days,int) or days<=0 or days>3650:
+            self.last_error='invalid_days'; return None  # iter178
         self._ensure_initialized()
         
         try:
@@ -309,7 +317,7 @@ class BondService(CacheableService, ConfigurableService):
             bond_info = self.get_bond_info(bond_code)
             
             return {
-                'stale': bool(df.attrs.get('stale')),
+                'stale': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(df.attrs.get('stale')),
                 'as_of': df.attrs.get('as_of'),
                 'bond_code': bond_code,
                 'bond_name': bond_info.get('name', bond_code) if bond_info else bond_code,
@@ -326,11 +334,14 @@ class BondService(CacheableService, ConfigurableService):
             return None
     
     def clear_cache(self, bond_code: Optional[str] = None):
-        if bond_code:
+        if bond_code is not None and (not isinstance(bond_code,str) or not bond_code.strip()):
+            raise ValueError('bond_code须非空字符串或None(全清)')
+        if bond_code is not None:
             self._no_data_cache.discard(bond_code)
+            # iter169: 正缓存同 fund/index 整命名空间清, 不假清后返旧K线
         else:
             self._no_data_cache.clear()
-            self._bond_list = []
+        self._bond_list = []
         super().clear_cache()
 
 

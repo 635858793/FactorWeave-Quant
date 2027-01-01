@@ -91,6 +91,10 @@ class StreamProcessor:
     """流处理器基类"""
 
     def __init__(self, symbol: str, window_size: int = 100):
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(f"processor symbol无效: {symbol!r}")
+        if isinstance(window_size, bool) or not isinstance(window_size, int) or not (1 <= window_size <= 100000):
+            raise ValueError(f"window_size须1..100000整数: {window_size!r}")
         self.symbol = symbol
         self.window_size = window_size
         self.data_buffer = deque(maxlen=window_size)
@@ -117,6 +121,8 @@ class MAProcessor(StreamProcessor):
     """移动平均线处理器"""
 
     def __init__(self, symbol: str, period: int = 20, window_size: int = 100):
+        if isinstance(period, bool) or not isinstance(period, int) or not (1 <= period <= 10000):
+            raise ValueError(f"period须1..10000整数: {period!r}")
         super().__init__(symbol, window_size)
         self.period = period
 
@@ -129,8 +135,13 @@ class MAProcessor(StreamProcessor):
             if 'price' not in df.columns:
                 return None
 
+            if df['price'].dtype == bool or any(isinstance(v, bool) for v in df['price']):
+                return None
             prices = df['price'].astype(float)
-            ma_value = prices.tail(self.period).mean()
+            _tail = prices.tail(self.period)
+            if not np.isfinite(_tail.values).all() or (_tail <= 0).any():
+                return None  # NaN不skipna掩盖,窗口须完整有限正价
+            ma_value = _tail.mean()
 
             return {'ma': round(ma_value, 4)}
 
@@ -143,6 +154,8 @@ class EMAProcessor(StreamProcessor):
     """指数移动平均线处理器"""
 
     def __init__(self, symbol: str, period: int = 20, window_size: int = 100):
+        if isinstance(period, bool) or not isinstance(period, int) or not (1 <= period <= 10000):
+            raise ValueError(f"period须1..10000整数: {period!r}")
         super().__init__(symbol, window_size)
         self.period = period
         self.alpha = 2.0 / (period + 1)
@@ -174,6 +187,9 @@ class MACDProcessor(StreamProcessor):
     """MACD处理器"""
 
     def __init__(self, symbol: str, fast_period: int = 12, slow_period: int = 26, signal_period: int = 9, window_size: int = 100):
+        for _pn, _pv in (('fast_period', fast_period), ('slow_period', slow_period), ('signal_period', signal_period)):
+            if isinstance(_pv, bool) or not isinstance(_pv, int) or not (1 <= _pv <= 10000):
+                raise ValueError(f"{_pn}须1..10000整数: {_pv!r}")
         super().__init__(symbol, window_size)
         self.fast_period = fast_period
         self.slow_period = slow_period
@@ -216,6 +232,8 @@ class RSIProcessor(StreamProcessor):
     """RSI处理器"""
 
     def __init__(self, symbol: str, period: int = 14, window_size: int = 100):
+        if isinstance(period, bool) or not isinstance(period, int) or not (1 <= period <= 10000):
+            raise ValueError(f"period须1..10000整数: {period!r}")
         super().__init__(symbol, window_size)
         self.period = period
 
@@ -245,6 +263,11 @@ class BOLLProcessor(StreamProcessor):
     """布林带处理器"""
 
     def __init__(self, symbol: str, period: int = 20, std_dev: float = 2.0, window_size: int = 100):
+        if isinstance(period, bool) or not isinstance(period, int) or not (1 <= period <= 10000):
+            raise ValueError(f"period须1..10000整数: {period!r}")
+        import math as _m
+        if isinstance(std_dev, bool) or not isinstance(std_dev, (int, float)) or not _m.isfinite(std_dev) or std_dev <= 0:
+            raise ValueError(f"std_dev须有限正数: {std_dev!r}")
         super().__init__(symbol, window_size)
         self.period = period
         self.std_dev = std_dev
@@ -297,8 +320,13 @@ class VWAPProcessor(StreamProcessor):
             if not all(col in df.columns for col in ['price', 'volume']):
                 return None
 
+            if df['price'].dtype == bool or df['volume'].dtype == bool:
+                return None
             prices = df['price'].astype(float)
             volumes = df['volume'].astype(float)
+            if not (np.isfinite(prices.values).all() and np.isfinite(volumes.values).all()
+                    and (prices > 0).all() and (volumes >= 0).all()):
+                return None
 
             # 计算VWAP
             total_pv = (prices * volumes).sum()
@@ -335,9 +363,20 @@ class CustomFormulaProcessor(StreamProcessor):
 
             if isinstance(result, dict):
                 import math as _m
-                _clean = {k: v for k, v in result.items()
-                          if not isinstance(v,(int,float)) or _m.isfinite(v)}
+                if len(result) > 256:
+                    return None
+                _clean = {}
+                for k, v in result.items():
+                    if isinstance(v, bool):
+                        continue
+                    if isinstance(v, (int, float)):
+                        if _m.isfinite(v):
+                            _clean[k] = v
+                    elif isinstance(v, str) and len(v) <= 256:
+                        _clean[k] = v
                 return _clean or None
+            elif isinstance(result, bool):
+                return None
             elif isinstance(result, (int, float)):
                 import math as _m
                 return {'value': round(float(result), 4)} if _m.isfinite(result) else None
@@ -369,6 +408,8 @@ class RealtimeComputeEngine:
         self.indicator_configs: Dict[str, IndicatorConfig] = {}  # indicator_id -> config
 
         # 计算状态
+        self._disposed = False
+        self.last_error = None
         self._computing_active = False
         self._compute_thread = None
         self._lock = threading.RLock()
@@ -400,26 +441,47 @@ class RealtimeComputeEngine:
         except Exception as e:
             logger.error(f"订阅事件失败: {e}")
 
+    _PARAM_KEYS = {
+        'ma': {'period'}, 'ema': {'period'}, 'rsi': {'period'},
+        'macd': {'fast_period', 'slow_period', 'signal_period'},
+        'boll': {'period', 'std_dev'}, 'vwap': set(), 'custom': set(),
+    }
+
     def add_indicator(self, indicator_id: str, config: IndicatorConfig) -> bool:
         """添加技术指标"""
         try:
+            if getattr(self, '_disposed', False):
+                self.last_error = 'engine_disposed'; return False
+            if not isinstance(indicator_id, str) or not indicator_id.strip() or len(indicator_id) > 128:
+                self.last_error = 'invalid_indicator_id'; return False
+            if not isinstance(config, IndicatorConfig) or not isinstance(config.symbol, str) or not config.symbol.strip():
+                self.last_error = 'invalid_config'; return False
+            if not isinstance(config.params, dict):
+                self.last_error = 'invalid_params'; return False
+            _allowed = self._PARAM_KEYS.get(config.indicator_type.value)
+            if _allowed is None:
+                self.last_error = f'unsupported_indicator_type:{config.indicator_type}'; return False
+            _unknown = set(config.params) - _allowed
+            if _unknown:
+                self.last_error = f'unknown_params:{sorted(_unknown)}'; return False
             with self._lock:
-                self.indicator_configs[indicator_id] = config
-
-                # 创建对应的处理器
                 processor = self._create_processor(config)
-                if processor:
-                    if config.symbol not in self.processors:
-                        self.processors[config.symbol] = {}
-                    self.processors[config.symbol][indicator_id] = processor
-
-                    logger.info(f"技术指标已添加: {indicator_id} - {config.indicator_type.value} - {config.symbol}")
-                    return True
-                else:
-                    logger.error(f"创建指标处理器失败: {indicator_id}")
-                    return False
-
+                if not processor:
+                    self.last_error = 'processor_create_failed'
+                    return False  # 失败不留config,旧配置保持不变
+                _old = self.indicator_configs.get(indicator_id)
+                if _old is not None and _old.symbol != config.symbol:
+                    _bucket = self.processors.get(_old.symbol, {})
+                    _bucket.pop(indicator_id, None)
+                    if not _bucket:
+                        self.processors.pop(_old.symbol, None)
+                self.indicator_configs[indicator_id] = config
+                self.processors.setdefault(config.symbol, {})[indicator_id] = processor
+                self.last_error = None
+                logger.info(f"技术指标已添加: {indicator_id} - {config.indicator_type.value} - {config.symbol}")
+                return True
         except Exception as e:
+            self.last_error = f'add_indicator_failed:{e}'
             logger.error(f"添加技术指标失败: {indicator_id}, {e}")
             return False
 
@@ -460,35 +522,35 @@ class RealtimeComputeEngine:
             params = config.params
             window_size = config.window_size
 
+            def _period(key, default):
+                v = params.get(key, default)
+                if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= 10000):
+                    raise ValueError(f"{key}须1..10000整数: {v!r}")
+                return v
             if indicator_type == IndicatorType.MA:
-                period = params.get('period', 20)
-                return MAProcessor(symbol, period, window_size)
+                return MAProcessor(symbol, _period('period', 20), window_size)
 
             elif indicator_type == IndicatorType.EMA:
-                period = params.get('period', 20)
-                return EMAProcessor(symbol, period, window_size)
+                return EMAProcessor(symbol, _period('period', 20), window_size)
 
             elif indicator_type == IndicatorType.MACD:
-                fast_period = params.get('fast_period', 12)
-                slow_period = params.get('slow_period', 26)
-                signal_period = params.get('signal_period', 9)
-                return MACDProcessor(symbol, fast_period, slow_period, signal_period, window_size)
+                return MACDProcessor(symbol, _period('fast_period', 12),
+                                     _period('slow_period', 26),
+                                     _period('signal_period', 9), window_size)
 
             elif indicator_type == IndicatorType.RSI:
-                period = params.get('period', 14)
-                return RSIProcessor(symbol, period, window_size)
+                return RSIProcessor(symbol, _period('period', 14), window_size)
 
             elif indicator_type == IndicatorType.BOLL:
-                period = params.get('period', 20)
-                std_dev = params.get('std_dev', 2.0)
-                return BOLLProcessor(symbol, period, std_dev, window_size)
+                return BOLLProcessor(symbol, _period('period', 20),
+                                     params.get('std_dev', 2.0), window_size)
 
             elif indicator_type == IndicatorType.VWAP:
                 return VWAPProcessor(symbol, window_size)
 
             elif indicator_type == IndicatorType.CUSTOM:
                 formula_func = config.formula_func
-                if formula_func:
+                if callable(formula_func):
                     return CustomFormulaProcessor(symbol, formula_func, window_size)
                 else:
                     logger.error(f"自定义指标缺少公式函数: {config}")
@@ -512,7 +574,9 @@ class RealtimeComputeEngine:
                 return
 
             import math
-            try: _p=float(tick_data.get('price'))
+            _pr=tick_data.get('price')
+            if isinstance(_pr,bool): self.last_error='invalid_tick_price'; return
+            try: _p=float(_pr)
             except Exception: _p=float('nan')
             if not math.isfinite(_p) or _p<=0:
                 self.last_error='invalid_tick_price'; return
@@ -549,7 +613,9 @@ class RealtimeComputeEngine:
                 return
 
             import math
-            try: _p=float(realtime_data.get('last_price'))
+            _pr=realtime_data.get('last_price')
+            if isinstance(_pr,bool): self.last_error='invalid_realtime_price'; return
+            try: _p=float(_pr)
             except Exception: _p=float('nan')
             if not math.isfinite(_p) or _p<=0:
                 self.last_error='invalid_realtime_price'; return
@@ -765,6 +831,14 @@ class RealtimeComputeEngine:
                     logger.warning(f"公式包含禁用属性: {_n.attr}"); return None
                 if isinstance(_n, (_ast.Import, _ast.ImportFrom, _ast.Lambda, _ast.Pow)):
                     return None
+                if isinstance(_n, _ast.BinOp) and isinstance(_n.op, _ast.Mult):
+                    for _side in (_n.left, _n.right):
+                        if isinstance(_side, _ast.Constant) and isinstance(_side.value, (str, bytes)):
+                            return None
+                if isinstance(_n, _ast.Constant) and isinstance(_n.value, (str, bytes)) and len(_n.value) > 64:
+                    return None
+                if isinstance(_n, _ast.Constant) and isinstance(_n.value, (int, float)) and not isinstance(_n.value, bool) and abs(_n.value) > 10**7:
+                    return None
             safe_namespace = {
                 'abs': abs,
                 'max': max,
@@ -800,6 +874,10 @@ class RealtimeComputeEngine:
 
                 # 执行公式
                 result = eval(compiled_code, {"__builtins__": {}}, namespace)
+                if isinstance(result, (str, bytes)) and len(result) > 1024:
+                    raise ValueError('公式结果字符串超上限')
+                if isinstance(result, (list, tuple, dict, set)) and len(result) > 10000:
+                    raise ValueError('公式结果容器超上限')
                 return result
 
             return formula_func
@@ -810,6 +888,7 @@ class RealtimeComputeEngine:
 
     def cleanup(self):
         """清理资源"""
+        self._disposed = True  # cleanup后add_indicator不得复活假健康
         try:
             if self.event_bus:
                 try:

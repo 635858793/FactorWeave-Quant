@@ -5,6 +5,8 @@
 负责收集、记录和分析应用程序的性能指标，如操作响应时间、错误率等。
 """
 
+import inspect
+import math
 import time
 import threading
 import json
@@ -96,79 +98,74 @@ class ApplicationMetricsService:
         self._start_flush_timer()
 
     def measure(self, operation_name: Optional[str] = None) -> Callable:
-        """
-        测量函数执行时间的装饰器
-
-        Args:
-            operation_name: 操作名称，默认为函数名
-
-        Returns:
-            装饰后的函数
-        """
+        """测量函数执行时间的装饰器;async 函数真 await 后才记账"""
         def decorator(func):
+            name = operation_name or func.__qualname__
+            if inspect.iscoroutinefunction(func):
+                @wraps(func)
+                async def async_wrapper(*args, **kwargs):
+                    if not self._enabled:
+                        return await func(*args, **kwargs)
+                    start_time = time.perf_counter()
+                    error = None
+                    try:
+                        return await func(*args, **kwargs)
+                    except Exception as e:
+                        error = e
+                        raise
+                    finally:
+                        self.record_operation(name, time.perf_counter() - start_time, error is None)
+                return async_wrapper
             @wraps(func)
             def wrapper(*args, **kwargs):
                 if not self._enabled:
                     return func(*args, **kwargs)
-
-                name = operation_name or func.__qualname__
                 start_time = time.perf_counter()
                 error = None
-
                 try:
                     return func(*args, **kwargs)
                 except Exception as e:
                     error = e
                     raise
                 finally:
-                    end_time = time.perf_counter()
-                    duration = end_time - start_time
-                    self.record_operation(name, duration, error is None)
+                    self.record_operation(name, time.perf_counter() - start_time, error is None)
             return wrapper
         return decorator
 
-    def record_operation(self, operation_name: str, duration: float, success: bool = False) -> None:
-        """
-        记录操作执行情况
-
-        Args:
-            operation_name: 操作名称
-            duration: 执行时间（秒）
-            success: 是否成功
-        """
+    def record_operation(self, operation_name: str, duration: float, success: bool = False) -> bool:
+        """记录操作;success strict_bool('false' 不计成功),duration 须有限非负,坏值拒绝返 False"""
         if self._disposed or not self._enabled:
-            return
-
+            return False
+        if not isinstance(operation_name, str) or not operation_name.strip():
+            logger.error(f"record_operation 拒绝空名: {operation_name!r}")
+            return False
+        if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                or not math.isfinite(duration) or duration < 0):
+            logger.error(f"record_operation 拒绝坏 duration: {duration!r}")
+            return False
+        from core.bool_parsing import strict_bool
+        success = strict_bool(success)
+        duration = float(duration)
         with self._metrics_lock:
             if operation_name not in self.metrics:
-                self.metrics[operation_name] = OperationMetrics(
-                    name=operation_name)
-
+                self.metrics[operation_name] = OperationMetrics(name=operation_name)
             metrics = self.metrics[operation_name]
-
             metrics.total_duration += duration
             metrics.call_count += 1
             metrics.last_execution_time = time.time()
-
             if duration > metrics.max_duration:
                 metrics.max_duration = duration
-
             if not success:
                 metrics.error_count += 1
-
         self._dirty = True
-
-        # 发布事件
         if self.event_bus:
             try:
                 event = ApplicationMetricRecorded(
-                    operation_name=operation_name,
-                    duration=duration,
-                    was_successful=success
-                )
+                    operation_name=operation_name, duration=duration, was_successful=success)
                 self.event_bus.publish(event)
             except Exception as e:
                 logger.error(f"发布指标事件失败: {e}")
+        return True
 
     def get_metrics(self, operation_name: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -202,7 +199,7 @@ class ApplicationMetricsService:
             slow_ops = [
                 metrics.to_dict()
                 for metrics in self.metrics.values()
-                if metrics.avg_duration > threshold
+                if metrics.avg_duration is not None and metrics.avg_duration > threshold
             ]
 
             return sorted(slow_ops, key=lambda x: x["avg_duration"], reverse=True)

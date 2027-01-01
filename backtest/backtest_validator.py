@@ -118,6 +118,25 @@ class ProfessionalBacktestValidator:
         metrics = {}
 
         try:
+            _identities={}
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if hasattr(data,'columns') and _idc in data.columns:
+                    if data[_idc].isna().any() or any(not str(v).strip() for v in data[_idc].dropna()):
+                        errors.append(f'身份列{_idc}含空行,身份未评估')
+                    _vals=[str(v).strip() for v in data[_idc].dropna().unique() if str(v).strip()]
+                    if len(_vals)>1: errors.append(f'多标的panel身份列{_idc}多值,单标的验证拒绝')
+                    elif _vals:
+                        _identities[_idc]=_vals[0]
+                        from core.symbol_identity import symbols_match as _sm
+                        if stock_code and not _sm(_vals[0],str(stock_code)): errors.append(f'身份列{_idc}={_vals[0]}与stock_code={stock_code}不符')
+                    elif len(data)>0:
+                        errors.append(f'身份列{_idc}全空,身份未评估')
+            from core.symbol_identity import identity_conflict as _ic
+            if _identities and _ic(list(_identities.values())):
+                errors.append(f'身份列互相冲突: {_identities}')
+            if stock_code and not _identities:
+                # 传了stock_code但数据无身份列:身份未评估,不得判valid
+                errors.append(f'无身份列,stock_code={stock_code}身份未评估')
             # 1. 数据结构验证
             structure_score = self._validate_data_structure(
                 data, errors, warnings)
@@ -205,9 +224,9 @@ class ProfessionalBacktestValidator:
             rules = self.validation_rules["parameter_requirements"]
             if not params:
                 errors.append("回测参数为空,未评估不得满分")
-            for _req in ("initial_capital",):
+            for _req in rules:
                 if _req not in params:
-                    errors.append(f"缺少必需参数: {_req}")
+                    errors.append(f"缺少必需参数: {_req}")  # 缺5项不得is_valid冒充已评估
             for _k, _v in params.items():
                 if _k not in rules: errors.append(f"未知参数: {_k}")
                 if isinstance(_v,bool) or not isinstance(_v,(int,float)): errors.append(f"参数 {_k} 须数值")
@@ -236,8 +255,9 @@ class ProfessionalBacktestValidator:
                 if total_cost > 0.02:  # 总成本超过2%
                     warnings.append(f"总交易成本过高: {total_cost:.3%}")
 
-            # 计算参数合理性得分
-            param_score = 100.0 - len(errors) * 20 - len(warnings) * 5
+            _missing_opt = [k for k in rules if k not in params]
+            # 计算参数合理性得分:未评估项不冒充满分
+            param_score = 100.0 - len(errors) * 20 - len(warnings) * 5 - len(_missing_opt) * 5
             param_score = max(0, param_score)
 
             quality_level = self._determine_quality_level(param_score)
@@ -331,13 +351,16 @@ class ProfessionalBacktestValidator:
             score -= 10
 
         for col in ["open","high","low","close","volume"]:
-            if col in data.columns and pd.api.types.is_bool_dtype(data[col]):
+            if col in data.columns and (pd.api.types.is_bool_dtype(data[col]) or any(isinstance(_x,bool) for _x in data[col].tolist())):
                 errors.append(f"必需列 {col} 为bool类型"); score-=30
         # 非有限全检
         import numpy as _np
         for col in ["open", "high", "low", "close", "volume"]:
-            if col in data.columns and pd.api.types.is_numeric_dtype(data[col]):
-                _inf = int(_np.isinf(data[col].astype(float)).sum())
+            if col in data.columns:
+                _num=pd.to_numeric(data[col],errors='coerce')
+                if _num.isna().any() and data[col].notna().any():
+                    errors.append(f"必需列 {col} 含非数值"); score-=30; continue
+                _inf = int(_np.isinf(_num.astype(float)).sum())
                 if _inf:
                     errors.append(f"发现 {_inf} 个Inf非有限值在列 {col}")
                     score -= 30
@@ -374,6 +397,8 @@ class ProfessionalBacktestValidator:
         score = 100.0
 
         signals = data[signal_col]
+        if signals.dtype==bool or any(isinstance(_x,bool) for _x in signals.tolist()):
+            errors.append('信号列为bool,不得冒充买卖信号'); return 0.0
 
         # 检查信号值的有效性
         valid_values = rules["valid_signal_values"]
@@ -414,27 +439,64 @@ class ProfessionalBacktestValidator:
 
         # 检查时间索引
         if not isinstance(data.index, pd.DatetimeIndex):
-            if 'datetime' in data.columns:
+            _primary = next((c for c in ('datetime','date','timestamp','trade_date','time')
+                             if c in data.columns), None)
+            if _primary is not None:
                 try:
-                    _dc=data['datetime']
-                    if pd.api.types.is_numeric_dtype(_dc):
-                        time_series = pd.to_datetime(_dc.astype(str), format='%Y%m%d', errors='raise')
+                    _dc=data[_primary]
+                    if pd.api.types.is_numeric_dtype(_dc) and not pd.api.types.is_bool_dtype(_dc):
+                        _txt=_dc.map(lambda _v: str(int(_v)) if pd.notna(_v) and float(_v)==int(float(_v)) else str(_v))
+                        time_series = pd.to_datetime(_txt, format='%Y%m%d', errors='raise')
                     else:
                         time_series = pd.to_datetime(_dc)
                 except Exception:
                     errors.append("无法解析时间列")
                     return 0.0
-            elif 'date' in data.columns:
-                try:
-                    time_series = pd.to_datetime(data['date'])
-                except Exception:
-                    errors.append("无法解析时间列")
-                    return 0.0
             else:
-                warnings.append("未找到时间列")
-                return 0.0  # 未评估记0,不给80分
+                errors.append("未找到时间列")
+                return 0.0  # 无时间不得判valid伪造1970日期
+            # 无 DatetimeIndex 时其余时间列与首列逐行互核,冲突列不被掩盖
+            for _dc_name in ('date','datetime','timestamp','trade_date','time'):
+                if _dc_name in data.columns:
+                    try:
+                        _dc = data[_dc_name]
+                        if pd.api.types.is_numeric_dtype(_dc) and not pd.api.types.is_bool_dtype(_dc):
+                            _txt=_dc.map(lambda _v: str(int(_v)) if pd.notna(_v) and float(_v)==int(float(_v)) else str(_v))
+                            _col_ts = pd.to_datetime(_txt, format='%Y%m%d', errors='raise')
+                        else:
+                            _col_ts = pd.to_datetime(_dc)
+                        _ref = pd.DatetimeIndex(time_series)
+                        _oth = pd.DatetimeIndex(_col_ts)
+                        _ref_n = _ref.tz_convert('UTC').tz_localize(None) if _ref.tz is not None else _ref
+                        _oth_n = _oth.tz_convert('UTC').tz_localize(None) if _oth.tz is not None else _oth
+                        if (_ref.tz is None) != (_oth.tz is None) or len(_ref) != len(_oth) or not (_ref_n.values == _oth_n.values).all():
+                            errors.append(f"时间列{_dc_name}与首时间列冲突")
+                            score -= 40
+                    except Exception:
+                        errors.append(f"无法解析时间列{_dc_name}")
+                        score -= 40
         else:
             time_series = data.index
+            # 全时间列与索引互核取最差:timestamp/trade_date/time陈旧不被新鲜索引掩盖
+            for _dc_name in ('date','datetime','timestamp','trade_date','time'):
+                if _dc_name in data.columns:
+                    try:
+                        _dc = data[_dc_name]
+                        if pd.api.types.is_numeric_dtype(_dc) and not pd.api.types.is_bool_dtype(_dc):
+                            _txt=_dc.map(lambda _v: str(int(_v)) if pd.notna(_v) and float(_v)==int(float(_v)) else str(_v))
+                            _col_ts = pd.to_datetime(_txt, format='%Y%m%d', errors='raise')
+                        else:
+                            _col_ts = pd.to_datetime(_dc)
+                        _ref = pd.DatetimeIndex(time_series)
+                        _oth = pd.DatetimeIndex(_col_ts)
+                        _ref_n = _ref.tz_convert('UTC').tz_localize(None) if _ref.tz is not None else _ref
+                        _oth_n = _oth.tz_convert('UTC').tz_localize(None) if _oth.tz is not None else _oth
+                        if (_ref.tz is None) != (_oth.tz is None) or len(_ref) != len(_oth) or not (_ref_n.values == _oth_n.values).all():
+                            errors.append(f"时间列{_dc_name}与索引冲突")
+                            score -= 40
+                    except Exception:
+                        errors.append(f"无法解析时间列{_dc_name}")
+                        score -= 40
 
         if pd.isna(time_series).any():
             errors.append("时间序列含NaT/空时间")
@@ -645,6 +707,50 @@ class ProfessionalBacktestValidator:
                     f"交易次数不足未评估: {trade_count} < {rules['min_trades']}")
             if results is not None and len(results) < 2:
                 errors.append("权益样本不足2行未评估")
+            # trades 内容校验:空dict凑数不得满分
+            _bad_trades=0; _seen_trades=set()
+            for _t in (trades or []):
+                if not isinstance(_t, dict) or not _t:
+                    _bad_trades+=1; continue
+                _px=_t.get('price', _t.get('exec_price'))
+                _qty=_t.get('quantity', _t.get('volume', _t.get('amount')))
+                _tm=_t.get('timestamp', _t.get('date', _t.get('time')))
+                _id_vals=[_t[_k] for _k in ('symbol','code','ts_code','stock_code') if _k in _t]
+                _sym=_id_vals[0] if _id_vals else None
+                # 身份列全列两两互核:任一列空/无效或与其它列冲突(裸码桥接
+                # SH/SZ 亦冲突)计坏记录,不只取首列假满分
+                if _id_vals:
+                    from core.symbol_identity import symbols_match as _sm2, canonical_key as _ck2
+                    if any(_v is None or isinstance(_v,bool) or not str(_v).strip()
+                           or str(_v).strip().lower() in ('nan','none','<na>')
+                           or _ck2(_v) is None for _v in _id_vals) \
+                            or any(not _sm2(_id_vals[_i], _id_vals[_j])
+                                   for _i in range(len(_id_vals))
+                                   for _j in range(_i+1, len(_id_vals))):
+                        _bad_trades+=1; continue
+                _side=str(_t.get('side') or _t.get('action') or '').strip().lower()
+                if _px is None or _qty is None or _tm is None or not _sym \
+                        or _side not in ('buy','sell','long','short','cover','close','open','b','s','买入','卖出') \
+                        or isinstance(_px,str) or isinstance(_qty,str):
+                    _bad_trades+=1; continue
+                try:
+                    import math as _mt
+                    if isinstance(_px,bool) or isinstance(_qty,bool) or not _mt.isfinite(float(_px)) or not _mt.isfinite(float(_qty)) or float(_px)<=0 or float(_qty)<=0:
+                        _bad_trades+=1; continue
+                    _ts=pd.to_datetime(_tm,errors='coerce')
+                    if pd.isna(_ts) or _ts>pd.Timestamp.now()+pd.Timedelta(days=1):
+                        _bad_trades+=1; continue
+                    _key=(str(_ts),float(_px),float(_qty),str(_t.get('side') or _t.get('action') or ''),str(_t.get('symbol') or _t.get('code') or ''))
+                    if _key in _seen_trades:
+                        _bad_trades+=1; continue
+                    _seen_trades.add(_key)
+                except Exception:
+                    _bad_trades+=1
+            if _bad_trades:
+                errors.append(f'trades含{_bad_trades}条缺字段/坏价量记录,未评估')
+            if results is not None and 2 <= len(results) < 20:
+                warnings.append('权益样本不足20行,夏普等指标未充分评估')
+                metrics['sharpe_ratio']=None
 
             if results is None or len(results) == 0:
                 errors.append("回测结果为空,未评估不得满分")
@@ -654,6 +760,61 @@ class ProfessionalBacktestValidator:
                 errors.append("equity含非有限值")
             elif (pd.to_numeric(results['equity'], errors='coerce') <= 0).any():
                 errors.append("equity含非正值(爆仓/数据错误)")
+            # 时间/身份门:乱序/未来/重复日期、多标的混排不得满分valid
+            if results is not None and len(results) > 0:
+                _idx = results.index if isinstance(results.index, pd.DatetimeIndex) else None
+                # 全部时间列与 DatetimeIndex 逐行互核:陈旧/冲突列不得被
+                # 首列或新鲜索引掩盖
+                _axes = {}
+                if _idx is not None:
+                    _axes['index'] = pd.Series(_idx)
+                for _tcol in ('date','timestamp','time','datetime','trade_date'):
+                    if _tcol in results.columns:
+                        _dc = results[_tcol]
+                        if pd.api.types.is_numeric_dtype(_dc) and not pd.api.types.is_bool_dtype(_dc):
+                            _axes[_tcol] = pd.to_datetime(_dc.astype(str), format='%Y%m%d', errors='coerce')
+                        else:
+                            _axes[_tcol] = pd.to_datetime(_dc, errors='coerce')
+                if not _axes:
+                    errors.append('结果缺时间列/时间索引,时序未评估不得满分')
+                else:
+                    _ref_name, _ref = next(iter(_axes.items()))
+                    for _an, _ax in _axes.items():
+                        if _ax.isna().any():
+                            errors.append(f'结果时间轴{_an}含不可解析值,未评估'); continue
+                        if not _ax.is_monotonic_increasing:
+                            errors.append(f'结果时间轴{_an}乱序,指标按行序计算无效')
+                        if _ax.duplicated().any():
+                            errors.append(f'结果时间轴{_an}重复')
+                        _mx = pd.Timestamp(_ax.max())
+                        _now = pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else pd.Timestamp.now()
+                        if _mx > _now + pd.Timedelta(days=1):
+                            errors.append(f'结果时间轴{_an}含未来日期')
+                        if _an != _ref_name and not _ref.isna().any():
+                            def _norm(_s):
+                                _d = pd.DatetimeIndex(_s)
+                                return _d.tz_convert('UTC').tz_localize(None) if _d.tz is not None else _d
+                            _a, _b = _norm(_ref), _norm(_ax)
+                            _tz_conflict = (pd.DatetimeIndex(_ref).tz is None) != (pd.DatetimeIndex(_ax).tz is None)
+                            if _tz_conflict or len(_a) != len(_b) or not (_a.values == _b.values).all():
+                                errors.append(f'结果时间轴{_an}与{_ref_name}逐行冲突,未评估')
+                if any(c in results.columns for c in ('symbol','code','stock_code','ts_code')):
+                    try:
+                        from core.symbol_identity import validate_identity_columns as _vic
+                        _vic(results)
+                    except Exception as _ie:
+                        errors.append(f'结果身份列互核失败: {_ie}')
+                for _idc in ('symbol','code','stock_code','ts_code'):
+                    if _idc in results.columns:
+                        _vals = [str(v).strip().upper() for v in results[_idc]
+                                 if str(v).strip() and str(v).strip().lower() not in ('nan','none','<na>')]
+                        if len(_vals) != len(results):
+                            errors.append(f'结果身份列{_idc}含空值')
+                        elif len(set(_vals)) > 1:
+                            from core.symbol_identity import symbols_match as _sm
+                            _u = list(set(_vals))
+                            if any(not _sm(_u[0], x) for x in _u[1:]):
+                                errors.append(f'结果身份列{_idc}多标的混排')
             # 验证回测结果的合理性
             if results is not None and 'equity' in results.columns:
                 equity_series = results['equity']

@@ -242,7 +242,9 @@ class DataMissingPromptWidget(QWidget):
         """)
         self.data_management_btn.clicked.connect(self.data_management_requested.emit)
 
-        self.plugin_config_btn = QPushButton("插件配置")
+        self.plugin_config_btn = QPushButton("插件配置(未接入)")
+        self.plugin_config_btn.setEnabled(False)
+        self.plugin_config_btn.setToolTip("插件配置入口未接入,已禁用")
         self.plugin_config_btn.setStyleSheet("""
             QPushButton {
                 background-color: #28a745;
@@ -310,7 +312,10 @@ class DataMissingPromptWidget(QWidget):
                 suggested_plugins=suggested_plugins
             )
 
+            _key=(missing_info.symbol,missing_info.data_type,missing_info.reason)
+            self.missing_data_info=[x for x in self.missing_data_info if (x.symbol,x.data_type,x.reason)!=_key]
             self.missing_data_info.append(missing_info)
+            del self.missing_data_info[:-50]
             self._update_display()
             self._show_with_animation()
 
@@ -357,7 +362,7 @@ class DataMissingPromptWidget(QWidget):
         # 按优先级排序
         sorted_info = sorted(self.missing_data_info, key=lambda x: x.priority, reverse=True)
 
-        for info in sorted_info:
+        for info in sorted_info[:50]:
             card = self._create_missing_data_card(info)
             self.content_layout.addWidget(card)
 

@@ -9,6 +9,56 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 import pandas as pd
 
+import math as _math
+from datetime import date as _date, timedelta as _timedelta
+
+def _finite_nonbool(value, name, *, min_value=None, positive=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _math.isfinite(value):
+        # Decimal / numpy 标量
+        from decimal import Decimal as _Dec
+        if isinstance(value, _Dec) and value.is_finite():
+            value = float(value)
+        elif type(value).__module__.startswith('numpy') and type(value).__name__ not in ('bool_', 'bool'):
+            try:
+                value = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{name}须有限非bool数值: {value!r}")
+            if not _math.isfinite(value):
+                raise ValueError(f"{name}须有限非bool数值: {value!r}")
+        else:
+            raise ValueError(f"{name}须有限非bool数值: {value!r}")
+    _f = float(value)
+    if positive and _f <= 0:
+        raise ValueError(f"{name}须为正数: {value!r}")
+    if min_value is not None and _f < min_value:
+        raise ValueError(f"{name}不得小于{min_value}: {value!r}")
+    return _f
+
+def _nonempty_str(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}须非空字符串: {value!r}")
+    return value.strip()
+
+def _check_not_future(value, name):
+    """日期不未来(容忍1天时区差);返回原值。"""
+    if value is None:
+        return value
+    if isinstance(value, datetime):
+        _v = value.replace(tzinfo=None) if value.tzinfo else value
+        if _v > datetime.now() + _timedelta(days=1):
+            raise ValueError(f"{name}不得为未来日期: {value!r}")
+    elif isinstance(value, _date):
+        if value > _date.today() + _timedelta(days=1):
+            raise ValueError(f"{name}不得为未来日期: {value!r}")
+    else:
+        raise ValueError(f"{name}须datetime/date: {value!r}")
+    return value
+
+def _check_ohlc(o, h, l, c, prefix=""):
+    if h < max(o, c) or l > min(o, c) or h < l:
+        raise ValueError(f"{prefix}OHLC关系非法: open={o} high={h} low={l} close={c}")
+
+
 @dataclass
 class StockInfo:
     """股票基本信息"""
@@ -23,6 +73,32 @@ class StockInfo:
     pb_ratio: Optional[float] = None     # 市净率
     is_favorite: bool = False           # 是否为自选股
 
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        self.code = _nonempty_str(self.code, 'code')
+        # name/market缺失归一unknown披露,不丢弃整行;非字符串仍拒绝
+        for _f in ('name', 'market'):
+            _v = getattr(self, _f)
+            if _v is None or (isinstance(_v, str) and not _v.strip()):
+                setattr(self, _f, 'unknown')
+            elif not isinstance(_v, str):
+                raise ValueError(f"{_f}须字符串: {_v!r}")
+            else:
+                setattr(self, _f, _v.strip())
+        for _f in ('industry', 'sector'):
+            _v = getattr(self, _f)
+            if _v is not None and not isinstance(_v, str):
+                raise ValueError(f"{_f}须字符串或None: {_v!r}")
+        _check_not_future(self.list_date, 'list_date')
+        if self.market_cap is not None:
+            self.market_cap = _finite_nonbool(self.market_cap, 'market_cap', min_value=0)
+        for _f in ('pe_ratio', 'pb_ratio'):
+            if getattr(self, _f) is not None:
+                setattr(self, _f, _finite_nonbool(getattr(self, _f), _f))
+        if not _ivb(self.is_favorite):
+            raise ValueError(f"is_favorite须布尔: {self.is_favorite!r}")
+        self.is_favorite = _sb(self.is_favorite)
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -34,7 +110,8 @@ class StockInfo:
             'list_date': self.list_date,
             'market_cap': self.market_cap,
             'pe_ratio': self.pe_ratio,
-            'pb_ratio': self.pb_ratio
+            'pb_ratio': self.pb_ratio,
+            'is_favorite': self.is_favorite
         }
 
 @dataclass
@@ -48,23 +125,95 @@ class KlineData:
     count: Optional[int] = None           # 数据条数
 
     def __post_init__(self):
-        """数据验证"""
-        if self.data is not None and not self.data.empty:
-            # 确保必要的列存在
-            required_columns = ['open', 'high', 'low', 'close', 'volume']
-            missing_columns = [
-                col for col in required_columns if col not in self.data.columns]
-            if missing_columns:
-                raise ValueError(
-                    f"Missing required columns: {missing_columns}")
-
-            # 自动设置开始和结束日期
-            if self.start_date is None and 'datetime' in self.data.columns:
-                self.start_date = self.data['datetime'].min()
-            if self.end_date is None and 'datetime' in self.data.columns:
-                self.end_date = self.data['datetime'].max()
-            if self.count is None:
-                self.count = len(self.data)
+        """数据验证:身份/数值/OHLC/量额/日期/count一致/df身份互核/深拷贝"""
+        self.stock_code = _nonempty_str(self.stock_code, 'stock_code')
+        self.period = _nonempty_str(self.period, 'period')
+        if not isinstance(self.data, pd.DataFrame):
+            raise ValueError(f"data须DataFrame: {type(self.data).__name__}")
+        self.data = self.data.copy(deep=True)
+        _n = len(self.data)
+        if self.count is not None:
+            if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
+                raise ValueError(f"count须非负整数: {self.count!r}")
+            if self.count != _n:
+                raise ValueError(f"count与data行数不一致: count={self.count} len={_n}")
+        else:
+            self.count = _n
+        _check_not_future(self.start_date, 'start_date')
+        _check_not_future(self.end_date, 'end_date')
+        if self.start_date is not None and self.end_date is not None:
+            try:
+                if self.start_date > self.end_date:
+                    raise ValueError("start_date晚于end_date")
+            except TypeError:
+                raise ValueError("start_date/end_date不可比较")
+        if _n == 0:
+            return
+        required_columns = ['open', 'high', 'low', 'close', 'volume']
+        missing_columns = [c for c in required_columns if c not in self.data.columns]
+        if missing_columns:
+            raise ValueError(f"Missing required columns: {missing_columns}")
+        # df身份列互核:任一身份列每值须与stock_code一致(裸码/带后缀互认,后缀冲突拒绝)
+        def _id_match(_v):
+            if _v is None or (isinstance(_v, float) and _math.isnan(_v)):
+                return False
+            _i = str(_v).strip().upper(); _r = self.stock_code.strip().upper()
+            if not _i:
+                return False
+            if _i == _r:
+                return True
+            if '.' not in _i and _i == _r.split('.')[0]:
+                return True
+            if '.' not in _r and _r == _i.split('.')[0]:
+                return True
+            return False
+        for _ic in ('symbol', 'stock_code', 'code', 'ts_code'):
+            if _ic in self.data.columns:
+                if not all(_id_match(_v) for _v in self.data[_ic]):
+                    raise ValueError(f"df身份列{_ic}与stock_code不一致")
+        _num = {}
+        for _c in ('open', 'high', 'low', 'close', 'volume', 'amount'):
+            if _c not in self.data.columns:
+                continue
+            if any(isinstance(_v, bool) or type(_v).__name__ in ('bool_', 'bool')
+                   for _v in self.data[_c]):
+                raise ValueError(f"df数值列{_c}含bool非法")
+            _vals = pd.to_numeric(self.data[_c], errors='coerce')
+            if _vals.isna().any() or not _vals.map(_math.isfinite).all():
+                raise ValueError(f"df数值列{_c}含非有限/不可解析值")
+            _num[_c] = _vals.astype(float)
+        if (_num['open'] < 0).any() or (_num['high'] < 0).any() or (_num['low'] < 0).any() or (_num['close'] < 0).any():
+            raise ValueError("OHLC不得为负")
+        if ((_num['high'] < _num['open']) | (_num['high'] < _num['close'])
+                | (_num['low'] > _num['open']) | (_num['low'] > _num['close'])
+                | (_num['high'] < _num['low'])).any():
+            raise ValueError("df OHLC关系非法")
+        if (_num['volume'] < 0).any():
+            raise ValueError("volume不得为负")
+        if 'amount' in _num and (_num['amount'] < 0).any():
+            raise ValueError("amount不得为负")
+        _datecols = [c for c in ('datetime', 'date', 'timestamp', 'trade_date')
+                     if c in self.data.columns]
+        _parsed = {}
+        for _dc in _datecols:
+            if any(isinstance(_v, bool) for _v in self.data[_dc]):
+                raise ValueError(f"df日期列{_dc}含bool非法")
+            _t = pd.to_datetime(self.data[_dc], errors='coerce')
+            if _t.isna().any():
+                raise ValueError(f"df日期列{_dc}含不可解析日期")
+            if (_t > pd.Timestamp.now() + pd.Timedelta(days=1)).any():
+                raise ValueError(f"df日期列{_dc}含未来日期")
+            _parsed[_dc] = _t
+        if _datecols:
+            _first = _parsed[_datecols[0]]
+            for _dc in _datecols[1:]:
+                if not ((_parsed[_dc] == _first)
+                        | (_parsed[_dc].dt.normalize() == _first.dt.normalize())).all():
+                    raise ValueError("df多日期列冲突")
+            if self.start_date is None:
+                self.start_date = _first.min()
+            if self.end_date is None:
+                self.end_date = _first.max()
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -91,6 +240,23 @@ class MarketData:
     amount: float               # 成交额
     change: Optional[float] = None       # 涨跌额
     change_pct: Optional[float] = None   # 涨跌幅
+
+    def __post_init__(self):
+        _check_not_future(self.date, 'date')
+        if self.date is None:
+            raise ValueError("date不得为空")
+        self.index_code = _nonempty_str(self.index_code, 'index_code')
+        self.index_name = _nonempty_str(self.index_name, 'index_name')
+        self.open = _finite_nonbool(self.open, 'open', min_value=0)
+        self.high = _finite_nonbool(self.high, 'high', min_value=0)
+        self.low = _finite_nonbool(self.low, 'low', min_value=0)
+        self.close = _finite_nonbool(self.close, 'close', min_value=0)
+        _check_ohlc(self.open, self.high, self.low, self.close)
+        self.volume = _finite_nonbool(self.volume, 'volume', min_value=0)
+        self.amount = _finite_nonbool(self.amount, 'amount', min_value=0)
+        for _f in ('change', 'change_pct'):
+            if getattr(self, _f) is not None:
+                setattr(self, _f, _finite_nonbool(getattr(self, _f), _f))
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -128,7 +294,7 @@ class QueryParams:
         """验证参数并提供详细错误信息"""
         self._validation_errors = []
 
-        if not self.stock_code or not str(self.stock_code).strip():
+        if not isinstance(self.stock_code, str) or not self.stock_code.strip():
             self._validation_errors.append(f"股票代码不能为空: {self.stock_code}")
             return False
 
@@ -146,6 +312,15 @@ class QueryParams:
             self._validation_errors.append(f"无效的周期参数: '{original_period}' -> '{self.period}'")
             return False
 
+        if self.count is not None and (isinstance(self.count,bool) or not isinstance(self.count,int) or not (1 <= self.count <= 200000)):
+            self._validation_errors.append(f"无效的count: {self.count!r}")
+            return False
+        if self.start_date is not None and self.end_date is not None:
+            try:
+                if self.start_date > self.end_date:
+                    self._validation_errors.append("start_date晚于end_date"); return False
+            except Exception:
+                self._validation_errors.append("日期不可比较"); return False
         if self.adjustment is not None and self.adjustment not in ('none', 'qfq', 'hfq'):
             self._validation_errors.append(f"无效的复权类型: {self.adjustment}")
             return False

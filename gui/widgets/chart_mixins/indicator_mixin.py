@@ -346,12 +346,30 @@ class IndicatorMixin:
 
                     elif group == 'custom' and formula:
                         try:
-                            # 安全地用pandas.eval计算表达式
+                            if not isinstance(formula, str) or len(formula) > 500:
+                                raise ValueError("自定义公式过长拒绝")
+                            import ast as _ast
+                            _tree = _ast.parse(formula, mode='eval')
+                            _nodes = list(_ast.walk(_tree))
+                            if len(_nodes) > 200:
+                                raise ValueError("自定义公式复杂度超限拒绝")
+                            for _n in _nodes:
+                                if isinstance(_n, (_ast.Call, _ast.Attribute, _ast.Subscript, _ast.Pow)):
+                                    raise ValueError("自定义公式含禁用结构拒绝")
+                                if isinstance(_n, _ast.BinOp) and isinstance(_n.op, _ast.Mult):
+                                    for _side in (_n.left, _n.right):
+                                        if isinstance(_side, _ast.Constant) and isinstance(_side.value, (str, bytes)):
+                                            raise ValueError("自定义公式字符串重复拒绝")
+                                if isinstance(_n, _ast.Name) and _n.id not in kdata.columns:
+                                    raise ValueError(f"自定义公式未知列: {_n.id}")
                             local_vars = {col: kdata[col]
                                           for col in kdata.columns}
                             arr = pd.eval(formula, local_dict=local_vars)
-                            arr = arr.dropna()
-                            self.price_ax.plot(x[-len(arr):], arr.values, color=style['color'],
+                            _vals=np.asarray(arr.values if hasattr(arr,'values') else arr,dtype=float)
+                            if len(_vals)!=len(x):
+                                raise ValueError("自定义公式结果长度与K线不一致")
+                            _valid=np.isfinite(_vals)
+                            self.price_ax.plot(np.asarray(x)[_valid], _vals[_valid], color=style['color'],
                                                linewidth=style['linewidth'], alpha=style['alpha'], label=name)
                         except Exception as e:
                             logger.error(f"自定义公式渲染失败: {str(e)}")

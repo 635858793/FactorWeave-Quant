@@ -204,6 +204,9 @@ class IncrementalUpdateRecorder:
         Returns:
             Task ID for the created task
         """
+        if not symbols or not isinstance(symbols,(list,tuple)) or isinstance(symbols,str):
+            raise ValueError("symbols须非空列表,空任务不得假完成")
+        symbols=list(symbols)
         task_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self._task_counter}"
         self._task_counter += 1
 
@@ -313,6 +316,8 @@ class IncrementalUpdateRecorder:
         if isinstance(progress,bool) or not isinstance(progress,(int,float)) or not _m.isfinite(progress) or not (0 <= progress <= 100):
             return False
         _total=int(getattr(task,'total_symbols',0) or len(task.symbols or []))
+        if not _total and (completed_symbols or success_symbols or failed_symbols or skipped_symbols or progress):
+            return False
         if _total and (completed_symbols>_total or success_symbols+failed_symbols+skipped_symbols>_total):
             return False
         task.completed_symbols = completed_symbols
@@ -366,6 +371,13 @@ class IncrementalUpdateRecorder:
             return False
         _total = int(getattr(task, 'total_symbols', 0) or len(task.symbols or []))
         _accounted = int(getattr(task,'success_symbols',0) or 0) + int(getattr(task,'skipped_symbols',0) or 0)
+        if _total == 0:
+            logger.error(f"complete_task空任务拒绝假完成: {task_id}")
+            task.status = UpdateStatus.FAILED
+            task.completed_at = datetime.now(); task.progress = 0.0
+            self._save_active_task(task); self._save_to_history(task, execution_time)
+            del self._active_tasks[task_id]
+            return False
         if _total > 0 and _accounted < _total and not getattr(task, 'failed_symbols', 0):
             logger.error(f"complete_task覆盖不足: {_accounted}/{_total} 不得COMPLETED")
             task.status = UpdateStatus.PARTIAL if _accounted else UpdateStatus.FAILED
@@ -566,9 +578,16 @@ class IncrementalUpdateRecorder:
             except Exception: pass
             _created = row[13]
             if isinstance(_created,str): _created = datetime.fromisoformat(_created)
+            try:
+                _syms=ast.literal_eval(row[4]) if isinstance(row[4],str) else row[4]
+                if not isinstance(_syms,(list,tuple)): raise ValueError('symbols非列表')
+                _sym_count=len(_syms)
+            except Exception:
+                self.last_history_dropped=getattr(self,'last_history_dropped',0)+1
+                continue  # 坏行隔离不整批崩
             history_item = UpdateHistoryItem(
                 id=row[0], task_name=row[2], update_type=row[3],
-                symbols_count=len(ast.literal_eval(row[4])),
+                symbols_count=_sym_count,
                 success_count=row[8], failed_count=row[9], skipped_count=row[10],
                 new_records_count=row[7], execution_time=row[12],
                 created_at=_created, status=_status)
@@ -598,6 +617,8 @@ class IncrementalUpdateRecorder:
         Returns:
             Dictionary with statistics
         """
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650):
+            raise ValueError('days须整数[1,3650]')
         start_date = datetime.now() - timedelta(days=days)
         query = """
         SELECT
@@ -609,12 +630,12 @@ class IncrementalUpdateRecorder:
             SUM(new_records_count) as total_records,
             AVG(execution_time) as avg_execution_time
         FROM incremental_update_history
-        WHERE created_at >= ?
+        WHERE created_at >= ? AND created_at <= ?
         GROUP BY update_type
         """
 
         with self.db_manager.get_connection(self.db_path) as conn:
-            results = conn.execute(query, (start_date,)).fetchall()
+            results = conn.execute(query, (start_date, datetime.now())).fetchall()
 
         stats = {
             'period_days': days,
@@ -638,13 +659,15 @@ class IncrementalUpdateRecorder:
             }
 
             stats['by_type'][row[0]] = type_stats
-            stats['total_tasks'] += row[1]
-            stats['total_success'] += row[2]
-            stats['total_failed'] += row[3]
-            stats['total_skipped'] += row[4]
-            stats['total_records'] += row[5]
-            stats['avg_execution_time'] = row[6]
-
+            stats['total_tasks'] += row[1] or 0
+            stats['total_success'] += row[2] or 0
+            stats['total_failed'] += row[3] or 0
+            stats['total_skipped'] += row[4] or 0
+            stats['total_records'] += row[5] or 0
+            if row[6] is not None and row[1]:
+                stats['avg_execution_time'] += float(row[6]) * row[1]
+        if stats['total_tasks']:
+            stats['avg_execution_time'] /= stats['total_tasks']  # 加权平均非最后一组覆盖
         return stats
 
     def get_active_task_by_status(self, status: UpdateStatus) -> List[UpdateTask]:

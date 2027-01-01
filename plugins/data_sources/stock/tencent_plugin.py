@@ -100,35 +100,43 @@ class TencentIntradayProvider:
                 df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='invalid_date'; return df
             if _req and trade_date and _req != trade_date:
                 df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='historical_date_unsupported'; df.attrs['trade_date']=trade_date; return df
-            if _req and not trade_date:
-                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='trade_date_unknown'; return df
-            base_date = trade_date or datetime.now().strftime('%Y%m%d')
+            if not trade_date:
+                # 缺交易日不伪造为今天(旧行冒充当日行情)
+                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='trade_date_unknown'; df.attrs['degraded']=True; return df
+            _today = datetime.now().strftime('%Y%m%d')
+            if trade_date > _today:
+                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='future_trade_date'; df.attrs['trade_date']=trade_date; df.attrs['degraded']=True; return df
+            base_date = trade_date
 
+            import math as _math
             records = []
+            _dropped = 0
+            _amount_estimated = False
             for hhmm, price_raw, vol_raw, amount_raw in rows:
                 try:
                     ts = datetime.strptime(f"{base_date}{hhmm}", '%Y%m%d%H%M')
-                except (ValueError, TypeError):
-                    continue
-                try:
                     price = float(price_raw)
-                except (TypeError, ValueError):
-                    continue
-                try:
                     vol = float(vol_raw)
-                except (TypeError, ValueError):
-                    vol = 0.0
+                except (ValueError, TypeError):
+                    _dropped += 1
+                    continue
+                if not (_math.isfinite(price) and price > 0
+                        and _math.isfinite(vol) and vol >= 0):
+                    _dropped += 1
+                    continue
                 amount = None
                 if amount_raw not in (None, ''):
                     try:
                         amount = float(amount_raw)
                     except (TypeError, ValueError):
                         amount = None
-                # 腾讯 vol 为手: 出口统一股; amount 近似按股算
-                # (旧 price*vol(手) 少 100 倍)
-                vol = vol * 100
+                    if amount is not None and not (_math.isfinite(amount) and amount >= 0):
+                        _dropped += 1
+                        continue
+                vol = vol * 100  # 手→股
                 if amount is None:
                     amount = round(price * vol, 2)
+                    _amount_estimated = True
                 records.append({'datetime': ts, 'price': price,
                                 'vol': vol, 'amount': amount})
 
@@ -166,6 +174,17 @@ class TencentIntradayProvider:
             prev_close = cls._parse_prev_close(payload, market + code)
             if prev_close is not None:
                 df.attrs['prev_close'] = prev_close
+            df.attrs['trade_date'] = base_date
+            if base_date != _today:
+                df.attrs['stale'] = True
+                df.attrs['as_of'] = base_date
+            if _dropped:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = True
+                df.attrs['dropped_rows'] = _dropped
+            if _amount_estimated:
+                df.attrs['amount_estimated'] = True
+                df.attrs['degraded'] = True
             logger.info("腾讯分时获取成功: %s %s %d 点", symbol, base_date, len(df))
             return df
 
@@ -194,15 +213,11 @@ class TencentIntradayProvider:
     @staticmethod
     def _normalize_symbol(symbol: str) -> tuple:
         """R3 single-source infer_market; unknown/empty -> (None, code)."""
-        from core.quant_rules import infer_market
-        raw = str(symbol or "").strip()
-        digits = "".join(ch for ch in raw if ch.isdigit())[-6:]
-        # 代码段本身可判定市场时以代码为准 (600000.SZ 后缀写错仍是沪市);
-        # 代码段不可判定时才信后缀/前缀
-        mkt = infer_market(digits) or infer_market(raw)
+        from core.symbol_identity import a_share_market_code
+        mkt, code = a_share_market_code(symbol)
         if mkt is None:
-            return None, digits
-        return mkt.lower(), digits
+            return None, ''
+        return mkt.lower(), code
 
     @staticmethod
     def _normalize_date(date: str) -> str:
@@ -227,11 +242,14 @@ class TencentIntradayProvider:
           - ["0931", "10.00", "1000", "10000"] (list)
         """
         try:
+            if not isinstance(payload, dict) or payload.get('code') not in (0, '0'):
+                return [], None
             node = payload['data'][code]['data']
             trade_date = node.get('date')
             raw_rows = node.get('data') or []
         except (KeyError, TypeError):
             return [], None
+        trade_date = TencentIntradayProvider._normalize_date(str(trade_date)) if trade_date else None
 
         rows = []
         for item in raw_rows:
@@ -261,7 +279,11 @@ class TencentIntradayProvider:
         try:
             qt = payload['data'][code]['qt'][code]
             if isinstance(qt, (list, tuple)) and len(qt) > 4:
-                return float(qt[4])
+                if str(qt[2]).strip() != code[2:]:
+                    return None  # qt 身份与请求标的不一致不采信
+                import math as _math
+                _v = float(qt[4])
+                return _v if _math.isfinite(_v) and _v > 0 else None
         except (KeyError, TypeError, ValueError, IndexError):
             pass
         return None
@@ -352,8 +374,8 @@ class TencentStockPlugin(IDataSourcePlugin):
             if ok:
                 try:
                     _payload = resp.json()
-                    _data = _payload.get('data') if isinstance(_payload, dict) else None
-                    ok = bool(_data)
+                    _rows, _td = TencentIntradayProvider._parse_payload(_payload, 'sh600519')
+                    ok = bool(_rows) and bool(_td) and _td <= datetime.now().strftime('%Y%m%d')
                 except Exception:
                     ok = False
             self._last_health_ok = ok; self._last_health_time = datetime.now()

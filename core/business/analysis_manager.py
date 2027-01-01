@@ -10,6 +10,7 @@ from loguru import logger
 - 分析报告
 """
 
+import math
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, timedelta
 from dataclasses import dataclass
@@ -431,24 +432,26 @@ class AnalysisManager:
         return signals
 
     def _generate_recommendation(self, signals: List[TechnicalSignal]) -> Tuple[str, float]:
-        """生成综合推荐"""
+        """生成综合推荐;strength 域校验[0,1]有限非bool,坏信号剔除,全坏未评估"""
         if not signals:
             return 'unknown', 0.0
-
-        # 计算买入和卖出信号的权重
-        buy_weight = sum(s.strength for s in signals if s.signal_type == 'buy')
-        sell_weight = sum(
-            s.strength for s in signals if s.signal_type == 'sell')
-
-        total_signals = len(
-            [s for s in signals if s.signal_type in ['buy', 'sell']])
-        if total_signals == 0:
-            return 'unknown', 0.0  # 无方向信号不编造hold置信
-
-        # 计算净权重
+        valid = []
+        for sig in signals:
+            if sig.signal_type not in ('buy', 'sell'):
+                continue
+            st = sig.strength
+            if (isinstance(st, bool) or not isinstance(st, (int, float))
+                    or not math.isfinite(st) or not (0.0 <= st <= 1.0)):
+                self.logger.warning(f"信号强度域外剔除: {sig.indicator} strength={st!r}")
+                continue
+            valid.append(sig)
+        if not valid:
+            return 'unknown', 0.0
+        buy_weight = sum(s.strength for s in valid if s.signal_type == 'buy')
+        sell_weight = sum(s.strength for s in valid if s.signal_type == 'sell')
+        total_signals = len(valid)
         net_weight = buy_weight - sell_weight
         max_weight = max(buy_weight, sell_weight)
-
         if net_weight > 1.5:
             return 'strong_buy', min(0.9, max_weight / total_signals)
         elif net_weight > 0.5:
@@ -461,30 +464,36 @@ class AnalysisManager:
             return 'hold', 0.5
 
     def _calculate_price_targets(self, df: pd.DataFrame, recommendation: str) -> Tuple[Optional[float], Optional[float]]:
-        """计算目标价和止损价"""
-        if df.empty:
+        """计算目标价和止损价;价格/波动率坏值 -> (None,None) degraded,止损不为负"""
+        if recommendation not in ('strong_buy', 'buy', 'strong_sell', 'sell'):
             return None, None
-
-        current_price = df['close'].iloc[-1]
-
-        # 计算近期波动率
-        returns = df['close'].pct_change().dropna()
-        volatility = returns.std() * np.sqrt(252)  # 年化波动率
-
-        if recommendation in ['strong_buy', 'buy']:
-            # 目标价：当前价格 + 1.5倍波动率
+        if df is None or df.empty or 'close' not in df.columns:
+            return None, None
+        try:
+            closes = pd.to_numeric(df['close'], errors='coerce')
+            current_price = closes.iloc[-1]
+            if (isinstance(current_price, bool) or pd.isna(current_price)
+                    or not math.isfinite(float(current_price)) or float(current_price) <= 0):
+                return None, None
+            current_price = float(current_price)
+            returns = closes.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+            if len(returns) < 2 or not np.isfinite(returns).all():
+                return None, None
+            volatility = float(returns.std() * np.sqrt(252))
+            if not math.isfinite(volatility) or volatility < 0:
+                return None, None
+        except Exception as e:
+            self.logger.warning(f"价格目标输入无效 degraded: {e}")
+            return None, None
+        if recommendation in ('strong_buy', 'buy'):
             target_price = current_price * (1 + volatility * 1.5)
-            # 止损价：当前价格 - 0.5倍波动率
             stop_loss = current_price * (1 - volatility * 0.5)
-        elif recommendation in ['strong_sell', 'sell']:
-            # 目标价：当前价格 - 1.5倍波动率
-            target_price = current_price * (1 - volatility * 1.5)
-            # 止损价：当前价格 + 0.5倍波动率
-            stop_loss = current_price * (1 + volatility * 0.5)
         else:
-            return None, None
-
-        return float(target_price), float(stop_loss)
+            target_price = current_price * (1 - volatility * 1.5)
+            stop_loss = current_price * (1 + volatility * 0.5)
+        target = float(target_price) if math.isfinite(target_price) and target_price > 0 else None
+        stop = float(stop_loss) if math.isfinite(stop_loss) and stop_loss > 0 else None
+        return target, stop
 
     def _generate_technical_summary(self, signals: List[TechnicalSignal],
                                     recommendation: str, confidence: float) -> str:

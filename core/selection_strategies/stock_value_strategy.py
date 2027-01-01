@@ -103,6 +103,9 @@ class StockValueStrategy(SelectionStrategyBase):
                     "total_assets": len(fundamental_data_list),
                     "filtered_assets": len(filtered_scores),
                     "selected_assets": len(selected_assets),
+                    "failed_assets": len(getattr(self,'last_failed_scores',[])),
+                    "failed_symbols": list(getattr(self,'last_failed_scores',[])),
+                    "degraded": bool(getattr(self,'last_failed_scores',[])),
                     "valuation_weight": self._valuation_weight,
                     "profitability_weight": self._profitability_weight,
                     "growth_weight": self._growth_weight
@@ -129,8 +132,8 @@ class StockValueStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否有效
         """
-        if criteria.asset_type != AssetType.STOCK_A:
-            logger.error(f"资产类型不匹配: 期望{AssetType.STOCK_A.value}, 实际{criteria.asset_type.value}")
+        if criteria is None or getattr(criteria,'asset_type',None) != AssetType.STOCK_A:
+            logger.error(f"资产类型不匹配: 期望{AssetType.STOCK_A.value}, 实际{getattr(getattr(criteria,'asset_type',None),'value',None)}")
             return False
 
         if criteria.strategy_type != StrategyType.VALUE:
@@ -145,6 +148,10 @@ class StockValueStrategy(SelectionStrategyBase):
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
+        if not SelectionStrategyBase.validate_criteria(self, criteria):
+            return False
+        if criteria.custom_params and not self._validate_custom_criteria(criteria.custom_params, {'min_pe_ratio','max_pe_ratio','min_pb_ratio','max_pb_ratio','min_roe','max_debt_ratio','min_revenue_growth','min_profit_growth'}):
+            return False
         return True
 
     def get_description(self) -> str:
@@ -219,6 +226,8 @@ class StockValueStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否符合标准
         """
+        if not self._validate_custom_criteria(custom_criteria, {'min_pe_ratio','max_pe_ratio','min_pb_ratio','max_pb_ratio','min_roe','max_debt_ratio','min_revenue_growth','min_profit_growth'}):
+            return False
         indicators = fundamental_data.get_key_indicators()
 
         if 'min_pe_ratio' in custom_criteria:

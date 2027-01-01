@@ -13,6 +13,30 @@ from datetime import datetime
 from dataclasses import dataclass, field
 
 from .base import BaseSignal, Signal
+
+def _validate_enhanced_params(p):
+    import math as _m
+    def _num(k):
+        v=p.get(k)
+        if isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v):
+            raise ValueError(f"EnhancedSignal 参数非法: {k}={v!r}")
+        return float(v)
+    if not (0 < _num('min_signal_strength') <= 1):
+        raise ValueError("min_signal_strength 须∈(0,1],零阈值会零强度发buy")
+    if not (0 <= _num('ml_weight') <= 1): raise ValueError("ml_weight 须∈[0,1]")
+    if not (0 <= _num('ml_threshold') <= 1): raise ValueError("ml_threshold 须∈[0,1]")
+    if not (0 <= _num('trend_strength') <= 1): raise ValueError("trend_strength 须∈[0,1]")
+    for k in ('n_fast','n_slow','n_signal','rsi_window','atr_period'):
+        v=p.get(k)
+        if isinstance(v,bool) or not isinstance(v,int) or v<=0:
+            raise ValueError(f"EnhancedSignal 周期须正整数: {k}={v!r}")
+    if p['n_fast']>=p['n_slow']: raise ValueError("n_fast 须<n_slow")
+    for k in ('rsi_buy_threshold','rsi_sell_threshold'):
+        if not (0 <= _num(k) <= 100): raise ValueError(f"{k} 须∈[0,100]")
+    if p['rsi_buy_threshold']>=p['rsi_sell_threshold']:
+        raise ValueError("rsi_buy_threshold 须<rsi_sell_threshold")
+    if not isinstance(p.get('ml_features',[]),(list,tuple)):
+        raise ValueError("ml_features 须为列表")
 from core.services.enhanced_indicator_service import EnhancedIndicatorService
 from loguru import logger
 
@@ -38,6 +62,32 @@ class SignalStrength:
             'total': self.total
         }
 
+
+def _axes_conflict(axes) -> bool:
+    """多时间轴逐行互核:任一轴与首轴长度/tz/逐行值不一致即冲突,
+    陈旧列不得被新鲜索引掩盖。"""
+    import pandas as _pd
+    if len(axes) < 2:
+        return False
+    def _norm(_s):
+        _d = _pd.DatetimeIndex(_s)
+        return _d.tz_convert('UTC').tz_localize(None) if _d.tz is not None else _d
+    _ref = _pd.DatetimeIndex(axes[0])
+    for _ax in axes[1:]:
+        _oth = _pd.DatetimeIndex(_ax)
+        if (_ref.tz is None) != (_oth.tz is None) or len(_ref) != len(_oth):
+            return True
+        if not (_norm(_ref).values == _norm(_oth).values).all():
+            return True
+    return False
+
+def _parse_axis(data, col):
+    import pandas as _pd
+    _dc = data[col]
+    if _pd.api.types.is_numeric_dtype(_dc) and not _pd.api.types.is_bool_dtype(_dc):
+        _txt = _dc.map(lambda _v: str(int(_v)) if _pd.notna(_v) and float(_v) == int(float(_v)) else str(_v))
+        return _pd.to_datetime(_txt, format='%Y%m%d', errors='coerce')
+    return _pd.to_datetime(_dc, errors='coerce')
 
 class EnhancedSignal(BaseSignal):
     """
@@ -71,8 +121,10 @@ class EnhancedSignal(BaseSignal):
             unknown = set(params) - set(default_params)
             if unknown:
                 raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
-            default_params.update(params)
+            default_params.update(__import__('copy').deepcopy(params))  # list 参数不留活引用
+        _validate_enhanced_params(default_params)
         
+        self._params = {}  # 清基类残留假参数(kdj/boll等Enhanced不消费)
         for key, value in default_params.items():
             self.set_param(key, value)
         
@@ -91,21 +143,78 @@ class EnhancedSignal(BaseSignal):
         except Exception:
             self._enhanced_indicator_service = EnhancedIndicatorService()
         
+        self.last_ml_error = None
+        self.last_ml_degraded = False
+        self.degraded = False
         # 加载机器学习模型
-        if self.get_param("enable_ml") and self.get_param("ml_model_path"):
-            self._load_ml_model()
+        if self.get_param("enable_ml"):
+            if self.get_param("ml_model_path"):
+                self._load_ml_model()
+            else:
+                self.last_ml_error = 'ml_enabled_without_model_path'
+                self.last_ml_degraded = True
+                self.degraded = True
+
+    _ALLOWED_PARAMS={'n_fast','n_slow','n_signal','rsi_window','rsi_buy_threshold','rsi_sell_threshold','trend_strength','min_signal_strength','atr_period','enable_ml','ml_model_path','ml_features','ml_threshold','ml_weight'}
+    def set_param(self, name, value):
+        if name not in self._ALLOWED_PARAMS:
+            raise ValueError(f"EnhancedSignal 未知参数: {name}")
+        if name=='enable_ml':
+            value=strict_bool(value)
+        _merged=dict(getattr(self,'_params',{}) or {})
+        # 初始化阶段参数未齐时只校验已知键的单值域,齐后全量校验
+        _merged[name]=value
+        _required={'min_signal_strength','ml_weight','ml_threshold','trend_strength','n_fast','n_slow','n_signal','rsi_window','atr_period','rsi_buy_threshold','rsi_sell_threshold'}
+        if _required.issubset(_merged):
+            _validate_enhanced_params(_merged)
+        super().set_param(name, value)
+        # 初始化完成后改 enable_ml/ml_model_path 须真加载或标 degraded,
+        # 不得静默退化纯技术信号(__init__ 阶段 ml_model 属性未建则跳过)
+        if name in ('enable_ml', 'ml_model_path') and hasattr(self, 'ml_model'):
+            if strict_bool(self._params.get('enable_ml')):
+                self._load_ml_model()
+            else:
+                self.last_ml_degraded = False
+                self.last_ml_error = None
+                if str(getattr(self, 'last_error', '') or '').startswith('ml_'):
+                    self.last_error = None; self.degraded = False
+
+    def _refresh_ml_degraded(self):
+        """enable_ml无模型/加载失败的degraded入口不得清掉:
+        入口重置degraded后按ML状态重标。"""
+        if strict_bool(self.get_param("enable_ml")) and (
+                getattr(self, 'ml_model', None) is None
+                or getattr(self, 'last_ml_degraded', False)):
+            self.last_ml_degraded = True
+            if not getattr(self, 'last_ml_error', None):
+                self.last_ml_error = 'ml_enabled_without_model'
+            self.degraded = True
+            if not getattr(self, 'last_error', None):
+                self.last_error = self.last_ml_error
+            return True
+        return False
 
     def _load_ml_model(self):
         """加载机器学习模型"""
         try:
             import joblib
             model_path = self.get_param("ml_model_path")
-            if model_path:
-                self.ml_model = joblib.load(model_path)
-                logger.info(f"成功加载机器学习模型: {model_path}")
+            if not model_path:
+                self.ml_model = None
+                self.last_ml_error = 'ml_enabled_without_model_path'
+                self.last_ml_degraded = True
+                self.degraded = True
+                return
+            self.ml_model = joblib.load(model_path)
+            self.last_ml_error = None
+            self.last_ml_degraded = False
+            logger.info(f"成功加载机器学习模型: {model_path}")
         except Exception as e:
             logger.warning(f"加载机器学习模型失败: {str(e)}")
             self.ml_model = None
+            self.last_ml_error = f'ml_load_failed:{e}'
+            self.last_ml_degraded = True
+            self.degraded = True
 
     def _calculate_ml_signal(self, data: pd.DataFrame) -> float:
         """计算机器学习信号"""
@@ -121,12 +230,37 @@ class EnhancedSignal(BaseSignal):
             
             # 获取最后一个时间点的预测
             latest_features = features[-1:] if len(features) > 1 else features
-            prediction = self.ml_model.predict_proba(latest_features)[:, 1]
+            _proba = self.ml_model.predict_proba(latest_features)
+            _proba = np.asarray(_proba, dtype=float)
+            if _proba.ndim != 2 or _proba.shape[1] < 2:
+                self.last_ml_error = 'ml_proba_shape_invalid'
+                self.last_ml_degraded = True
+                return 0.0
+            _classes = list(getattr(self.ml_model, 'classes_', [0, 1]))
+            if len(set(map(repr,_classes))) != len(_classes) or len(_classes) != _proba.shape[1]:
+                self.last_ml_error = 'ml_classes_mismatch'; self.last_ml_degraded = True
+                return 0.0
+            if not np.isfinite(_proba).all() or (_proba < 0).any() or (_proba > 1).any() \
+                    or not np.allclose(_proba.sum(axis=1), 1.0, atol=1e-3):
+                self.last_ml_error = 'ml_proba_not_distribution'; self.last_ml_degraded = True
+                return 0.0
+            _pos = None
+            for _i, _c in enumerate(_classes):
+                _cn = _c.item() if hasattr(_c,'item') else _c
+                if _cn is True or (isinstance(_cn,(int,float)) and not isinstance(_cn,bool) and _cn == 1) \
+                        or (isinstance(_cn,str) and _cn.lower() in ('buy','long','positive','up')):
+                    _pos = _i; break
+            if _pos is None or _pos >= _proba.shape[1]:
+                # classes_无正类:第1列语义任意,不得把强买入读成弱信号
+                self.last_ml_error = f'ml_positive_class_missing:{_classes!r}'
+                self.last_ml_degraded = True
+                return 0.0
+            prediction = _proba[:, _pos]
             
             import math as _m
             _p = float(prediction[-1])
             _thr = self.get_param("ml_threshold")
-            if not _m.isfinite(_p) or isinstance(_thr, bool) \
+            if not _m.isfinite(_p) or not (0.0 <= _p <= 1.0) or isinstance(_thr, bool) \
                     or not isinstance(_thr, (int, float)) or not _m.isfinite(_thr):
                 self.last_ml_error = f'ml_prediction_non_finite:{_p!r}'
                 self.last_ml_degraded = True
@@ -153,26 +287,34 @@ class EnhancedSignal(BaseSignal):
             
             for feature_name in ml_features:
                 if feature_name == "close":
-                    features.append(data['close'].values)
-                elif feature_name == "volume" and 'volume' in data.columns:
-                    features.append(data['volume'].values)
+                    features.append(np.asarray(data['close'].values,dtype=float))
+                elif feature_name == "volume":
+                    if 'volume' not in data.columns:
+                        raise ValueError("ml_features 含 volume 但数据无 volume 列")
+                    features.append(np.asarray(data['volume'].values,dtype=float))
                 elif feature_name == "rsi":
                     rsi = self._enhanced_indicator_service.calculate_indicator(
                         'RSI', data, {'period': self.get_param("rsi_window")}
                     )
-                    if rsi is not None and not rsi.empty:
-                        features.append(rsi.values)
-                # 可扩展更多特征
-            
+                    if rsi is None or rsi.empty:
+                        raise ValueError("ml_features rsi 计算为空")
+                    features.append(np.asarray(rsi.values,dtype=float))
+                else:
+                    raise ValueError(f"未知 ml_feature 静默少列拒绝: {feature_name!r}")
             if not features:
                 return None
-                
-            # 确保所有特征长度一致
+            # 尾部对齐:最新bar必须对应最新特征,禁止从头截断拿陈旧行预测
             min_length = min(len(f) for f in features)
-            features = [f[:min_length] for f in features]
+            if min_length==0: return None
+            features = [f[-min_length:] for f in features]
+            _arr=np.column_stack(features)
+            if not np.isfinite(_arr[-1]).all():
+                raise ValueError("最新特征含NaN/Inf拒绝预测")
             
             return np.column_stack(features)
             
+        except ValueError:
+            raise  # 未知特征/缺列拒绝,不静默少列
         except Exception as e:
             logger.warning(f"准备机器学习特征失败: {str(e)}")
             return None
@@ -189,6 +331,21 @@ class EnhancedSignal(BaseSignal):
         cloned._prev_macd_state = self._prev_macd_state
         cloned._prev_ma_state = self._prev_ma_state
         cloned.ml_model = self.ml_model
+        cloned.last_ml_error = getattr(self, 'last_ml_error', None)
+        cloned.last_ml_degraded = bool(getattr(self, 'last_ml_degraded', False))
+        if cloned.get_param("enable_ml") and cloned.ml_model is None:
+            cloned.last_ml_degraded = True
+            cloned.last_ml_error = cloned.last_ml_error or 'ml_enabled_without_model'
+        cloned.degraded = bool(getattr(self, 'degraded', False)) or cloned.last_ml_degraded
+        # 状态身份与 last_signal/history 同步复制,克隆后换标的重置逻辑不串号
+        cloned._state_symbol = getattr(self, '_state_symbol', None)
+        cloned._buy_signals = __import__('copy').deepcopy(getattr(self, '_buy_signals', []))
+        cloned._sell_signals = __import__('copy').deepcopy(getattr(self, '_sell_signals', []))
+        cloned._buy_signal_times = __import__('copy').deepcopy(getattr(self, '_buy_signal_times', []))
+        cloned._sell_signal_times = __import__('copy').deepcopy(getattr(self, '_sell_signal_times', []))
+        cloned.last_error = getattr(self, 'last_error', None)
+        cloned.partial = bool(getattr(self, 'partial', False))
+        cloned.last_volatility_error = getattr(self, 'last_volatility_error', None)
         return cloned
 
     # ---- 统一信号序列: 实时与批量共用同一实现 (旧版两套 RSI/EMA 口径漂移,
@@ -219,8 +376,9 @@ class EnhancedSignal(BaseSignal):
             g, d = _cross(a, b)
             base[g] += 0.3; base[d] -= 0.3
         rsi_v = rsi.values
-        base[np.nan_to_num(rsi_v, nan=50.0) < self.get_param("rsi_buy_threshold", 30)] += 0.2
-        base[np.nan_to_num(rsi_v, nan=50.0) > self.get_param("rsi_sell_threshold", 70)] -= 0.2
+        _rsi_ok = np.isfinite(rsi_v)  # RSI 未就绪 NaN 不填 50 中性发信号
+        base[_rsi_ok & (rsi_v < self.get_param("rsi_buy_threshold", 30))] += 0.2
+        base[_rsi_ok & (rsi_v > self.get_param("rsi_sell_threshold", 70))] -= 0.2
         # market regime 当根计算 (close vs ma_slow), 实时/批量一致
         rel = ((close - ma_slow) / ma_slow).values
         ts = self.get_param("trend_strength", 0.02)
@@ -228,10 +386,10 @@ class EnhancedSignal(BaseSignal):
         mult = np.where(np.isnan(rel), 1.0, mult)
         ml_w = float(self.get_param("ml_weight", 0.2))
         final = base * (1 - ml_w) * mult
-        if self.get_param("enable_ml") and self.ml_model and n:
-            final[-1] += self._calculate_ml_signal(data) * ml_w
-            if getattr(self, 'last_ml_degraded', False):
-                self.degraded = True
+        if self.get_param("enable_ml") and n:
+            if self.ml_model:
+                final[-1] += self._calculate_ml_signal(data) * ml_w
+            self._refresh_ml_degraded()
         self._last_regime = ("bullish" if rel[-1] > ts else
                              "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "unknown"
         return final
@@ -243,6 +401,11 @@ class EnhancedSignal(BaseSignal):
         signal_strength = float(series[-1])
         self.market_regime = getattr(self, '_last_regime', 'unknown')
         self.volatility = self._calculate_volatility_pandas(data)
+        if self.volatility is None:
+            # 未评估不假完整:atr_period=1/样本不足时 volatility=None 须披露
+            self.degraded = True; self.partial = True
+            if not getattr(self, 'last_error', None):
+                self.last_error = f"volatility_unassessed:{getattr(self, 'last_volatility_error', None)}"
         timestamp = data.index[-1]
         thr = float(self.get_param("min_signal_strength", 0.4))
         # 状态跃迁才记录; 回到中性重置 last_signal (旧版不重置, 一次买入后
@@ -275,33 +438,196 @@ class EnhancedSignal(BaseSignal):
             self.last_volatility_error = str(e)
             return None
 
-    def calculate_signal(self, data: pd.DataFrame) -> Dict[str, Any]:
+    def _close_guard(self, data) -> bool:
+        try:
+            _c = data['close']
+            if _c.dtype == bool or (_c.dtype==object and _c.map(lambda v: isinstance(v,bool)).any()):
+                return False
+            _v = _c.astype(float)
+            return bool(np.isfinite(_v.values).all() and (_v > 0).all())
+        except Exception:
+            return False
+
+    def _entry_guard(self, data, symbol=""):
+        """入口守卫:身份唯一确定+全身份列互核+时间轴可解析/单调/无重复/不未来。
+        返回(symbol, error);error非None时调用方须降级拒发。换标的重置状态防串号。"""
+        self.last_error = None; self.degraded = False; self.partial = False
+        self._refresh_ml_degraded()
+        if data is None or len(data) == 0:
+            return symbol, 'insufficient_data'
+        if not symbol:
+            for _ic in ('symbol', 'stock_code', 'code', 'ts_code'):
+                if _ic in data.columns:
+                    _vals = [str(v).strip() for v in data[_ic].dropna().unique() if str(v).strip()]
+                    if len(_vals) == 1:
+                        symbol = _vals[0]; break
+                    if len(_vals) > 1:
+                        return symbol, 'identity_panel_rejected'
+            if not symbol:
+                return symbol, 'symbol_missing'
+        if getattr(self, '_state_symbol', None) not in (None, symbol):
+            self.last_signal = 0; self.signal_history = []
+            self._prev_macd_state = None; self._prev_ma_state = None
+        self._state_symbol = symbol
+        try:
+            import pandas as _pd
+            _axes = []
+            if isinstance(data.index, _pd.DatetimeIndex):
+                _axes.append(_pd.Series(data.index))
+            for _dc in ('timestamp', 'datetime', 'date', 'trade_date'):
+                if _dc in data.columns:
+                    _axes.append(_parse_axis(data, _dc))
+            if not _axes:
+                return symbol, 'no_datetime_axis'
+            if _axes_conflict(_axes):
+                return symbol, 'datetime_axes_conflict'
+            for _ax in _axes:
+                if _ax.isna().any() or _ax.duplicated().any() or not _ax.is_monotonic_increasing:
+                    return symbol, 'datetime_axis_invalid'
+                _mx = _pd.Timestamp(_ax.max())
+                _now = _pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else _pd.Timestamp.now()
+                if _mx > _now + _pd.Timedelta(hours=1):
+                    return symbol, 'future_timestamp'
+            from core.symbol_identity import validate_identity_columns
+            validate_identity_columns(data, expected=symbol)
+        except Exception as _e:
+            return symbol, f'entry_guard:{_e}'
+        return symbol, None
+
+    def calculate_signal(self, data: pd.DataFrame, symbol: str = "") -> Dict[str, Any]:
         if data is None or data.empty:
             raise ValueError("EnhancedSignal: empty data")
+        symbol, _err = self._entry_guard(data, symbol)
+        _stale = False
+        if _err is None:
+            # 实时入口陈旧披露:末根超7天标degraded/stale_data不冒充新鲜
+            # (值仍返回供回测等价性,下游须认degraded;未来/panel/无身份才是硬拒)
+            try:
+                import pandas as _pd
+                # 全时间轴统一_parse_axis(数值YYYYMMDD不裸解析成1970),取最差
+                _lasts = []
+                if isinstance(data.index, _pd.DatetimeIndex):
+                    _lasts.append(_pd.Timestamp(data.index.max()))
+                for _dc in ('timestamp', 'datetime', 'date', 'trade_date'):
+                    if _dc in data.columns:
+                        _lasts.append(_pd.Timestamp(_parse_axis(data, _dc).max()))
+                for _last in _lasts:
+                    if _pd.isna(_last):
+                        _stale = True; continue
+                    _now = _pd.Timestamp.now(tz=_last.tzinfo) if _last.tzinfo is not None else _pd.Timestamp.now()
+                    if _now - _last > _pd.Timedelta(days=7):
+                        _stale = True
+            except Exception:
+                _stale = True
+        if _err is not None:
+            self.degraded = True; self.last_error = _err
+            return {"signal": 0.0, "degraded": True, "last_error": _err,
+                    "volatility": None, "info": {"current_signal": 0.0,
+                    "timestamp": data.index[-1], "data_points": len(data),
+                    "market_regime": "unknown", "symbol": symbol,
+                    "min_signal_strength": self.get_param("min_signal_strength")}}
+        if not self._close_guard(data):
+            self.degraded = True; self.last_error = 'non_finite_or_nonpositive_close'
+            return {"signal": 0.0, "degraded": True, "last_error": self.last_error,
+                    "volatility": None, "info": {"current_signal": 0.0,
+                    "timestamp": data.index[-1], "data_points": len(data),
+                    "market_regime": "unknown",
+                    "min_signal_strength": self.get_param("min_signal_strength")}}
+        import math as _m
+        _thr=self.get_param("min_signal_strength",0.4)
+        if isinstance(_thr,bool) or not isinstance(_thr,(int,float)) or not _m.isfinite(_thr) or not (0<_thr<=1):
+            self.degraded=True; self.last_error='invalid_threshold'
+            return {"signal": 0.0, "degraded": True, "last_error": self.last_error,
+                    "volatility": None, "info": {"current_signal":0.0,"timestamp":data.index[-1],
+                    "data_points":len(data),"market_regime":"unknown","min_signal_strength":_thr}}
         value = self._calculate(data)
+        self._refresh_ml_degraded()
+        if _stale:
+            self.degraded = True
+            if not self.last_error:
+                self.last_error = 'stale_data'
         return {"signal": value, "degraded": bool(getattr(self, 'degraded', False)),
+                "partial": bool(getattr(self, 'partial', False)),
                 "last_error": getattr(self, 'last_error', None),
                 "volatility": self.volatility,
                 "info": {"current_signal": value, "timestamp": data.index[-1],
                          "data_points": len(data), "market_regime": self.market_regime,
                          "min_signal_strength": self.get_param("min_signal_strength")}}
 
-    def calculate_signals_batch(self, data: pd.DataFrame) -> np.ndarray:
+    def calculate_signals_batch(self, data: pd.DataFrame, symbol: str = "") -> np.ndarray:
         """批量信号序列, 与逐根 _calculate(data.iloc[:i+1]) 末值等价 (ML 除外:
         ML 只对最后一根预测, 历史根不回填)。"""
         if data is None or data.empty:
             return np.array([], dtype=np.float64)
-        return self._signal_series(data)
+        _sym, _err = self._entry_guard(data, symbol)
+        if _err is not None:
+            self.degraded = True; self.last_error = _err
+            return np.zeros(len(data), dtype=np.float64)
+        if not self._close_guard(data):
+            self.degraded = True; self.last_error = 'non_finite_or_nonpositive_close'
+            return np.zeros(len(data), dtype=np.float64)
+        _out = self._signal_series(data)
+        self._refresh_ml_degraded()
+        return _out
 
     def calculate(self, data: pd.DataFrame, symbol: str = ""):
         """信号列表入口 (工厂 calculate_signals 走此路; 旧版继承基类
         _check_buy_signal 恒 None, enhanced 永远返回空列表)。只发状态跃迁。"""
         self.last_error = None; self.degraded = False; self.partial = False
+        self._refresh_ml_degraded()
+        if symbol and getattr(self,'_state_symbol',None) not in (None,symbol):
+            self.last_signal=0; self.signal_history=[]; self._prev_macd_state=None; self._prev_ma_state=None
+        if symbol: self._state_symbol=symbol
         if data is None or len(data) == 0:
             self.last_error = 'insufficient_data'; self.degraded = True
             return []
+        # 身份:空symbol须能从身份列唯一确定,否则信号无身份拒绝
+        if not symbol:
+            for _ic in ('symbol','stock_code','code','ts_code'):
+                if _ic in data.columns:
+                    _vals = [str(v).strip() for v in data[_ic].dropna().unique() if str(v).strip()]
+                    if len(_vals) == 1:
+                        symbol = _vals[0]; break
+            if not symbol:
+                self.last_error = 'symbol_missing'; self.degraded = True
+                return []
+            self._state_symbol = symbol
+        # 时间轴:须可解析/单调/无重复/不未来(tz-aware按其时区比);无日期轴降级不崩
         try:
-            series = self.calculate_signals_batch(data)
+            import pandas as _pd
+            _axes = []
+            if isinstance(data.index, _pd.DatetimeIndex):
+                _axes.append(_pd.Series(data.index))
+            for _dc in ('timestamp','datetime','date','trade_date'):
+                if _dc in data.columns:
+                    _axes.append(_parse_axis(data, _dc))
+            if not _axes:
+                self.last_error = 'no_datetime_axis'; self.degraded = True
+                return []
+            if _axes_conflict(_axes):
+                self.last_error = 'datetime_axes_conflict'; self.degraded = True
+                return []
+            for _ax in _axes:
+                if _ax.isna().any() or _ax.duplicated().any() or not _ax.is_monotonic_increasing:
+                    self.last_error = 'datetime_axis_invalid'; self.degraded = True
+                    return []
+                _mx = _pd.Timestamp(_ax.max())
+                _now = _pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else _pd.Timestamp.now()
+                if _mx > _now + _pd.Timedelta(hours=1):
+                    self.last_error = 'future_timestamp'; self.degraded = True
+                    return []
+        except Exception as _te:
+            self.last_error = f'datetime_axis_error:{_te}'; self.degraded = True
+            return []
+        try:
+            from core.symbol_identity import validate_identity_columns
+            validate_identity_columns(data, expected=symbol or None)
+            if data['close'].dtype == bool or (data['close'].dtype==object and data['close'].map(lambda v: isinstance(v,bool)).any()):
+                raise ValueError('bool_close')
+            _close = data['close'].astype(float)
+            if not np.isfinite(_close.values).all() or (_close <= 0).any():
+                raise ValueError('non_finite_or_nonpositive_close')
+            series = self.calculate_signals_batch(data, symbol)
         except Exception as e:
             self.last_error = str(e); self.degraded = True
             return []
@@ -312,32 +638,63 @@ class EnhancedSignal(BaseSignal):
             return []
         if getattr(self, 'last_ml_degraded', False):
             self.degraded = True
+        # 时间戳取已校验时间轴(DatetimeIndex优先,否则日期列),不用RangeIndex冒充
+        import pandas as _pd3
+        if isinstance(data.index, _pd3.DatetimeIndex):
+            _ts_axis = _pd3.Series(data.index)
+        else:
+            _ts_axis = next(_parse_axis(data, _dc)
+                            for _dc in ('timestamp', 'datetime', 'date', 'trade_date')
+                            if _dc in data.columns)
+        # 陈旧披露与calculate_signal一致:末根超7天标degraded/stale_data
+        try:
+            _last_ts = _pd3.Timestamp(_ts_axis.max())
+            _now_ts = _pd3.Timestamp.now(tz=_last_ts.tzinfo) if _last_ts.tzinfo is not None else _pd3.Timestamp.now()
+            if _pd3.isna(_last_ts) or _now_ts - _last_ts > _pd3.Timedelta(days=7):
+                self.degraded = True
+                if not self.last_error:
+                    self.last_error = 'stale_data'
+        except Exception:
+            self.degraded = True
+            if not self.last_error:
+                self.last_error = 'stale_data'
         out, state = [], 0
         for i, v in enumerate(series):
             if v is None or not _m.isfinite(float(v)):
                 self.partial = True; continue
             cur = 1 if v >= thr else -1 if v <= -thr else 0
             if cur != 0 and cur != state:
-                out.append(Signal(symbol=symbol, timestamp=data.index[i],
+                out.append(Signal(symbol=symbol, timestamp=_ts_axis.iloc[i],
                                   signal_type='buy' if cur > 0 else 'sell',
                                   price=float(data['close'].iloc[i]),
                                   strength=min(abs(float(v)), 1.0),
                                   confidence=min(abs(float(v)), 1.0),
+                                  confidence_calibrated=False,
+                                  confidence_source='strength_uncalibrated',
+                                  metadata={'confidence_source': 'strength_uncalibrated',
+                                            'confidence_calibrated': False},
                                   reason='EnhancedSignal state transition'))
             state = cur
         return out
 
     def update_params(self, **params):
-        unknown = set(params) - set(self._params)
+        unknown = set(params) - self._ALLOWED_PARAMS
         if unknown:
             raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
         import math as _m
+        _merged=dict(self._params); _merged.update(params); _validate_enhanced_params(_merged)
         for key, value in params.items():
             if isinstance(value,bool) and not isinstance(self._params.get(key),bool):
                 raise ValueError(f"EnhancedSignal 参数类型非法: {key}")
             if isinstance(value,(int,float)) and not _m.isfinite(value):
                 raise ValueError(f"EnhancedSignal 参数非有限: {key}={value!r}")
         for key, value in params.items():
-            self._params[key] = strict_bool(value) if key == 'enable_ml' else value
-        if ("ml_model_path" in params or "enable_ml" in params) and strict_bool(self._params.get('enable_ml')):
-            self._load_ml_model()
+            self._params[key] = strict_bool(value) if key == 'enable_ml' else __import__('copy').deepcopy(value)
+        if "ml_model_path" in params or "enable_ml" in params:
+            if strict_bool(self._params.get('enable_ml')):
+                self._load_ml_model()
+            else:
+                self.last_ml_degraded = False
+                self.last_ml_error = None
+                if str(getattr(self, 'last_error', '') or '').startswith('ml_'):
+                    self.last_error = None; self.degraded = False

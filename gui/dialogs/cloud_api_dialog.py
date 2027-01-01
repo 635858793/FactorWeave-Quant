@@ -168,11 +168,11 @@ class CloudApiDialog(BaseDialog):
         self.rate_limit_spin.setSuffix("请求/分钟")
         advanced_layout.addRow("速率限制:", self.rate_limit_spin)
 
-        self.enable_cache_check = QCheckBox("启用响应缓存")
+        self.enable_cache_check = QCheckBox("启用响应缓存（未接入）"); self.enable_cache_check.setEnabled(False)
         self.enable_cache_check.setChecked(True)
         advanced_layout.addRow(self.enable_cache_check)
 
-        self.enable_compression_check = QCheckBox("启用数据压缩")
+        self.enable_compression_check = QCheckBox("启用数据压缩（未接入）"); self.enable_compression_check.setEnabled(False)
         self.enable_compression_check.setChecked(True)
         advanced_layout.addRow(self.enable_compression_check)
 
@@ -280,7 +280,7 @@ class CloudApiDialog(BaseDialog):
             self.sync_data_types.addItem(item)
         sync_settings_layout.addRow("同步数据类型:", self.sync_data_types)
 
-        self.auto_sync_check = QCheckBox("启用自动同步")
+        self.auto_sync_check = QCheckBox("启用自动同步（未接入）"); self.auto_sync_check.setEnabled(False)
         self.auto_sync_check.setChecked(True)
         sync_settings_layout.addRow(self.auto_sync_check)
 

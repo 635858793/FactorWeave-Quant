@@ -1057,7 +1057,8 @@ def initialize_enhanced_performance_bridge(auto_start: bool = True) -> EnhancedP
     """初始化增强版性能数据桥接器"""
     bridge = get_enhanced_performance_bridge()
 
-    if auto_start:
+    from core.bool_parsing import strict_bool as _sb_ebridge
+    if _sb_ebridge(auto_start):
         bridge.start_enhanced_monitoring()
 
     logger.info("增强版性能数据桥接器初始化完成")

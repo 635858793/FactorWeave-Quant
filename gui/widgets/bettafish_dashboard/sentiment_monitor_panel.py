@@ -361,25 +361,25 @@ class SentimentMonitorPanel(QWidget):
         overall_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         overall_gauge, overall_label = getattr(self, '\u6574\u4f53\u8206\u60c5_gauge')
         overall_gauge.setValue(overall_value)
-        overall_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
+        overall_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
 
         _v=self._sentiment_data.get('market_sentiment')
         market_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         market_gauge, market_label = getattr(self, '\u5e02\u573a\u60c5\u7eea_gauge')
         market_gauge.setValue(market_value)
-        market_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
+        market_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
 
         _v=self._sentiment_data.get('social_sentiment')
         social_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         social_gauge, social_label = getattr(self, '\u793e\u4ea4\u8206\u60c5_gauge')
         social_gauge.setValue(social_value)
-        social_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
+        social_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
 
         _v=self._sentiment_data.get('news_sentiment')
         news_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
         news_gauge, news_label = getattr(self, '\u65b0\u95fb\u8206\u60c5_gauge')
         news_gauge.setValue(news_value)
-        news_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
+        news_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
 
     def _update_chart(self):
         """更新舆情图表"""

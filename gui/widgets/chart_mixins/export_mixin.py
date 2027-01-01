@@ -152,9 +152,12 @@ class ExportMixin:
             if file_path.endswith('.csv'):
                 signals_df.to_csv(file_path, index=False, encoding='utf-8-sig')
             elif file_path.endswith('.json'):
-                signals_df.to_json(
-                    file_path, orient='records', date_format='iso')
-
+                signals_df.to_json(file_path, orient='records', date_format='iso')
+            else:
+                QMessageBox.warning(self,"错误","不支持的导出扩展名,未写文件"); return False
+            import os as _os
+            if not (_os.path.isfile(file_path) and _os.path.getsize(file_path)>0):
+                return False
             logger.info(f"信号数据已导出到: {file_path}")
             return True
 
@@ -196,12 +199,14 @@ class ExportMixin:
             patterns_df = pd.DataFrame(pattern_data)
 
             if file_path.endswith('.csv'):
-                patterns_df.to_csv(file_path, index=False,
-                                   encoding='utf-8-sig')
+                patterns_df.to_csv(file_path, index=False, encoding='utf-8-sig')
             elif file_path.endswith('.json'):
-                patterns_df.to_json(
-                    file_path, orient='records', date_format='iso')
-
+                patterns_df.to_json(file_path, orient='records', date_format='iso')
+            else:
+                QMessageBox.warning(self,"错误","不支持的导出扩展名,未写文件"); return False
+            import os as _os
+            if not (_os.path.isfile(file_path) and _os.path.getsize(file_path)>0):
+                return False
             logger.info(f"形态数据已导出到: {file_path}")
             return True
 
@@ -261,21 +266,27 @@ class ExportMixin:
             with open(file_path, 'r', encoding='utf-8') as f:
                 template_data = json.load(f)
 
-            # 应用模板配置
+            if not isinstance(template_data, dict):
+                QMessageBox.warning(self,"错误","模板格式非法"); return False
             if 'period' in template_data:
+                if template_data['period'] not in ('1m','5m','15m','30m','60m','D','W','M','daily','weekly','monthly'):
+                    QMessageBox.warning(self,"错误","模板周期非法"); return False
                 self.current_period = template_data['period']
-
             if 'indicators' in template_data:
+                if not isinstance(template_data['indicators'], list):
+                    QMessageBox.warning(self,"错误","模板指标非法"); return False
                 self.active_indicators = template_data['indicators']
-
             if 'theme' in template_data and hasattr(self, 'theme_manager'):
                 self.theme_manager.set_theme(template_data['theme'])
-
             if 'zoom_level' in template_data:
-                self._zoom_level = template_data['zoom_level']
-
+                import math as _m
+                _z=template_data['zoom_level']
+                if isinstance(_z,bool) or not isinstance(_z,(int,float)) or not _m.isfinite(_z) or not (0.1<=_z<=10):
+                    QMessageBox.warning(self,"错误","模板缩放非法"); return False
+                self._zoom_level = _z
             if 'crosshair_enabled' in template_data:
-                self.crosshair_enabled = template_data['crosshair_enabled']
+                from core.bool_parsing import strict_bool
+                self.crosshair_enabled = strict_bool(template_data['crosshair_enabled'])
 
             # 重新绘制图表（R267: 使用完整数据源）
             if hasattr(self, 'current_kdata') and self.current_kdata is not None:
@@ -312,8 +323,13 @@ class ExportMixin:
             if file_path.endswith('.html'):
                 self._export_html_report(file_path, report_data)
             elif file_path.endswith('.pdf'):
-                self._export_pdf_report(file_path, report_data)
-
+                QMessageBox.warning(self,"提示","PDF导出未实现,请选HTML导出")
+                return False
+            else:
+                QMessageBox.warning(self,"错误","不支持的导出扩展名,未写文件"); return False
+            import os as _os
+            if not (_os.path.isfile(file_path) and _os.path.getsize(file_path)>0):
+                return False
             logger.info(f"分析报告已导出到: {file_path}")
             return True
 
@@ -406,7 +422,7 @@ class ExportMixin:
             <div class="section">
                 <h2>技术指标</h2>
                 <ul>
-                    {"".join([f"<li>{ind['name']} - {ind['params']}</li>" for ind in report_data['indicators']])}
+                    {"".join([f"<li>{__import__('html').escape(str(ind['name']))} - {__import__('html').escape(str(ind['params']))}</li>" for ind in report_data['indicators']])}
                 </ul>
             </div>
             

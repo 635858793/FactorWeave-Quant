@@ -249,7 +249,7 @@ class ConfigRecommendationEngine:
             logger.error(f"加载历史性能数据失败: {e}")
             self.historical_data = pd.DataFrame()
 
-    def _prepare_features(self, data: pd.DataFrame) -> Tuple[np.ndarray, Dict[str, Any]]:
+    def _prepare_features(self, data: pd.DataFrame, fit: bool = False) -> Tuple[np.ndarray, Dict[str, Any]]:
         """准备机器学习特征"""
         try:
             # 基础特征
@@ -263,7 +263,11 @@ class ConfigRecommendationEngine:
                 _num = pd.to_numeric(_col, errors='coerce')
                 self.last_missing_feature_cells = getattr(self,'last_missing_feature_cells',0) + int(_num.isna().sum())
                 _med = _num.median()
-                features.append(_num.fillna(_med if _med == _med else 0).values.reshape(-1, 1))  # 缺失用中位数不用不可能的0配置
+                if fit and _med == _med:
+                    if not hasattr(self, '_feature_medians'): self._feature_medians = {}
+                    self._feature_medians[feature] = float(_med)
+                _fill = getattr(self, '_feature_medians', {}).get(feature, _med)
+                features.append(_num.fillna(_fill if _fill == _fill else 0).values.reshape(-1, 1))
                 feature_names.append(feature)
             
             # 分类特征编码
@@ -275,16 +279,15 @@ class ConfigRecommendationEngine:
                     if feature not in self.label_encoders:
                         self.label_encoders[feature] = LabelEncoder()
                     
-                    # 处理未见过的类别
-                    unique_values = data[feature].dropna().unique()
-                    try:
-                        encoded_values = self.label_encoders[feature].transform(data[feature].fillna('unknown'))
-                    except (ValueError, AttributeError):
-                        # 处理新类别；编码器未训练时无 classes_（无历史数据实测）
-                        existing = list(getattr(self.label_encoders[feature], 'classes_', []))
-                        all_classes = existing + [v for v in unique_values if v not in existing] + ['unknown']
-                        self.label_encoders[feature].fit(all_classes)
-                        encoded_values = self.label_encoders[feature].transform(data[feature].fillna('unknown'))
+                    _vals = data[feature].fillna('unknown').astype(str)
+                    _enc = self.label_encoders[feature]
+                    if fit or not hasattr(_enc, 'classes_'):
+                        _classes = sorted(set(_vals.unique()) | {'unknown'})
+                        _enc.fit(_classes)
+                    _known = {c: i for i, c in enumerate(_enc.classes_)}
+                    _unknown_code = _known.get('unknown', -1)
+                    # 预测期未见类别映射unknown,绝不重拟合平移旧编码毒化模型
+                    encoded_values = _vals.map(lambda v: _known.get(v, _unknown_code)).values.astype(float)
                     
                     features.append(encoded_values.reshape(-1, 1))
                     feature_names.append(feature)
@@ -335,7 +338,7 @@ class ConfigRecommendationEngine:
                 logger.info("开始训练配置推荐模型...")
                 
                 # 准备特征
-                X, feature_info = self._prepare_features(self.historical_data)
+                X, feature_info = self._prepare_features(self.historical_data, fit=True)
                 
                 if X.shape[0] < 10:
                     logger.warning("历史数据不足，无法训练可靠的模型")
@@ -400,8 +403,10 @@ class ConfigRecommendationEngine:
                     except Exception as e:
                         logger.error(f"训练模型 {target} 失败: {e}")
                 
-                # 保存模型
-                self._save_models()
+                if self.trained_targets:
+                    self._save_models()
+                else:
+                    logger.warning("无目标训练成功,不覆盖旧模型文件")
                 
                 logger.info("配置推荐模型训练完成")
                 
@@ -418,7 +423,7 @@ class ConfigRecommendationEngine:
                 'scalers': self.scalers,
                 'label_encoders': self.label_encoders,
                 'feature_importance': self.feature_importance,
-                'trained_at': datetime.now().isoformat()
+                'trained_at': datetime.now().isoformat(), 'trained_targets': sorted(self.trained_targets), 'feature_medians': getattr(self, '_feature_medians', {})
             }
             
             joblib.dump(model_data, model_file)
@@ -488,7 +493,9 @@ class ConfigRecommendationEngine:
             # 生成推荐
             recommendation = self._generate_recommendation(base_config, strategy, objective, constraints)
             
-            if not (getattr(recommendation,'degraded',False) or getattr(recommendation,'is_default',False)):
+            _ep=getattr(recommendation,'expected_performance',None)
+            if not (getattr(recommendation,'degraded',False)
+                    or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_ep.get('is_default') if isinstance(_ep,dict) else False)):
                 with self._cache_lock:
                     import copy as _c; self.recommendation_cache[cache_key] = _c.deepcopy(recommendation)
                     while len(self.recommendation_cache) > 128:
@@ -540,13 +547,17 @@ class ConfigRecommendationEngine:
                 candidate_configs, performance_predictions, best_config, 3
             )
             
+            _is_def=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(
+                best_performance.get('is_default') if isinstance(best_performance,dict) else False)
             return ConfigRecommendation(
                 recommended_config=best_config,
                 confidence_score=confidence_score,
                 expected_performance=best_performance,
                 optimization_rationale=rationale,
                 alternative_configs=alternative_configs,
-                risk_assessment=risk_assessment
+                risk_assessment=risk_assessment,
+                degraded=_is_def,
+                source='default_no_model' if _is_def else 'model'
             )
             
         except Exception as e:
@@ -742,7 +753,7 @@ class ConfigRecommendationEngine:
                 # 默认综合评分: 任一指标缺失按最差, 不填中性默认值参与选优
                 if any(perf.get(k) is None for k in
                        ('success_rate', 'error_rate', 'execution_time', 'throughput')):
-                    scores.append((0 if perf.get('is_default') else 1, -1e18))
+                    scores.append((0 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(perf.get('is_default')) else 1, -1e18))
                     continue
                 success_rate = perf['success_rate']
                 error_rate = perf['error_rate']
@@ -759,14 +770,14 @@ class ConfigRecommendationEngine:
             # 真实预测恒排默认之前,全默认时才在默认间选
             if isinstance(score,bool) or not isinstance(score,(int,float)) or score!=score or abs(score)==float('inf'):
                 score=-1e18  # NaN/Inf性能不得选优胜出
-            scores.append((0 if perf.get('is_default') else 1, score))
+            scores.append((0 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(perf.get('is_default')) else 1, score))
 
         best_idx = max(range(len(scores)), key=lambda i: scores[i])
         return candidate_configs[best_idx], performance_predictions[best_idx]
 
     def _calculate_confidence(self, config: Dict[str, Any], performance: Dict[str, float]) -> float:
         """未校准推荐评分(非概率);默认预测恒0"""
-        if performance.get('is_default'):
+        if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(performance.get('is_default')):
             return 0.0
         try:
             confidence_factors = []
@@ -923,7 +934,7 @@ class ConfigRecommendationEngine:
             success_rate = performance.get('success_rate', 0.0)
             execution_time = performance.get('execution_time', 60.0)
             
-            if performance.get('is_default'):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(performance.get('is_default')):
                 rationale_parts.append("性能为默认先验估算(无历史/模型失败),非实测预期")
             else:
                 rationale_parts.append(f"预期成功率{success_rate:.1%}，执行时间{execution_time:.1f}秒")
@@ -1017,9 +1028,10 @@ class ConfigRecommendationEngine:
                 
                 scored_configs.append((config, perf, score))
 
-            scored_configs.sort(key=lambda x: (0 if x[1].get('is_default') else 1, x[2]), reverse=True)
+            scored_configs.sort(key=lambda x: (0 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(x[1].get('is_default')) else 1, x[2]), reverse=True)
             
-            for config, perf, score in scored_configs[:num_alternatives]:
+            _na=num_alternatives if isinstance(num_alternatives,int) and not isinstance(num_alternatives,bool) and num_alternatives>0 else 0
+            for config, perf, score in scored_configs[:_na]:
                 alternative = {
                     'config': config,
                     'expected_performance': perf,

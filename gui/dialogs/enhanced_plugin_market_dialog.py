@@ -186,6 +186,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
 
         self.search_thread = None
         self.current_plugins = []
+        self._search_params=None; self._search_total=0; self._search_page=1
 
         super().__init__(
             parent,
@@ -415,15 +416,18 @@ class EnhancedPluginMarketDialog(BaseDialog):
         """加载精选插件"""
         try:
             featured_plugins = self.plugin_market.get_featured_plugins()
+            self.current_plugins=list(featured_plugins); self._search_params=None
+            self.load_more_btn.setVisible(False)
             self.display_plugins(featured_plugins)
             self.status_label.setText(f"已加载 {len(featured_plugins)} 个精选插件")
         except Exception as e:
+            self.current_plugins=[]; self.display_plugins([])
             self.status_label.setText(f"加载精选插件失败: {e}")
 
     def search_plugins(self):
         """搜索插件"""
         if self.search_thread and self.search_thread.isRunning():
-            return
+            self.status_label.setText("搜索进行中,请稍候"); return
 
         # 获取搜索参数
         search_params = {
@@ -435,6 +439,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             'per_page': 20
         }
 
+        self._search_params=dict(search_params); self._search_page=1
         # 启动搜索线程
         self.search_thread = PluginSearchThread(
             self.plugin_market, search_params)
@@ -446,7 +451,10 @@ class EnhancedPluginMarketDialog(BaseDialog):
 
     def on_search_completed(self, plugins: List[MarketPluginInfo], total: int):
         """搜索完成处理"""
-        self.current_plugins = plugins
+        if self._search_page>1:
+            _seen={(x.metadata.name,str(x.metadata.version)) for x in self.current_plugins}
+            plugins=list(self.current_plugins)+[x for x in plugins if (x.metadata.name,str(x.metadata.version)) not in _seen]
+        self.current_plugins = plugins; self._search_total=total
         self.display_plugins(plugins)
 
         # 显示加载更多按钮
@@ -459,8 +467,9 @@ class EnhancedPluginMarketDialog(BaseDialog):
 
     def on_search_failed(self, error: str):
         """搜索失败处理"""
+        self.current_plugins=[]; self.display_plugins([]); self.load_more_btn.setVisible(False)
         show_user_error(self, "搜索失败", error, context='搜索插件时发生错误:', level='warning')
-        self.status_label.setText("搜索失败")
+        self.status_label.setText("搜索失败(旧结果已清除)")
 
     def display_plugins(self, plugins: List[MarketPluginInfo]):
         """显示插件列表"""
@@ -482,10 +491,16 @@ class EnhancedPluginMarketDialog(BaseDialog):
             self.plugin_layout.addWidget(card)
 
     def load_more_plugins(self):
-        """加载更多插件"""
-        # 这里应该实现分页加载
-        self.load_more_btn.setVisible(False)
-        self.status_label.setText("暂不支持加载更多")
+        if not self._search_params or len(self.current_plugins)>=self._search_total:
+            self.load_more_btn.setVisible(False); return
+        if self.search_thread and self.search_thread.isRunning():
+            self.status_label.setText("搜索进行中,请稍候"); return
+        self._search_page+=1
+        _params=dict(self._search_params); _params['page']=self._search_page
+        self.search_thread=PluginSearchThread(self.plugin_market,_params)
+        self.search_thread.search_completed.connect(self.on_search_completed)
+        self.search_thread.search_failed.connect(self.on_search_failed)
+        self.search_thread.start(); self.status_label.setText("加载更多...")
 
     def install_plugin(self, plugin_name: str):
         info=next((x for x in self.current_plugins if x.metadata.name==plugin_name),None)
@@ -493,14 +508,18 @@ class EnhancedPluginMarketDialog(BaseDialog):
             QMessageBox.warning(self,"安装失败","未找到插件信息");return
         if not getattr(info,'sha256',None):
             QMessageBox.warning(self,"安装失败","市场未提供SHA-256校验值, 已拒绝安装(防篡改)");return
+        if getattr(self,'_downloader',None) is not None and self._downloader.isRunning():
+            QMessageBox.warning(self,"安装中","已有插件正在下载,请等其完成");return
+        import copy as _copy; _info=_copy.deepcopy(info)
         self.status_label.setText(f"正在下载 {plugin_name}...")
-        self._downloader=self.plugin_market.download_plugin(info)
-        self._downloader.download_completed.connect(lambda fp,_n=plugin_name: self._on_download_completed(_n,fp))
+        self._downloader=self.plugin_market.download_plugin(_info)
+        self._downloader.download_completed.connect(lambda fp,_i=_info: self._on_download_completed(_i,fp))
         self._downloader.download_failed.connect(lambda err,_n=plugin_name: self._on_download_failed(_n,err))
         self._downloader.start()
-    def _on_download_completed(self, plugin_id, file_path):
-        info=next((x for x in self.current_plugins if x.metadata.name==plugin_id),None)
-        ok=self.plugin_market.install_plugin(file_path,expected_sha256=getattr(info,'sha256',None))
+    def _on_download_completed(self, info, file_path):
+        plugin_id=info.metadata.name if hasattr(info,'metadata') else str(info)
+        ok=self.plugin_market.install_plugin(file_path,expected_sha256=getattr(info,'sha256',None),
+            expected_name=plugin_id,expected_version=str(info.metadata.version),delete_source=True)
         if ok:
             self.status_label.setText(f"{plugin_id} 安装成功");self.refresh_installed_plugins()
         else:
@@ -511,9 +530,13 @@ class EnhancedPluginMarketDialog(BaseDialog):
     def show_plugin_details(self, plugin_name: str):
         """显示插件详情"""
         try:
-            # 这里应该实现插件详情对话框
-            QMessageBox.information(
-                self, "插件详情", f"插件 {plugin_name} 的详情功能正在开发中")
+            info=next((x for x in self.current_plugins if x.metadata.name==plugin_name),None)
+            if info is None:
+                QMessageBox.warning(self,"插件详情","未找到插件信息(列表已更新,请重新搜索)");return
+            m=info.metadata
+            QMessageBox.information(self,"插件详情",
+                f"{m.name} v{m.version}\n作者: {m.author}\n评分: {info.rating:.1f} ({info.rating_count})\n"
+                f"下载: {info.download_count}\n大小: {info.file_size} 字节\n\n{m.description}")
         except Exception as e:
             show_user_error(self, "错误", e, context='显示插件详情时发生错误:', level='warning')
 
@@ -538,7 +561,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 # 填充表格
                 self.installed_table.setItem(row, 0, QTableWidgetItem(name))
                 self.installed_table.setItem(
-                    row, 1, QTableWidgetItem(formatted_info.get('version', '1.0.0')))
+                    row, 1, QTableWidgetItem(str(formatted_info.get('version') or '--')))
 
                 # 使用中文显示的插件类型
                 type_display = formatted_info.get('type_display', '未知类型')
@@ -550,8 +573,8 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 _en=metadata.get('enabled') if isinstance(metadata,dict) else None
                 if _en is None: _en=getattr(instance,'enabled',None)
                 from core.bool_parsing import strict_bool as _sb
-                _enabled=_sb(_en,False) if _en is not None else False
-                status = "已启用" if _enabled else "已禁用"
+                _enabled=_sb(_en,False) if _en is not None else None
+                status = "未知" if _enabled is None else ("已启用" if _enabled else "已禁用")
                 status_item = QTableWidgetItem(status)
                 if _enabled:
                     status_item.setForeground(QColor("#28a745"))  # 绿色
@@ -568,6 +591,8 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 btn_layout.setContentsMargins(4, 4, 4, 4)
 
                 enable_btn = QPushButton("启用" if not _enabled else "禁用")
+                enable_btn.setEnabled(_enabled is not None)
+                enable_btn.clicked.connect(lambda _c=False,_n=name,_e=_enabled: self._toggle_installed(_n,_e))
                 enable_btn.setMaximumWidth(60)
                 if _enabled:
                     enable_btn.setStyleSheet("background-color: #ffc107; color: #000;")
@@ -578,6 +603,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 remove_btn = QPushButton("卸载")
                 remove_btn.setMaximumWidth(60)
                 remove_btn.setStyleSheet("background-color: #dc3545; color: #fff;")
+                remove_btn.clicked.connect(lambda _c=False,_n=name: self._uninstall_installed(_n))
                 btn_layout.addWidget(remove_btn)
 
                 self.installed_table.setCellWidget(row, 5, btn_widget)
@@ -589,13 +615,43 @@ class EnhancedPluginMarketDialog(BaseDialog):
             import traceback
             print(f"刷新插件错误详情: {traceback.format_exc()}")
 
+    def _toggle_installed(self, name, enabled):
+        try:
+            ok=self.plugin_manager.disable_plugin(name) if enabled else self.plugin_manager.enable_plugin(name)
+        except Exception as e:
+            ok=False; show_user_error(self,"错误",e,context='启停插件时发生错误:',level='warning')
+        self.status_label.setText(f"{name} {'禁用' if enabled else '启用'}{'成功' if ok else '失败'}")
+        self.refresh_installed_plugins()
+    def _uninstall_installed(self, name):
+        if QMessageBox.question(self,"卸载插件",f"确定卸载 {name}?")!=QMessageBox.Yes: return
+        try:
+            try:
+                _u=self.plugin_manager.unload_plugin(name)
+                if _u is False: raise RuntimeError('插件卸载(unload)失败,仍在内存运行')
+            except Exception as e:
+                ok=False; show_user_error(self,"错误",e,context='卸载插件时发生错误:',level='warning')
+                self.status_label.setText(f"{name} 卸载失败"); self.refresh_installed_plugins(); return
+            ok=self.plugin_market.uninstall_plugin(name)
+        except Exception as e:
+            ok=False; show_user_error(self,"错误",e,context='卸载插件时发生错误:',level='warning')
+        self.status_label.setText(f"{name} 卸载{'成功' if ok else '失败'}")
+        self.refresh_installed_plugins()
+    def closeEvent(self, event):
+        for _t in (getattr(self,'search_thread',None),getattr(self,'_downloader',None)):
+            if _t is not None and _t.isRunning():
+                if hasattr(_t,'cancel'): _t.cancel()
+                _t.wait(3000)
+        super().closeEvent(event)
     def install_local_plugin(self):
         file_path,_=QFileDialog.getOpenFileName(self,"选择插件文件","","插件文件 (*.zip);;所有文件 (*)")
         if not file_path: return
         import pathlib as _pl
         side=_pl.Path(file_path+'.sha256')
-        parts=side.read_text(encoding='utf-8').split() if side.exists() else []
-        if not parts:
+        try: parts=side.read_text(encoding='utf-8').split() if side.exists() else []
+        except Exception as e:
+            QMessageBox.warning(self,"安装失败",f"校验文件读取失败: {e}");return
+        import re as _re
+        if not parts or not _re.fullmatch(r'[0-9a-fA-F]{64}',parts[0]):
             QMessageBox.warning(self,"安装失败","缺少同名.sha256校验文件, 已拒绝安装");return
         ok=self.plugin_market.install_plugin(file_path,expected_sha256=parts[0])
         if ok: self.status_label.setText("本地插件安装成功");self.refresh_installed_plugins()

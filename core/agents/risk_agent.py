@@ -504,12 +504,14 @@ class RiskAssessmentAgent(BaseService):
                 logger.warning("无法获取市场指数收益率数据,Beta未评估")
                 return None
 
-            min_len = min(len(returns), len(market_returns))
-            aligned_returns = returns.iloc[-min_len:]
-            aligned_market = market_returns.iloc[-min_len:]
-
-            covariance = np.cov(aligned_returns, aligned_market)[0, 1]
-            market_variance = np.var(aligned_market)
+            _joined = pd.concat([returns.rename('r'), market_returns.rename('m')], axis=1, join='inner').dropna()
+            _joined = _joined[np.isfinite(_joined['r']) & np.isfinite(_joined['m'])]
+            if len(_joined) < 30:
+                logger.warning("Beta日期对齐后样本不足,Beta未评估")
+                return None
+            aligned_returns = _joined['r']; aligned_market = _joined['m']
+            covariance = np.cov(aligned_returns, aligned_market, ddof=1)[0, 1]
+            market_variance = np.var(aligned_market, ddof=1)
 
             beta = covariance / market_variance if market_variance > 0 else None
             return beta

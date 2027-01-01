@@ -218,18 +218,30 @@ class UniPluginDataManager:
                             continue
 
                         std_code, market = self._normalize_code(code, source)
-
+                        if not std_code:
+                            continue  # 身份未知/冲突不贴 .SZ 假市场
+                        # 原始其它身份字段与标准化结果冲突整行拒绝
+                        from core.symbol_identity import symbols_match as _sm
+                        _conflict = False
+                        for _f in ('symbol', 'ts_code', 'stock_code', 'SECUCODE'):
+                            _v = raw_stock.get(_f)
+                            if _v and not _sm(str(_v), std_code):
+                                _conflict = True
+                        if _conflict:
+                            continue
                         if std_code in seen_codes:
                             continue
                         seen_codes.add(std_code)
 
                         normalized_stock = {
+                            **{k: v for k, v in raw_stock.items()
+                               if k not in ('code', 'name', 'market', 'source', 'symbol',
+                                            'ts_code', 'stock_code', 'SECUCODE', 'display_code')},
                             'code': std_code,
                             'name': name.strip(),
                             'market': market,
                             'display_code': std_code.split('.')[0] if '.' in std_code else std_code,
                             'source': source,
-                            **{k: v for k, v in raw_stock.items() if k not in ['code', 'name']}
                         }
                         normalized_stocks.append(normalized_stock)
 
@@ -262,40 +274,33 @@ class UniPluginDataManager:
                 else:
                     return self._infer_market_from_code(code)
 
+            def _checked(self, candidate: str) -> tuple:
+                from core.symbol_identity import a_share_market_code
+                mkt, bare = a_share_market_code(candidate)
+                if not mkt:
+                    return "", ""
+                return f"{bare}.{mkt}", mkt
+
             def _normalize_eastmoney_code(self, code: str) -> tuple:
                 if '.' in code:
                     parts = code.split('.')
                     if len(parts) == 2:
                         market_code, stock_code = parts
-                        if market_code in ['0', 'SZ']:
-                            return f"{stock_code}.SZ", "SZ"
-                        elif market_code in ['1', 'SH']:
-                            return f"{stock_code}.SH", "SH"
+                        _m = {'0': 'SZ', 'SZ': 'SZ', '1': 'SH', 'SH': 'SH'}.get(market_code.upper())
+                        if _m:
+                            return self._checked(f"{stock_code}.{_m}")
+                        # 形如 000001.SZ 的后缀式同样过身份门
+                        return self._checked(code)
                 return self._infer_market_from_code(code)
 
             def _normalize_sina_code(self, code: str) -> tuple:
-                code_lower = code.lower()
-                if code_lower.startswith('sz'):
-                    return f"{code[2:]}.SZ", "SZ"
-                elif code_lower.startswith('sh'):
-                    return f"{code[2:]}.SH", "SH"
-                return self._infer_market_from_code(code)
+                return self._checked(code)
 
             def _normalize_tushare_code(self, code: str) -> tuple:
-                if '.' in code:
-                    parts = code.split('.')
-                    if len(parts) == 2:
-                        stock_code, market_code = parts
-                        return f"{stock_code}.{market_code.upper()}", market_code.upper()
-                return self._infer_market_from_code(code)
+                return self._checked(code)
 
             def _infer_market_from_code(self, code: str) -> tuple:
-                from core.quant_rules import infer_market
-                digits = re.sub(r'[^\d]', '', str(code))
-                mkt = infer_market(code)
-                if mkt is None:
-                    return f"{digits}.SZ", "SZ"  # legacy caller expects tuple; unknown kept SZ but logged upstream
-                return f"{digits}.{mkt}", mkt
+                return self._checked(code)
 
         return StockDataNormalizer()
 
@@ -1546,13 +1551,14 @@ class UniPluginDataManager:
 
     def clear_cache(self) -> bool:
         try:
+            from core.bool_parsing import receipt_ok as _rok
             cache = getattr(self, '_unified_cache', None)
             if cache is not None:
                 if hasattr(cache, 'clear_namespace'):
-                    return cache.clear_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')) is not False
+                    return _rok(cache.clear_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')))
                 elif hasattr(cache, 'delete_namespace'):
-                    return cache.delete_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')) is not False
-            return True
+                    return _rok(cache.delete_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')))
+            return False  # 无缓存/无clear方法不得假报清空成功
         except Exception:
             return False
 

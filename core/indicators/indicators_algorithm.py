@@ -140,9 +140,16 @@ def calc_ma(close: pd.Series, n: int) -> pd.Series:
 
 def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
     """计算MACD指标"""
+    if any(isinstance(x,bool) or not isinstance(x,int) or x<=0 for x in (fast,slow,signal)) or fast>=slow:
+        raise ValueError('MACD周期须正int且fast<slow')
     try:
         if not isinstance(close, pd.Series):
             raise TypeError("calc_macd: close参数必须为pd.Series类型")
+        if any(isinstance(x,bool) or not isinstance(x,int) or x<=0 for x in (fast,slow,signal)) or fast>=slow:
+            raise ValueError('MACD周期须正int且fast<slow')
+        _v=close.astype('float64').values
+        if np.isinf(_v).any() or (np.isfinite(_v)&(_v<=0)).any():
+            raise ValueError('MACD价格须有限正数(NaN暖机除外)')
 
         if TALIB_AVAILABLE and talib:
             macd, macdsignal, macdhist = talib.MACD(
@@ -183,9 +190,11 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
         if not isinstance(close, pd.Series):
             raise TypeError("calc_rsi: close参数必须为pd.Series类型")
 
-        if n <= 0:
-            raise ValueError(f"RSI period must be > 0: {n}")
+        if isinstance(n,bool) or not isinstance(n,int) or n <= 0:
+            raise ValueError(f"RSI period must be positive int: {n}")
         values = close.astype('float64').values
+        if np.isinf(values).any() or (np.isfinite(values)&(values<=0)).any():
+            return pd.Series(np.full(len(values),np.nan),index=close.index,name=f"RSI{n}")
         out = np.full(len(values), np.nan)
         if len(values) > n:
             deltas = np.diff(values)
@@ -208,7 +217,7 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
                     avg_gain = (avg_gain * (n - 1) + gains[i - 1]) / n
                     avg_loss = (avg_loss * (n - 1) + losses[i - 1]) / n
                 if avg_loss == 0.0:
-                    out[i] = 100.0 if avg_gain > 0.0 else 50.0
+                    out[i] = 100.0 if avg_gain > 0.0 else np.nan  # 平盘无方向未评估,不中性50
                 elif avg_gain == 0.0:
                     out[i] = 0.0
                 else:

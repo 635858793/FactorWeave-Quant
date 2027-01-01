@@ -41,7 +41,18 @@ def get_config() -> Dict[str, Any]:
         if os.path.exists(config_path):
             with open(config_path, 'r', encoding='utf-8') as f:
                 file_config = json.load(f)
-                default_config.update(file_config)
+                if not isinstance(file_config, dict):
+                    raise ValueError('system_config须为对象')
+                _unknown=set(file_config)-set(default_config)
+                if _unknown:
+                    raise ValueError(f'system_config未知键(拼写?): {sorted(_unknown)}')
+                for _k,_v in file_config.items():
+                    if isinstance(_v,dict) and isinstance(default_config.get(_k),dict):
+                        _unk2=set(_v)-set(default_config[_k])
+                        if _unk2: raise ValueError(f'system_config.{_k}未知键: {sorted(_unk2)}')
+                        default_config[_k]={**default_config[_k],**_v}
+                    else:
+                        default_config[_k]=_v
                 logger.info(f"已加载配置文件: {config_path}")
         else:
             logger.info("使用默认配置")
@@ -78,22 +89,20 @@ class DefaultDataValidator:
 
     def validate_data(self, data, data_type: str = None) -> bool:
         """验证数据"""
-        if data is None:
-            return False
-
-        # 简单验证：非空检查
-        if hasattr(data, '__len__'):
-            return len(data) > 0
-
-        return True
+        # 默认验证器无专业校验能力:不得假报有效
+        logger.warning('DefaultDataValidator无法验证数据真实性,返回False')
+        return False
 
     def validate_stock_code(self, code: str) -> bool:
         """验证股票代码"""
         if not code or not isinstance(code, str):
             return False
 
-        # 简单验证：6位数字
-        return len(code) == 6 and code.isdigit()
+        try:
+            from core.asset_type_identifier import AssetTypeIdentifier
+            return AssetTypeIdentifier().is_valid_symbol(code)
+        except Exception:
+            return False
 
 def get_performance_monitor():
     """

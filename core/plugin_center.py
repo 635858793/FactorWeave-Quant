@@ -10,7 +10,7 @@
 """
 
 import threading
-from core.cache_freshness import is_fresh_dt
+from core.cache_freshness import is_fresh_dt, is_fresh_age
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field

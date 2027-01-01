@@ -17,6 +17,25 @@ from core.system_adapters import get_config
 from .base_strategy import BaseStrategy, StrategyParameter
 from .strategy_registry import StrategyRegistry
 
+
+def _valid_database_id(v):
+    """database_id须真实非空非bool:"false"/0/None/失败dict不算persisted。
+    dict回执须receipt_ok且含id/database_id,返回该id;否则返回None。"""
+    if isinstance(v, dict):
+        from core.bool_parsing import receipt_ok as _rok15
+        if not _rok15(v, payload_ok=True):
+            return None
+        v = v.get('database_id', v.get('id'))
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, str):
+        _s = v.strip()
+        return _s if _s and _s.lower() not in ('false', '0', 'none', 'null') else None
+    return None
+
+
 class StrategyFactory:
     """策略工厂 - 统一的策略创建和管理"""
 
@@ -64,6 +83,27 @@ class StrategyFactory:
             self.logger.warning(f"无法获取DatabaseService: {e}")
             self.database_service = None
 
+    @staticmethod
+    def _dispose_instance(inst) -> bool:
+        """覆盖/移除/清空前真dispose并核回执,失败保留旧实例。
+
+        回执 receipt_ok 判定:显式失败(False/'false'/error/status=failed)
+        不被后续方法的 None(void) 洗白;仍逐个尝试清理。无清理方法
+        视为无资源;有方法且无显式失败才算成功。"""
+        from core.bool_parsing import receipt_ok as _receipt_ok
+        _tried = False
+        _failed = False
+        for _m in ('dispose', 'cleanup', 'stop'):
+            _fn = getattr(inst, _m, None)
+            if callable(_fn):
+                _tried = True
+                try:
+                    if not _receipt_ok(_fn(), none_ok=True, payload_ok=True):
+                        _failed = True
+                except Exception:
+                    _failed = True
+        return not _failed  # 无方法 _failed=False;显式失败不洗白
+
     def create_strategy(self, strategy_name: str, instance_name: str = None,
                         register: bool = True, **kwargs) -> Optional[BaseStrategy]:
         """创建策略实例
@@ -101,7 +141,7 @@ class StrategyFactory:
                 param_count = 0
                 _rejected = []
                 for param_name, param_value in kwargs.items():
-                    if strategy.set_parameter(param_name, param_value):
+                    if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(strategy.set_parameter(param_name, param_value)):
                         param_count += 1
                     else:
                         _rejected.append(param_name)
@@ -128,6 +168,10 @@ class StrategyFactory:
                     if instance_name not in self._instances and len(self._instances) >= 512:
                         self.logger.error("策略工厂登记实例超512上限拒绝")
                         return None
+                    if _existing is not None and _existing is not strategy:
+                        if not self._dispose_instance(_existing):
+                            self.logger.error(f"同名旧实例dispose失败拒绝覆盖: {instance_name}")
+                            return None
                     self._instances[instance_name] = strategy
 
                 # 更新统计
@@ -221,7 +265,7 @@ class StrategyFactory:
                 param_count = 0
                 _rejected = []
                 for param_name, param_value in parameters.items():
-                    if strategy.set_parameter(param_name, param_value):
+                    if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(strategy.set_parameter(param_name, param_value)):
                         param_count += 1
                     else:
                         _rejected.append(param_name)
@@ -254,6 +298,11 @@ class StrategyFactory:
                     return None
                 if instance_name not in self._instances and len(self._instances) >= 512:
                     self.logger.error("策略工厂登记实例超512上限拒绝"); return None
+                if _existing is not None and _existing is not strategy:
+                    if not self._dispose_instance(_existing):
+                        self.logger.error(f"同名旧实例dispose失败拒绝覆盖: {instance_name}")
+                        self._creation_stats['failed_database_loads'] += 1
+                        return None
                 self._instances[instance_name] = strategy
 
                 # 更新统计
@@ -376,16 +425,16 @@ class StrategyFactory:
             }
 
             # 注册策略到数据库
-            strategy_id = self.database_service.register_strategy(
-                type(strategy), metadata)
-            if not strategy_id:
+            strategy_id = _valid_database_id(self.database_service.register_strategy(
+                type(strategy), metadata))
+            if strategy_id is None:
                 self.logger.error("策略注册未返回ID, 保存失败不报成功")
                 return False
             parameters = {}
             if hasattr(strategy, 'parameters'):
                 for param_name, param in strategy.parameters.items():
-                    parameters[param_name] = param
-            if not self.database_service.save_strategy_parameters(strategy_id, parameters):
+                    parameters[param_name] = getattr(param, 'value', param)
+            if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.save_strategy_parameters(strategy_id, parameters)):
                 self.logger.error("策略参数保存失败, 不报保存成功")
                 return False
 
@@ -454,20 +503,36 @@ class StrategyFactory:
         results = {}
         success_count = 0
         failed_count = 0
+        self.last_batch_failures = []
+        # 同名实例静默覆盖会丢实例且计数与结果不一致:重复名逐项拒绝
+        _seen_names = set()
 
         for i, config in enumerate(strategy_configs):
+            if not isinstance(config,dict) or set(config)-{'name','instance_name','parameters'}:
+                self.logger.warning(f"配置 {i+1} 未知键/非dict拒绝: {config!r}")
+                failed_count += 1; self.last_batch_failures.append({'index':i,'name':None,'error':'unknown_config_keys'})
+                continue
             strategy_name = config.get('name')
             instance_name = config.get('instance_name')
             parameters = config.get('parameters', {})
+            if not isinstance(parameters,dict):
+                failed_count += 1; self.last_batch_failures.append({'index':i,'name':strategy_name,'error':'parameters_not_dict'})
+                continue
 
             if not strategy_name:
                 self.logger.warning(f"配置 {i+1} 缺少策略名称，跳过")
-                failed_count += 1
+                failed_count += 1; self.last_batch_failures.append({'index':i,'name':None,'error':'missing_name'})
                 continue
 
             self.logger.debug(
                 f"处理配置 {i+1}/{len(strategy_configs)}: {strategy_name}")
 
+            _final_name = instance_name or strategy_name
+            if _final_name in _seen_names:
+                self.logger.warning(f"批量创建同名实例拒绝覆盖: {_final_name}")
+                failed_count += 1; self.last_batch_failures.append({'index':i,'name':_final_name,'error':'duplicate_instance_name'})
+                continue
+            _seen_names.add(_final_name)
             try:
                 strategy = self.create_strategy(
                     strategy_name=strategy_name,
@@ -481,10 +546,10 @@ class StrategyFactory:
                     success_count += 1
                     self.logger.debug(f"成功创建策略实例: {final_instance_name}")
                 else:
-                    failed_count += 1
+                    failed_count += 1; self.last_batch_failures.append({'index':i,'name':strategy_name,'error':'create_returned_none'})
                     self.logger.warning(f"创建策略实例失败: {strategy_name}")
             except Exception as e:
-                failed_count += 1
+                failed_count += 1; self.last_batch_failures.append({'index':i,'name':strategy_name,'error':str(e)})
                 self.logger.error(f"创建策略实例异常 {strategy_name}: {e}")
 
         self.logger.info(f"批量创建完成: 成功 {success_count} 个, 失败 {failed_count} 个")
@@ -524,7 +589,7 @@ class StrategyFactory:
                 param_count = 0
                 _rejected = []
                 for param_name, param_value in parameters.items():
-                    if cloned_strategy.set_parameter(param_name, param_value):
+                    if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(cloned_strategy.set_parameter(param_name, param_value)):
                         param_count += 1
                     else:
                         _rejected.append(param_name)
@@ -536,6 +601,8 @@ class StrategyFactory:
 
                 # 复制元数据
                 cloned_strategy.metadata = __import__('copy').deepcopy(source_strategy.metadata)
+                for _k in ('database_id','persisted','loaded_from_database','database_version'):
+                    cloned_strategy.metadata.pop(_k, None)
                 cloned_strategy.metadata['cloned_from'] = source_instance_name
                 cloned_strategy.metadata['cloned_at'] = str(datetime.now())
 
@@ -545,6 +612,8 @@ class StrategyFactory:
                     return None
                 if target_instance_name not in self._instances and len(self._instances) >= 512:
                     self.logger.error("策略工厂登记实例超512上限拒绝"); return None
+                if _existing is not None and not self._dispose_instance(_existing):
+                    self.logger.error(f"克隆目标旧实例dispose失败拒绝覆盖: {target_instance_name}"); return None
                 self._instances[target_instance_name] = cloned_strategy
 
                 self.logger.info(f"策略实例克隆成功: {target_instance_name}")
@@ -570,12 +639,14 @@ class StrategyFactory:
                 if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
                     try:
                         _stop=getattr(_inst,'stop',None) or getattr(_inst,'_stop_with_event',None)
-                        if _stop is None or _stop() is False:
+                        if _stop is None or not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_stop(), none_ok=True, payload_ok=True):
                             self.logger.error(f"运行中实例停止未确认拒绝移除: {instance_name}"); return False
                         if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
                             self.logger.error(f"运行中实例停止后状态未迁移拒绝移除: {instance_name}"); return False
                     except Exception as e:
                         self.logger.error(f"运行中实例停止失败拒绝移除: {e}"); return False
+                if not self._dispose_instance(_inst):
+                    self.logger.error(f"实例dispose失败拒绝移除: {instance_name}"); return False
                 del self._instances[instance_name]
                 self.logger.info(f"策略实例已移除: {instance_name}")
                 return True
@@ -625,12 +696,16 @@ class StrategyFactory:
                 if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
                     try:
                         _stop=getattr(_inst,'stop',None) or getattr(_inst,'_stop_with_event',None)
-                        if _stop is None or _stop() is False:
+                        if _stop is None or not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_stop(), none_ok=True, payload_ok=True):
                             _keep[_name] = _inst; continue
                         if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
                             _keep[_name] = _inst; continue
                     except Exception:
                         _keep[_name] = _inst; continue
+            for _name,_inst in list(self._instances.items()):
+                if _name in _keep: continue
+                if not self._dispose_instance(_inst):
+                    _keep[_name]=_inst
             count = len(self._instances) - len(_keep)
             self._instances = _keep
             self.logger.info(f"已清空策略实例: {count} 个, 保留未停 {len(_keep)} 个")
@@ -675,7 +750,7 @@ class StrategyFactory:
             # 设置参数
             errors = []
             for param_name, param_value in parameters.items():
-                if not temp_strategy.set_parameter(param_name, param_value):
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(temp_strategy.set_parameter(param_name, param_value)):
                     error_msg = f"无效参数: {param_name} = {param_value}"
                     errors.append(error_msg)
                     self.logger.warning(error_msg)
@@ -792,9 +867,12 @@ def initialize_strategy_factory(registry: StrategyRegistry = None) -> StrategyFa
         if _old is not None and _old is not _new:
             for _inst in list(getattr(_old, '_instances', {}).values()):
                 try:
-                    _stop = getattr(_inst, 'stop', None)
-                    if callable(_stop) and _stop() is False:
-                        _stop_errors.append('stop_returned_false')
+                    _status = str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status','')) or '').lower()
+                    _stop = getattr(_inst, 'stop', None) or getattr(_inst, '_stop_with_event', None)
+                    if _status in ('running','paused') and not callable(_stop):
+                        _stop_errors.append(f'running_instance_no_stop:{_status}')
+                    elif callable(_stop) and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_stop(), none_ok=True, payload_ok=True):
+                        _stop_errors.append('stop_failure_receipt')
                 except Exception as _e:
                     _stop_errors.append(str(_e))
         if _stop_errors:

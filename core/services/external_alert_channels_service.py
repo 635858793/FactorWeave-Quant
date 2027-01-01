@@ -306,24 +306,20 @@ class WebhookAlertChannel(ExternalAlertChannel):
             # 发送请求
             # R240-P0: SSRF 校验 webhook_url
             _assert_webhook_url_safe(self.webhook_url)
+            from core.security.url_validator import safe_http_request as _shr
             for attempt in range(self.retry_count):
                 try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.request(
-                            method=self.method,
-                            url=self.webhook_url,
-                            json=payload,
-                            headers=self.headers,
-                            allow_redirects=False,
-                            timeout=aiohttp.ClientTimeout(total=self.timeout)
-                        ) as response:
-                            if 200 <= response.status < 300:
-                                logger.info(f"Webhook告警发送成功: {alert.alert_id}")
-                                return True
-                            logger.warning(f"Webhook返回错误状态: {response.status}")
-                            if response.status < 500 or attempt >= self.retry_count - 1:
-                                return False
-                            await asyncio.sleep(1)
+                    # 钉IP发送(strict):aiohttp二次解析=DNS重绑定面
+                    _status, _body = await asyncio.to_thread(
+                        _shr, self.webhook_url, self.method, self.headers,
+                        payload, self.timeout, 'strict', 1024*1024)
+                    if 200 <= _status < 300:
+                        logger.info(f"Webhook告警发送成功: {alert.alert_id}")
+                        return True
+                    logger.warning(f"Webhook返回错误状态: {_status}")
+                    if _status < 500 or attempt >= self.retry_count - 1:
+                        return False
+                    await asyncio.sleep(1)
                 except Exception as e:
                     if attempt < self.retry_count - 1:
                         logger.warning(f"Webhook发送失败，重试 {attempt + 1}/{self.retry_count}: {e}")
@@ -403,24 +399,22 @@ class DingTalkAlertChannel(ExternalAlertChannel):
             # 发送请求
             # R240-P0: SSRF 校验 webhook_url
             _assert_webhook_url_safe(self.webhook_url)
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    self.webhook_url,
-                    json=message,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as response:
-                    if response.status == 200:
-                        result = await response.json()
-                        if result.get('errcode') == 0:
-                            logger.info(f"钉钉告警发送成功: {alert.alert_id}")
-                            return True
-                        else:
-                            logger.error(f"钉钉返回错误: {result.get('errmsg')}")
-                            return False
-                    else:
-                        logger.error(f"钉钉请求失败: {response.status}")
-                        return False
+            from core.security.url_validator import safe_http_request as _shr
+            _status, _body = await asyncio.to_thread(
+                _shr, self.webhook_url, 'POST', None, message,
+                10, 'strict', 1024*1024)
+            if _status == 200:
+                import json as _json
+                result = _json.loads(_body.decode('utf-8'))
+                if result.get('errcode') == 0:
+                    logger.info(f"钉钉告警发送成功: {alert.alert_id}")
+                    return True
+                else:
+                    logger.error(f"钉钉返回错误: {result.get('errmsg')}")
+                    return False
+            else:
+                logger.error(f"钉钉请求失败: {_status}")
+                return False
 
         except Exception as e:
             logger.error(f"钉钉告警发送失败: {e}")
@@ -558,15 +552,16 @@ class ExternalAlertManager:
             try:
                 channel_type = self._get_channel_type_by_name(channel_name)
                 if channel_type:
-                    return self._config_persistence.save_channel_config(channel_type, config) is not False
+                    return __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_persistence.save_channel_config(channel_type, config))
                 return False
             except Exception as e:
                 logger.error(f"保存渠道配置失败: {e}")
                 return False
-        # 无持久化:仅内存,重启即丢,必须显式标记不得假装落盘
+        # 无持久化:仅内存,重启即丢,返False不假装落盘(调用方据此不注册)
         self.last_persistence_warning = f"not_persisted:{channel_name}"
+        self.last_persistence_result = {'persisted': False, 'channel': channel_name}
         logger.warning(f"外部告警渠道配置仅内存未落盘: {channel_name}")
-        return True
+        return False
 
     def _delete_channel_config(self, channel_name: str):
         """
@@ -579,14 +574,15 @@ class ExternalAlertManager:
             try:
                 channel_type = self._get_channel_type_by_name(channel_name)
                 if channel_type:
-                    return self._config_persistence.delete_channel_config(channel_type) is not False
+                    return __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_persistence.delete_channel_config(channel_type))
                 return False
             except Exception as e:
                 logger.error(f"删除渠道配置失败: {e}")
                 return False
         self.last_persistence_warning = f"delete_not_persisted:{channel_name}"
+        self.last_persistence_result = {'persisted': False, 'channel': channel_name, 'deleted': False}
         logger.warning(f"外部告警渠道配置删除仅内存: {channel_name}")
-        return True
+        return False
 
     def _get_channel_type_by_name(self, channel_name: str) -> Optional[str]:
         """

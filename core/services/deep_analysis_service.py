@@ -77,7 +77,11 @@ class DeepAnalysisService:
 
     def record_operation_timing(self, operation_name: str, duration: float):
         """记录操作耗时"""
+        if not isinstance(operation_name,str) or not operation_name or len(operation_name)>128:
+            return
         with self._lock:
+            if operation_name not in self.operation_timings and len(self.operation_timings)>=512:
+                return
             self.operation_timings[operation_name].append(duration)
             # 保持最近1000次记录
             if len(self.operation_timings[operation_name]) > 1000:
@@ -338,6 +342,8 @@ class DeepAnalysisService:
 
     def get_performance_comparison(self, days: int = 7) -> Dict[str, List[float]]:
         """获取性能对比数据"""
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=366):
+            raise ValueError(f'days须1..366正整数: {days!r}')
         comparison_data = defaultdict(list)
 
         # 计算时间段

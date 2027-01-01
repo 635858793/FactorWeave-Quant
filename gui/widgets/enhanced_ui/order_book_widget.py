@@ -444,7 +444,9 @@ class OrderBookWidget(QWidget):
         import copy as _copy
         _ts = data.get('timestamp') or data.get('update_time')
         snapshot = {
-            'timestamp': _ts if hasattr(_ts, 'strftime') else datetime.now(),
+            'timestamp': _ts if hasattr(_ts, 'strftime') else None,
+            'received_at': datetime.now(),
+            'source_time_known': hasattr(_ts, 'strftime'),
             'data': _copy.deepcopy(data)
         }
 
@@ -705,6 +707,9 @@ class OrderBookWidget(QWidget):
     def _update_stats(self):
         """更新统计信息"""
         if not self.order_book_data:
+            for _a,_t in (('total_bid_volume','总买量: --'),('total_ask_volume','总卖量: --'),('weighted_bid_price','加权买价: --'),('weighted_ask_price','加权卖价: --'),('update_time','更新时间: --')):
+                _w=getattr(self,_a,None)
+                if _w is not None: _w.setText(_t)
             return
 
         bids = self.order_book_data.get('bids', [])
@@ -721,8 +726,8 @@ class OrderBookWidget(QWidget):
                               if asks and total_ask_volume > 0 else None)
 
         # 更新显示
-        self.total_bid_volume.setText(f"总买量: {total_bid_volume:,.0f}")
-        self.total_ask_volume.setText(f"总卖量: {total_ask_volume:,.0f}")
+        self.total_bid_volume.setText(f"总买量: {total_bid_volume:,.0f}" if bids else "总买量: --")
+        self.total_ask_volume.setText(f"总卖量: {total_ask_volume:,.0f}" if asks else "总卖量: --")
         self.weighted_bid_price.setText(
             f"加权买价: {weighted_bid_price:.{self.price_precision}f}" if weighted_bid_price else "加权买价: --")
         self.weighted_ask_price.setText(

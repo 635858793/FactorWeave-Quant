@@ -511,7 +511,9 @@ class BottleneckAnalyzer:
             
         except Exception as e:
             logger.error(f"瓶颈分析失败: {e}")
-        
+            self.last_bottleneck_error = f"瓶颈分析失败(未评估,不报无瓶颈): {e}"
+            return bottlenecks
+        self.last_bottleneck_error = None
         return bottlenecks
     
 
@@ -580,7 +582,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.MEMORY_BOUND,
                 severity=min(1.0, severity_score),
-                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
+                confidence=min(0.95, max(0.3, severity_score)),  # 严重度派生分数,非校准概率
                 affected_metrics=["system_memory_usage", "memory_leak_detection", "memory_fragmentation"],
                 description=f"内存使用压力较大，当前平均: {avg_memory_usage:.2%}",
                 root_causes=[
@@ -820,7 +822,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.CPU_BOUND,  # 通用类型
                 severity=max(0.3, 1.0 - avg_performance),
-                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
+                confidence=min(0.95, max(0.3, 1.0 - avg_performance)),  # 严重度派生分数,非校准概率
                 affected_metrics=["overall_performance_score"],
                 description=f"整体性能下降，平均评分: {avg_performance:.2f}",
                 root_causes=root_causes,

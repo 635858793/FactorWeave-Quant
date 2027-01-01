@@ -1036,6 +1036,9 @@ class StrategyManagerDialog(BaseDialog):
         strategy_layout = QFormLayout(strategy_group)
         self.backtest_strategy_combo = QComboBox()
         strategy_layout.addRow("策略：", self.backtest_strategy_combo)
+        self.backtest_symbol_edit = QLineEdit("000001.SZ")
+        self.backtest_symbol_edit.setPlaceholderText("带市场后缀,如 000001.SZ / 600000.SH")
+        strategy_layout.addRow("回测标的：", self.backtest_symbol_edit)
         layout.addWidget(strategy_group)
         config_group = QGroupBox("回测配置")
         config_layout = QFormLayout(config_group)
@@ -1921,7 +1924,7 @@ class StrategyManagerDialog(BaseDialog):
 
     # ===================== Backtest Operations =====================
 
-    def _get_real_market_data(self, start_date: str, end_date: str, timeframe: TimeFrame, symbol: str = '000001') -> Optional[StandardMarketData]:
+    def _get_real_market_data(self, start_date: str, end_date: str, timeframe: TimeFrame, symbol: str = '000001.SZ') -> Optional[StandardMarketData]:
         try:
             from core.services.unified_data_manager import UnifiedDataManager
             data_manager = UnifiedDataManager()
@@ -1956,9 +1959,10 @@ class StrategyManagerDialog(BaseDialog):
             initial_capital = self.backtest_initial_capital.value()
             commission_rate = self.backtest_commission_rate.value()
             timeframe = self.backtest_timeframe_combo.currentData()
-            market_data = self._get_real_market_data(start_date, end_date, timeframe)
+            _sym = self.backtest_symbol_edit.text().strip() if hasattr(self,'backtest_symbol_edit') else '000001.SZ'
+            market_data = self._get_real_market_data(start_date, end_date, timeframe, symbol=_sym)
             if market_data is None: QMessageBox.warning(self, "警告", "无法获取历史数据，请检查数据源配置"); return
-            context = StrategyContext(symbol='000001', timeframe=timeframe, start_date=start_date, end_date=end_date, initial_capital=initial_capital, commission_rate=commission_rate)
+            context = StrategyContext(symbol=_sym, timeframe=timeframe, start_date=start_date, end_date=end_date, initial_capital=initial_capital, commission_rate=commission_rate)
             self.backtest_progress_bar.setValue(0); self.backtest_status_label.setText("正在初始化回测..."); self.cancel_backtest_button.setEnabled(True); self.run_backtest_button.setEnabled(False)
             if self.strategy_service:
                 try:
@@ -1996,9 +2000,10 @@ class StrategyManagerDialog(BaseDialog):
             initial_capital = self.backtest_initial_capital.value()
             commission_rate = self.backtest_commission_rate.value()
             timeframe = self.backtest_timeframe_combo.currentData()
-            market_data = self._get_real_market_data(start_date, end_date, timeframe)
+            _sym = self.backtest_symbol_edit.text().strip() if hasattr(self,'backtest_symbol_edit') else '000001.SZ'
+            market_data = self._get_real_market_data(start_date, end_date, timeframe, symbol=_sym)
             if market_data is None: QMessageBox.warning(self, "警告", "无法获取历史数据"); return
-            context = StrategyContext(symbol='000001', timeframe=timeframe, start_date=start_date, end_date=end_date, initial_capital=initial_capital, commission_rate=commission_rate)
+            context = StrategyContext(symbol=_sym, timeframe=timeframe, start_date=start_date, end_date=end_date, initial_capital=initial_capital, commission_rate=commission_rate)
             self.backtest_progress_bar.setValue(0); self.backtest_status_label.setText(f"正在启动 {len(selected_rows)} 个回测任务..."); self.cancel_backtest_button.setEnabled(True)
             backtest_ids = []
             if self.strategy_service:
@@ -2050,7 +2055,7 @@ class StrategyManagerDialog(BaseDialog):
                 status_info = self.strategy_service.get_backtest_status(self.current_backtest_id)
                 if status_info:
                     _p = status_info.get('progress')
-                    progress = _p if isinstance(_p,(int,float)) and _p==_p and abs(_p)!=float('inf') else None
+                    progress = _p if isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p==_p and abs(_p)!=float('inf') else None
                     if progress is not None: self.backtest_progress_bar.setValue(int(max(0,min(1,progress)) * 100))
                     status = status_info.get('status') or 'unknown'
                     if status == 'running':
@@ -2083,7 +2088,7 @@ class StrategyManagerDialog(BaseDialog):
                     self.backtest_status_label.setText("批量回测状态不可用"); self._reset_backtest_ui(); self.batch_backtest_timer.stop(); return
                 if status_list:
                     _ps=[s.get('progress') for s in status_list]
-                    _ps=[p for p in _ps if isinstance(p,(int,float)) and p==p and abs(p)!=float('inf')]
+                    _ps=[p for p in _ps if isinstance(p,(int,float)) and not isinstance(p,bool) and p==p and abs(p)!=float('inf')]
                     if _ps: self.backtest_progress_bar.setValue(int(max(0,min(1,sum(_ps)/len(_ps))) * 100))
                     completed = sum(1 for s in status_list if s.get('status') == 'completed')
                     running = sum(1 for s in status_list if s.get('status') in ('running','cancelling'))
@@ -2228,9 +2233,10 @@ class StrategyManagerDialog(BaseDialog):
             if not param_ranges: QMessageBox.warning(self, "警告", "请至少配置一个参数范围"); return
             _sd = self.backtest_start_date.date().toString("yyyy-MM-dd") if hasattr(self, 'backtest_start_date') else '2023-01-01'
             _ed = self.backtest_end_date.date().toString("yyyy-MM-dd") if hasattr(self, 'backtest_end_date') else '2024-01-01'
-            market_data = self._get_real_market_data(_sd, _ed, timeframe)
+            _sym = self.backtest_symbol_edit.text().strip() if hasattr(self,'backtest_symbol_edit') else '000001.SZ'
+            market_data = self._get_real_market_data(_sd, _ed, timeframe, symbol=_sym)
             if market_data is None: QMessageBox.warning(self, "警告", f"无法获取{_sd}~{_ed}历史数据"); return
-            context = StrategyContext(symbol='000001', timeframe=timeframe, start_date=_sd, end_date=_ed, initial_capital=100000, commission_rate=0.0003)
+            context = StrategyContext(symbol=_sym, timeframe=timeframe, start_date=_sd, end_date=_ed, initial_capital=100000, commission_rate=0.0003)
             optimization_params = {'algorithm': algorithm, 'target_metric': target_metric, 'max_iterations': max_iterations, 'param_ranges': param_ranges}
             self.opt_progress_bar.setValue(0); self.opt_iteration_label.setText(f"当前迭代：0/{max_iterations}")
             self.opt_best_value_label.setText("最佳值：--"); self.cancel_optimization_button.setEnabled(True); self.start_optimization_button.setEnabled(False)
@@ -2267,11 +2273,11 @@ class StrategyManagerDialog(BaseDialog):
                 status_info = self.strategy_service.get_optimization_status(self.current_optimization_id)
                 if status_info:
                     _p = status_info.get('progress')
-                    if isinstance(_p,(int,float)) and _p==_p and abs(_p)!=float('inf'): self.opt_progress_bar.setValue(int(max(0,min(1,_p)) * 100))
+                    if isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p==_p and abs(_p)!=float('inf'): self.opt_progress_bar.setValue(int(max(0,min(1,_p)) * 100))
                     iterations = status_info.get('iterations_completed', 0); elapsed = int(time.time() - self.optimization_start_time) if hasattr(self, 'optimization_start_time') else 0
                     self.opt_iteration_label.setText(f"已完成迭代：{iterations} (已运行{elapsed}秒)")
                     best = status_info.get('best_performance')
-                    self.opt_best_value_label.setText(f"最佳值：{best:.4f}" if isinstance(best,(int,float)) and best==best and abs(best)!=float('inf') else "最佳值：--")
+                    self.opt_best_value_label.setText(f"最佳值：{best:.4f}" if isinstance(best,(int,float)) and not isinstance(best,bool) and best==best and abs(best)!=float('inf') else "最佳值：--")
                     status = status_info.get('status') or 'unknown'
                     if status == 'completed': self.opt_iteration_label.setText("优化完成"); self.opt_progress_bar.setValue(100); self._reset_optimization_ui(); self._load_optimization_results(self.current_optimization_id); self.optimization_timer.stop()
                     elif status in ('error', 'failed', 'cancelled', 'not_found'): self.opt_iteration_label.setText(f"优化已结束: {status}"); self._reset_optimization_ui(); self.optimization_timer.stop()

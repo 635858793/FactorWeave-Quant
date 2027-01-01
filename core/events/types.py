@@ -110,16 +110,22 @@ class EventFilter:
         return {value}
     
     def matches(self, event: 'BaseEvent') -> bool:
-        if self.strategy_ids and hasattr(event, 'strategy_id'):
-            if event.strategy_id not in self.strategy_ids:
+        # fail-closed:过滤条件已设但事件缺身份属性/为空 -> 不匹配,不全放行
+        if self.strategy_ids:
+            sid = getattr(event, 'strategy_id', None)
+            if not sid or sid not in self.strategy_ids:
                 return False
-        if self.event_types and hasattr(event, 'event_type'):
-            if event.event_type not in self.event_types:
+        if self.event_types:
+            et = getattr(event, 'event_type', None)
+            if et is None or et not in self.event_types:
                 return False
-        if hasattr(event, 'priority') and event.priority:
-            if self.priority_min and event.priority.value < self.priority_min.value:
+        if self.priority_min or self.priority_max:
+            prio = getattr(event, 'priority', None)
+            if prio is None or not hasattr(prio, 'value'):
                 return False
-            if self.priority_max and event.priority.value > self.priority_max.value:
+            if self.priority_min and prio.value < self.priority_min.value:
+                return False
+            if self.priority_max and prio.value > self.priority_max.value:
                 return False
         return True
 

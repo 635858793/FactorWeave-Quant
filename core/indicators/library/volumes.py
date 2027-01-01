@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
+from ._common import validated_copy
 
 # 尝试导入TA-Lib
 try:
@@ -29,10 +30,10 @@ def calculate_obv(df: pd.DataFrame) -> pd.DataFrame:
     返回:
         DataFrame: 添加了OBV列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['close','volume'])
     try:
-        close = df['close']
-        volume = df['volume']
+        close = result['close']
+        volume = result['volume']
 
         if TALIB_AVAILABLE:
             obv = talib.OBV(close.values, volume.values)
@@ -49,7 +50,7 @@ def calculate_obv(df: pd.DataFrame) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['OBV'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['OBV'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -63,12 +64,12 @@ def calculate_ad(df: pd.DataFrame) -> pd.DataFrame:
     返回:
         DataFrame: 添加了AD列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close','volume'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
-        volume = df['volume']
+        high = result['high']
+        low = result['low']
+        close = result['close']
+        volume = result['volume']
 
         if TALIB_AVAILABLE:
             result['AD'] = pd.Series(
@@ -85,7 +86,7 @@ def calculate_ad(df: pd.DataFrame) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['AD'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['AD'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -100,27 +101,28 @@ def calculate_cmf(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
     返回:
         DataFrame: 添加了CMF列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close','volume'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
-        volume = df['volume']
+        high = result['high']
+        low = result['low']
+        close = result['close']
+        volume = result['volume']
 
         # 计算资金流量乘数(Money Flow Multiplier)
-        mfm = ((close - low) - (high - close)) / (high - low).replace(0, 1e-10)
+        mfm = ((close - low) - (high - close)) / (high - low).replace(0, np.nan)
 
         # 计算资金流量(Money Flow Volume)
         mfv = mfm * volume
 
         # 计算Chaikin Money Flow
-        cmf = mfv.rolling(window=timeperiod).sum(
-        ) / volume.rolling(window=timeperiod).sum().replace(0, 1e-10)
-
+        _vol_sum = volume.rolling(window=timeperiod).sum()
+        cmf = mfv.rolling(window=timeperiod).sum() / _vol_sum.replace(0, np.nan)
         result['CMF'] = cmf
+        if bool((_vol_sum == 0).any()):
+            result.attrs['indicator_status'] = {'CMF': 'not_evaluated_zero_volume'}
 
     except Exception as e:
         # 返回全NaN
-        result['CMF'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['CMF'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result

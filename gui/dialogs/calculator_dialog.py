@@ -113,7 +113,13 @@ class CalculatorDialog(BaseDialog):
             elif text == "C":
                 self.display.clear()
             else:
-                self.display.insert(text)
+                _cur = self.display.text().strip()
+                if _cur in ('错误', '非法输入', 'inf', '-inf', 'nan'):
+                    self.display.setText(text)  # 错误态后新输入不拼接残留
+                elif len(_cur) >= 100:
+                    return  # 输入期长度上限
+                else:
+                    self.display.insert(text)
 
         except Exception as e:
             logger.error(f"计算器操作失败: {str(e)}")

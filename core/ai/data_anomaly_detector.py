@@ -92,7 +92,20 @@ class AnomalyDetectionConfig:
                    'enable_duplicate_detection',
                    'enable_temporal_detection',
                    'enable_pattern_detection', 'learning_enabled'):
-            setattr(self, _f, strict_bool(getattr(self, _f), default=True))
+            _v = getattr(self, _f)
+            _parsed = strict_bool(_v, default=None)
+            if _parsed is None:
+                raise ValueError(f'{_f}须合法bool值,垃圾值拒绝默认启用: {_v!r}')
+            setattr(self, _f, _parsed)
+        import math as _m
+        for _f in ('outlier_threshold','missing_threshold','duplicate_threshold','pattern_sensitivity','repair_confidence_threshold'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0<=_v<=1):
+                raise ValueError(f'{_f}须有限[0,1]: {_v!r}')
+        for _f,_lo,_hi in (('max_repair_attempts',0,100),('model_update_interval',1,86400*30),('history_retention_days',1,3650)):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,int) or not (_lo<=_v<=_hi):
+                raise ValueError(f'{_f}须整数[{_lo},{_hi}]: {_v!r}')
 
 @dataclass
 class AnomalyRecord:
@@ -365,6 +378,23 @@ class DataAnomalyDetector:
                     self.last_detection_status = 'no_data'
                     self.last_detection_error = 'empty_input'
                     return __import__('copy').deepcopy(detected_anomalies)  # 副本防改写内部记录
+                # 身份列与入参互核:串号数据拒绝落库,不贴错symbol
+                _want = str(symbol).strip().upper()
+                _mismatch = []
+                for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    if _c in data.columns:
+                        _vals = data[_c].dropna().astype(str).str.strip().str.upper()
+                        if len(_vals) != len(data) or (_vals != _want).any():
+                            _mismatch.append(_c)
+                for _ak in ('symbol', 'code', 'stock_code'):
+                    _av = (getattr(data, 'attrs', {}) or {}).get(_ak)
+                    if _av is not None and str(_av).strip().upper() != _want:
+                        _mismatch.append(f'attrs.{_ak}')
+                if _mismatch:
+                    self.last_detection_status = 'identity_mismatch'
+                    self.last_detection_error = f'identity_mismatch:{",".join(_mismatch)} want={symbol}'
+                    logger.error(self.last_detection_error)
+                    return []
                 
                 # 数据缺失检测
                 if self.config.enable_missing_data_detection:
@@ -402,6 +432,7 @@ class DataAnomalyDetector:
                 detection_time = (datetime.now() - start_time).total_seconds()
                 self.detection_statistics['processing_times'].append(detection_time)
                 self.detection_statistics['detection_rates'].append(len(detected_anomalies) / len(data))
+                self._total_detections = getattr(self, '_total_detections', 0) + 1
                 
                 # 保持统计数据在合理范围内
                 for key in self.detection_statistics:
@@ -532,6 +563,10 @@ class DataAnomalyDetector:
             
             # 获取或创建模型
             model_key = f"{data_source}_{data_type}"
+            if model_key not in self.outlier_detectors and len(self.outlier_detectors) >= 64:
+                _victim = next(iter(self.outlier_detectors))
+                self.outlier_detectors.pop(_victim, None)
+                self.scalers.pop(_victim, None)
             if model_key not in self.outlier_detectors:
                 self.outlier_detectors[model_key] = IsolationForest(
                     contamination=self.config.outlier_threshold,
@@ -574,8 +609,9 @@ class DataAnomalyDetector:
                             'outlier_count': len(outlier_indices),
                             'total_count': len(data),
                             'outlier_ratio': outlier_ratio,
-                            'outlier_indices': outlier_indices.tolist(),
-                            'outlier_scores': outlier_scores[outlier_indices].tolist()
+                            'outlier_indices': outlier_indices[:100].tolist(),
+                            'outlier_scores': outlier_scores[outlier_indices][:100].tolist(),
+                            'detail_truncated': len(outlier_indices) > 100
                         }
                     )
                     
@@ -601,9 +637,12 @@ class DataAnomalyDetector:
                 if 'time' in col.lower() or 'date' in col.lower() or data[col].dtype == 'datetime64[ns]':
                     time_columns.append(col)
             
+            if isinstance(data.index, pd.DatetimeIndex):
+                data = data.copy(); data['__index_time__'] = data.index
+                time_columns.append('__index_time__')
             if not time_columns:
                 return anomalies
-            
+
             for time_col in time_columns:
                 try:
                     # 转换为datetime
@@ -612,6 +651,26 @@ class DataAnomalyDetector:
                     else:
                         time_series = data[time_col]
                     
+                    _ts = pd.Series(pd.to_datetime(time_series, errors='coerce').values, index=data.index)
+                    _now = pd.Timestamp.now(tz=getattr(_ts.dtype, 'tz', None)) if getattr(_ts.dtype, 'tz', None) else pd.Timestamp.now()
+                    _checks = {
+                        'future': int((_ts > _now + pd.Timedelta(minutes=1)).sum()),
+                        'nat': int(_ts.isna().sum()),
+                        'duplicated': int(_ts.duplicated().sum()),
+                        'descending_steps': int((_ts.diff().iloc[1:] < pd.Timedelta(0)).sum()) if len(_ts) > 1 else 0,
+                    }
+                    for _kind, _cnt in _checks.items():
+                        if _cnt:
+                            anomalies.append(AnomalyRecord(
+                                anomaly_id=f"temporal_{_kind}_{data_source}_{symbol}_{time_col}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}",
+                                anomaly_type=AnomalyType.TEMPORAL_ANOMALY,
+                                severity=AnomalySeverity.HIGH if _kind in ('future', 'nat') else AnomalySeverity.MEDIUM,
+                                description=f"时间列 {time_col} {_kind}: {_cnt} 条",
+                                data_source=data_source, symbol=symbol, data_type=data_type,
+                                affected_fields=[time_col], anomaly_score=_cnt / max(1, len(data)),
+                                detection_time=datetime.now(),
+                                raw_data={'time_column': time_col, 'kind': _kind, 'count': _cnt, **_checks}))
+                    time_series = _ts
                     # 检测时间间隔异常
                     time_diffs = time_series.diff().dropna()
                     
@@ -619,6 +678,8 @@ class DataAnomalyDetector:
                         # 计算标准时间间隔
                         median_interval = time_diffs.median()
                         std_interval = time_diffs.std()
+                        if pd.isna(median_interval) or pd.isna(std_interval):
+                            continue
                         
                         # 检测异常间隔
                         anomalous_intervals = time_diffs[
@@ -986,7 +1047,8 @@ class DataAnomalyDetector:
                     logger.warning(f"没有找到合适的修复建议: {anomaly_id}")
                     return None
                 
-                if best_suggestion.confidence < self.config.repair_confidence_threshold:
+                import math as _mc
+                if isinstance(best_suggestion.confidence,bool) or not isinstance(best_suggestion.confidence,(int,float)) or not _mc.isfinite(best_suggestion.confidence) or best_suggestion.confidence < self.config.repair_confidence_threshold:
                     logger.info(f"修复规则评分不足: {best_suggestion.confidence} < {self.config.repair_confidence_threshold}")
                     return None
                 
@@ -1091,6 +1153,9 @@ class DataAnomalyDetector:
             
             # 记录修复统计
             self.detection_statistics['repair_success_rates'].append(1.0 if success else 0.0)
+            if len(self.detection_statistics['repair_success_rates']) > 1000:
+                self.detection_statistics['repair_success_rates'] = self.detection_statistics['repair_success_rates'][-1000:]
+            self._total_repairs = getattr(self, '_total_repairs', 0) + 1
             
             return repair_result
             
@@ -1342,14 +1407,14 @@ class DataAnomalyDetector:
                 stats['detection_performance'] = {
                     'avg_detection_rate': np.mean(self.detection_statistics['detection_rates']),
                     'avg_processing_time': np.mean(self.detection_statistics['processing_times']),
-                    'total_detections': len(self.detection_statistics['detection_rates'])
+                    'total_detections': getattr(self, '_total_detections', len(self.detection_statistics['detection_rates']))
                 }
             
             # 修复性能统计
             if self.detection_statistics['repair_success_rates']:
                 stats['repair_performance'] = {
                     'repair_success_rate': np.mean(self.detection_statistics['repair_success_rates']),
-                    'total_repairs': len(self.detection_statistics['repair_success_rates'])
+                    'total_repairs': getattr(self, '_total_repairs', len(self.detection_statistics['repair_success_rates']))
                 }
             
             return stats
@@ -1370,10 +1435,13 @@ class DataAnomalyDetector:
     def get_recent_anomalies(self, hours: int = 24, limit: int = 100) -> List[AnomalyRecord]:
         """获取最近的异常记录"""
         try:
-            cutoff_time = datetime.now() - timedelta(hours=hours)
+            import math as _m
+            if isinstance(hours,bool) or not isinstance(hours,(int,float)) or not _m.isfinite(hours) or not (0<hours<=24*365):
+                return []
+            _now=datetime.now(); cutoff_time = _now - timedelta(hours=hours)
             recent_anomalies = [
                 anomaly for anomaly in self.anomaly_records.values()
-                if anomaly.detection_time >= cutoff_time
+                if cutoff_time <= anomaly.detection_time <= _now+timedelta(minutes=5)
             ]
             
             # 按检测时间排序
@@ -1389,37 +1457,46 @@ class DataAnomalyDetector:
 
     def cleanup_old_records(self, days: int = None):
         """清理旧记录"""
+        if days is None:
+            days = self.config.history_retention_days
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650):
+            raise ValueError('days须1..3650整数')
+        cutoff_time = datetime.now() - timedelta(days=days)
+        _now = datetime.now()
+        old_anomaly_ids = [
+            anomaly_id for anomaly_id, anomaly in self.anomaly_records.items()
+            if anomaly.detection_time < cutoff_time
+        ]
+        _future = sum(1 for a in self.anomaly_records.values()
+                      if a.detection_time > _now + timedelta(days=1))
         try:
-            days = days or self.config.history_retention_days
-            cutoff_time = datetime.now() - timedelta(days=days)
-            
-            old_anomaly_ids = [
-                anomaly_id for anomaly_id, anomaly in self.anomaly_records.items()
-                if anomaly.detection_time < cutoff_time
-            ]
-            
-            for anomaly_id in old_anomaly_ids:
-                del self.anomaly_records[anomaly_id]
-            
+            # DB先删成功才删内存:DB失败不丢内存记录冒充已清理
             db = self._get_db()
             with db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
-                    DELETE FROM anomaly_records 
+                    DELETE FROM anomaly_records
                     WHERE detection_time < ?
                 """, (cutoff_time.isoformat(),))
-                
+                _db_anomaly = cursor.rowcount
                 cursor.execute("""
-                    DELETE FROM repair_records 
+                    DELETE FROM repair_records
                     WHERE repair_time < ?
                 """, (cutoff_time.isoformat(),))
-                
+                _db_repair = cursor.rowcount
                 conn.commit()
-            
-            logger.info(f"清理旧记录完成: 删除 {len(old_anomaly_ids)} 条异常记录")
-            
         except Exception as e:
-            logger.error(f"清理旧记录失败: {e}")
+            logger.error(f"清理旧记录失败(DB未删,内存保留): {e}")
+            self.last_cleanup_error = str(e)
+            return {'success': False, 'error': str(e), 'memory_deleted': 0,
+                    'future_records': _future}
+        for anomaly_id in old_anomaly_ids:
+            self.anomaly_records.pop(anomaly_id, None)
+        self.last_cleanup_error = None
+        logger.info(f"清理旧记录完成: 删除 {len(old_anomaly_ids)} 条异常记录")
+        return {'success': True, 'memory_deleted': len(old_anomaly_ids),
+                'db_anomaly_deleted': _db_anomaly, 'db_repair_deleted': _db_repair,
+                'future_records': _future}
 
 def main():
     """测试数据异常检测和自动修复系统"""

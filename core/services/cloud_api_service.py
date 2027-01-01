@@ -16,6 +16,7 @@ from urllib.parse import urljoin
 import hashlib
 import hmac
 import base64
+from core.bool_parsing import receipt_ok as _receipt_ok
 
 
 @dataclass
@@ -28,7 +29,13 @@ class CloudConfig:
     retry_count: int = 3
     sync_interval: int = 300  # 5分钟
     enable_ssl: bool = True
-
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        if not is_valid_bool_value(self.enable_ssl):
+            raise ValueError('enable_ssl须布尔')
+        self.enable_ssl = strict_bool(self.enable_ssl)
+        if not isinstance(self.api_url, str) or not self.api_url.strip():
+            raise ValueError('api_url须非空字符串')
     def get_auth_headers(self, method: str, path: str, timestamp: str) -> Dict[str, str]:
         """生成认证头"""
         message = f"{method.upper()}{path}{timestamp}"
@@ -113,9 +120,21 @@ class CloudAPIClient:
         # api_url (e.g. https://host/prefix + /api/v1 -> https://host/api/v1).
         url = self.config.api_url.rstrip('/') + '/' + endpoint.lstrip('/')
 
-        for attempt in range(self.config.retry_count):
+        _rc=self.config.retry_count
+        if isinstance(_rc,bool) or not isinstance(_rc,int) or not (1<=_rc<=10):
+            raise ValueError('retry_count须1..10整数')
+        _to=self.config.timeout
+        import math as _m
+        if isinstance(_to,bool) or not isinstance(_to,(int,float)) or not _m.isfinite(_to) or not (0<_to<=300):
+            raise ValueError(f'timeout须有限0..300秒: {_to!r}')
+        # 非幂等方法带稳定幂等键:服务端已处理但回500/断连时重试不重复创建
+        import uuid as _uuid
+        _idem = _uuid.uuid4().hex if method.upper() in ('POST', 'PATCH') else None
+        for attempt in range(_rc):
             try:
                 headers = self.config.get_auth_headers(method, endpoint, str(int(time.time())))
+                if _idem:
+                    headers['Idempotency-Key'] = _idem
                 if method.upper() == 'GET':
                     response = self.session.get(
                         url, headers=headers, params=params, timeout=self.config.timeout)
@@ -132,7 +151,22 @@ class CloudAPIClient:
                     raise ValueError(f"不支持的HTTP方法: {method}")
 
                 response.raise_for_status()
-                _body = response.json()
+                _clen = response.headers.get('Content-Length') if response.headers else None
+                try:
+                    if _clen is not None and int(_clen) > 10 * 1024 * 1024:
+                        raise ValueError('云端响应体超10MiB上限')
+                except (TypeError, ValueError) as _e:
+                    if '超10MiB' in str(_e):
+                        raise
+                _chunks = []; _total = 0
+                for _chunk in response.iter_content(chunk_size=65536):
+                    if not _chunk: continue
+                    _total += len(_chunk)
+                    if _total > 10 * 1024 * 1024:
+                        response.close(); raise ValueError('云端响应体超10MiB上限')
+                    _chunks.append(_chunk)
+                import json as _json181
+                _body = _json181.loads(b''.join(_chunks).decode('utf-8'))
                 if not isinstance(_body, dict):
                     raise ValueError(f"云端响应非dict协议错误: {type(_body).__name__}")
                 return _body
@@ -142,13 +176,13 @@ class CloudAPIClient:
                 logger.warning(f"API请求失败 HTTP {status} (尝试 {attempt + 1}/{self.config.retry_count})")
                 if status is not None and 400 <= status < 500 and status != 429:
                     raise  # client errors will not heal by retrying
-                if attempt == self.config.retry_count - 1:
+                if attempt == _rc - 1:
                     raise
                 time.sleep(2 ** attempt)
             except requests.exceptions.RequestException as e:
                 logger.warning(
                     f"API请求失败 (尝试 {attempt + 1}/{self.config.retry_count}): {e}")
-                if attempt == self.config.retry_count - 1:
+                if attempt == _rc - 1:
                     raise
                 time.sleep(2 ** attempt)  # 指数退避
 
@@ -157,7 +191,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/config', config_data)
-            return response.get('success') is True
+            return _receipt_ok(response)
         except Exception as e:
             logger.error(f"上传配置失败: {e}")
             return False
@@ -166,7 +200,7 @@ class CloudAPIClient:
         """下载配置"""
         try:
             response = self._make_request('GET', '/api/v1/config')
-            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+            if not _receipt_ok(response) or not isinstance(response.get('data'), dict) or not response.get('data'):
                 logger.error(f"下载配置服务端失败/缺data: {response.get('error')}")
                 return None
             return response['data']
@@ -179,7 +213,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/strategies', strategy_data)
-            return response.get('success') is True
+            return _receipt_ok(response)
         except Exception as e:
             logger.error(f"上传策略失败: {e}")
             return False
@@ -188,7 +222,7 @@ class CloudAPIClient:
         """下载策略列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/strategies')
-            if response.get('success') is not True or not isinstance(response.get('data'), list):
+            if not _receipt_ok(response) or not isinstance(response.get('data'), list) or not response.get('data'):
                 logger.error(f"下载策略服务端失败/缺data: {response.get('error')}")
                 return None
             return response['data']
@@ -201,7 +235,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/indicators', indicator_data)
-            return response.get('success') is True
+            return _receipt_ok(response)
         except Exception as e:
             logger.error(f"上传指标失败: {e}")
             return False
@@ -210,7 +244,7 @@ class CloudAPIClient:
         """下载指标列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/indicators')
-            if response.get('success') is not True or not isinstance(response.get('data'), list):
+            if not _receipt_ok(response) or not isinstance(response.get('data'), list) or not response.get('data'):
                 logger.error(f"下载指标服务端失败/缺data: {response.get('error')}")
                 return None
             return response['data']
@@ -226,7 +260,7 @@ class CloudAPIClient:
                 params['since'] = last_sync.isoformat()
 
             response = self._make_request('GET', '/api/v1/sync', params=params)
-            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+            if not _receipt_ok(response) or not isinstance(response.get('data'), dict) or not response.get('data'):
                 logger.error("同步数据服务端失败/缺data")
                 return None
             return response['data']
@@ -238,7 +272,7 @@ class CloudAPIClient:
         """获取服务器状态"""
         try:
             response = self._make_request('GET', '/api/v1/status')
-            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+            if not _receipt_ok(response) or not isinstance(response.get('data'), dict) or not response.get('data'):
                 logger.error("服务器状态服务端失败/缺data")
                 return None
             return response['data']
@@ -324,7 +358,10 @@ class CloudSyncManager:
             return True
 
         elapsed = (datetime.now() - self.last_sync_time).total_seconds()
-        return elapsed < -60 or elapsed >= self.config.sync_interval  # 未来戳立即到期
+        _si=self.config.sync_interval
+        if isinstance(_si,bool) or not isinstance(_si,(int,float)) or _si!=_si or abs(_si)==float('inf') or _si<=0:
+            return False
+        return elapsed < -60 or elapsed >= _si
 
     def _auto_sync(self):
         """自动同步"""
@@ -344,9 +381,9 @@ class CloudSyncManager:
         try:
             # 下载云端配置
             cloud_config = self.client.download_config()
-            if cloud_config is None:
-                return False
-            if cloud_config and not self.sync_callbacks:
+            if not cloud_config:
+                return False  # None/空dict/空list均判失败,不报同步成功
+            if not self.sync_callbacks:
                 logger.error('云同步无回调应用数据,不得报成功')
                 return False
             if True:  # 真实空配置也要回调清空,不跳过
@@ -355,7 +392,7 @@ class CloudSyncManager:
                 for callback in self.sync_callbacks:
                     try:
                         _r = callback('config_updated', cloud_config)
-                        if _r is False: _cb_ok = False
+                        if not _receipt_ok(_r, none_ok=True): _cb_ok = False
                     except Exception as e:
                         logger.error(f"配置更新回调失败: {e}")
                         _cb_ok = False
@@ -373,9 +410,9 @@ class CloudSyncManager:
         try:
             # 下载云端策略
             cloud_strategies = self.client.download_strategies()
-            if cloud_strategies is None:
-                return False
-            if cloud_strategies and not self.sync_callbacks:
+            if not cloud_strategies:
+                return False  # None/空dict/空list均判失败,不报同步成功
+            if not self.sync_callbacks:
                 logger.error('云同步无回调应用数据,不得报成功')
                 return False
             if True:
@@ -384,7 +421,7 @@ class CloudSyncManager:
                 for callback in self.sync_callbacks:
                     try:
                         _r = callback('strategies_updated', cloud_strategies)
-                        if _r is False: _cb_ok = False
+                        if not _receipt_ok(_r, none_ok=True): _cb_ok = False
                     except Exception as e:
                         logger.error(f"策略更新回调失败: {e}")
                         _cb_ok = False
@@ -402,9 +439,9 @@ class CloudSyncManager:
         try:
             # 下载云端指标
             cloud_indicators = self.client.download_indicators()
-            if cloud_indicators is None:
-                return False
-            if cloud_indicators and not self.sync_callbacks:
+            if not cloud_indicators:
+                return False  # None/空dict/空list均判失败,不报同步成功
+            if not self.sync_callbacks:
                 logger.error('云同步无回调应用数据,不得报成功')
                 return False
             if True:
@@ -413,7 +450,7 @@ class CloudSyncManager:
                 for callback in self.sync_callbacks:
                     try:
                         _r = callback('indicators_updated', cloud_indicators)
-                        if _r is False: _cb_ok = False
+                        if not _receipt_ok(_r, none_ok=True): _cb_ok = False
                     except Exception as e:
                         logger.error(f"指标更新回调失败: {e}")
                         _cb_ok = False
@@ -471,8 +508,8 @@ class CloudSyncManager:
             success = self.client.upload_indicator(data)
         else:
             raise ValueError(f"不支持的资源类型: {task.resource_type}")
-        if not success:
-            raise Exception("上传失败")
+        if not _receipt_ok(success):
+            raise Exception("上传失败(回执未确认)")
 
     def _execute_download_task(self, task: SyncTask):
         """执行下载任务"""
@@ -487,8 +524,8 @@ class CloudSyncManager:
         else:
             raise ValueError(f"不支持的资源类型: {task.resource_type}")
 
-        if data is None:
-            raise Exception("下载失败")
+        if not data:
+            raise Exception("下载失败(空dict/list不报completed)")
         if not self.sync_callbacks:
             raise Exception("下载完成但无回调应用数据,不得报完成")
 
@@ -496,8 +533,8 @@ class CloudSyncManager:
         _cb_errors = []
         for callback in self.sync_callbacks:
             try:
-                if callback(f'{task.resource_type}_downloaded', data) is False:
-                    _cb_errors.append('callback returned False')
+                if not _receipt_ok(callback(f'{task.resource_type}_downloaded', data), none_ok=True):
+                    _cb_errors.append('callback receipt not ok')
             except Exception as e:
                 logger.error(f"下载回调失败: {e}")
                 _cb_errors.append(str(e))
@@ -516,7 +553,7 @@ class CloudSyncManager:
             ok = self.sync_indicators()
         else:
             ok = False
-        if not ok:
+        if not _receipt_ok(ok):
             raise Exception(f"同步失败: {task.resource_type}")
 
     def submit_upload_task(self, resource_type: str, resource_id: str,
@@ -529,9 +566,11 @@ class CloudSyncManager:
             task_type="upload",
             resource_type=resource_type,
             resource_id=resource_id,
-            payload=dict(payload),
+            payload=__import__('copy').deepcopy(payload),
         )
 
+        if len([t for t in self.sync_tasks if t.status=='pending'])>=1000:
+            raise ValueError('pending任务超上限')
         self.sync_tasks.append(task)
         self._prune_sync_tasks()
         logger.info(f"提交上传任务: {task.task_id}")
@@ -546,6 +585,8 @@ class CloudSyncManager:
             resource_id=resource_id
         )
 
+        if len([t for t in self.sync_tasks if t.status=='pending'])>=1000:
+            raise ValueError('pending任务超上限')
         self.sync_tasks.append(task)
         self._prune_sync_tasks()
         logger.info(f"提交下载任务: {task.task_id}")
@@ -567,7 +608,7 @@ class CloudSyncManager:
         """获取任务状态"""
         for task in self.sync_tasks:
             if task.task_id == task_id:
-                return task
+                return __import__('copy').deepcopy(task)
         return None
 
     def get_sync_status(self) -> Dict[str, Any]:

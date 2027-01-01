@@ -51,7 +51,7 @@ class RealTimeMetrics:
     sharpe_ratio: Optional[float]
     volatility: Optional[float]
     var_95: Optional[float]
-    position_count: Optional[int]
+    position_bars: Optional[int]  # 持仓非零bar数,非持仓个数
     trade_count: Optional[int]
     win_rate: Optional[float]
     profit_factor: Optional[float]
@@ -62,6 +62,10 @@ class RealTimeMetrics:
     cpu_usage: Optional[float]
     returns_coverage: Optional[float] = None
     degraded: bool = False
+
+    @property
+    def position_count(self):  # 兼容别名:实为position_bars
+        return self.position_bars
 
 @dataclass
 class AlertMessage:
@@ -92,8 +96,16 @@ class RealTimeBacktestMonitor:
             update_interval: 更新间隔（秒）
             # log_manager: 已迁移到Loguru日志系统
         """
+        import math as _m
+        if isinstance(update_interval,bool) or not isinstance(update_interval,(int,float)) or not _m.isfinite(update_interval) or not (0 < update_interval <= 3600):
+            raise ValueError(f"update_interval须有限正数<=3600: {update_interval!r}")
+        if isinstance(monitoring_level, str):
+            try: monitoring_level = MonitoringLevel(monitoring_level.lower())
+            except Exception: raise ValueError(f"monitoring_level非法: {monitoring_level!r}")
+        if not isinstance(monitoring_level, MonitoringLevel):
+            raise ValueError(f"monitoring_level须MonitoringLevel枚举: {monitoring_level!r}")
         self.monitoring_level = monitoring_level
-        self.update_interval = update_interval
+        self.update_interval = float(update_interval)
         # 纯Loguru架构，移除log_manager依赖
 
         # 数据存储
@@ -107,6 +119,7 @@ class RealTimeBacktestMonitor:
         self.monitor_thread = None
         self._stop_event = threading.Event(); self._stop_event.set()
         self._generation = 0
+        self._start_lock = threading.Lock()
         self.last_store_error = None
         self.last_metrics_store_error = None
         self.last_alerts_store_error = None
@@ -139,9 +152,10 @@ class RealTimeBacktestMonitor:
                 "emergency": -1.0   # Sharpe比率低于-1紧急预警
             },
             "var_95": {
-                "warning": -0.03,   # 日VaR超过3%预警
-                "critical": -0.05,  # 日VaR超过5%严重预警
-                "emergency": -0.10  # 日VaR超过10%紧急预警
+                # 带符号损失口径(同core.risk_metrics.var_cvar:正=亏损)
+                "warning": 0.03,
+                "critical": 0.05,
+                "emergency": 0.10
             },
             "volatility": {
                 "warning": 0.25,    # 年化波动率超过25%预警
@@ -235,13 +249,46 @@ class RealTimeBacktestMonitor:
             data: 回测数据
             **kwargs: 回测参数
         """
+        _lock = getattr(self, '_start_lock', None)
+        if _lock is None:
+            _lock = self._start_lock = threading.Lock()
+        if not _lock.acquire(blocking=False):
+            self.last_start_error = 'already_running_or_stopping'
+            return False
         try:
+            # 启动前预检:引擎/数据/参数不合法不假启动(线程即死回执success)
+            _pre = None
+            if backtest_engine is None or not callable(getattr(backtest_engine, 'run_backtest', None)):
+                _pre = 'backtest_engine_invalid'
+            elif data is None or not hasattr(data, 'iloc') or len(data) == 0:
+                _pre = 'data_empty_or_invalid'
+            elif 'progress_callback' in kwargs and kwargs['progress_callback'] is not None \
+                    and not callable(kwargs['progress_callback']):
+                _pre = 'progress_callback_not_callable'
+            else:
+                import inspect as _ins
+                try:
+                    _params = _ins.signature(backtest_engine.run_backtest).parameters
+                    _accept_all = any(p.kind == _ins.Parameter.VAR_KEYWORD for p in _params.values())
+                    _unknown = [k for k in kwargs if k != 'progress_callback'
+                                and not _accept_all and k not in _params]
+                    if _unknown:
+                        _pre = f'unknown_kwargs:{_unknown}'
+                except (TypeError, ValueError):
+                    pass
+            if _pre:
+                self.last_start_error = _pre
+                logger.warning(f"实时监控启动预检失败: {_pre}")
+                return False
             if self.is_monitoring or (self.monitor_thread and self.monitor_thread.is_alive()):
                 logger.warning("监控已在运行/旧线程未停,拒绝双开")
                 self.last_start_error = 'already_running_or_stopping'
                 return False
             self._generation += 1
             _gen = self._generation
+            import uuid as _uuid2
+            self.run_id = _uuid2.uuid4().hex[:16]
+            self._store_count = 0
             self._stop_event = threading.Event()
             _stop = self._stop_event
             self.is_monitoring = True
@@ -272,6 +319,8 @@ class RealTimeBacktestMonitor:
             self.is_monitoring = False
             self.last_start_error = str(e)
             return False
+        finally:
+            _lock.release()
 
     def stop_monitoring(self, timeout: float = 10.0) -> bool:
         """停止监控;超时保留线程引用并返False,不得假报已停止/复活双开。"""
@@ -389,11 +438,11 @@ class RealTimeBacktestMonitor:
                 self.metrics_history.append(metrics)
                 self.alerts_history.extend(__import__('copy').deepcopy(alerts))
                 _maxp=self.chart_config.get('max_points',1000)
+                if isinstance(_maxp,bool) or not isinstance(_maxp,int) or _maxp<=0: _maxp=1000
+                _maxp=min(_maxp,100000)
                 if len(self.alerts_history)>_maxp: self.alerts_history=self.alerts_history[-_maxp:]
-
-                # 限制历史记录长度
-                if len(self.metrics_history) > self.chart_config["max_points"]:
-                    self.metrics_history = self.metrics_history[-self.chart_config["max_points"]:]
+                if len(self.metrics_history) > _maxp:
+                    self.metrics_history = self.metrics_history[-_maxp:]
 
                 # 发送数据到队列（用于实时图表更新）
                 try:
@@ -433,13 +482,16 @@ class RealTimeBacktestMonitor:
         try:
             # 处理不同的结果格式
             if isinstance(backtest_result, pd.DataFrame):
-                # 如果是DataFrame格式（直接返回）
                 result_df = backtest_result
+                for _bc in ('returns','position'):
+                    if _bc in result_df.columns and (result_df[_bc].dtype==bool
+                            or (result_df[_bc].dtype==object and result_df[_bc].map(lambda v: isinstance(v,bool)).any())):
+                        return None
                 
                 # 计算累计收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     _rv = pd.to_numeric(result_df['returns'], errors='coerce')
-                    _rv = _rv[np.isfinite(_rv.astype(float))]
+                    _rv = _rv[np.isfinite(_rv.astype(float)) & (_rv.astype(float) >= -1.0)]
                     cumulative_series = (1 + _rv).cumprod()
                     cumulative_return = float(cumulative_series.iloc[-1] - 1) if len(_rv) else None
                 else:
@@ -447,13 +499,16 @@ class RealTimeBacktestMonitor:
                 
                 # 计算当前回撤
                 current_drawdown = None
+                _max_dd = None
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     _rv2 = pd.to_numeric(result_df['returns'], errors='coerce')
-                    _rv2 = _rv2[np.isfinite(_rv2.astype(float))]
-                    cumulative_series = (1 + _rv2).cumprod()
-                    running_max = cumulative_series.cummax()
-                    current_drawdown = (
-                        (cumulative_series.iloc[-1] - running_max.iloc[-1]) / running_max.iloc[-1]) if running_max.iloc[-1] != 0 else None
+                    _rv2 = _rv2[np.isfinite(_rv2.astype(float)) & (_rv2.astype(float) >= -1.0)]
+                    if len(_rv2):
+                        cumulative_series = (1 + _rv2).cumprod()
+                        running_max = cumulative_series.cummax().clip(lower=1.0)
+                        _dd_series = (cumulative_series - running_max) / running_max.replace(0, np.nan)
+                        current_drawdown = float(_dd_series.iloc[-1]) if np.isfinite(_dd_series.iloc[-1]) else None
+                        _max_dd = float(abs(_dd_series.min())) if _dd_series.notna().any() else None
                 
                 # 从DataFrame计算其他指标
                 if 'position' in result_df.columns:
@@ -472,13 +527,15 @@ class RealTimeBacktestMonitor:
                 _rets = (result_df['returns'].dropna().astype(float)
                          if 'returns' in result_df.columns else pd.Series(dtype=float))
                 _rets = _rets[np.isfinite(_rets)]
-                _vol = float(_rets.std()) if len(_rets) >= 2 else None
-                _sharpe = (float(_rets.mean() / _vol) if _vol and _vol > 0 else None)
-                _var = float(_rets.quantile(0.05)) if len(_rets) >= 20 else None
-                _win = float((_rets > 0).mean()) if len(_rets) else None
+                _dvol = float(_rets.std()) if len(_rets) >= 2 else None
+                _vol = _dvol*(252**0.5) if _dvol is not None else None
+                _sharpe = (float(_rets.mean() / _dvol)*(252**0.5) if _dvol and _dvol > 0 else None)
+                _var = float(-_rets.quantile(0.05)) if len(_rets) >= 20 else None
+                # 无成交明细:正收益bar占比不是交易胜率,不冒充
+                _win = None
                 risk_metrics = UnifiedRiskMetrics(
                     total_return=cumulative_return,
-                    max_drawdown=abs(current_drawdown) if current_drawdown is not None else None,
+                    max_drawdown=_max_dd,
                     annualized_return=None,
                     sharpe_ratio=_sharpe, sortino_ratio=None, volatility=_vol,
                     var_95=_var, win_rate=_win, profit_factor=None
@@ -507,10 +564,13 @@ class RealTimeBacktestMonitor:
                         total_return=None, max_drawdown=None, sharpe_ratio=None,
                         volatility=None, var_95=None, win_rate=None, profit_factor=None)
                 
+                for _bc in ('returns','position'):
+                    if _bc in result_df.columns and (result_df[_bc].dtype==bool or (result_df[_bc].dtype==object and result_df[_bc].map(lambda v: isinstance(v,bool)).any())):
+                        return None
                 # 计算累计收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     _rv = pd.to_numeric(result_df['returns'], errors='coerce')
-                    _rv = _rv[np.isfinite(_rv.astype(float))]
+                    _rv = _rv[np.isfinite(_rv.astype(float)) & (_rv.astype(float) >= -1.0)]
                     cumulative_series = (1 + _rv).cumprod()
                     cumulative_return = float(cumulative_series.iloc[-1] - 1) if len(_rv) else None
                 else:
@@ -559,7 +619,7 @@ class RealTimeBacktestMonitor:
                 sharpe_ratio=risk_metrics.sharpe_ratio,
                 volatility=risk_metrics.volatility,
                 var_95=risk_metrics.var_95,
-                position_count=position_count,
+                position_bars=position_count,
                 trade_count=trade_stats.get('total_trades'),
                 win_rate=risk_metrics.win_rate,
                 profit_factor=risk_metrics.profit_factor,
@@ -606,7 +666,7 @@ class RealTimeBacktestMonitor:
             # 检查VaR
             alerts.extend(self._check_metric_alert(
                 "var_95", metrics.var_95, "风险管理",
-                "VaR风险超过阈值", lambda cv, th: cv < th
+                "VaR风险超过阈值", lambda cv, th: cv > th
             ))
 
             # 检查波动率
@@ -632,7 +692,7 @@ class RealTimeBacktestMonitor:
         """检查单个指标的预警"""
         alerts = []
         thresholds = self.alert_thresholds.get(metric_name, {})
-        if current_value is None or (isinstance(current_value, float) and not np.isfinite(current_value)):
+        if current_value is None or isinstance(current_value,bool) or not isinstance(current_value,(int,float)) or not np.isfinite(current_value):
             return [AlertMessage(
                 timestamp=datetime.now(), level=AlertLevel.WARNING,
                 category="数据质量", message=f"{metric_name} 未评估,无法判断预警",
@@ -714,7 +774,7 @@ class RealTimeBacktestMonitor:
                     metrics.sharpe_ratio,
                     metrics.volatility,
                     metrics.var_95,
-                    metrics.position_count,
+                    metrics.position_bars,
                     metrics.trade_count,
                     metrics.win_rate,
                     metrics.profit_factor,
@@ -782,7 +842,7 @@ class RealTimeBacktestMonitor:
         try:
             if not self.metrics_history:
                 logger.warning("没有监控数据，无法生成仪表板")
-                return
+                self.last_dashboard_error='no_data'; return False
 
             # 创建子图
             fig = make_subplots(
@@ -877,9 +937,10 @@ class RealTimeBacktestMonitor:
             fig.write_html(output_path)
 
             logger.info(f"实时仪表板已生成: {output_path}")
-
+            self.last_dashboard_error=None; return True
         except Exception as e:
             logger.error(f"生成实时仪表板失败: {e}")
+            self.last_dashboard_error=str(e); return False
 
     def _get_alert_statistics(self) -> Dict[str, int]:
         """获取预警统计"""
@@ -899,7 +960,7 @@ class RealTimeBacktestMonitor:
         """生成性能报告"""
         try:
             if not self.metrics_history:
-                return "没有监控数据"
+                self.last_report_error='no_data'; return "" 
 
             latest_metrics = self.metrics_history[-1]
 
@@ -987,7 +1048,7 @@ class RealTimeBacktestMonitor:
 
         except Exception as e:
             logger.error(f"生成性能报告失败: {e}")
-            return ""
+            self.last_report_error=str(e); return ""
 
     def _generate_alerts_html(self) -> str:
         """生成预警HTML"""
@@ -1027,14 +1088,22 @@ class RealTimeBacktestMonitor:
                 return {"status": "no_data", "message": "暂无监控数据"}
 
             latest = self.metrics_history[-1]
-
-            # 计算统计信息
-            returns = [m.cumulative_return for m in self.metrics_history]
-            drawdowns = [m.max_drawdown for m in self.metrics_history]
-            sharpe_ratios = [m.sharpe_ratio for m in self.metrics_history]
-
+            def _fin_list(vals):
+                import math as _m
+                return [float(v) for v in vals if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)]
+            returns = _fin_list([m.cumulative_return for m in self.metrics_history])
+            drawdowns = _fin_list([m.max_drawdown for m in self.metrics_history])
+            sharpe_ratios = _fin_list([m.sharpe_ratio for m in self.metrics_history])
+            _now = datetime.now()
+            _age = (_now - latest.timestamp).total_seconds() if latest.timestamp else None
+            _thread_alive = bool(self.monitor_thread and self.monitor_thread.is_alive())
+            _stale = _age is None or _age < -60 or _age > max(60.0, 10*float(getattr(self,'update_interval',1.0) or 1.0))
+            _status = "active" if (self.is_monitoring and _thread_alive and not _stale) else ("degraded" if self.is_monitoring else "stopped")
             return {
-                "status": "active" if self.is_monitoring else "stopped",
+                "status": _status,
+                "thread_alive": _thread_alive,
+                "latest_age_seconds": _age,
+                "stale": _stale,
                 "monitoring_level": self.monitoring_level.value,
                 "data_points": len(self.metrics_history),
                 "latest_metrics": {
@@ -1045,16 +1114,16 @@ class RealTimeBacktestMonitor:
                     "trade_count": latest.trade_count
                 },
                 "statistics": {
-                    "avg_return": np.mean(returns),
-                    "max_return": max(returns),
-                    "min_return": min(returns),
-                    "avg_drawdown": np.mean(drawdowns),
-                    "max_drawdown": max(drawdowns),
-                    "avg_sharpe": np.mean(sharpe_ratios)
+                    "avg_return": float(np.mean(returns)) if returns else None,
+                    "max_return": max(returns) if returns else None,
+                    "min_return": min(returns) if returns else None,
+                    "avg_drawdown": float(np.mean(drawdowns)) if drawdowns else None,
+                    "max_drawdown": max(drawdowns) if drawdowns else None,
+                    "avg_sharpe": float(np.mean(sharpe_ratios)) if sharpe_ratios else None
                 },
                 "alerts": {
                     "total_alerts": len(self.alerts_history),
-                    "recent_alerts": len([a for a in self.alerts_history if a.timestamp > datetime.now() - timedelta(hours=1)])
+                    "recent_alerts": len([a for a in self.alerts_history if datetime.now() - timedelta(hours=1) <= a.timestamp <= datetime.now()])
                 }
             }
 
@@ -1078,5 +1147,6 @@ def start_monitoring_session(
 ) -> RealTimeBacktestMonitor:
     """启动监控会话"""
     monitor = create_real_time_monitor(monitoring_level)
-    monitor.start_monitoring(backtest_engine, data, **kwargs)
+    if not monitor.start_monitoring(backtest_engine, data, **kwargs):
+        raise RuntimeError('监控启动失败,拒绝交付假active monitor')
     return monitor

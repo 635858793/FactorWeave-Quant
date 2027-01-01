@@ -63,45 +63,43 @@ class AccuracyCalculator:
             if len(predictions) != len(actuals) or len(predictions) == 0:
                 return None  # 无样本未评估,不报0准确率
             
-            correct = 0
-            total = len(predictions)
-            
-            for i, (pred, actual) in enumerate(zip(predictions, actuals)):
-                pred_value = pred.get('value', 0)
-                actual_value = actual.get('value', 0)
-                
-                if len(predictions) > 1:
-                    if i == 0:
-                        continue
-                    
-                    prev_pred = predictions[i - 1].get('value', 0)
-                    prev_actual = actuals[i - 1].get('value', 0)
-                    
-                    pred_direction = 1 if pred_value > prev_pred else (-1 if pred_value < prev_pred else 0)
-                    actual_direction = 1 if actual_value > prev_actual else (-1 if actual_value < prev_actual else 0)
-                    
-                    if pred_direction == actual_direction and pred_direction != 0:
-                        correct += 1
-                else:
-                    # 单点预测，计算误差阈值
-                    error = abs(pred_value - actual_value)
-                    if actual_value != 0:
-                        error_rate = error / abs(actual_value)
-                        if error_rate <= 0.05:  # 5%误差阈值
-                            correct += 1
-            
-            denom = total - 1 if total > 1 else total  # i=0 不计方向
-            return correct / denom if denom > 0 else 0.0
+            # 按原始下标逐对判方向:无效相邻对跳过不压缩成相邻(防编造方向样本)
+            if len(predictions) == 1:
+                _p,_a = predictions[0],actuals[0]
+                if not (isinstance(_p,dict) and isinstance(_a,dict)
+                        and _valid_value(_p.get('value')) and _valid_value(_a.get('value'))
+                        and _a.get('value') != 0):
+                    return None
+                return 1.0 if abs(_p['value']-_a['value'])/abs(_a['value']) <= 0.05 else 0.0
+            correct = denom = 0
+            for i in range(1, len(predictions)):
+                _vals=[predictions[i].get('value') if isinstance(predictions[i],dict) else None,
+                       predictions[i-1].get('value') if isinstance(predictions[i-1],dict) else None,
+                       actuals[i].get('value') if isinstance(actuals[i],dict) else None,
+                       actuals[i-1].get('value') if isinstance(actuals[i-1],dict) else None]
+                if not all(_valid_value(v) for v in _vals):
+                    continue
+                denom += 1
+                _pd = 1 if _vals[0]>_vals[1] else (-1 if _vals[0]<_vals[1] else 0)
+                _ad = 1 if _vals[2]>_vals[3] else (-1 if _vals[2]<_vals[3] else 0)
+                if _pd == _ad and _pd != 0:
+                    correct += 1
+            return correct / denom if denom > 0 else None
             
         except Exception as e:
             logger.error(f"准确率计算失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
 
+
+def _valid_value(v):
+    return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)
 
 def _direction_counts(predictions, actuals):
     """方向分类计数: 正类=实际上涨, 预测正类=预测上涨。"""
+    if len(predictions) != len(actuals):
+        return None  # 长度不一致不静默截断
     tp = fp = fn = 0
-    for i in range(1, min(len(predictions), len(actuals))):
+    for i in range(1, len(predictions)):
         _vals=[predictions[i].get('value'),predictions[i-1].get('value'),actuals[i].get('value'),actuals[i-1].get('value')]
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in _vals): continue
         pred_up = _vals[0] > _vals[1]
@@ -115,14 +113,18 @@ def _direction_counts(predictions, actuals):
 class PrecisionCalculator:
     """方向精确率 TP/(TP+FP) (此前 1-平均误差冒充)"""
     def calculate(self, predictions, actuals) -> float:
-        tp, fp, _ = _direction_counts(predictions, actuals)
+        _c = _direction_counts(predictions, actuals)
+        if _c is None: return None
+        tp, fp, _ = _c
         return tp / (tp + fp) if (tp + fp) else None
 
 
 class RecallCalculator:
     """方向召回率 TP/(TP+FN) (此前样本数/100 冒充)"""
     def calculate(self, predictions, actuals) -> float:
-        tp, _, fn = _direction_counts(predictions, actuals)
+        _c = _direction_counts(predictions, actuals)
+        if _c is None: return None
+        tp, _, fn = _c
         return tp / (tp + fn) if (tp + fn) else None
 
 
@@ -139,15 +141,17 @@ class F1ScoreCalculator:
             precision = precision_calc.calculate(predictions, actuals)
             recall = recall_calc.calculate(predictions, actuals)
             
-            if precision is None or recall is None or precision + recall == 0:
+            if precision is None or recall is None:
                 return None
+            if precision + recall == 0:
+                return 0.0  # 实测全错F1=0,不得冒充未评估抬综合分
             
             f1_score = 2 * (precision * recall) / (precision + recall)
             return f1_score
             
         except Exception as e:
             logger.error(f"F1分数计算失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
 
 
 class MAPECalculator:
@@ -164,9 +168,10 @@ class MAPECalculator:
             valid_count = 0
             
             for pred, actual in zip(predictions, actuals):
-                pred_value = pred.get('value', 0)
-                actual_value = actual.get('value', 0)
-                
+                pred_value = pred.get('value') if isinstance(pred,dict) else None
+                actual_value = actual.get('value') if isinstance(actual,dict) else None
+                if not _valid_value(pred_value) or not _valid_value(actual_value):
+                    continue
                 if actual_value != 0:
                     ape = abs(pred_value - actual_value) / abs(actual_value)
                     mape_sum += ape
@@ -196,11 +201,12 @@ class SharpeRatioCalculator:
             # 计算收益率
             returns = []
             for i in range(1, len(predictions)):
-                pred_value = predictions[i].get('value', 0)
-                prev_pred_value = predictions[i-1].get('value', 0)
-                
-                actual_value = actuals[i].get('value', 0)
-                prev_actual_value = actuals[i-1].get('value', 0)
+                pred_value = predictions[i].get('value')
+                prev_pred_value = predictions[i-1].get('value')
+                actual_value = actuals[i].get('value')
+                prev_actual_value = actuals[i-1].get('value')
+                if not all(_valid_value(v) for v in (pred_value,prev_pred_value,actual_value,prev_actual_value)):
+                    continue
                 
                 if prev_pred_value != 0 and prev_actual_value != 0:
                     pred_return = (pred_value - prev_pred_value) / prev_pred_value
@@ -225,7 +231,7 @@ class SharpeRatioCalculator:
             
         except Exception as e:
             logger.error(f"夏普比率计算失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
 
 
 class PerformanceDatabase:
@@ -295,6 +301,8 @@ class PerformanceDatabase:
     def get_performance_history(self, model_type: str, 
                                days: int = 30) -> List[ModelPerformance]:
         """获取历史性能数据"""
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650):
+            raise ValueError(f'days须1..3650正整数: {days!r}')
         try:
             db = self._get_db()
             with db.get_connection() as conn:
@@ -308,9 +316,12 @@ class PerformanceDatabase:
                     FROM model_performance
                     WHERE model_type = ? AND evaluation_timestamp >= ? AND evaluation_timestamp <= ?
                     ORDER BY evaluation_timestamp DESC
+                    LIMIT 1001
                 ''', (model_type, since_date, until_date))
                 
                 results = cursor.fetchall()
+                self.last_history_truncated = len(results) > 1000
+                results = results[:1000]
                 
                 performances = []; self.last_history_dropped=0
                 for row in results:
@@ -470,26 +481,29 @@ class ModelPerformanceEvaluator:
             stability_score = self._calculate_stability(predictions, actuals)
             
             # 综合评分
+            if consistency_score is None or stability_score is None: return None
             reliability = (consistency_score * 0.6 + stability_score * 0.4)
             
             return max(0, min(1, reliability)) if math.isfinite(reliability) else 0.0
             
         except Exception as e:
             logger.error(f"稳定性评分失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
     
     def _calculate_consistency(self, predictions: List[Dict[str, Any]], 
                               actuals: List[Dict[str, Any]]) -> float:
         """计算预测一致性"""
         try:
             errors = [
-                abs(pred.get('value', 0) - actual.get('value', 0)) / abs(actual.get('value', 0))
+                abs(pred.get('value') - actual.get('value')) / abs(actual.get('value'))
                 for pred, actual in zip(predictions, actuals)
-                if actual.get('value', 0) != 0
+                if isinstance(pred,dict) and isinstance(actual,dict)
+                and _valid_value(pred.get('value')) and _valid_value(actual.get('value'))
+                and actual.get('value') != 0
             ]
             
             if not errors:
-                return 0.0
+                return None  # 失败未评估不报0分
             
             # 一致性 = 1 - 误差变异系数
             mean_error = np.mean(errors)
@@ -505,7 +519,7 @@ class ModelPerformanceEvaluator:
             
         except Exception as e:
             logger.error(f"一致性计算失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
     
     def _calculate_stability(self, predictions: List[Dict[str, Any]], 
                             actuals: List[Dict[str, Any]]) -> float:
@@ -517,11 +531,12 @@ class ModelPerformanceEvaluator:
             # 计算相邻预测的差异
             differences = []
             for i in range(1, len(predictions)):
-                current_pred = predictions[i].get('value', 0)
-                prev_pred = predictions[i-1].get('value', 0)
-                
-                current_actual = actuals[i].get('value', 0)
-                prev_actual = actuals[i-1].get('value', 0)
+                current_pred = predictions[i].get('value')
+                prev_pred = predictions[i-1].get('value')
+                current_actual = actuals[i].get('value')
+                prev_actual = actuals[i-1].get('value')
+                if not all(_valid_value(v) for v in (current_pred,prev_pred,current_actual,prev_actual)):
+                    continue
                 
                 if prev_pred != 0 and prev_actual != 0:
                     pred_change = abs(current_pred - prev_pred) / abs(prev_pred)
@@ -539,7 +554,7 @@ class ModelPerformanceEvaluator:
             
         except Exception as e:
             logger.error(f"稳定性计算失败: {e}")
-            return 0.0
+            return None  # 失败未评估不报0分
     
     def _get_default_performance(self, model_type: str) -> ModelPerformance:
         """获取默认性能数据"""
@@ -578,9 +593,10 @@ class ModelPerformanceEvaluator:
             # 逐行校验:NaN/超界/负样本剔除计数,不进摘要冒充可用
             import math as _m
             _valid = [p for p in history
-                      if isinstance(p.composite_score,(int,float)) and _m.isfinite(p.composite_score) and 0 <= p.composite_score <= 1
-                      and isinstance(p.reliability_score,(int,float)) and _m.isfinite(p.reliability_score) and 0 <= p.reliability_score <= 1
-                      and isinstance(p.sample_size,int) and not isinstance(p.sample_size,bool) and p.sample_size >= 0]
+                      if getattr(p,'assessed',False) is True
+                      and isinstance(p.composite_score,(int,float)) and not isinstance(p.composite_score,bool) and _m.isfinite(p.composite_score) and 0 <= p.composite_score <= 1
+                      and isinstance(p.reliability_score,(int,float)) and not isinstance(p.reliability_score,bool) and _m.isfinite(p.reliability_score) and 0 <= p.reliability_score <= 1
+                      and isinstance(p.sample_size,int) and not isinstance(p.sample_size,bool) and p.sample_size > 0]
             _dropped = len(history) - len(_valid)
             history = _valid
             if not history:

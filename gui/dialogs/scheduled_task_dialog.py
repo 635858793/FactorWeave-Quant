@@ -661,9 +661,11 @@ class ScheduledTaskDialog(BaseDialog):
                 row = self.scheduled_table.rowCount()
                 self.scheduled_table.insertRow(row)
 
-                self.scheduled_table.setItem(row, 0, QTableWidgetItem(task.name))
+                _name_item = QTableWidgetItem(task.name)
+                _name_item.setData(Qt.UserRole, task.task_id)  # iter169: 按ID认人, 同名不删错
+                self.scheduled_table.setItem(row, 0, _name_item)
                 self.scheduled_table.setItem(row, 1, QTableWidgetItem(task.schedule_cron))
-                self.scheduled_table.setItem(row, 2, QTableWidgetItem("启用" if task.enabled else "禁用"))
+                self.scheduled_table.setItem(row, 2, QTableWidgetItem("启用" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', False)) else "禁用"))
                 self.scheduled_table.setItem(row, 3, QTableWidgetItem(task.data_source))
 
             logger.info(f"加载了 {len(scheduled_tasks)} 个定时任务")
@@ -679,12 +681,13 @@ class ScheduledTaskDialog(BaseDialog):
             return
 
         task_name = self.scheduled_table.item(current_row, 0).text()
+        _tid = self.scheduled_table.item(current_row, 0).data(Qt.UserRole)
         cron = self.scheduled_table.item(current_row, 1).text()
 
         try:
             target_task = None
             for task in self.config_manager.get_import_tasks():
-                if task.name == task_name:
+                if task.task_id == _tid:
                     target_task = task
                     break
 
@@ -692,11 +695,14 @@ class ScheduledTaskDialog(BaseDialog):
                 QMessageBox.warning(self, "错误", "找不到任务")
                 return
 
+            self.task_list.clearSelection()  # iter169: 不清旧选择会连带改其它任务
             for i in range(self.task_list.count()):
                 item = self.task_list.item(i)
                 if item and item.data(Qt.UserRole) == target_task.task_id:
                     item.setSelected(True)
                     break
+            if hasattr(self, 'enable_checkbox'):
+                self.enable_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(target_task, 'enabled', False)))
 
             if cron:
                 self._parse_cron_and_update_ui(cron)
@@ -774,6 +780,7 @@ class ScheduledTaskDialog(BaseDialog):
             return
 
         task_name = self.scheduled_table.item(current_row, 0).text()
+        _tid = self.scheduled_table.item(current_row, 0).data(Qt.UserRole)
 
         reply = QMessageBox.question(
             self, "确认删除",
@@ -785,7 +792,7 @@ class ScheduledTaskDialog(BaseDialog):
             try:
                 deleted = False
                 for task in self.config_manager.get_import_tasks():
-                    if task.name == task_name:
+                    if task.task_id == _tid:
                         deleted = bool(self.config_manager.update_import_task(
                             task.task_id, schedule_cron=None))  # 删定时不复活enabled
                         break
@@ -807,11 +814,12 @@ class ScheduledTaskDialog(BaseDialog):
             return
 
         task_name = self.scheduled_table.item(current_row, 0).text()
+        _tid = self.scheduled_table.item(current_row, 0).data(Qt.UserRole)
 
         try:
             target_task = None
             for task in self.config_manager.get_import_tasks():
-                if task.name == task_name:
+                if task.task_id == _tid:
                     target_task = task
                     break
 

@@ -44,11 +44,17 @@ def infer_market(code: str) -> Optional[str]:
     for suf, mkt in ((".SH", "SH"), (".SZ", "SZ"), (".BJ", "BJ")):
         if raw.endswith(suf):
             raw = raw[: -len(suf)]
-            return mkt if len(raw) == 6 and raw.isdigit() else None
+            if len(raw) != 6 or not raw.isdigit():
+                return None
+            _inferred = infer_market(raw)
+            return mkt if _inferred in (None, mkt) else None  # 后缀与代码段冲突拒绝
     for pre, mkt in (("SH", "SH"), ("SZ", "SZ"), ("BJ", "BJ")):
         if raw.startswith(pre):
             rest = raw[2:]
-            return mkt if len(rest) == 6 and rest.isdigit() else None
+            if len(rest) != 6 or not rest.isdigit():
+                return None
+            _inferred = infer_market(rest)
+            return mkt if _inferred in (None, mkt) else None  # 前缀与代码段冲突拒绝
     digits = "".join(ch for ch in raw if ch.isdigit())
     if len(digits) != 6 or digits != raw:
         return None
@@ -88,16 +94,20 @@ def parse_is_st(value) -> bool:
 
 
 def validate_backtest_params(initial_capital, position_size, n_bars=None):
-    """Direct-engine entry guard: position_size is a fraction, not leverage."""
+    """Direct-engine entry guard: position_size is a fraction, not leverage.
+    类型域:字符串/bool不强转,n_bars须真整数。"""
     import math
-    if isinstance(position_size, bool) or not math.isfinite(float(position_size)) \
+    if isinstance(position_size, bool) or not isinstance(position_size, (int, float)) \
+            or not math.isfinite(float(position_size)) \
             or not (0.0 < float(position_size) <= 1.0):
         raise ValueError(f"position_size must be in (0, 1]: {position_size!r}")
-    if isinstance(initial_capital, bool) or not math.isfinite(float(initial_capital)) \
+    if isinstance(initial_capital, bool) or not isinstance(initial_capital, (int, float)) \
+            or not math.isfinite(float(initial_capital)) \
             or float(initial_capital) <= 0:
         raise ValueError(f"initial_capital must be finite > 0: {initial_capital!r}")
-    if n_bars is not None and int(n_bars) <= 0:
-        raise ValueError("empty backtest data")
+    if n_bars is not None and (isinstance(n_bars, bool)
+            or not isinstance(n_bars, int) or n_bars <= 0):
+        raise ValueError(f"n_bars must be positive int: {n_bars!r}")
 
 def pit_fundamental_ok(as_of, announcement_date) -> bool:
     """Historical backtest may only use fundamentals announced BEFORE
@@ -140,7 +150,8 @@ def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
         return 0.20
     if c.startswith(("4", "8", "920")):  # Beijing
         return 0.30
-    if is_st:
+    from core.bool_parsing import strict_bool as _sbq
+    if _sbq(is_st, default=False):
         return 0.05
     return 0.10
 
@@ -151,10 +162,12 @@ def _ipo_no_limit(code: str, listing_age_bars, list_date=None) -> bool:
     北交所首日无涨跌幅。listing_age_bars=上市后第几个交易日(1=首日),
     None=未知 -> False 保守。list_date 未知时按现行注册制口径,
     历史回测须传 list_date 区分年代 (注册制前首日 44/-36)。"""
-    if listing_age_bars is None:
+    if listing_age_bars is None or isinstance(listing_age_bars, bool):
         return False
     try:
         age = int(listing_age_bars)
+        if float(listing_age_bars) != age:
+            return False
     except (TypeError, ValueError):
         return False
     if age < 1:
@@ -165,7 +178,9 @@ def _ipo_no_limit(code: str, listing_age_bars, list_date=None) -> bool:
         try:
             ld = parse_date(list_date)
         except Exception:
-            ld = None
+            return False  # 坏list_date不得按现行注册制冒充无涨跌幅
+        if ld is None:
+            return False
     if c.startswith(("688", "689")):
         return age <= 5
     if c.startswith(("300", "301")):
@@ -177,6 +192,8 @@ def _ipo_no_limit(code: str, listing_age_bars, list_date=None) -> bool:
 
 def limit_prices(prev_close: float, code: str, is_st: bool = False,
                  listing_age_bars=None, list_date=None) -> Tuple[Optional[float], Optional[float]]:
+    if infer_market(code) is None:
+        raise ValueError(f'未知代码涨跌停未知,拒绝与IPO无限制混同: {code!r}')
     if _ipo_no_limit(code, listing_age_bars, list_date):
         return None, None  # 无涨跌幅: 无涨停/跌停价
     pct = price_limit_pct(code, is_st)
@@ -190,8 +207,11 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False,
         except Exception:
             _main_ipo_first = False
     import math
-    if pct is None or prev_close is None or not math.isfinite(float(prev_close)) or prev_close <= 0:
-        return None, None
+    if pct is None:
+        raise ValueError(f'涨跌幅比例未知: {code!r}')
+    if prev_close is None or isinstance(prev_close,bool) \
+            or not isinstance(prev_close,(int,float)) or not math.isfinite(float(prev_close)) or prev_close <= 0:
+        raise ValueError(f'prev_close无效,涨跌停价未知拒绝冒充无限制: {prev_close!r}')
     # A-share tick rounding to 0.01, half-up (exchange rule); Python
     # round() is banker's rounding and misprices exact .005 cases.
     from decimal import Decimal, ROUND_HALF_UP
@@ -207,6 +227,8 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False,
 
 def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:
     if tradestatus is not None:
+        if isinstance(tradestatus, bool):
+            return True  # bool状态未知按停牌fail-closed,不当1=正常交易
         if isinstance(tradestatus, (int, float)) and tradestatus == tradestatus:
             if float(tradestatus) == 0:
                 return True
@@ -214,6 +236,8 @@ def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> boo
             return True
     if volume is None:
         return False
+    if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+        return True  # bool/字符串volume未知按停牌,不强转放行
     v = float(volume)
     import math
     return not math.isfinite(v) or v <= 0  # NaN/inf volume = no trustworthy trade data
@@ -233,7 +257,7 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
     """Limit-up blocks buys (queue), limit-down blocks sells, suspension blocks both,
     T+1: sellable_qty is quantity bought before today."""
     import math
-    if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+    if price is None or isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(float(price)) or float(price) <= 0:
         # NaN price used to pass every comparison -> tradeable both ways.
         return Tradeability(False, False, "invalid_price")
     if is_suspended(volume, tradestatus):
@@ -245,7 +269,7 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
     can_buy = can_sell = True
     reason = ""
     if prev_close is not None:
-        if not math.isfinite(float(prev_close)) or float(prev_close) <= 0:
+        if isinstance(prev_close,bool) or not isinstance(prev_close,(int,float)) or not math.isfinite(float(prev_close)) or float(prev_close) <= 0:
             return Tradeability(False, False, "invalid_prev_close")
         up, down = limit_prices(prev_close, code, is_st, listing_age_bars, list_date)
         if up is not None and price >= up - 1e-9:
@@ -268,7 +292,8 @@ def sellable_quantity(lots: Iterable[Tuple[date, float]], today: date) -> float:
     total = 0.0
     for d, q in lots:
         import math
-        if not math.isfinite(float(q)) or float(q) < 0:
+        if isinstance(q, bool) or not isinstance(q, (int, float)) \
+                or not math.isfinite(float(q)) or float(q) < 0:
             raise ValueError(f"invalid lot quantity: {q!r}")
         if parse_date(d) < parse_date(today):
             total += float(q)
@@ -314,7 +339,9 @@ def adjustment_factors(dates: Sequence[date], actions: Sequence[CorpAction],
                        adj_type: str = "hfq") -> List[float]:
     """Each action applied exactly once, from its ex_date onward (HFQ).
     QFQ = HFQ / latest HFQ so the most recent price is unchanged."""
-    adj_type = str(adj_type).lower()
+    if not isinstance(adj_type, str):
+        raise ValueError(f"unknown adj_type: {adj_type!r} (want qfq/hfq/none)")
+    adj_type = adj_type.strip().lower()
     if adj_type not in ("hfq", "qfq", "none"):
         raise ValueError(f"unknown adj_type: {adj_type!r} (want qfq/hfq/none)")
     dates = list(dates)
@@ -345,9 +372,11 @@ def point_in_time_score(score: Optional[float], score_as_of: Optional[date],
     import math
     if score is None or score_as_of is None or bar_date < score_as_of:
         return None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return None
     if not math.isfinite(float(score)):
         return None
-    return score
+    return float(score)
 
 
 def assert_panel_grouped(rows: Sequence[Dict[str, Any]], code_key: str = "symbol",
@@ -402,34 +431,59 @@ def risk_limits(profile: str = "live") -> Dict[str, float]:
 def position_direction(position_info: Any = None, default: int = 1) -> int:
     """止损/止盈方向由持仓符号定, 不由趋势定 (批次7)。
 
-    position_info 可为数值持仓, 或含 position/quantity/side 的 dict。
-    无持仓信息时默认多头方向 (default), 趋势不得翻转止损侧。
+    position_info 可为数值持仓, 或含 position/quantity/qty/shares/side
+    的 dict。多列互核:数量列符号冲突、side列冲突、数量与side冲突
+    返回 0 未评估(调用方不得按默认方向下止损),不取首列串向。
+    无持仓信息时默认多头方向 (default)。
     """
-    qty = None
     import math as _m
+    if isinstance(default, bool) or default not in (1, -1):
+        raise ValueError(f"default须1/-1: {default!r}")
     if isinstance(position_info, bool):
-        qty = None
-    elif isinstance(position_info, (int, float)):
-        qty = float(position_info) if _m.isfinite(float(position_info)) else None
-    elif isinstance(position_info, dict):
-        for k in ("position", "quantity", "qty", "shares"):
-            if position_info.get(k) is not None:
-                try:
-                    qty = float(position_info[k])
-                    if isinstance(position_info[k], bool) or not _m.isfinite(qty):
-                        qty = None
-                except (TypeError, ValueError):
-                    qty = None
-                break
-        if qty is None or qty == 0:
-            side = str(position_info.get("side", "")).strip().lower()
-            if side in ("short", "sell_short", "-1"):
-                return -1
-            if side in ("long", "buy", "1"):
-                return 1
-    if qty is None or qty == 0:
-        return 1 if default >= 0 else -1
-    return 1 if qty > 0 else -1
+        return 0
+    if isinstance(position_info, (int, float)):
+        if not _m.isfinite(float(position_info)):
+            return 0
+        qty = float(position_info)
+        return default if qty == 0 else (1 if qty > 0 else -1)
+    if not isinstance(position_info, dict):
+        return default if position_info is None else 0
+    _signs = set()
+    _has_qty = False
+    for k in ("position", "quantity", "qty", "shares", "volume"):
+        if position_info.get(k) is not None:
+            _v = position_info[k]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(float(_v)):
+                return 0
+            _has_qty = True
+            if float(_v) != 0:
+                _signs.add(1 if float(_v) > 0 else -1)
+    if len(_signs) > 1:
+        return 0  # 数量多列符号冲突未评估
+    _side_signs = set()
+    for k in ("side", "position_side", "direction"):
+        _raw = position_info.get(k)
+        if _raw is None or str(_raw).strip() == "":
+            continue
+        _side = str(getattr(_raw, "value", _raw)).strip().lower()
+        if _side in ("short", "sell_short", "-1", "空", "空头"):
+            _side_signs.add(-1)
+        elif _side in ("long", "buy", "1", "多", "多头"):
+            _side_signs.add(1)
+        elif _side in ("flat", "empty", "0", "none"):
+            pass
+        else:
+            return 0  # 未知side未评估,不默认多头
+    if len(_side_signs) > 1:
+        return 0
+    if _signs and _side_signs and _signs != _side_signs:
+        return 0  # 数量与side冲突未评估
+    if _signs:
+        return next(iter(_signs))
+    if _side_signs:
+        return next(iter(_side_signs))
+    return default
 
 
 # ---------- risk: never block closing ----------
@@ -443,6 +497,8 @@ def is_closing_order(side: Any) -> bool:
 
 def risk_gate(side: Any, circuit_breaker_tripped: bool) -> Tuple[bool, str]:
     """Circuit breakers stop opening risk; they must never trap a position."""
+    from core.bool_parsing import strict_bool as _sb
+    circuit_breaker_tripped = _sb(circuit_breaker_tripped)
     if circuit_breaker_tripped and not is_closing_order(side):
         return False, "circuit_breaker_opening_blocked"
     return True, "closing_always_allowed" if circuit_breaker_tripped else "ok"
@@ -462,7 +518,20 @@ class IdempotencyRegistry:
     @staticmethod
     def derive_key(account: str, symbol: str, side: str, qty: float,
                    price: Optional[float], client_nonce: str) -> str:
-        raw = f"{account}|{symbol}|{side}|{qty}|{price}|{client_nonce}"
+        def _num(v):
+            if v is None: return '\x00None'
+            if isinstance(v,bool): raise ValueError('qty/price不得bool')
+            import math as _m
+            f=float(v)
+            if not _m.isfinite(f): raise ValueError('qty/price须有限')
+            return format(f, '.10f').rstrip('0').rstrip('.') if '.' in format(f,'.10f') else format(f,'.10f')
+        try:
+            from core.symbol_identity import canonical_key as _ck
+            _sym = _ck(symbol) or str(symbol).strip().upper()
+        except Exception:
+            _sym = str(symbol).strip().upper()
+        _parts = ['\x00None' if account is None else str(account), _sym, str(side).strip().lower(), _num(qty), _num(price), str(client_nonce)]
+        raw = '|'.join(f"{len(x)}:{x}" for x in _parts)  # 长度前缀防分隔符碰撞
         return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
     def claim(self, key: str, order_id: str) -> Tuple[str, bool]:
@@ -471,7 +540,7 @@ class IdempotencyRegistry:
             if key in self._map:
                 return self._map[key], False
             if len(self._map) >= self._max:
-                self._map.pop(next(iter(self._map)))
+                raise RuntimeError('IdempotencyRegistry容量满,拒绝静默遗忘墓碑')
             self._map[key] = order_id
             return order_id, True
 
@@ -497,7 +566,13 @@ def parse_date(v: Any) -> date:
         return v.date()
     if isinstance(v, date):
         return v
-    return datetime.fromisoformat(str(v)[:10]).date()
+    _s = str(v).strip()
+    # 全串校验:日期后跟垃圾后缀不得截断蒙混PIT门;ISO时间部分须真合法
+    if len(_s) > 10:
+        if _s[10] not in ('T', ' '):
+            raise ValueError(f'非法日期: {v!r}')
+        return datetime.fromisoformat(_s.replace('Z','+00:00')).date()
+    return datetime.fromisoformat(_s[:10]).date()
 
 
 def corp_action_from_dividend_event(event: Any,

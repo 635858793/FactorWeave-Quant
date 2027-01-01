@@ -55,6 +55,26 @@ class OptimizationConfig:
     include_patterns: List[str] = None
 
     def __post_init__(self):
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        for _f in ('clean_cache','clean_temp_files','clean_logs','optimize_imports','optimize_memory','analyze_dependencies','backup_before_optimize'):
+            _v=getattr(self,_f)
+            if not is_valid_bool_value(_v):
+                raise ValueError(f'{_f}须布尔: {_v!r}')
+            setattr(self,_f,strict_bool(_v))
+        if isinstance(self.level,str):
+            try: self.level=OptimizationLevel(self.level.strip().lower())
+            except ValueError: raise ValueError(f'level非法: {self.level!r}')
+        elif not isinstance(self.level,OptimizationLevel):
+            raise ValueError(f'level非法: {self.level!r}')
+        for _f,_lo,_hi in (('log_retention_days',0,3650),('max_file_size_mb',1,102400)):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,int) or not (_lo<=_v<=_hi):
+                raise ValueError(f'{_f}须{_lo}..{_hi}整数: {_v!r}')
+        for _f in ('exclude_patterns','include_patterns'):
+            _v=getattr(self,_f)
+            if _v is not None and (not isinstance(_v,(list,tuple)) or len(_v)>200 or any(not isinstance(x,str) or len(x)>200 for x in _v)):
+                raise ValueError(f'{_f}须字符串列表')
+            if _v is not None: setattr(self,_f,list(_v))
         if self.exclude_patterns is None:
             self.exclude_patterns = [
                 '__pycache__',
@@ -191,16 +211,22 @@ class SystemOptimizerService(AsyncBaseService):
         try:
             config_dict = self._config_manager.get('optimization', {})
 
-            # 更新优化配置
             if config_dict:
-                for key, value in config_dict.items():
-                    if hasattr(self._optimization_config, key):
-                        setattr(self._optimization_config, key, value)
+                if not isinstance(config_dict,dict):
+                    raise ValueError('optimization配置须dict')
+                _allowed={'level','clean_cache','clean_temp_files','clean_logs','optimize_imports','optimize_memory','analyze_dependencies','backup_before_optimize','log_retention_days','max_file_size_mb','exclude_patterns','include_patterns'}
+                _unknown=set(config_dict)-_allowed
+                if _unknown:
+                    raise ValueError(f'optimization未知键拒绝假应用: {_unknown}')
+                from dataclasses import asdict as _ad
+                _merged=_ad(self._optimization_config); _merged.update(config_dict)
+                self._optimization_config=OptimizationConfig(**_merged)
 
             logger.info("优化配置加载完成")
 
         except Exception as e:
-            logger.warning(f"加载优化配置失败，使用默认配置: {e}")
+            logger.error(f"加载优化配置失败,拒绝假应用: {e}")
+            raise
 
     def _register_event_listeners(self) -> None:
         """注册事件监听器"""
@@ -247,8 +273,11 @@ class SystemOptimizerService(AsyncBaseService):
 
     def update_optimization_config(self, config: OptimizationConfig) -> None:
         """更新优化配置"""
-        self._optimization_config = config
-        logger.info(f"优化配置已更新: {config.level}")
+        if not isinstance(config, OptimizationConfig):
+            raise ValueError('config须OptimizationConfig')
+        _cand = __import__('copy').deepcopy(config); _cand.__post_init__()
+        self._optimization_config = _cand
+        logger.info(f"优化配置已更新: {_cand.level}")
 
     @property
     def optimization_config(self) -> OptimizationConfig:
@@ -535,7 +564,10 @@ class SystemOptimizerService(AsyncBaseService):
             self._current_result.end_time = datetime.now()
 
             logger.error(f"系统优化失败: {e}")
-            self._exception_handler.handle_exception(e, "system_optimization")
+            _h = getattr(self, '_exception_handler', None)
+            if _h is not None:
+                try: _h.handle_exception(e, "system_optimization")
+                except Exception: pass
             raise
 
     async def _create_backup(self) -> None:

@@ -477,14 +477,14 @@ class NewsImpactPanel(QWidget):
         # 更新统计标签
         def _fmt(key, suffix):
             v = stats.get(key)
-            return f"{v:.1f}{suffix}" if isinstance(v, (int, float)) else "--"
+            return f"{v:.1f}{suffix}" if not isinstance(v, bool) and isinstance(v, (int, float)) and v == v and abs(v) != float('inf') else "--"
         _tc = stats.get('total_count')
         self.impact_stats['total_news'].setText(str(_tc) if _tc is not None else "--")
         self.impact_stats['positive_impact'].setText(_fmt('positive_percentage', '%'))
         self.impact_stats['negative_impact'].setText(_fmt('negative_percentage', '%'))
         self.impact_stats['neutral_impact'].setText(_fmt('neutral_percentage', '%'))
         _at = stats.get('average_impact_time')
-        self.impact_stats['avg_impact_time'].setText(f"{_at:.0f}分钟" if isinstance(_at, (int, float)) else "--")
+        self.impact_stats['avg_impact_time'].setText(f"{_at:.0f}分钟" if not isinstance(_at, bool) and isinstance(_at, (int, float)) and _at == _at and abs(_at) != float('inf') else "--")
 
     def _check_news_alerts(self):
         """检查新闻告警"""

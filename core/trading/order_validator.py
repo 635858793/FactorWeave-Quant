@@ -406,7 +406,10 @@ class OrderValidator:
             if not math.isfinite(total_assets) or total_assets <= 0:
                 return _unavail("账户总资产非有限/未知/为零, 无法核验仓位限额",
                     "TOTAL_ASSETS_UNKNOWN")
-            order_value = request.order_price * request.order_quantity
+            _mult = getattr(request, 'contract_multiplier', 1)
+            if isinstance(_mult,bool) or not isinstance(_mult,(int,float)) or not math.isfinite(_mult) or _mult<=0:
+                return _unavail("合约乘数非法,无法核验名义敞口","CONTRACT_MULTIPLIER_INVALID")
+            order_value = request.order_price * request.order_quantity * _mult
             side = str(getattr(request.order_type, 'value', request.order_type)).lower()
             delta = -order_value if side == 'short' else order_value
             positions = account_manager.get_account_positions(account_id) or []
@@ -488,6 +491,22 @@ class OrderValidator:
                     details={'post_single_ratio': post_single_ratio,
                              'max_single_position_ratio': max_single,
                              'total_assets': total_assets})
+            # max_order_value_ratio真消费:单笔名义/总资产限额
+            _movr = self._config.get('max_order_value_ratio')
+            if _movr is not None:
+                if isinstance(_movr, bool) or not isinstance(_movr, (int, float)) \
+                        or not math.isfinite(_movr) or not (0 < _movr <= 1):
+                    return _unavail("max_order_value_ratio配置非法,无法核验",
+                                    "ORDER_VALUE_RATIO_CONFIG_INVALID")
+                if order_value / total_assets > _movr:
+                    return ValidationResult(
+                        passed=False,
+                        message=(f"单笔订单价值占比 {order_value / total_assets:.2%} "
+                                 f"超过限额 {_movr:.0%}"),
+                        error_code="ORDER_VALUE_RATIO_EXCEEDS_LIMIT",
+                        details={'order_value_ratio': order_value / total_assets,
+                                 'max_order_value_ratio': _movr,
+                                 'total_assets': total_assets})
             post_total_ratio = (sum(abs(_signed(pos)) for pos in positions)
                                 + _pend_total + order_value) / total_assets
             if not math.isfinite(post_total_ratio):
@@ -661,7 +680,7 @@ class OrderValidator:
                                         getattr(_o, 'order_type', ''))).lower()
                     _when = (getattr(_o, 'fill_time', None) or getattr(_o, 'filled_time', None)
                              or getattr(_o, 'update_time', None) or getattr(_o, 'create_time', None))
-                    if (_side in ('sell', 'cover') and float(getattr(_o, 'filled_quantity', 0) or 0) > 0
+                    if (_side in ('sell','cover','close_long','close_short','close','reduce') and float(getattr(_o, 'filled_quantity', 0) or 0) > 0
                             and _when is not None and _when >= start_of_day
                             and _o.stock_code not in _close_codes):
                         _close_codes.append(_o.stock_code)
@@ -747,8 +766,10 @@ class OrderValidator:
                     logger.error(f"验证器配置{k}须为bool,拒绝更新"); return False
                 _new[k] = v
             elif k == 'trading_hours':
-                if not isinstance(v, dict) or not all(isinstance(v.get(x), time) for x in ('start', 'end')):
-                    logger.error("trading_hours须含time型start/end,拒绝更新"); return False
+                if not isinstance(v, dict) or set(v) != {'start', 'end'} \
+                        or not all(isinstance(v.get(x), time) for x in ('start', 'end')) \
+                        or not v['start'] < v['end']:
+                    logger.error("trading_hours须恰含time型start<end,拒绝更新"); return False
                 _new[k] = _copy.deepcopy(v)
             else:
                 logger.error(f"验证器未知配置键{k},拒绝整批更新"); return False

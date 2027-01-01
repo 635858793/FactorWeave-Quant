@@ -378,7 +378,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 _cfg = self.config.get('exchanges', {}).get(exchange)
                 if not _cfg or not strict_bool(_cfg.get('enabled', False)):
                     self.last_error = f'exchange_not_enabled:{exchange}'
-                    return pd.DataFrame()
+                    _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
                 exchanges = [exchange]
             else:
                 exchanges = [
@@ -389,7 +389,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             # 无逐交易所 symbols 真查询实现: 硬编码清单不得冒充各所活跃列表
             self.last_error = 'symbol_list_not_implemented'
             self.logger.error("交易对列表未接交易所API, 拒绝以硬编码清单冒充活跃列表")
-            return pd.DataFrame()
+            _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
             all_symbols = []
             df = pd.DataFrame(all_symbols)
 
@@ -428,13 +428,23 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: K线数据
         """
+        # 参数错误不记交易所健康、不failover
+        if isinstance(limit,bool) or not isinstance(limit,int) or not (1<=limit<=200000):
+            self.last_error='invalid_limit'
+            _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
+        if interval not in ('1m','5m','15m','30m','60m','1h','2h','4h','6h','8h','12h','1H','2H','4H','6H','8H','12H','1d','daily','D','1w','weekly','W','1M','monthly','M','1','5','15','30','60'):
+            self.last_error='invalid_interval'
+            _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
         try:
             selected_exchange = self._select_exchange(symbol, exchange)
             if selected_exchange is None:
                 self.last_error = 'no_available_exchange'
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
             attempts = 0
             max_attempts = self.config.get('max_failover_attempts', 3)
+            if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not (1 <= max_attempts <= 10):
+                self.last_error = 'invalid_max_failover_attempts'
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
 
             while attempts < max_attempts:
                 try:
@@ -475,7 +485,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                     else:
                         break
 
-            return pd.DataFrame()
+            self.last_error='empty_kline_all_exchanges'
+            _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
@@ -498,13 +509,22 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 实时价格数据
         """
         try:
-            if not symbols:
+            if symbols is None:
                 symbols = self.major_symbols
+            # 字符串逐字拆=请求放大+假成功;须list[str]去重封顶
+            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, (list, tuple)):
+                self.last_error = 'symbols_must_be_list'
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
+            symbols = list(dict.fromkeys(
+                x.strip() for x in symbols if isinstance(x, str) and x.strip()))
+            if not symbols or len(symbols) > 500:
+                self.last_error = 'symbols_empty_or_too_many'
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
 
             selected_exchange = self._select_exchange(None, exchange)
             if selected_exchange is None:
                 self.last_error = 'no_available_exchange'
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
 
             # R275 扩展：真实价格获取（替代占位实现 price=0.0）
             self.logger.info(f"从 {selected_exchange} 获取实时价格")
@@ -514,8 +534,10 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             for symbol in symbols:
                 try:
                     price = self._fetch_price_from_exchange(selected_exchange, symbol)
-                    if price is None:
-                        raise ValueError('no price')
+                    import math as _m
+                    if price is None or isinstance(price, bool) or not _m.isfinite(float(price)) or float(price) <= 0:
+                        raise ValueError('invalid price')
+                    price = float(price)
                     _ok += 1
                     prices_data.append({
                         'symbol': symbol, 'price': price,
@@ -535,6 +557,13 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             self._update_exchange_health(selected_exchange, success=_ok > 0)
 
             df = pd.DataFrame(prices_data)
+            _failed = len(symbols) - _ok
+            if _failed:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = 'partial_price_failure'
+                df.attrs['failed_count'] = _failed
+            if _ok == 0:
+                df.attrs['error'] = 'all_price_fetch_failed'
             return df
 
         except Exception as e:
@@ -586,26 +615,32 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
     @staticmethod
     def _build_symbol(exchange: str, symbol: str) -> str:
-        """将通用交易对转换为各交易所符号格式"""
-        sym = symbol.upper()
-        if exchange == 'binance':
-            if '-' in sym:
-                base, quote = sym.split('-', 1)
-                sym = f"{base}{quote}"
-            # 纯 base 币（如 BTC，长度<=4）需补 USDT 报价；已含报价后缀的不追加
-            if not (len(sym) > 4 and (sym.endswith('USDT') or sym.endswith('USDC')
-                                      or sym.endswith('BTC') or sym.endswith('USD'))):
-                sym = f"{sym}USDT"
-            return sym
-        if exchange == 'okx':
-            if '-' not in sym:
-                sym = f"{sym}-USDT"
-            return sym
-        if exchange == 'coinbase':
-            if '-' not in sym:
-                sym = f"{sym}-USD"
-            return sym
-        return sym.upper()
+        """显式 base/quote 解析:无法无歧义映射就抛错,不改报价货币身份。"""
+        sym = str(symbol).strip().upper()
+        if not sym:
+            raise ValueError('empty symbol')
+        quotes = ('USDT', 'USDC', 'USD', 'BTC', 'ETH')
+        if '-' in sym or '/' in sym:
+            sep = '-' if '-' in sym else '/'
+            base, _, quote = sym.partition(sep)
+        else:
+            base, quote = sym, None
+            for q in quotes:
+                if sym.endswith(q) and len(sym) > len(q):
+                    base, quote = sym[:-len(q)], q
+                    break
+        if not base or not base.isalnum():
+            raise ValueError(f'invalid symbol: {symbol!r}')
+        default_quote = {'binance': 'USDT', 'okx': 'USDT', 'coinbase': 'USD'}.get(exchange)
+        if default_quote is None:
+            raise ValueError(f'unsupported exchange: {exchange}')
+        quote = quote or default_quote
+        allowed = {'binance': {'USDT','USDC','USD','BTC','ETH'},
+                   'okx': {'USDT','USDC','USD','BTC','ETH'},
+                   'coinbase': {'USD','USDC'}}[exchange]
+        if quote not in allowed:
+            raise ValueError(f'{exchange} 不支持报价货币 {quote},拒绝改身份映射')
+        return f"{base}{quote}" if exchange == 'binance' else f"{base}-{quote}"
 
     def _session_get_json(self, url: str, params: Optional[Dict] = None) -> Any:
         """发送 GET 请求并解析 JSON（复用模板 session）"""
@@ -632,6 +667,23 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         """统一升序+区间裁剪+限量+覆盖披露:历史请求不拿区间外数据冒充。"""
         if df is None or df.empty:
             return df
+        import numpy as _np
+        _bad = df.index.isna().any() or df.index.duplicated().any() \
+            or (pd.to_datetime(df.index, errors='coerce') > pd.Timestamp.now() + pd.Timedelta(days=1)).any()
+        for _c in ('open','high','low','close'):
+            if _c not in df.columns:
+                _bad = True; break
+            _v = pd.to_numeric(df[_c], errors='coerce')
+            if _v.isna().any() or not _np.isfinite(_v.astype(float)).all() or (_v <= 0).any():
+                _bad = True; break
+        if not _bad:
+            _o,_h,_l,_c = (pd.to_numeric(df[x], errors='coerce') for x in ('open','high','low','close'))
+            _bad = not ((_h>=_l)&(_h>=_o)&(_h>=_c)&(_l<=_o)&(_l<=_c)).all()
+            if 'volume' in df.columns:
+                _v = pd.to_numeric(df['volume'], errors='coerce')
+                _bad = _bad or _v.isna().any() or not _np.isfinite(_v.astype(float)).all() or (_v < 0).any()
+        if _bad:
+            _e = pd.DataFrame(); _e.attrs['error'] = 'invalid_kline_rows'; return _e
         df = df.sort_index()
         if start_date is not None:
             df = df[df.index >= pd.Timestamp(start_date)]
@@ -752,23 +804,40 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         endpoints = self.config.get('api_endpoints', {})
         sym = self._build_symbol(exchange, symbol)
 
+        def _price(v):
+            # iter178: bool价变1.0/垃圾字符串不得冒充实时价
+            if isinstance(v,bool) or v is None:
+                return None
+            try:
+                import math as _m
+                f=float(v)
+            except (TypeError,ValueError):
+                return None
+            return f if _m.isfinite(f) and f>0 else None
         try:
             if exchange == 'binance':
                 body = self._session_get_json(
                     f"{base_url}{endpoints['binance_ticker']}", {'symbol': sym})
-                return float(body['price']) if body and 'price' in body else None
+                if not body or str(body.get('symbol','')).upper() != str(sym).upper():
+                    return None  # iter178 回执身份不核错票
+                return _price(body.get('price'))
 
             elif exchange == 'okx':
                 body = self._session_get_json(
                     f"{base_url}{endpoints['okx_ticker']}", {'instId': sym})
                 if body and body.get('code') == '0' and body.get('data'):
-                    return float(body['data'][0]['last'])
+                    _row=body['data'][0]
+                    if str(_row.get('instId','')).upper() != str(sym).upper():
+                        return None
+                    return _price(_row.get('last'))
                 return None
 
             elif exchange == 'coinbase':
                 endpoint = endpoints['coinbase_ticker'].format(product_id=sym)
                 body = self._session_get_json(f"{base_url}{endpoint}")
-                return float(body['price']) if body and 'price' in body else None
+                if body and body.get('product_id') is not None and str(body['product_id']).upper() != str(sym).upper():
+                    return None
+                return _price(body.get('price')) if body else None
 
             return None
         except Exception as e:

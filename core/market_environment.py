@@ -32,8 +32,12 @@ class MarketEnvironment:
             "volume_threshold": 1.5        # 成交量阈值
         }
         
-        # 更新用户提供的参数
+        # 更新用户提供的参数(白名单+有限域校验,拼写错误拒绝假应用)
         if params:
+            if not isinstance(params, dict):
+                raise ValueError(f"params须dict: {type(params).__name__}")
+            for _k, _v in params.items():
+                self._validate_param(_k, _v)
             self.params.update(params)
 
         # 初始化市场状态
@@ -42,8 +46,25 @@ class MarketEnvironment:
             'strength': None, 'regime': 'unknown'
         }
         
+    _INT_PARAMS = {"ma_short","ma_mid","ma_long","volatility_window","trend_window",
+                   "volume_ma","rsi_period","macd_fast","macd_slow","macd_signal",
+                   "boll_period","atr_period","cci_period"}
+    _FLOAT_PARAMS = {"boll_width","volatility_threshold","trend_threshold","volume_threshold"}
+
+    def _validate_param(self, name, value):
+        import math as _m
+        if name in self._INT_PARAMS:
+            if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 1000):
+                raise ValueError(f"参数{name}须1..1000整数: {value!r}")
+        elif name in self._FLOAT_PARAMS:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m.isfinite(value) or value <= 0:
+                raise ValueError(f"参数{name}须有限正数: {value!r}")
+        else:
+            raise ValueError(f"未知市场环境参数拒绝假应用: {name!r}")
+
     def set_param(self, name, value):
-        """设置参数"""
+        """设置参数(白名单+域校验)"""
+        self._validate_param(name, value)
         self.params[name] = value
         
     def get_param(self, name, default=None):
@@ -65,6 +86,8 @@ class MarketEnvironment:
 
             if not indicators:
                 logger.warning("指标计算失败，市场环境未知，不适合交易")
+                self.market_state = {'trend': 'unknown', 'volatility': 'unknown',
+                                     'volume': 'unknown', 'strength': None, 'regime': 'unknown'}
                 return False
 
             # 2. 分析市场状态
@@ -78,7 +101,9 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"市场环境分析错误: {str(e)}")
-            return False  # 未知不放行
+            self.market_state = {'trend': 'unknown', 'volatility': 'unknown',
+                                 'volume': 'unknown', 'strength': None, 'regime': 'unknown'}
+            return False  # 未知不放行,陈旧状态清除
 
     def _calculate_indicators(self, data):
         """计算技术指标
@@ -160,10 +185,11 @@ class MarketEnvironment:
                 self.market_state['strength'] = None
                 return
 
-            # 短期趋势 (使用最后几个有效数据点)
-            recent_short = ma_short.dropna().tail(5)
-            recent_mid = ma_mid.dropna().tail(5)
-            recent_long = ma_long.dropna().tail(5)
+            # 短期趋势:三序列按索引对齐取共同有效尾部,禁止各dropna后错位比较
+            _aligned = pd.concat([ma_short, ma_mid, ma_long], axis=1).dropna().tail(5)
+            recent_short = _aligned.iloc[:, 0]
+            recent_mid = _aligned.iloc[:, 1]
+            recent_long = _aligned.iloc[:, 2]
             
             if len(recent_short) >= 2 and len(recent_mid) >= 2 and len(recent_long) >= 2:
                 # 短期趋势
@@ -177,7 +203,12 @@ class MarketEnvironment:
                 trend_strength = (short_trend + mid_trend + long_trend) / 3
 
                 # 判断趋势方向
+                import math as _m
                 threshold = self.get_param("trend_threshold")
+                if not _m.isfinite(trend_strength) or not _m.isfinite(threshold) or threshold <= 0:
+                    self.market_state['trend'] = 'unknown'
+                    self.market_state['strength'] = None
+                    return
                 if trend_strength > threshold:
                     self.market_state['trend'] = 'up'
                 elif trend_strength < -threshold:
@@ -208,7 +239,11 @@ class MarketEnvironment:
                 
             current_volatility = volatility_clean.iloc[-1]
 
+            import math as _m
             threshold = self.get_param("volatility_threshold")
+            if not _m.isfinite(current_volatility) or not _m.isfinite(threshold) or threshold <= 0:
+                self.market_state['volatility'] = 'unknown'
+                return
             if current_volatility > threshold * 1.5:
                 self.market_state['volatility'] = 'high'
             elif current_volatility < threshold * 0.5:
@@ -226,16 +261,17 @@ class MarketEnvironment:
             volume = indicators['volume']
             volume_ma = indicators['volume_ma']
             
-            # 获取最新的有效数据
-            volume_clean = volume.dropna()
-            volume_ma_clean = volume_ma.dropna()
-            
-            if len(volume_clean) == 0 or len(volume_ma_clean) == 0:
+            # 按索引对齐:末bar两者都有效才比较,禁止旧量比新均线
+            _aligned = pd.concat([volume, volume_ma], axis=1)
+            if len(_aligned) == 0 or _aligned.iloc[-1].isna().any():
                 self.market_state['volume'] = 'unknown'
                 return
-                
-            current_volume = volume_clean.iloc[-1]
-            current_volume_ma = volume_ma_clean.iloc[-1]
+            current_volume = _aligned.iloc[-1, 0]
+            current_volume_ma = _aligned.iloc[-1, 1]
+            import math as _m
+            if not _m.isfinite(current_volume) or not _m.isfinite(current_volume_ma):
+                self.market_state['volume'] = 'unknown'
+                return
             
             if current_volume_ma == 0:
                 self.market_state['volume'] = 'unknown'
@@ -244,6 +280,9 @@ class MarketEnvironment:
             volume_ratio = current_volume / current_volume_ma
 
             threshold = self.get_param("volume_threshold")
+            if not _m.isfinite(volume_ratio) or not _m.isfinite(threshold) or threshold <= 0:
+                self.market_state['volume'] = 'unknown'
+                return
             if volume_ratio > threshold:
                 self.market_state['volume'] = 'high'
             elif volume_ratio < 1/threshold:
@@ -275,8 +314,15 @@ class MarketEnvironment:
                 self.market_state['regime'] = 'unknown'
                 return
 
-            current_rsi = rsi_clean.iloc[-1]
-            current_close = close_clean.iloc[-1]
+            import math as _m
+            # 末bar RSI/close 须有效有限,inf/NaN不落neutral
+            if len(rsi_series) == 0 or len(close_series) == 0 \
+                    or pd.isna(rsi_series.iloc[-1]) or pd.isna(close_series.iloc[-1]) \
+                    or not _m.isfinite(rsi_series.iloc[-1]) or not _m.isfinite(close_series.iloc[-1]):
+                self.market_state['regime'] = 'unknown'
+                return
+            current_rsi = rsi_series.iloc[-1]
+            current_close = close_series.iloc[-1]
 
             # 2. 计算市场状态得分 (Z-Score标准化加权评分)
             score = 0.0
@@ -324,6 +370,9 @@ class MarketEnvironment:
                     score += -bb_z * 0.8
 
             # 3. 判断市场状态
+            if not _m.isfinite(score):
+                self.market_state['regime'] = 'unknown'
+                return
             if score >= 1.5:
                 self.market_state['regime'] = 'bull'
             elif score <= -1.5:

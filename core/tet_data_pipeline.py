@@ -50,6 +50,10 @@ class StandardQuery:
         """后处理初始化"""
         if self.extra_params is None:
             self.extra_params = {}
+        else:
+            self.extra_params = dict(self.extra_params)
+        from core.bool_parsing import strict_bool as _sb
+        self.fallback_enabled = _sb(self.fallback_enabled)
 
 
 @dataclass
@@ -663,6 +667,8 @@ class TETDataPipeline:
                     total_time_ms=(time.time() - start_time) * 1000
                 )
                 return pd.DataFrame(), {}, failover_result
+            if not original_query.fallback_enabled:
+                available_sources = available_sources[:1]  # 关故障转移只试首选源
 
         # 尝试每个数据源
         per_source_timeout = self._per_source_timeout
@@ -1454,29 +1460,52 @@ class TETDataPipeline:
             query.market or "",
             query.provider or "",
             query.source_plugin_id or "",
-            str(bool(query.fallback_enabled)),
-            str(sorted((query.extra_params or {}).items()))
+            str(query.fallback_enabled),
+            str(sorted((str(k), type(v).__name__, repr(v))
+                       for k, v in (query.extra_params or {}).items()))
         ]
         return "|".join(key_parts)
 
+    _CACHE_MAX_ENTRIES = 512
+
+    @staticmethod
+    def _copy_standard_data(data: StandardData) -> StandardData:
+        import copy as _copy
+        return StandardData(
+            data=data.data.copy(deep=True) if hasattr(data.data, 'copy') else _copy.deepcopy(data.data),
+            metadata=_copy.deepcopy(data.metadata or {}),
+            source_info=_copy.deepcopy(data.source_info or {}),
+            query=_copy.deepcopy(data.query),
+            processing_time_ms=data.processing_time_ms,
+            success=data.success,
+            error_message=data.error_message)
+
     def _get_from_cache(self, cache_key: str) -> Optional[StandardData]:
-        """从缓存获取数据"""
+        """从缓存获取数据(深拷贝交付,调用方改结果不毒化缓存)"""
         if cache_key in self._cache:
             data, timestamp = self._cache[cache_key]
             if is_fresh_dt(timestamp, self._cache_ttl):
-                return data
+                return self._copy_standard_data(data)
             else:
                 del self._cache[cache_key]
         return None
 
     def _set_to_cache(self, cache_key: str, data: StandardData) -> None:
-        """设置缓存"""
+        """设置缓存(存深拷贝+容量上限,过期先清后按最旧淘汰)"""
         try:
             if isinstance(getattr(data, 'metadata', None), dict):
                 data.metadata.setdefault('cached_at', datetime.now().isoformat())
         except Exception:
             pass
-        self._cache[cache_key] = (data, datetime.now())
+        self._cache[cache_key] = (self._copy_standard_data(data), datetime.now())
+        if len(self._cache) > self._CACHE_MAX_ENTRIES:
+            _now = datetime.now()
+            for _k in [k for k, (_, ts) in self._cache.items()
+                       if not is_fresh_dt(ts, self._cache_ttl, now=_now)]:
+                del self._cache[_k]
+            while len(self._cache) > self._CACHE_MAX_ENTRIES:
+                _oldest = min(self._cache, key=lambda k: self._cache[k][1])
+                del self._cache[_oldest]
 
     def _build_metadata(self, query: StandardQuery, raw_data: pd.DataFrame,
                         failover_result: Optional[FailoverResult]) -> Dict[str, Any]:

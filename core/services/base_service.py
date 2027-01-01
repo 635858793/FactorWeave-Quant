@@ -42,6 +42,7 @@ class BaseService(ABC):
         self._dependencies: List[str] = []
         self._service_id = f"{self._name}_{id(self)}"
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()  # initialize/dispose串行化防竞态复活
         self._shutdown_event = threading.Event()
         self._metrics: Dict[str, Any] = {
             "initialization_count": 0,
@@ -101,6 +102,10 @@ class BaseService(ABC):
                 return {'metrics': str(self._metrics)}
 
     def initialize(self) -> None:
+        with self._lifecycle_lock:
+            return self._initialize_locked()
+
+    def _initialize_locked(self) -> None:
         """
         初始化服务
 
@@ -114,6 +119,7 @@ class BaseService(ABC):
         # 并存,子类线程/事件未重置致假活跃);失败恢复终态
         _was_disposed = self._disposed
         self._disposed = False
+        self._shutdown_event.clear()  # dispose已set并等后台退出,复活才清
 
         start_time = time.time()
 
@@ -151,6 +157,7 @@ class BaseService(ABC):
         except Exception as e:
             self._disposed = _was_disposed
             self._initialized = False
+            if _was_disposed: self._shutdown_event.set()
             with self._lock:
                 self._metrics["error_count"] += 1
                 self._metrics["last_error"] = str(e)
@@ -165,6 +172,10 @@ class BaseService(ABC):
             raise
 
     def dispose(self) -> None:
+        with self._lifecycle_lock:
+            return self._dispose_locked()
+
+    def _dispose_locked(self) -> None:
         """
         释放服务资源
 
@@ -174,12 +185,15 @@ class BaseService(ABC):
             logger.warning(f"Service {self._name} is already disposed")
             return
 
+        self._shutdown_event.set()  # 先停后台循环,防dispose后继续写/挂起
         try:
             self._do_dispose()
             self._disposed = True
             self._initialized = False
             logger.info(f"Service {self._name} disposed successfully")
         except Exception as e:
+            self._disposed=True; self._initialized=False
+            self._dispose_failed=True; self._dispose_error=str(e)
             logger.error(f"Failed to dispose service {self._name}: {e}")
             raise
 
@@ -245,15 +259,29 @@ class BaseService(ABC):
                 health_status["probe"] = "none"
             if custom_health:
                 _base_status = health_status["status"]
+                _identity={k:health_status[k] for k in ("service_id","service_name","initialized","disposed","initialization_time") if k in health_status}
                 health_status.update(custom_health)
+                health_status.update(_identity)
                 if _base_status != "healthy":
                     health_status["status"] = _base_status  # 未初始化/已dispose不许子类覆盖为healthy
-                elif custom_health.get("health_check_error"):
+                elif custom_health.get("health_check_error") or custom_health.get("error"):
                     health_status["status"] = "degraded"  # 探针报错不许仍报healthy
                 elif "status" not in custom_health:
                     # 子类只回指标 dict != 探针通过,降 degraded 明示
                     health_status["status"] = "degraded"
                     health_status["probe"] = "metrics_only"
+                else:
+                    # 状态白名单:未知状态(banana)不得原样发出;degraded 标记降级
+                    _st = str(custom_health.get("status") or "").strip().lower()
+                    from core.bool_parsing import strict_bool as _sb
+                    if _st not in ("healthy", "degraded", "unhealthy", "unavailable", "error"):
+                        health_status["status"] = "degraded"
+                        health_status["probe"] = f"unknown_status:{_st or 'empty'}"
+                    elif _st == "healthy" and (_sb(custom_health.get("degraded"))
+                                                or _sb(custom_health.get("partial"))):
+                        health_status["status"] = "degraded"  # healthy+degraded=True 矛盾降级
+                    else:
+                        health_status["status"] = _st
         except Exception as e:
             health_status["custom_health_error"] = str(e)
             if health_status["status"] == "healthy":
@@ -337,6 +365,7 @@ class AsyncBaseService(BaseService):
             return
         _was_disposed = self._disposed
         self._disposed = False
+        self._shutdown_event.clear()
         try:
             await self._do_initialize_async()
             self._initialized = True
@@ -357,12 +386,15 @@ class AsyncBaseService(BaseService):
             logger.warning(f"Service {self._name} is already disposed")
             return
 
+        self._shutdown_event.set()
         try:
             await self._do_dispose_async()
             self._disposed = True
             self._initialized = False
             logger.info(f"Service {self._name} disposed successfully (async)")
         except Exception as e:
+            self._disposed=True; self._initialized=False
+            self._dispose_failed=True; self._dispose_error=str(e)
             logger.error(
                 f"Failed to dispose service {self._name} (async): {e}")
             raise
@@ -422,6 +454,11 @@ class ConfigurableService(BaseService):
             config: 新的配置
         """
         if not isinstance(config, dict): raise TypeError('config必须dict')
+        # iter178: 未知键拼写假应用;白名单=初始配置键+子类CONFIG_KEYS
+        _allowed=set(self._config)|set(getattr(self,'CONFIG_KEYS',()) or ())
+        _unk=set(config)-_allowed
+        if _unk:
+            raise ValueError(f'update_config未知键拒绝(拼写?): {sorted(map(str,_unk))}')
         _old=__import__('copy').deepcopy(self._config)
         self._config.update(__import__('copy').deepcopy(config))
         try:
@@ -493,6 +530,8 @@ class CacheableService(BaseService):
             logger.debug(f"{self.__class__.__name__} 统一缓存服务未注册，缓存功能降级为空操作")
 
     def get_from_cache(self, key: str) -> Optional[Any]:
+        if getattr(self,'_disposed',False):
+            return None  # iter178 dispose后不读旧缓存
         if self._unified_cache is None:
             self._cache_misses += 1
             return None
@@ -506,18 +545,22 @@ class CacheableService(BaseService):
             return None
 
     def put_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> None:
-        if self._unified_cache is None:
-            return
-
+        if getattr(self,'_disposed',False):
+            raise RuntimeError('服务已dispose,拒绝写缓存')
         from datetime import timedelta
         ttl_delta = timedelta(days=1)  # 默认1天,禁止永不过期陈旧冒新鲜
         if ttl is not None:
+            # iter178: ttl非法静默默认1天假应用,改抛错
             if isinstance(ttl, bool):
-                ttl_delta = timedelta(seconds=1) if ttl else timedelta(days=1)
+                raise ValueError(f'ttl非法: {ttl!r}')
             elif isinstance(ttl, (int, float)) and ttl==ttl and abs(ttl)!=float('inf') and ttl>0:
                 ttl_delta = timedelta(seconds=min(ttl, 30*86400))
             elif isinstance(ttl, timedelta) and ttl.total_seconds()>0:
                 ttl_delta = min(ttl, timedelta(days=30))
+            else:
+                raise ValueError(f'ttl非法: {ttl!r}')
+        if self._unified_cache is None:
+            return
 
         self._unified_cache.set(key, value, ttl=ttl_delta, namespace=self._namespace)
 

@@ -271,7 +271,8 @@ class AISelectionBacktestService:
     def _simulate_sleeves(equities, initial_capital,
                           rebalancing_frequency='none',
                           commission_pct=0.0003, slippage_pct=0.0002,
-                          min_commission=5.0):
+                          min_commission=5.0, stamp_tax_pct=0.0005,
+                          transfer_fee_pct=0.00001):
         """袖套组合模拟 (批次7: 再平衡配置此前是死配置, panel.mean
         是买入持有漂移却标"固定权重")。
 
@@ -337,7 +338,9 @@ class AISelectionBacktestService:
                 from core.cost_model import CostModel as _CM
                 _cm = _CM(commission_pct=commission_pct,
                           min_commission=min_commission,
-                          slippage_pct=slippage_pct)
+                          slippage_pct=slippage_pct,
+                          stamp_tax_pct=stamp_tax_pct,
+                          transfer_fee_pct=transfer_fee_pct)
                 _target = np.full(n, total / n)
                 _delta = _target - alloc
                 _cost = 0.0
@@ -858,7 +861,7 @@ class AISelectionBacktestService:
                         criteria=criteria,
                         strategy=strategy
                     )
-                    if result.get("success") and result.get("data"):
+                    if __import__("core.bool_parsing",fromlist=["strict_bool"]).strict_bool(result.get("success")) and result.get("data"):
                         stock_scores = result["data"].get("stock_scores", {})
                         if result.get("degraded"):
                             _ai_degraded = 'ai_selection_degraded'
@@ -1040,13 +1043,23 @@ class AISelectionBacktestService:
                     'symbol' not in frame.columns or \
                     'close' not in frame.columns:
                 continue
-            bench = frame[frame['symbol'] == getattr(config, 'benchmark_symbol', '000300')]
+            bench = frame[frame['symbol'].astype(str) == str(getattr(config, 'benchmark_symbol', '000300'))]
             if len(bench) < 2:
                 continue
-            if 'date' in bench.columns:
-                bench = bench.sort_values('date')
-            closes = bench['close'].astype(float).dropna()
-            closes = closes[closes > 0]
+            # 同码混市场/资产类型:身份列多值整批未评估,不混票算假基准
+            for _idc in ('market','asset_type','exchange','board'):
+                if _idc in bench.columns and bench[_idc].dropna().astype(str).nunique()>1:
+                    bench=None; break
+            if bench is None: continue
+            _dcol=next((c for c in ('date','datetime','timestamp','trade_date') if c in bench.columns),None)
+            if _dcol:
+                _dts=pd.to_datetime(bench[_dcol],errors='coerce')
+                if _dts.isna().any() or _dts.duplicated().any(): continue
+                bench=bench.assign(_d=_dts).sort_values('_d')
+            closes=pd.to_numeric(bench['close'],errors='coerce')
+            import numpy as _npb
+            if closes.isna().any() or not _npb.isfinite(closes).all() or (closes<=0).any():
+                continue
             if len(closes) >= 2:
                 return float(closes.iloc[-1] / closes.iloc[0] - 1.0)
         return None
@@ -1176,6 +1189,41 @@ class AISelectionBacktestService:
             positions = {}
             trades = 0
             daily_portfolio_values = {}
+            # 价格/信号有限正门:中间日NaN close毒化drawdown=nan/sharpe=0
+            # 不得计成功模拟;坏价整场标available=False/degraded
+            import math as _m6
+            _cap6 = config.initial_capital
+            if isinstance(_cap6, bool) or not isinstance(_cap6, (int, float)) \
+                    or not _m6.isfinite(_cap6) or _cap6 <= 0:
+                return {'available': False, 'degraded': True,
+                        'error': f'initial_capital非法: {_cap6!r}',
+                        'total_return': None, 'max_drawdown': None,
+                        'sharpe_ratio': None, 'total_trades': 0,
+                        'final_capital': None, 'costs_included': False}
+            for _col6 in ('close', 'ai_signal'):
+                if _col6 not in ai_signals.columns:
+                    return {'available': False, 'degraded': True,
+                            'error': f'缺{_col6}列', 'total_return': None,
+                            'max_drawdown': None, 'sharpe_ratio': None,
+                            'total_trades': 0, 'final_capital': None,
+                            'costs_included': False}
+                _s6 = ai_signals[_col6]
+                if str(_s6.dtype) == 'bool' or _s6.map(lambda v: isinstance(v, bool)).any():
+                    return {'available': False, 'degraded': True,
+                            'error': f'{_col6}含bool', 'total_return': None,
+                            'max_drawdown': None, 'sharpe_ratio': None,
+                            'total_trades': 0, 'final_capital': None,
+                            'costs_included': False}
+                _v6 = pd.to_numeric(_s6, errors='coerce')
+                _bad6 = ~np.isfinite(_v6.values.astype(float))
+                if _col6 == 'close':
+                    _bad6 = _bad6 | (_v6.values.astype(float) <= 0)
+                if _bad6.any():
+                    return {'available': False, 'degraded': True,
+                            'error': f'{_col6}含NaN/Inf/非正价{int(_bad6.sum())}行',
+                            'total_return': None, 'max_drawdown': None,
+                            'sharpe_ratio': None, 'total_trades': 0,
+                            'final_capital': None, 'costs_included': False}
             _sig = ai_signals[
                 ai_signals['symbol'] != getattr(config, 'benchmark_symbol', '000300')].copy()
             _sig = _sig.sort_values(['symbol', 'date'])
@@ -1270,7 +1318,16 @@ class AISelectionBacktestService:
                 sharpe_ratio = (annual_mean - risk_free_rate) / volatility
             else:
                 sharpe_ratio = 0.0
+            # 终值/指标有限门:毒化结果不计成功
+            if not all(np.isfinite([total_return, final_value, sharpe_ratio])) \
+                    or (max_drawdown is not None and not np.isfinite(max_drawdown)):
+                return {'available': False, 'degraded': True,
+                        'error': 'simplified_backtest_nonfinite_metrics',
+                        'total_return': None, 'max_drawdown': None,
+                        'sharpe_ratio': None, 'total_trades': trades,
+                        'final_capital': None, 'costs_included': False}
             return {
+                'available': True, 'degraded': False,
                 'total_return': float(total_return),
                 'max_drawdown': max_drawdown,
                 'sharpe_ratio': float(sharpe_ratio),

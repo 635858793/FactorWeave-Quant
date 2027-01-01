@@ -120,6 +120,31 @@ class BaseSentimentPlugin(ISentimentDataSource):
             self.cache.clear()
             self._last_fetch_ok_at = None
             self.last_update = None
+            self._disposed=False
+            # 双配置统一:initialize的config同步进_config,is_enabled/cache_timeout同源
+            if hasattr(self,'_config'):
+                _base=self._config if isinstance(self._config,dict) else {}
+                self._config={**_base,**_copy.deepcopy(self.config)}
+            _base_defaults=BaseSentimentPlugin.get_default_config(self)
+            _defaults={**_base_defaults, **self.get_default_config()}
+            _unknown=set(self.config)-set(_defaults)-{'enabled','load_error'}
+            if _unknown:
+                self._safe_log("error", f"未知配置键拒绝假应用: {sorted(_unknown)}")
+                return False
+            _merged={**_defaults, **self.config}
+            # 子类validate_config返(bool,str)tuple,基类返bool;统一解包,非空tuple真值不得绕过
+            _vr=self.validate_config(_merged)
+            _vok=_vr[0] if isinstance(_vr,tuple) else _vr
+            if _vok is not True:
+                self._safe_log("error", f"插件配置校验失败拒绝初始化: {self.config}")
+                return False
+            if BaseSentimentPlugin.validate_config(self,_merged) is not True:
+                self._safe_log("error", f"插件基础配置校验失败拒绝初始化: {self.config}")
+                return False
+            self.config=_merged
+            if hasattr(self,'_config'):
+                self._config={**self._config, **__import__('copy').deepcopy(self.config)}
+            self.cache_timeout=float(self.config['cache_timeout'])
             return True
         except Exception as e:
             self._safe_log("error", f"插件初始化失败: {e}")
@@ -132,6 +157,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
             self.cache.clear()
             self._last_fetch_ok_at = None
             self.last_update = None
+            self._disposed=True
 
             # 子类可以重写此方法进行特定的清理操作
             if hasattr(self, '_cleanup_resources'):
@@ -235,6 +261,9 @@ class BaseSentimentPlugin(ISentimentDataSource):
     def fetch_sentiment_data(self, use_cache: bool = True, **kwargs) -> SentimentResponse:
         """获取情绪数据(带缓存,调子类_raw;此前恒None假活)"""
         try:
+            if getattr(self,'_disposed',False):
+                return SentimentResponse(success=False, data=[], composite_score=None,
+                    error_message='plugin_disposed', update_time=datetime.now())
             if kwargs:
                 # 子类均不消费kwargs:传symbol/period拿到全局情绪是串号,拒绝
                 return SentimentResponse(success=False, data=[],
@@ -255,26 +284,35 @@ class BaseSentimentPlugin(ISentimentDataSource):
             if _cache_on and self._is_cache_valid() and self.cache.get('sentiment_data'):
                 import copy as _copy
                 _out = _copy.deepcopy(self.cache['sentiment_data'])
-                _out.cache_used = True
-                return _out
+                _ts = [d.timestamp for d in (_out.data or [])
+                       if getattr(d, 'timestamp', None) is not None]
+                _age = ((datetime.now() - min(_ts)).total_seconds()
+                        if _ts else None)
+                _future = ((datetime.now() - max(_ts)).total_seconds() < -60) if _ts else True
+                if _age is None or _future or _age > 86400 or len(_ts) != len(_out.data or []):
+                    self.cache.pop('sentiment_data', None)  # 命中复查每点年龄,陈旧不交付
+                else:
+                    _out.cache_used = True
+                    return _out
             response = self._fetch_raw_sentiment_data(**kwargs)
             if response is None:
                 return SentimentResponse(success=False, data=[],
                     composite_score=None, error_message='raw_fetch_returned_none',
                     update_time=datetime.now())
-            if getattr(response, 'success', False) and getattr(response, 'data', None):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(response, 'success', False)) and getattr(response, 'data', None):
                 try:
                     _q = self.validate_data_quality(response.data)
-                    response.quality_score = float(_q) if isinstance(_q, (int, float)) else None
+                    response.quality_score = (float(_q) if isinstance(_q, (int, float)) and not isinstance(_q, bool) and _q == _q and abs(_q) != float('inf') else None)
                 except Exception:
                     response.quality_score = None
                 response.has_real_data = (getattr(response, 'data_quality', None) == 'real')
                 # 陈旧数据不冒充新鲜连接(迭代102): 最新点>1天/未来标degraded
                 _ts = [d.timestamp for d in response.data
                        if getattr(d, 'timestamp', None) is not None]
-                _age = ((datetime.now() - max(_ts)).total_seconds()
+                _age = ((datetime.now() - min(_ts)).total_seconds()
                         if _ts else None)
-                if _age is None or _age < -60 or _age > 86400:
+                _future = ((datetime.now() - max(_ts)).total_seconds() < -60) if _ts else True
+                if _age is None or _future or _age > 86400 or len(_ts) != len(response.data):
                     response.degraded = True
                     response.stale = True
                     self.cache.pop('sentiment_data', None)

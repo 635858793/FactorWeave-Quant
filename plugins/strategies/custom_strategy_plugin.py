@@ -30,6 +30,62 @@ from core.trading.trading_mode import ModeAwareMixin
 logger = logger
 
 
+# 模板参数域(与插件 ParameterDef 一致):name -> (kind, min, max)
+_TEMPLATE_PARAM_SPEC = {
+    'sma_period': ('int', 5, 200),
+    'ema_period': ('int', 5, 100),
+    'rsi_period': ('int', 5, 50),
+    'oversold_level': ('float', 10.0, 40.0),
+    'overbought_level': ('float', 60.0, 90.0),
+    'macd_fast': ('int', 5, 30),
+    'macd_slow': ('int', 15, 50),
+    'macd_signal': ('int', 5, 20),
+    'bollinger_period': ('int', 10, 50),
+    'bollinger_std': ('float', 1.0, 3.0),
+    'position_size': ('int', 1, 10000),
+}
+_TEMPLATE_NAMES = ('TrendFollowing', 'MeanReversion', 'Momentum', 'BollingerBands')
+
+
+def _validate_template_config(config):
+    """模板 config 严格校验:未知键/bool/NaN/Inf/截断/域外拒绝,返回清洗副本。"""
+    import copy as _copy, math as _m
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError(f"config须为dict: {type(config).__name__}")
+    _unknown = set(config) - set(_TEMPLATE_PARAM_SPEC) - {'strategy_template'}
+    if _unknown:
+        raise ValueError(f"未知参数拒绝静默忽略: {sorted(map(str, _unknown))}")
+    cleaned = {}
+    if 'strategy_template' in config:
+        _t = config['strategy_template']
+        if _t not in _TEMPLATE_NAMES:
+            raise ValueError(f"strategy_template非法: {_t!r}")
+        cleaned['strategy_template'] = _t
+    for _name, (_kind, _lo, _hi) in _TEMPLATE_PARAM_SPEC.items():
+        if _name not in config:
+            continue
+        _v = config[_name]
+        if isinstance(_v, bool):
+            raise ValueError(f"{_name} bool不允许: {_v!r}")
+        if _kind == 'int':
+            if not isinstance(_v, int):
+                raise ValueError(f"{_name}须严格整数(不截断): {_v!r}")
+        else:
+            if not isinstance(_v, (int, float)) or not _m.isfinite(float(_v)):
+                raise ValueError(f"{_name}须有限数: {_v!r}")
+            _v = float(_v)
+        if not (_lo <= _v <= _hi):
+            raise ValueError(f"{_name}域外[{_lo},{_hi}]: {_v!r}")
+        cleaned[_name] = _v
+    if cleaned.get('macd_fast', 12) >= cleaned.get('macd_slow', 26):
+        raise ValueError("macd_fast须<macd_slow")
+    if cleaned.get('oversold_level', 30.0) >= cleaned.get('overbought_level', 70.0):
+        raise ValueError("oversold_level须<overbought_level")
+    return _copy.deepcopy(cleaned)
+
+
 class CustomStrategyBase:
     """自定义策略基类"""
 
@@ -40,12 +96,23 @@ class CustomStrategyBase:
         self.positions = {}
         self.trades = []
         self.indicators = {}
+        self._initialized = False
 
-    def initialize(self, config: dict = None) -> bool:
-        """初始化策略"""
-        import copy as _copy
-        self.parameters = _copy.deepcopy(config or {})
-        return True
+    def initialize(self, config: dict = None, parameters: dict = None) -> bool:
+        """初始化策略:兼容 initialize(config) 与插件 initialize(context, parameters)。
+        参数域校验不过返回 False 且不应用(不恒 True)。"""
+        try:
+            _cfg = parameters if parameters is not None else (
+                config if isinstance(config, dict) or config is None else None)
+            if _cfg is None and config is not None and parameters is None:
+                return False
+            self.parameters = _validate_template_config(_cfg)
+            self._initialized = True
+            return True
+        except Exception as e:
+            self._initialized = False
+            logger.error(f"自定义策略模板初始化失败: {e}")
+            return False
 
     def on_bar(self, market_data: StandardMarketData, context: StrategyContext) -> List[Signal]:
         """K线更新事件"""
@@ -398,27 +465,40 @@ class CustomStrategyPlugin(IStrategyPlugin):
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
         try:
-            # 选择策略模板
-            template_name = parameters.get('strategy_template', 'TrendFollowing')
+            if parameters is None:
+                parameters = {}
+            if not isinstance(parameters, dict):
+                logger.error(f"参数须为dict: {type(parameters).__name__}")
+                self.strategy_instance = None
+                return False
+            # 先整批校验(未知键/域外拒绝),再选模板
+            _cleaned = _validate_template_config(parameters)
+            template_name = _cleaned.get('strategy_template', 'TrendFollowing')
 
             if template_name not in self.strategy_templates:
                 logger.error(f"不支持的策略模板: {template_name}")
+                self.strategy_instance = None
                 return False
 
-            # 创建策略实例
             strategy_class = self.strategy_templates[template_name]
-            self.strategy_instance = strategy_class()
+            _instance = strategy_class()
 
-            # 初始化策略
-            success = self.strategy_instance.initialize(context, parameters)
+            # 回执 strict:"false"/{"success":False} 不假成功
+            from core.bool_parsing import receipt_ok as _receipt_ok
+            success = _receipt_ok(_instance.initialize(context, _cleaned))
 
             if success:
+                self.strategy_instance = _instance
                 self.strategy_type = template_name
                 logger.info(f"自定义策略初始化成功: {template_name}")
+            else:
+                self.strategy_instance = None
+                logger.error(f"自定义策略初始化回执失败: {template_name}")
 
             return success
 
         except Exception as e:
+            self.strategy_instance = None
             logger.error(f"自定义策略初始化失败: {e}")
             return False
 
@@ -476,16 +556,14 @@ class CustomStrategyPlugin(IStrategyPlugin):
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
         try:
+            from plugins.strategies._trade_guard import validate_trade_inputs as _vti, validate_quantity_total as _vqt
+            _cap, _rate = _vti(signal, context)
             # 生成交易ID
             trade_id = f"custom_{signal.symbol}_{int(signal.timestamp.timestamp())}"
 
             # 确定交易动作
-            if signal.signal_type == SignalType.BUY:
-                action = TradeAction.OPEN_LONG
-            elif signal.signal_type == SignalType.SELL:
-                action = TradeAction.CLOSE_LONG
-            else:
-                action = TradeAction.ADJUST
+            from plugins.strategies._trade_guard import map_signal_action as _map
+            action = _map(signal.signal_type, SignalType, TradeAction)
 
             # 计算交易数量:显式参数须过资金门,无参数按资金10%整手
             import math as _m
@@ -495,16 +573,17 @@ class CustomStrategyPlugin(IStrategyPlugin):
             if self.strategy_instance and hasattr(self.strategy_instance, 'parameters'):
                 _explicit = self.strategy_instance.parameters.get('position_size')
             if _explicit is not None:
-                position_size = int(_explicit)
-                if position_size <= 0 or position_size * signal.price > (context.initial_capital or 0):
-                    raise ValueError(f"显式仓位超资金: {position_size}股x{signal.price}")
+                if isinstance(_explicit, bool) or not isinstance(_explicit, int):
+                    raise ValueError(f"显式仓位须整数股: {_explicit!r}")
+                position_size = _explicit
+                _vqt(position_size, signal.price, _cap)
             else:
                 position_size = int((context.initial_capital or 0) * 0.1 / signal.price // 100) * 100
                 if position_size < 100:
                     raise ValueError("资金不足一手,拒绝编造100股成交")
 
             # 计算手续费
-            commission = signal.price * position_size * context.commission_rate
+            commission = signal.price * position_size * _rate
 
             # 创建交易结果
             trade_result = TradeResult(
@@ -528,7 +607,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
         except Exception as e:
             logger.error(f"自定义策略交易执行失败: {e}")
             return TradeResult(
-                trade_id=f"error_{int(signal.timestamp.timestamp())}",
+                trade_id=f"error_{int(datetime.now().timestamp())}",
                 symbol=signal.symbol,
                 action=TradeAction.OPEN_LONG,
                 quantity=0,
@@ -541,10 +620,15 @@ class CustomStrategyPlugin(IStrategyPlugin):
 
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """更新持仓"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
+        if trade_result.action not in (TradeAction.OPEN_LONG, TradeAction.CLOSE_LONG):
+            raise ValueError(f"不支持的持仓动作拒绝静默吞单: {trade_result.action!r}")
         symbol = trade_result.symbol
 
         # 获取当前持仓
         current_position = self.current_positions.get(symbol)
+        _realized = float(getattr(current_position, 'realized_pnl', 0) or 0) if current_position else 0.0
 
         if current_position is None:
             # 新建持仓
@@ -552,8 +636,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
                 quantity = trade_result.quantity
                 avg_price = trade_result.price
             else:
-                quantity = 0
-                avg_price = 0
+                raise ValueError('无持仓平仓拒绝静默建零仓')
         else:
             # 更新现有持仓
             if trade_result.action == TradeAction.OPEN_LONG:
@@ -566,6 +649,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
                 # 减仓
                 if trade_result.quantity > current_position.quantity:
                     raise ValueError('平多超持仓,拒绝钳零掩盖超卖')
+                _realized += (trade_result.price - current_position.avg_price) * trade_result.quantity
                 quantity = current_position.quantity - trade_result.quantity
                 avg_price = current_position.avg_price
             else:
@@ -585,9 +669,9 @@ class CustomStrategyPlugin(IStrategyPlugin):
             current_price=current_price,
             market_value=market_value,
             unrealized_pnl=unrealized_pnl,
-            realized_pnl=0.0,
+            realized_pnl=_realized,
             timestamp=trade_result.timestamp,
-            metadata={'custom_strategy': True, 'template': self.strategy_type}
+            metadata={'custom_strategy': True, 'template': self.strategy_type, 'assessed': True}
         )
 
         # 更新持仓记录
@@ -598,39 +682,13 @@ class CustomStrategyPlugin(IStrategyPlugin):
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
         trades = list(self.trade_history or [])
-        from collections import defaultdict, deque
-        queues = defaultdict(deque)
-        profits = []
-        for tr in trades:
-            act = getattr(tr, 'action', None)
-            sym = getattr(tr, 'symbol', None)
-            qty = getattr(tr, 'quantity', 0) or 0
-            price = getattr(tr, 'price', 0) or 0
-            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
-                queues[(sym, act)].append([qty, price])
-            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
-                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
-                q = queues[(sym, open_act)]
-                remaining = qty
-                while remaining > 0 and q:
-                    lot = q[0]
-                    take = min(remaining, lot[0])
-                    if act == TradeAction.CLOSE_LONG:
-                        profits.append((price - lot[1]) * take)
-                    else:
-                        profits.append((lot[1] - price) * take)
-                    lot[0] -= take; remaining -= take
-                    if lot[0] <= 0:
-                        q.popleft()
-                if remaining > 0:
-                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
-            else:
-                raise ValueError(f"未知交易动作: {act!r}")
+        from plugins.strategies._trade_guard import fifo_profits as _fifo
+        profits, _fifo_meta = _fifo(trades, TradeAction, TradeStatus)
         wins = [p for p in profits if p > 0]
         losses = [p for p in profits if p < 0]
         flats = [p for p in profits if p == 0]
         capital = getattr(context, 'initial_capital', None)
-        assessed = bool(profits)
+        assessed = bool(profits) and not _fifo_meta['partial']
         return TradingPerformanceMetrics(
             total_return=(sum(profits) / capital) if (assessed and capital) else None,
             annual_return=None, sharpe_ratio=None, max_drawdown=None,
@@ -643,7 +701,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
             start_date=context.start_date, end_date=context.end_date,
             metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
                       'recorded_trades': len(trades), 'flat_trades': len(flats),
-                      'realized_pnl': sum(profits) if assessed else None})
+                      'realized_pnl': sum(profits) if profits else None, **_fifo_meta})
 
     def cleanup(self) -> None:
         """清理资源"""
@@ -698,8 +756,8 @@ AVAILABLE_STRATEGIES = {
 
 
 def get_available_strategies() -> Dict[str, callable]:
-    """获取可用的自定义策略"""
-    return AVAILABLE_STRATEGIES
+    """获取可用的自定义策略(副本,活引用不得污染全局注册表)"""
+    return __import__('copy').deepcopy(AVAILABLE_STRATEGIES)
 
 
 def create_strategy(strategy_name: str) -> Optional[CustomStrategyPlugin]:

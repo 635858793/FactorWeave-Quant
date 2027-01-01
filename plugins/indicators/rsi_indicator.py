@@ -85,6 +85,7 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
         try:
             merged = {**self._config, **(config or {})}
             if not self.validate_config(merged):
+                self._initialized=False  # 重初始化失败不留陈旧参数冒充已应用
                 return False
             self._config = merged
             self._initialized = True
@@ -106,6 +107,20 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
         period = _merged['period']
         if len(data) < period + 1:
             raise ValueError(f"数据长度不足，需要至少{period + 1}个数据点")
+        # 身份/时序门:多标的面板串联计算拒绝,重复/未来索引拒绝
+        from core.symbol_identity import validate_identity_columns as _vic
+        _vic(data)
+        if data.index.has_duplicates or not data.index.is_monotonic_increasing:
+            raise ValueError("指标数据索引重复/非单调,拒绝串联计算")
+        if isinstance(data.index, pd.DatetimeIndex) and len(data) and \
+                data.index.max() > pd.Timestamp.now(tz=data.index.tz) + pd.Timedelta(hours=1):
+            raise ValueError("指标数据含未来时间戳,拒绝计算")
+        _close_raw = data['close']
+        if _close_raw.dtype == bool or (_close_raw.dtype == object and any(isinstance(v, bool) for v in _close_raw)):
+            raise ValueError("指标close bool非法")
+        _close_v = _close_raw.astype(float)
+        if not np.isfinite(_close_v.values).all() or (_close_v <= 0).any():
+            raise ValueError("指标close非有限/非正,拒绝计算")
         from core.indicators.indicators_algorithm import calc_rsi
         _rsi = calc_rsi(data['close'].astype(float), period)
         _signal = pd.Series('neutral', index=_rsi.index, dtype=object)
@@ -140,6 +155,9 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
             }
             if self.validate_config(new_cfg):
                 self._config.update(new_cfg)
+            else:
+                for _spin,_k in ((period_spinbox,'period'),(overbought_spinbox,'overbought_level'),(oversold_spinbox,'oversold_level')):
+                    _spin.blockSignals(True); _spin.setValue(self._config[_k]); _spin.blockSignals(False)
         period_spinbox.valueChanged.connect(on_change)
         overbought_spinbox.valueChanged.connect(on_change)
         oversold_spinbox.valueChanged.connect(on_change)

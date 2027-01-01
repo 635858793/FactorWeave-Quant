@@ -123,7 +123,8 @@ class CTPMarketInterface:
             config: CTP配置对象，如果为None则使用默认配置
             event_bus: 事件总线，用于发布行情事件
         """
-        self.config = config if config else get_ctp_config()
+        import copy as _copy
+        self.config = _copy.deepcopy(config) if config else get_ctp_config()  # iter178
         self.event_bus = event_bus
 
         self._connected = False
@@ -149,6 +150,8 @@ class CTPMarketInterface:
     @broker_id.setter
     def broker_id(self, value: str):
         """设置期货公司代码"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改broker_id身份,先disconnect')
         self.config.broker_id = value
 
     @property
@@ -159,6 +162,8 @@ class CTPMarketInterface:
     @investor_id.setter
     def investor_id(self, value: str):
         """设置投资者代码"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改investor_id身份,先disconnect')
         self.config.investor_id = value
 
     @property
@@ -169,6 +174,8 @@ class CTPMarketInterface:
     @password.setter
     def password(self, value: str):
         """设置密码"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改password身份,先disconnect')
         self.config.password = value
 
     @property
@@ -179,6 +186,8 @@ class CTPMarketInterface:
     @trade_front.setter
     def trade_front(self, value: str):
         """设置交易前置地址"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改trade_front身份,先disconnect')
         self.config.trade_front = value
 
     @property
@@ -189,6 +198,8 @@ class CTPMarketInterface:
     @quote_front.setter
     def quote_front(self, value: str):
         """设置行情前置地址"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改quote_front身份,先disconnect')
         self.config.quote_front = value
 
     @property
@@ -199,6 +210,8 @@ class CTPMarketInterface:
     @app_id.setter
     def app_id(self, value: str):
         """设置应用ID"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改app_id身份,先disconnect')
         self.config.app_id = value
 
     @property
@@ -209,6 +222,8 @@ class CTPMarketInterface:
     @auth_code.setter
     def auth_code(self, value: str):
         """设置认证码"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改auth_code身份,先disconnect')
         self.config.auth_code = value
 
     @property
@@ -219,6 +234,8 @@ class CTPMarketInterface:
     @product_info.setter
     def product_info(self, value: str):
         """设置产品信息"""
+        if getattr(self, '_logged_in', False):
+            raise RuntimeError('已登录禁止改product_info身份,先disconnect')
         self.config.product_info = value
 
     def connect(self) -> bool:
@@ -345,6 +362,12 @@ class CTPMarketInterface:
                 logger.warning("ctpbee未安装，无法订阅真实行情")
                 return False
 
+            if isinstance(symbols, (str, bytes)) or not symbols:
+                logger.error('subscribe_quote symbols须非空列表,字符串逐字订阅拒绝')
+                return False
+            symbols = list(dict.fromkeys(symbols))
+            if any(not isinstance(x, str) or not x.strip() for x in symbols):
+                return False
             _ok = 0
             with self._data_lock:
                 for symbol in symbols:
@@ -377,6 +400,12 @@ class CTPMarketInterface:
             if not self._api or not CTP_AVAILABLE:
                 logger.warning("CTP API不可用,退订未确认")
                 return False
+            if isinstance(symbols, (str, bytes)) or not symbols:
+                logger.error('subscribe_quote symbols须非空列表,字符串逐字订阅拒绝')
+                return False
+            symbols = list(dict.fromkeys(symbols))
+            if any(not isinstance(x, str) or not x.strip() for x in symbols):
+                return False
             _ok = 0
             with self._data_lock:
                 for symbol in symbols:
@@ -386,6 +415,7 @@ class CTPMarketInterface:
                             raise RuntimeError('unsubscribe not supported by api')
                         _unsub(symbol)
                         self._subscriptions.discard(symbol)
+                        self._market_data.pop(symbol, None)  # iter178 退订清缓存
                         _ok += 1
                     except Exception as e:
                         logger.warning(f"退订合约失败: {symbol}, {e}")
@@ -454,7 +484,7 @@ class CTPMarketInterface:
                         if _age < -60 or _age > 300:
                             continue
                         import math as _mm
-                        if not _mm.isfinite(float(_price)) or float(_price) <= 0:
+                        if isinstance(_price,bool) or not _mm.isfinite(float(_price)) or float(_price) <= 0:
                             continue
                     except Exception:
                         continue
@@ -523,6 +553,11 @@ class CTPMarketInterface:
 
     def _on_api_init(self, init: bool):
         """API初始化回调"""
+        from core.bool_parsing import strict_bool as _sb
+        try:
+            init = _sb(init)
+        except Exception:
+            init = False
         self._init_complete = init
         if init:
             logger.info("CTP行情API初始化完成")
@@ -537,6 +572,47 @@ class CTPMarketInterface:
         if getattr(self,'_app',None) is None:
             self.last_error='stale_session_tick'; return
         try:
+            # iter178: 未订阅tick不得注入缓存;字段全校验
+            _sym = getattr(tick,'local_symbol',None)
+            if not isinstance(_sym,str) or not _sym.strip():
+                return
+            with self._data_lock:
+                _subs = set(getattr(self,'_subscriptions',set()) or set())
+            if _sym not in _subs and _sym.split('.')[0] not in _subs:
+                self.last_error='unsubscribed_tick_dropped'; return
+            import math as _mv
+            def _num(v, lo=None, allow_zero=True):
+                if isinstance(v,bool) or not isinstance(v,(int,float)) or not _mv.isfinite(v):
+                    return False
+                if lo is not None and (v < lo if allow_zero else v <= lo):
+                    return False
+                return True
+            for _f in ('pre_close','open_price','high_price','low_price'):
+                _v=getattr(tick,_f,None)
+                if _v is not None and _v != 0 and not _num(_v,0,False):
+                    logger.warning(f"CTP tick {_f}非法丢弃: {_sym} {_v!r}"); return
+            _hi,_lo=getattr(tick,'high_price',None),getattr(tick,'low_price',None)
+            if _hi and _lo and _hi < _lo:
+                logger.warning(f"CTP tick high<low丢弃: {_sym}"); return
+            for _f in ('volume','turnover','bid_volume_1','ask_volume_1'):
+                _v=getattr(tick,_f,None)
+                if _v is not None and not _num(_v,0):
+                    logger.warning(f"CTP tick {_f}非法丢弃: {_sym} {_v!r}"); return
+            _bid,_ask=getattr(tick,'bid_price_1',None),getattr(tick,'ask_price_1',None)
+            for _v in (_bid,_ask):
+                if _v is not None and _v != 0 and not _num(_v,0,False):
+                    logger.warning(f"CTP tick盘口价非法丢弃: {_sym}"); return
+            if _bid and _ask and _bid > _ask:
+                logger.warning(f"CTP tick盘口交叉丢弃: {_sym}"); return
+            _td=str(getattr(tick,'trading_day','') or '')
+            if _td:
+                try:
+                    from datetime import datetime as _dtc, timedelta as _tdc
+                    _parsed=_dtc.strptime(_td,'%Y%m%d')
+                    if _parsed > _dtc.now()+_tdc(days=7):
+                        logger.warning(f"CTP tick交易日未来丢弃: {_sym} {_td}"); return
+                except ValueError:
+                    logger.warning(f"CTP tick交易日非法丢弃: {_sym} {_td}"); return
             ctp_data = CTPMarketData(
                 symbol=tick.local_symbol,
                 exchange=tick.exchange.value if hasattr(tick.exchange, 'value') else str(tick.exchange),

@@ -86,6 +86,25 @@ class RiskThresholds:
     data_delay_high: int = 300       # 5分钟
     data_delay_medium: int = 120     # 2分钟
 
+    def __post_init__(self):
+        import math as _m
+        for _k in ('quality_critical_threshold','quality_high_risk_threshold','quality_medium_risk_threshold',
+                   'failure_rate_critical','failure_rate_high','failure_rate_medium'):
+            _v = getattr(self, _k)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v) or not (0 <= _v <= 1):
+                raise ValueError(f'{_k}须[0,1]有限数: {_v!r}')
+        if not (self.quality_critical_threshold <= self.quality_high_risk_threshold <= self.quality_medium_risk_threshold):
+            raise ValueError('质量阈值顺序倒置')
+        if not (self.failure_rate_medium <= self.failure_rate_high <= self.failure_rate_critical):
+            raise ValueError('失败率阈值顺序倒置')
+        for _k in ('consecutive_failures_critical','consecutive_failures_high','consecutive_failures_medium',
+                   'failure_rate_window_minutes','data_delay_critical','data_delay_high','data_delay_medium'):
+            _v = getattr(self, _k)
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v <= 0:
+                raise ValueError(f'{_k}须正整数: {_v!r}')
+        if not (self.data_delay_medium <= self.data_delay_high <= self.data_delay_critical):
+            raise ValueError('延迟阈值顺序倒置')
+
 
 class DataQualityRiskManager:
     """
@@ -160,7 +179,7 @@ class DataQualityRiskManager:
             risk_level = self._determine_risk_level(risk_score, quality_report)
 
             # 5. 推荐处理动作
-            recommended_action = self._recommend_action(risk_level, quality_report, source_history)
+            recommended_action = self._recommend_action(risk_level, quality_report, source_history, data_source)
 
             # 6. 识别风险因素
             risk_factors = self._identify_risk_factors(quality_report, source_history, context)
@@ -193,7 +212,16 @@ class DataQualityRiskManager:
 
         except Exception as e:
             self.logger.error(f"风险评估失败: {e}")
-            return self._create_error_assessment(str(e), data_source, data_type)
+            _err = self._create_error_assessment(str(e), data_source, data_type)
+            # 错误评估入账:连续失败不得在stats/history不可见
+            self.risk_stats["error_assessments"] = self.risk_stats.get("error_assessments", 0) + 1
+            try:
+                self._update_risk_history(data_source, _err)
+                self._update_risk_stats(_err)
+            except Exception as _e2:
+                self.logger.error(f"错误评估入账失败: {_e2}")
+                self.last_error_accounting_error = str(_e2)
+            return _err
 
     def execute_with_monitoring(self, plugin_id: str, method: Callable,
                                 data_type: str = None, **kwargs) -> Tuple[Any, Any]:
@@ -291,7 +319,11 @@ class DataQualityRiskManager:
     def _calculate_risk_score(self, quality_report: QualityReport,
                               source_history: List[Dict], context: Dict[str, Any]) -> float:
         """计算风险分数"""
-        base_score = 1.0 - quality_report.overall_score  # 质量分数越低，风险越高
+        import math as _mq
+        _os = quality_report.overall_score
+        if isinstance(_os,bool) or not isinstance(_os,(int,float)) or not _mq.isfinite(float(_os)) or not (0 <= float(_os) <= 1):
+            return 1.0  # 质量分未知/bool不冒充满分,最高风险
+        base_score = 1.0 - float(_os)  # 质量分数越低，风险越高
 
         # 历史失败率影响
         if source_history:
@@ -307,6 +339,10 @@ class DataQualityRiskManager:
 
         # 数据延迟影响
         data_delay = context.get("data_delay", 0)
+        import math as _md
+        if isinstance(data_delay,bool) or not isinstance(data_delay,(int,float)) or not _md.isfinite(float(data_delay)) or float(data_delay) < 0:
+            base_score += 0.2  # 延迟未知按最高延迟罚,不报零风险
+            data_delay = 0
         if data_delay > self.thresholds.data_delay_medium:
             delay_penalty = min(data_delay / self.thresholds.data_delay_critical, 1.0) * 0.2
             base_score += delay_penalty
@@ -333,11 +369,11 @@ class DataQualityRiskManager:
             return RiskLevel.LOW
 
     def _recommend_action(self, risk_level: RiskLevel, quality_report: QualityReport,
-                          source_history: List[Dict]) -> RiskAction:
+                          source_history: List[Dict], data_source: str = None) -> RiskAction:
         """推荐处理动作"""
         if risk_level == RiskLevel.CRITICAL:
             # 检查是否有可用的备用数据源
-            if self._has_fallback_available():
+            if self._has_fallback_available(data_source):
                 return RiskAction.FALLBACK
             else:
                 return RiskAction.BLOCK
@@ -346,7 +382,7 @@ class DataQualityRiskManager:
             # 检查连续失败次数
             consecutive_failures = self._count_consecutive_failures(source_history)
             if consecutive_failures >= self.thresholds.consecutive_failures_high:
-                return RiskAction.FALLBACK if self._has_fallback_available() else RiskAction.THROTTLE
+                return RiskAction.FALLBACK if self._has_fallback_available(data_source) else RiskAction.THROTTLE
             else:
                 return RiskAction.WARNING
 
@@ -447,11 +483,12 @@ class DataQualityRiskManager:
         if not source_history:
             return 0.0
 
-        cutoff_time = datetime.now() - timedelta(minutes=self.thresholds.failure_rate_window_minutes)
+        _now = datetime.now()
+        cutoff_time = _now - timedelta(minutes=self.thresholds.failure_rate_window_minutes)
 
         recent_records = [
             record for record in source_history
-            if record.get("timestamp", datetime.min) >= cutoff_time
+            if cutoff_time <= record.get("timestamp", datetime.min) <= _now + timedelta(minutes=5)
         ]
 
         if not recent_records:
@@ -462,21 +499,38 @@ class DataQualityRiskManager:
 
         return failure_count / len(recent_records)
 
-    def _has_fallback_available(self) -> bool:
+    def _has_fallback_available(self, current_source: str = None) -> bool:
         """检查是否有可用的备用数据源（真实探测，不再恒为 True）"""
         # 1. 优先检查自身是否持有可用的回退数据源引用
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
         for attr in ("data_source_fallback", "_data_source_fallback"):
-            if getattr(self, attr, None) is not None:
-                return True
-        # 2. 检查 core.data_source_fallback.DATA_SOURCE_FALLBACK 链中是否存在非 mock_data 的真实回退源
-        try:
-            from core.data_source_fallback import DATA_SOURCE_FALLBACK
-            for chain in DATA_SOURCE_FALLBACK.values():
-                for source in chain:
-                    if source and source != "mock_data":
-                        return True
-        except Exception as e:
-            self.logger.debug(f"检查数据源回退配置失败: {e}")
+            _fb = getattr(self, attr, None)
+            if _fb is None or _fb is False:
+                continue
+            if isinstance(_fb, (bool, str, int, float)):
+                if _ivb(_fb) and _sb(_fb):
+                    return True
+                continue
+            _healthy = getattr(_fb, 'is_healthy', None)
+            if _healthy is not None:
+                # is_healthy=False/任意假值不得算可用:须strict真
+                try:
+                    _hv = _healthy() if callable(_healthy) else _healthy
+                except Exception:
+                    continue
+                if _ivb(_hv) and _sb(_hv):
+                    return True
+                continue
+            if callable(_fb):
+                # 任意callable不算可用:须调用探活且strict_bool真
+                try:
+                    _hv = _fb()
+                except Exception:
+                    continue
+                if _ivb(_hv) and _sb(_hv):
+                    return True
+                continue
+        # 配置链里只有名字(local_cache/duckdb)未经探活,不冒充可用回退
         return False
 
     def _update_risk_history(self, data_source: str, assessment: RiskAssessment) -> None:
@@ -573,15 +627,16 @@ class DataQualityRiskManager:
         total = self.risk_stats["total_assessments"]
 
         if total == 0:
-            return {k: None for k in ("completeness","accuracy","timeliness","consistency","validity","uniqueness")}
+            return {k: None for k in ("completeness","accuracy","timeliness","consistency","validity","uniqueness","overall")}
 
         quality_metrics = {
-            "completeness": 0,
-            "accuracy": 0,
-            "timeliness": 0,
-            "consistency": 0,
-            "validity": 0,
-            "uniqueness": 0
+            "completeness": None,
+            "accuracy": None,
+            "timeliness": None,
+            "consistency": None,
+            "validity": None,
+            "uniqueness": None,
+            "overall": None
         }
 
         all_quality_scores = []
@@ -608,10 +663,11 @@ class DataQualityRiskManager:
         if not history:
             return {"message": "没有历史数据", "data_source": data_source}
 
-        cutoff_time = datetime.now() - timedelta(days=days)
+        _now = datetime.now()
+        cutoff_time = _now - timedelta(days=days)
         recent_history = [
             record for record in history
-            if record.get("timestamp", datetime.min) >= cutoff_time
+            if cutoff_time <= record.get("timestamp", datetime.min) <= _now + timedelta(minutes=5)
         ]
 
         if not recent_history:
@@ -647,6 +703,9 @@ class DataQualityRiskManager:
             return "insufficient_data"
 
         scores = [record["risk_score"] for record in history]
+        import math as _m
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not _m.isfinite(x) for x in scores):
+            return "unknown"
 
         # 比较前半段和后半段的平均分数
         mid_point = len(scores) // 2
@@ -668,6 +727,7 @@ class DataQualityRiskManager:
 
     def set_risk_thresholds(self, thresholds: RiskThresholds) -> None:
         """设置风险阈值"""
+        thresholds.__post_init__()  # setter 同样校验,NaN阈值不得吞风险
         self.thresholds = thresholds
         self.logger.info("风险阈值已更新")
 

@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
     QTabWidget, QLabel, QLineEdit, QTextEdit, QTableWidget,
     QTableWidgetItem, QPushButton, QComboBox, QDateEdit,
     QFrame, QSplitter, QScrollArea, QGroupBox,
-    QProgressBar, QMessageBox, QHeaderView
+    QProgressBar, QMessageBox, QHeaderView, QWidget
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette
@@ -108,6 +108,12 @@ class StockDataWorker(QThread):
                 provider = get_real_data_provider()
                 quote = provider.get_real_quote(self.stock_code)
                 if quote:
+                    _qid=quote.get('code') or quote.get('symbol') or quote.get('stock_code')
+                    if _qid is not None:
+                        from core.symbol_identity import symbols_match as _smq
+                        if not _smq(str(_qid), str(self.stock_code)):
+                            quote=None
+                if quote:
                     info['name'] = quote.get('name', '')
                     info['price'] = quote.get('price')
                     info['change_pct'] = quote.get('change_pct')
@@ -123,6 +129,11 @@ class StockDataWorker(QThread):
             if self.data_manager and hasattr(self.data_manager, 'get_stock_info'):
                 real_info = self.data_manager.get_stock_info(self.stock_code)
                 if real_info:
+                    _rid = real_info.get('code') or real_info.get('symbol') or real_info.get('stock_code')
+                    if _rid is not None:
+                        from core.symbol_identity import symbols_match as _sm
+                        if not _sm(str(_rid), str(self.stock_code)):
+                            real_info = {}
                     for key, value in real_info.items():
                         if value is not None and value != '':
                             info[key] = value
@@ -162,6 +173,11 @@ class StockDataWorker(QThread):
                         kdata = self.data_manager.get_kdata(
                             self.stock_code, period)
                         if kdata is not None and not kdata.empty:
+                            _idcols=[c for c in ('symbol','code','stock_code','ts_code') if c in kdata.columns]
+                            if _idcols:
+                                from core.symbol_identity import symbols_match as _smk
+                                if any(not _smk(str(v), str(self.stock_code)) for c in _idcols for v in kdata[c].dropna().unique()):
+                                    continue
                             result[period] = {
                                 'count': len(kdata),
                                 'start_date': str(kdata.index[0]) if len(kdata) > 0 else '',
@@ -207,23 +223,26 @@ class StockDataWorker(QThread):
                     indicators = {}
 
                     for period in [5, 10, 20, 60]:
-                        ma = close.rolling(window=min(period, len(close))).mean()
+                        if len(close) < period:
+                            indicators[f'ma{period}'] = None; continue
+                        ma = close.rolling(window=period).mean()
                         val = ma.iloc[-1]
-                        indicators[f'ma{period}'] = float(val) if not pd.isna(val) else 0.0
+                        indicators[f'ma{period}'] = float(val) if pd.notna(val) else None
 
                     delta = close.diff()
                     gain = delta.where(delta > 0, 0.0).rolling(window=14, min_periods=1).mean()
                     loss = (-delta.where(delta < 0, 0.0)).rolling(window=14, min_periods=1).mean()
                     rs = gain / loss.replace(0, float('nan'))
                     rsi = 100.0 - (100.0 / (1.0 + rs))
-                    indicators['rsi'] = float(rsi.iloc[-1]) if not pd.isna(rsi.iloc[-1]) else 0.0
+                    _g,_l=float(gain.iloc[-1]),float(loss.iloc[-1])
+                    indicators['rsi'] = 100.0 if _l==0 and _g>0 else (None if _l==0 and _g==0 else (float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else None))
 
                     ema12 = close.ewm(span=12, adjust=False).mean()
                     ema26 = close.ewm(span=26, adjust=False).mean()
                     macd_line = ema12 - ema26
                     signal_line = macd_line.ewm(span=9, adjust=False).mean()
                     macd_hist = macd_line - signal_line
-                    indicators['macd'] = float(macd_hist.iloc[-1]) if not pd.isna(macd_hist.iloc[-1]) else 0.0
+                    indicators['macd'] = float(macd_hist.iloc[-1]) if pd.notna(macd_hist.iloc[-1]) else None
 
                     low_min = low.rolling(window=9, min_periods=1).min()
                     high_max = high.rolling(window=9, min_periods=1).max()
@@ -231,28 +250,31 @@ class StockDataWorker(QThread):
                     rsv = (close - low_min) / h_l_diff * 100.0
                     k = rsv.ewm(com=2, adjust=False).mean()
                     d = k.ewm(com=2, adjust=False).mean()
-                    indicators['kdj_k'] = float(k.iloc[-1]) if not pd.isna(k.iloc[-1]) else 0.0
-                    indicators['kdj_d'] = float(d.iloc[-1]) if not pd.isna(d.iloc[-1]) else 0.0
+                    indicators['kdj_k'] = float(k.iloc[-1]) if pd.notna(k.iloc[-1]) else None
+                    indicators['kdj_d'] = float(d.iloc[-1]) if pd.notna(d.iloc[-1]) else None
 
-                    ma20 = close.rolling(window=min(20, len(close))).mean()
-                    std20 = close.rolling(window=min(20, len(close))).std()
-                    indicators['boll_upper'] = float((ma20 + 2 * std20).iloc[-1]) if not pd.isna(ma20.iloc[-1]) else 0.0
-                    indicators['boll_lower'] = float((ma20 - 2 * std20).iloc[-1]) if not pd.isna(ma20.iloc[-1]) else 0.0
+                    if len(close) >= 20:
+                        ma20 = close.rolling(window=20).mean(); std20 = close.rolling(window=20).std()
+                        _bu,_bl=(ma20+2*std20).iloc[-1],(ma20-2*std20).iloc[-1]
+                        indicators['boll_upper']=float(_bu) if pd.notna(_bu) else None
+                        indicators['boll_lower']=float(_bl) if pd.notna(_bl) else None
+                    else:
+                        indicators['boll_upper']=indicators['boll_lower']=None
 
                     vol_ma5 = volume.rolling(window=5, min_periods=1).mean()
                     if vol_ma5.iloc[-1] and vol_ma5.iloc[-1] > 0:
                         indicators['volume_ratio'] = float(volume.iloc[-1] / vol_ma5.iloc[-1])
                     else:
-                        indicators['volume_ratio'] = 0.0
+                        indicators['volume_ratio'] = None
 
                     if 'turnover_rate' in kdata.columns:
                         val = kdata['turnover_rate'].iloc[-1]
-                        indicators['turnover_rate'] = float(val) if not pd.isna(val) else 0.0
+                        indicators['turnover_rate'] = float(val) if pd.notna(val) else None
                     elif 'turn' in kdata.columns:
                         val = kdata['turn'].iloc[-1]
-                        indicators['turnover_rate'] = float(val) if not pd.isna(val) else 0.0
+                        indicators['turnover_rate'] = float(val) if pd.notna(val) else None
                     else:
-                        indicators['turnover_rate'] = 0.0
+                        indicators['turnover_rate'] = None
 
                     return indicators
             except Exception as e:
@@ -722,7 +744,16 @@ class StockDetailDialog(BaseDialog):
             self.logger.error(f"处理数据失败: {e}")
 
     def on_error_occurred(self, error_msg: str):
-        """错误发生事件"""
+        """错误发生事件:清旧表不冒充当前标的数据"""
+        try:
+            for _t in ('finance_table','indicator_table','statistics_table','related_table'):
+                _w = getattr(self, _t, None)
+                if _w is not None: _w.setRowCount(0)
+            for _l in ('name_label','price_label','market_cap_label','pe_label','pb_label'):
+                _w = getattr(self, _l, None)
+                if _w is not None: _w.setText('--/加载失败')
+        except Exception:
+            pass
         QMessageBox.warning(self, "错误", f"加载数据失败: {error_msg}")
         self.logger.error(f"数据加载错误: {error_msg}")
 
@@ -734,11 +765,17 @@ class StockDetailDialog(BaseDialog):
             self.data_worker.deleteLater()
             self.data_worker = None
 
+    @staticmethod
+    def _fin_pos(v):
+        import math
+        return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0
+
     def update_header(self, basic_info: Dict[str, Any]):
         """更新头部信息"""
         try:
-            if basic_info:
-                self.name_label.setText(basic_info.get('name', '--'))
+            if True:
+                basic_info=basic_info or {}
+                self.name_label.setText(str(basic_info.get('name') or '--'))
                 self.market_label.setText(
                     f"市场: {basic_info.get('market', '--')}")
                 self.industry_label.setText(
@@ -747,25 +784,26 @@ class StockDetailDialog(BaseDialog):
                     f"上市日期: {basic_info.get('listing_date', '--')}")
 
                 # 更新价格信息（从K线数据获取）
+                self.price_label.setText("--")
                 kdata = self.stock_data.get('kdata', {})
                 if 'D' in kdata:
                     daily_data = kdata['D']
                     price = daily_data.get('latest_price', 0)
-                    self.price_label.setText(f"{price:.2f}" if isinstance(price,(int,float)) and price > 0 else "--")
+                    self.price_label.setText(f"{price:.2f}" if self._fin_pos(price) else "--")
 
                 # 更新市值信息
                 market_cap = basic_info.get('market_cap', 0)
-                if isinstance(market_cap,(int,float)) and market_cap > 0:
+                if self._fin_pos(market_cap):
                     cap_text = f"{market_cap / 100000000:.2f}亿" if market_cap > 100000000 else f"{market_cap / 10000:.2f}万"
                     self.market_cap_label.setText(f"市值: {cap_text}")
                 else:
                     self.market_cap_label.setText("市值: --")
 
                 pe_ratio = basic_info.get('pe_ratio', 0)
-                self.pe_label.setText(f"PE: {pe_ratio:.2f}" if isinstance(pe_ratio,(int,float)) and pe_ratio > 0 else "PE: --")
+                self.pe_label.setText(f"PE: {pe_ratio:.2f}" if self._fin_pos(pe_ratio) else "PE: --")
 
                 pb_ratio = basic_info.get('pb_ratio', 0)
-                self.pb_label.setText(f"PB: {pb_ratio:.2f}" if isinstance(pb_ratio,(int,float)) and pb_ratio > 0 else "PB: --")
+                self.pb_label.setText(f"PB: {pb_ratio:.2f}" if self._fin_pos(pb_ratio) else "PB: --")
 
         except Exception as e:
             self.logger.error(f"更新头部信息失败: {e}")
@@ -778,13 +816,15 @@ class StockDetailDialog(BaseDialog):
 
                 # 格式化显示
                 if field in ['total_share', 'float_share']:
-                    if isinstance(value, (int, float)) and value > 0:
+                    if isinstance(value, (int, float)) and not isinstance(value,bool) and value==value and abs(value)!=float('inf') and value > 0:
                         value = f"{value / 100000000:.2f}亿股"
                 elif field in ['market_cap']:
-                    if isinstance(value, (int, float)) and value > 0:
+                    if isinstance(value, (int, float)) and not isinstance(value,bool) and value==value and abs(value)!=float('inf') and value > 0:
                         value = f"{value / 100000000:.2f}亿元"
                 elif field in ['pe_ratio', 'pb_ratio', 'dividend_yield', 'roe', 'debt_ratio']:
-                    if isinstance(value, (int, float)):
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or value!=value or abs(value)==float('inf'):
+                        value = '--'
+                    elif isinstance(value, (int, float)):
                         if field in ['dividend_yield', 'roe', 'debt_ratio']:
                             value = f"{value * 100:.2f}%"
                         else:
@@ -799,7 +839,7 @@ class StockDetailDialog(BaseDialog):
         """更新财务数据"""
         try:
             if not finance_data:
-                return
+                self.finance_table.setRowCount(0); return
 
             # 财务指标映射
             finance_items = [
@@ -813,7 +853,7 @@ class StockDetailDialog(BaseDialog):
 
             self.finance_table.setRowCount(len(finance_items))
 
-            years = finance_data.get('years', ['2023', '2022', '2021', '2020'])
+            years = finance_data.get('years') or ['未知']*4
 
             for i, (name, key) in enumerate(finance_items):
                 # 设置指标名称
@@ -824,7 +864,7 @@ class StockDetailDialog(BaseDialog):
                 for j, year in enumerate(years[:4]):  # 只显示4年
                     if j < len(values):
                         value = values[j]
-                        if isinstance(value, (int, float)):
+                        if isinstance(value, (int, float)) and not isinstance(value,bool) and value==value and abs(value)!=float('inf'):
                             value_text = f"{value / 10000:.2f}" if value > 10000 else f"{value:.2f}"
                         else:
                             value_text = str(value)
@@ -841,7 +881,7 @@ class StockDetailDialog(BaseDialog):
         """更新技术指标"""
         try:
             if not indicators:
-                return
+                self.indicator_table.setRowCount(0); return
 
             # 技术指标映射
             indicator_items = [
@@ -865,7 +905,9 @@ class StockDetailDialog(BaseDialog):
                 self.indicator_table.setItem(i, 0, QTableWidgetItem(name))
 
                 value = indicators.get(key, '--')
-                if isinstance(value, (int, float)):
+                if value is None or isinstance(value,bool) or (isinstance(value,float) and (value!=value or abs(value)==float('inf'))):
+                    value_text='--/未评估'
+                elif isinstance(value, (int, float)):
                     if key == 'turnover_rate':
                         value_text = f"{value:.2f}%"
                     else:
@@ -883,7 +925,7 @@ class StockDetailDialog(BaseDialog):
         """更新统计数据"""
         try:
             if not statistics:
-                return
+                self.statistics_table.setRowCount(0); return
 
             # 统计指标映射
             stat_items = [
@@ -906,7 +948,7 @@ class StockDetailDialog(BaseDialog):
                 self.statistics_table.setItem(i, 0, QTableWidgetItem(name))
 
                 value = statistics.get(key, '--')
-                if isinstance(value, (int, float)):
+                if isinstance(value, (int, float)) and not isinstance(value,bool) and value==value and abs(value)!=float('inf'):
                     if key in ['price_change_1d', 'price_change_5d', 'price_change_20d',
                                'price_change_60d', 'price_change_ytd', 'volatility_20d', 'amplitude_20d']:
                         value_text = f"{value * 100:.2f}%"
@@ -943,7 +985,7 @@ class StockDetailDialog(BaseDialog):
 
                 correlation = stock.get('correlation')
                 correlation_text = f"{correlation:.2f}" if isinstance(
-                    correlation, (int, float)) else "未计算"
+                    correlation, (int, float)) and not isinstance(correlation,bool) and correlation==correlation and abs(correlation)!=float('inf') else "未计算"
                 self.related_table.setItem(
                     i, 2, QTableWidgetItem(correlation_text))
 

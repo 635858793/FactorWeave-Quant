@@ -20,16 +20,24 @@ def test_ctp_not_logged_in_positions_none_not_empty():
 
 
 def test_ctp_logged_in_empty_is_empty():
+    from datetime import datetime
     obj = _ctp()
     obj._logged_in = True
     api = MagicMock()
     api.center.positions = {}
     obj._api = api
-    # 快照未就绪不冒充空仓;就绪后空仓才是真空仓
+    obj.bound_account_id = 'a1'
+    obj._session_generation = 0
+    obj._session_started_at = datetime.now()
+    # 快照完成信号未到不冒充空仓;就绪+同世代+新鲜后空仓才是真空仓
     assert obj.get_position() is None
     obj._position_snapshot_ready = True
+    obj._position_snapshot_generation = 0
+    obj._position_snapshot_at = datetime.now()
     assert obj.get_position() == {}
     assert obj.query_positions('a1') == []
+    obj._position_snapshot_generation = 99  # 旧世代ready不认
+    assert obj.get_position() is None
 
 
 def _account_repo_failing():

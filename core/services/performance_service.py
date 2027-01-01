@@ -644,7 +644,7 @@ class PerformanceService(BaseService):
     def _optimize_memory_usage(self, metrics: Dict[str, Any]) -> Optional[OptimizationResult]:
         """优化内存使用"""
         try:
-            memory_usage = _sys.get("memory_usage")
+            memory_usage = (metrics.get("system", {}) or {}).get("memory_usage")
 
             if memory_usage > 80:
                 # 实施内存优化策略
@@ -674,7 +674,26 @@ class PerformanceService(BaseService):
         """获取当前性能指标"""
         return self._collect_all_metrics()
 
-    def get_trading_metrics(self) -> Dict[str, float]:
+    @staticmethod
+    def _validate_hours(hours):
+        import math as _math
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) \
+                or not _math.isfinite(float(hours)) or not (0 < float(hours) <= 87600):
+            raise ValueError(f'hours须有限数(0,87600]: {hours!r}')
+        return float(hours)
+
+    @staticmethod
+    def _finite_or_none(v):
+        import math as _math
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            _f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return _f if _math.isfinite(_f) else None
+
+    def get_trading_metrics(self) -> Dict[str, Any]:
         try:
             from core.services.backtest_result_manager import BacktestResultManager
             from core.containers.service_container import get_service_container
@@ -688,34 +707,60 @@ class PerformanceService(BaseService):
                         perf = result.backtest_results.get('performance', {})
                         risk = result.backtest_results.get('risk_metrics', {})
                         if perf or risk:
-                            return {
-                                'total_return': perf.get('total_return', perf.get('cumulative_return', 0.0)),
-                                'sharpe_ratio': perf.get('sharpe_ratio', risk.get('sharpe_ratio', 0.0)),
-                                'max_drawdown': perf.get('max_drawdown', risk.get('max_drawdown', 0.0)),
-                                'win_rate': perf.get('win_rate', risk.get('win_rate', 0.0)),
-                                'annual_volatility': perf.get('volatility', perf.get('annual_volatility', 0.0)),
-                                'avg_trade_return': perf.get('avg_trade_return', perf.get('avg_return', 0.0)),
-                                'calmar_ratio': perf.get('calmar_ratio', risk.get('calmar_ratio', 0.0)),
-                                'sortino_ratio': perf.get('sortino_ratio', risk.get('sortino_ratio', 0.0)),
+                            def _pick(*keys):
+                                for _src, _k in keys:
+                                    if isinstance(_src, dict) and _src.get(_k) is not None:
+                                        return self._finite_or_none(_src.get(_k))
+                                return None  # 缺失None,不填0.0假零
+                            _as_of = None
+                            for _cand in (getattr(result, 'backtest_time', None),
+                                          getattr(result, 'updated_at', None),
+                                          getattr(result, 'created_at', None),
+                                          (result.backtest_results or {}).get('as_of'),
+                                          (result.backtest_results or {}).get('end_date')):
+                                if _cand is not None:
+                                    _as_of = _cand.isoformat() if hasattr(_cand, 'isoformat') else str(_cand)
+                                    break
+                            _out = {
+                                'total_return': _pick((perf, 'total_return'), (perf, 'cumulative_return')),
+                                'sharpe_ratio': _pick((perf, 'sharpe_ratio'), (risk, 'sharpe_ratio')),
+                                'max_drawdown': _pick((perf, 'max_drawdown'), (risk, 'max_drawdown')),
+                                'win_rate': _pick((perf, 'win_rate'), (risk, 'win_rate')),
+                                'annual_volatility': _pick((perf, 'volatility'), (perf, 'annual_volatility'), (risk, 'annual_volatility')),
+                                'avg_trade_return': _pick((perf, 'avg_trade_return'), (perf, 'avg_return')),
+                                'calmar_ratio': _pick((perf, 'calmar_ratio'), (risk, 'calmar_ratio')),
+                                'sortino_ratio': _pick((perf, 'sortino_ratio'), (risk, 'sortino_ratio')),
+                                'as_of': _as_of,
+                                'stock_code': getattr(result, 'stock_code', None),
+                                'strategy_name': getattr(result, 'strategy_name', None),
                             }
+                            _out['degraded'] = _as_of is None or any(
+                                v is None for k, v in _out.items()
+                                if k not in ('as_of', 'stock_code', 'strategy_name'))
+                            return _out
         except ImportError:
             logger.debug("BacktestResultManager 不可用")
         except Exception as e:
             logger.debug(f"通过 BacktestResultManager 获取交易指标失败: {e}")
 
-        return {}
+        return {'total_return': None, 'sharpe_ratio': None, 'max_drawdown': None,
+                'win_rate': None, 'annual_volatility': None, 'avg_trade_return': None,
+                'calmar_ratio': None, 'sortino_ratio': None, 'as_of': None,
+                'stock_code': None, 'strategy_name': None, 'degraded': True}
 
     def get_metrics_history(self, metric_name: str, hours: int = 1) -> List[Dict[str, Any]]:
-        """获取指标历史数据"""
+        """获取指标历史数据:hours域校验+深拷贝防活引用污染"""
+        hours = self._validate_hours(hours)
+        import copy as _copy
         with self._metrics_lock:
             if metric_name not in self._metrics_history:
                 return []
-
             cutoff_time = datetime.now() - timedelta(hours=hours)
-            return [
+            return _copy.deepcopy([
                 entry for entry in self._metrics_history[metric_name]
-                if entry["timestamp"] >= cutoff_time
-            ]
+                if isinstance(entry, dict) and isinstance(entry.get("timestamp"), datetime)
+                and entry["timestamp"] >= cutoff_time
+            ])
 
     def get_active_alerts(self) -> List[PerformanceAlert]:
         """获取活跃的性能警报"""
@@ -734,6 +779,7 @@ class PerformanceService(BaseService):
 
     def get_optimization_history(self, hours: int = 24) -> List[OptimizationResult]:
         """获取优化历史"""
+        hours = self._validate_hours(hours)
         cutoff_time = datetime.now() - timedelta(hours=hours)
         with self._metrics_lock:
             return [
@@ -770,15 +816,20 @@ class PerformanceService(BaseService):
                         raise ValueError("alert_thresholds须dict")
                     _th = {kk: dict(vv) for kk, vv in
                            self._config.get("alert_thresholds", {}).items()}
+                    _metrics=set(self._config.get("alert_thresholds",{})) or {'cpu','memory','disk','network'}
                     for _mk, _mv in _v.items():
+                        if _mk not in _metrics:
+                            raise ValueError(f"alert_thresholds未知指标拒绝假应用: {_mk}")
                         if not isinstance(_mv, dict) or not _mv:
                             raise ValueError(f"alert_thresholds.{_mk}须非空dict")
                         for _lk, _lv in _mv.items():
+                            if _lk not in ('warning','critical'):
+                                raise ValueError(f"alert_thresholds.{_mk}未知级别拒绝: {_lk}")
                             if isinstance(_lv, bool) or \
                                     not isinstance(_lv, (int, float)) or \
-                                    not _math.isfinite(float(_lv)):
+                                    not _math.isfinite(float(_lv)) or float(_lv)<0:
                                 raise ValueError(
-                                    f"alert_thresholds.{_mk}.{_lk}须有限数")
+                                    f"alert_thresholds.{_mk}.{_lk}须有限非负数")
                         _th.setdefault(_mk, {}).update(_mv)
                     _merged[_k] = _th
                 else:
@@ -787,7 +838,8 @@ class PerformanceService(BaseService):
         logger.info(f"PerformanceService configuration updated: {config_updates}")
 
     def generate_performance_report(self, hours: int = 24) -> Dict[str, Any]:
-        """生成性能报告"""
+        """生成性能报告:NaN/Inf指标不报healthy"""
+        hours = self._validate_hours(hours)
         cutoff_time = datetime.now() - timedelta(hours=hours)
 
         # 收集当前指标
@@ -798,8 +850,13 @@ class PerformanceService(BaseService):
         memory_history = self.get_metrics_history("system.memory_usage", hours)
 
         # 计算统计信息
-        cpu_values = [entry["value"] for entry in cpu_history]
-        memory_values = [entry["value"] for entry in memory_history]
+        cpu_raw = [entry.get("value") for entry in cpu_history]
+        memory_raw = [entry.get("value") for entry in memory_history]
+        cpu_values = [v for v in (self._finite_or_none(x) for x in cpu_raw) if v is not None]
+        memory_values = [v for v in (self._finite_or_none(x) for x in memory_raw) if v is not None]
+        _invalid_samples = (len(cpu_raw) - len(cpu_values)) + (len(memory_raw) - len(memory_values))
+        _cur_cpu = self._finite_or_none((current_metrics.get("system", {}) or {}).get("cpu_usage"))
+        _cur_mem = self._finite_or_none((current_metrics.get("system", {}) or {}).get("memory_usage"))
 
         report = {
             "report_period": f"{hours} hours",
@@ -819,7 +876,12 @@ class PerformanceService(BaseService):
             },
             "active_alerts": len(self.get_active_alerts()),
             "optimizations": len(self.get_optimization_history(hours)),
-            "health_status": ("healthy" if (self._initialized and cpu_values and memory_values) else "unverified" if self._initialized else "unhealthy")
+            "invalid_samples": _invalid_samples,
+            "degraded": bool(_invalid_samples or _cur_cpu is None or _cur_mem is None),
+            "health_status": ("healthy" if (self._initialized and cpu_values and memory_values
+                                            and not _invalid_samples
+                                            and _cur_cpu is not None and _cur_mem is not None)
+                              else "degraded" if self._initialized else "unhealthy")
         }
 
         return report
@@ -830,19 +892,23 @@ class PerformanceService(BaseService):
             current_metrics = self.get_current_metrics()
             active_alerts = self.get_active_alerts()
 
+            _cpu = self._finite_or_none((current_metrics.get("system", {}) or {}).get("cpu_usage"))
+            _mem = self._finite_or_none((current_metrics.get("system", {}) or {}).get("memory_usage"))
+            _finite_ok = _cpu is not None and _mem is not None
             health_data = {
+                "status": "healthy" if _finite_ok else "degraded",
+                "degraded": not _finite_ok,
                 "monitoring_active": self._monitoring_active,
                 "optimization_active": self._optimization_active,
-                "current_cpu": current_metrics.get("system", {}).get("cpu_usage"),
-                "current_memory": current_metrics.get("system", {}).get("memory_usage"),
+                "current_cpu": _cpu,
+                "current_memory": _mem,
                 "active_alerts_count": len(active_alerts),
                 "critical_alerts": len([a for a in active_alerts if a.severity == "critical"])
             }
-
             return health_data
 
         except Exception as e:
-            return {"health_check_error": str(e)}
+            return {"health_check_error": str(e), "status": "degraded", "degraded": True}
 
 
 # 便捷函数

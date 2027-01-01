@@ -127,8 +127,19 @@ class RiskScenario:
 class EnhancedRiskMonitor:
     """增强版风险监控系统"""
 
+    # 白名单与真消费对齐:max_single_order_value/order_value_warn真读;
+    # max_single_position/max_drawdown/var_limit只收不用已移除,传入拒绝未知
+    _CONFIG_KEYS = frozenset({'db_path','monitoring_interval','alert_cooldown',
+        'max_alerts_per_hour','max_position_snapshot_age_seconds',
+        'max_concentration','concentration_warn',
+        'max_single_order_value','order_value_warn'})
     def __init__(self, config: Optional[Dict] = None):
-        self.config = config or {}
+        if config is not None and not isinstance(config, dict):
+            raise ValueError('config须dict')
+        _unknown = set((config or {}).keys()) - self._CONFIG_KEYS
+        if _unknown:
+            raise ValueError(f'未知配置键拒绝静默回退默认:{sorted(map(str,_unknown))}')
+        self.config = dict(config or {})
 
         # 基础组件
         self.alert_system = RiskAlertSystem() if CORE_AVAILABLE else None
@@ -198,9 +209,13 @@ class EnhancedRiskMonitor:
             logger.warning(f"monitoring_interval非法({_mi!r}),回退30秒")
             self.last_monitor_error = f"invalid_monitoring_interval:{_mi!r}"
             _mi = 30
-        self.monitoring_interval = float(_mi)
-        self.alert_cooldown = self.config.get('alert_cooldown', 300)  # 5分钟冷却
-        self.max_alerts_per_hour = self.config.get('max_alerts_per_hour', 10)
+        self.monitoring_interval = min(3600.0, max(1.0, float(_mi)))  # 钳制防忙循环/停止挂死
+        _cd = self.config.get('alert_cooldown', 300)
+        self.alert_cooldown = float(_cd) if isinstance(_cd,(int,float)) and not isinstance(_cd,bool) and _m.isfinite(_cd) and _cd >= 0 else 300.0
+        _mh = self.config.get('max_alerts_per_hour', 10)
+        self.max_alerts_per_hour = int(_mh) if isinstance(_mh,int) and not isinstance(_mh,bool) and _mh > 0 else 10
+        self._alert_emit_times = []  # 近1小时已发告警时刻(上限真实施)
+        self._alert_last_emit = {}  # (title,category)->时刻(冷却真实施)
 
         logger.info("增强版风险监控系统初始化完成")
 
@@ -277,6 +292,9 @@ class EnhancedRiskMonitor:
 
     def start_monitoring(self):
         """启动风险监控;generation防启停竞态双循环"""
+        if getattr(self, '_disposed', False):
+            logger.error("风险监控已cleanup拒绝复活")
+            return False
         with self._monitor_lock:
             if self.is_monitoring and self.monitoring_thread and self.monitoring_thread.is_alive():
                 logger.warning("风险监控已在运行")
@@ -297,7 +315,7 @@ class EnhancedRiskMonitor:
             self._monitor_generation += 1
             _t = self.monitoring_thread
         if _t is not None and _t.is_alive() and _t is not threading.current_thread():
-            _t.join(timeout=max(2.0, self.monitoring_interval + 1))
+            _t.join(timeout=min(10.0, max(2.0, self.monitoring_interval + 1)))
         _alive = bool(_t and _t.is_alive())
         if _alive:
             self.last_monitor_error = "monitor_thread_not_stopped"
@@ -305,8 +323,23 @@ class EnhancedRiskMonitor:
         return not _alive
 
     def _put_alert(self, alert):
+        # 冷却+每小时上限真实施(此前配置只存不用,循环无上限刷告警)
+        _now = datetime.now()
+        _times = [t for t in getattr(self, '_alert_emit_times', [])
+                  if (_now - t).total_seconds() < 3600]
+        self._alert_emit_times = _times
+        if len(_times) >= getattr(self, 'max_alerts_per_hour', 10):
+            self._alert_dropped = getattr(self, '_alert_dropped', 0) + 1
+            return
+        _key = (str(getattr(alert, 'title', '')), str(getattr(alert, 'category', '')))
+        _last = getattr(self, '_alert_last_emit', {}).get(_key)
+        if _last is not None and (_now - _last).total_seconds() < getattr(self, 'alert_cooldown', 300):
+            self._alert_dropped = getattr(self, '_alert_dropped', 0) + 1
+            return
         try:
             self.alert_queue.put_nowait(alert)
+            _times.append(_now)
+            self._alert_last_emit[_key] = _now
         except queue.Full:
             self._alert_dropped = getattr(self, '_alert_dropped', 0) + 1
 
@@ -495,15 +528,22 @@ class EnhancedRiskMonitor:
                         }
                     )
                     if prediction_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(prediction_result.get('success')):
-                        self._cache_prediction(cache_key, prediction_result)
+                        _pv = prediction_result.get('predicted_value')
+                        import math as _mp2
+                        if isinstance(_pv,(int,float)) and not isinstance(_pv,bool) and _mp2.isfinite(float(_pv)):
+                            self._cache_prediction(cache_key, prediction_result)
                 else:
                     # 使用缓存结果
                     pass  # prediction_result already set
 
                 if prediction_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(prediction_result.get('success')):
                     predicted_value = prediction_result.get('predicted_value', metric.value)
-                    predictions[metric.name] = predicted_value
-                    metric.prediction = predicted_value
+                    import math as _mp
+                    if isinstance(predicted_value,bool) or not isinstance(predicted_value,(int,float)) or not _mp.isfinite(float(predicted_value)):
+                        self.last_monitor_error = '预测值非有限,未评估不缓存不赋值'
+                        continue
+                    predictions[metric.name] = float(predicted_value)
+                    metric.prediction = float(predicted_value)
 
             return predictions
 
@@ -659,7 +699,7 @@ class EnhancedRiskMonitor:
                 return None
 
             alert = RiskAlert(
-                id=f"anomaly_{int(datetime.now().timestamp())}",
+                id=f"anomaly_{__import__('uuid').uuid4().hex}",
                 title="风险异常检测预警",
                 message=f"检测到 {len(anomalies)} 个异常风险指标",
                 level=RiskLevel.HIGH,
@@ -697,7 +737,7 @@ class EnhancedRiskMonitor:
                 predicted_value = current_value = float('nan')
             if not (_math.isfinite(predicted_value) and _math.isfinite(current_value)):
                 alerts.append(RiskAlert(
-                    id=f"trend_unknown_{metric.name}_{int(datetime.now().timestamp())}",
+                    id=f"trend_unknown_{metric.name}_{__import__('uuid').uuid4().hex}",
                     title=f"{metric.name}风险趋势未评估",
                     message=f"{metric.name}预测/当前值非有限,趋势未评估不得按无风险处理",
                     level=RiskLevel.MEDIUM, priority=AlertPriority.WARNING,
@@ -709,7 +749,7 @@ class EnhancedRiskMonitor:
             if change_rate > 0.3:
                 direction = "上升" if predicted_value > current_value else "下降"
                 alerts.append(RiskAlert(
-                    id=f"trend_{metric.name}_{int(datetime.now().timestamp())}",
+                    id=f"trend_{metric.name}_{__import__('uuid').uuid4().hex}",
                     title=f"{metric.name}风险趋势预警",
                     message=f"预测{metric.name}将{direction} {change_rate:.1%}",
                     level=RiskLevel.MEDIUM, priority=AlertPriority.WARNING,
@@ -728,12 +768,13 @@ class EnhancedRiskMonitor:
             _finite = [x for x in _scores if x is not None and _math.isfinite(x)]
             if metrics and len(_finite) < len(metrics):
                 logger.warning(f"组合风险评分覆盖{len(_finite)}/{len(metrics)},非有限指标未评估")
-            avg_score = sum(_finite) / len(_finite) if _finite else 0
+            avg_score = sum(_finite) / len(metrics) if metrics else 0
+            _worst = max(_finite) if _finite else 0
 
-            # 只有当平均风险分数较高时才生成预警
-            if avg_score > 0.6:
+            # 平均或任一极端指标达门槛即预警(平均稀释不得吞极端风险)
+            if avg_score > 0.6 or _worst >= 0.9:
                 alert = RiskAlert(
-                    id=f"portfolio_{int(datetime.now().timestamp())}",
+                    id=f"portfolio_{__import__('uuid').uuid4().hex}",
                     title="投资组合整体风险预警",
                     message=f"投资组合整体风险水平较高，平均风险分数: {avg_score:.2f}",
                     level=RiskLevel.HIGH if avg_score > 0.8 else RiskLevel.MEDIUM,
@@ -770,7 +811,10 @@ class EnhancedRiskMonitor:
                 result = cursor.fetchone()
 
                 if result:
-                    return result[0]
+                    _d = self._get_default_threshold(metric_name)
+                    _v = float(result[0])
+                    # 自适应不得把阈值抬到爆表水平熄火告警:钳制[0.5,1.5]x默认
+                    return min(1.5 * _d, max(0.5 * _d, _v)) if _v == _v and abs(_v) != float('inf') else _d
                 else:
                     # 使用默认阈值
                     default_threshold = self._get_default_threshold(metric_name)
@@ -805,9 +849,10 @@ class EnhancedRiskMonitor:
     def _calculate_risk_level(self, value: float, threshold: float) -> RiskLevel:
         """计算风险级别"""
         import math as _m
-        if value is None or threshold is None or not _m.isfinite(float(value)) \
+        if value is None or threshold is None or isinstance(value,bool) or isinstance(threshold,bool) \
+                or not _m.isfinite(float(value)) or float(value) < 0 \
                 or not _m.isfinite(float(threshold)) or float(threshold) <= 0:
-            return RiskLevel.EXTREME  # 未知不报极低风险,fail-closed
+            return RiskLevel.EXTREME  # 未知/负指标不报极低风险,fail-closed
         ratio = value / threshold
 
         if ratio >= 2.0:
@@ -827,7 +872,7 @@ class EnhancedRiskMonitor:
         """计算趋势"""
         try:
             history = self._get_metric_history(metric_name, limit=5)
-            if len(history) < 2:
+            if not history or len(history) < 2:
                 return "unknown"
             # 迭代129: history最新在前,取最近3条升序并纳入当前值(此前方向反转)
             recent_values = [h['value'] for h in reversed(history[:3])
@@ -855,7 +900,7 @@ class EnhancedRiskMonitor:
         try:
             # 基于历史数据的方差计算置信度
             history = self._get_metric_history(metric_name, limit=20)
-            if len(history) < 5:
+            if not history or len(history) < 5:
                 return 0.0  # 历史不足置信未知,不编造0.8
 
             values = [h['value'] for h in history]
@@ -886,7 +931,13 @@ class EnhancedRiskMonitor:
             RiskLevel.EXTREME: 1.0
         }
 
-        _base=level_scores.get(metric.level, 1.0); _conf=metric.confidence if isinstance(metric.confidence,(int,float)) and not isinstance(metric.confidence,bool) and metric.confidence==metric.confidence else 0.0; return _base*max(min(float(_conf),1.0),0.5 if _base>=0.9 else 0.0)  # 极端风险不被低置信乘灭
+        _base = level_scores.get(metric.level, 1.0)
+        _conf = metric.confidence
+        # 置信未知/冷启动(0/非法)不是低风险证据:不稀释等级分;
+        # 有置信时也只轻微缩放,高风险不得被乘到告警门槛以下
+        if isinstance(_conf, bool) or not isinstance(_conf, (int, float)) or _conf != _conf or _conf <= 0:
+            return _base
+        return _base * (0.7 + 0.3 * min(float(_conf), 1.0))
 
 
     def _check_alert_escalation(self, metric_name: str, current_level: RiskLevel) -> RiskLevel:
@@ -951,13 +1002,14 @@ class EnhancedRiskMonitor:
             for metric in metrics:
                 # 获取历史数据
                 history = self._get_metric_history(metric.name, limit=100)
-                if len(history) < 10:
+                if not history or len(history) < 10:
                     continue
 
                 values = [h['value'] for h in history]
 
-                # 计算新阈值（使用95分位数）
-                new_threshold = np.percentile(values, 95)
+                # 计算新阈值（使用95分位数）,钳制防自我归一熄火
+                _d = self._get_default_threshold(metric.name)
+                new_threshold = float(min(1.5 * _d, max(0.5 * _d, np.percentile(values, 95))))
 
                 # 保存新阈值
                 self._save_adaptive_threshold(metric.name, new_threshold)
@@ -985,24 +1037,29 @@ class EnhancedRiskMonitor:
             logger.error(f"保存自适应阈值失败: {e}")
 
     def _get_metric_history(self, metric_name: str, limit: int = 50) -> List[Dict]:
-        """获取指标历史数据"""
+        """获取指标历史数据;故障返None与真无数据[]区分"""
         try:
+            limit = __import__('core.limit_validation', fromlist=['validate_limit']).validate_limit(
+                limit, allow_zero=False, max_limit=1000)
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                _since = (datetime.now() - timedelta(days=7)).isoformat()
+                _until = (datetime.now() + timedelta(minutes=5)).isoformat()
                 cursor.execute('''
                     SELECT value, timestamp FROM risk_metrics 
-                    WHERE name = ? 
+                    WHERE name = ? AND timestamp >= ? AND timestamp <= ?
                     ORDER BY timestamp DESC 
                     LIMIT ?
-                ''', (metric_name, limit))
+                ''', (metric_name, _since, _until, limit))
 
                 results = cursor.fetchall()
                 return [{'value': r[0], 'timestamp': r[1]} for r in results]
 
         except Exception as e:
             logger.error(f"获取指标历史失败: {e}")
-            return []
+            self.last_monitor_error = f"获取指标历史失败: {e}"
+            return None
 
     def _get_market_conditions(self) -> Dict[str, Any]:
         """获取市场条件"""
@@ -1083,13 +1140,19 @@ class EnhancedRiskMonitor:
                 # 迭代129: 落库为本地naive时间,用本地上下界(此前SQLite UTC混用+无上界,陈旧/未来冒充新鲜)
                 from datetime import timedelta as _td
                 _now = datetime.now()
+                # SQL侧每指标取最新一行+行数,不全窗物化;分布按指标计不按行虚增
                 cursor.execute('''
-                    SELECT name, value, level, category, timestamp
-                    FROM risk_metrics
-                    WHERE timestamp > ? AND timestamp <= ?
-                    ORDER BY timestamp DESC
+                    SELECT name, value, level, category, timestamp FROM risk_metrics
+                    WHERE rowid IN (SELECT MAX(rowid) FROM risk_metrics
+                                    WHERE timestamp > ? AND timestamp <= ?
+                                    GROUP BY name)
                 ''', (_now - _td(hours=1), _now + _td(minutes=5)))
                 recent_metrics = cursor.fetchall()
+                cursor.execute('''
+                    SELECT COUNT(*) FROM risk_metrics
+                    WHERE timestamp > ? AND timestamp <= ?
+                ''', (_now - _td(hours=1), _now + _td(minutes=5)))
+                _metric_rows = cursor.fetchone()[0]
 
                 # 获取未解决的预警
                 cursor.execute('''
@@ -1106,13 +1169,15 @@ class EnhancedRiskMonitor:
 
                 return {
                     'monitoring_status': 'active' if (self.is_monitoring and getattr(self,'monitoring_thread',None) is not None and self.monitoring_thread.is_alive()) else ('degraded' if self.is_monitoring else 'inactive'),
-                    'total_metrics': len({m[0] for m in recent_metrics}), 'metric_rows': len(recent_metrics),
+                    'total_metrics': len({m[0] for m in recent_metrics}), 'metric_rows': _metric_rows,
                     'active_alerts': active_alerts,
                     'risk_distribution': risk_distribution,
                     # 空表=未评估; last_update 用最近指标时刻, 无则 None
                     'assessed': len(recent_metrics) > 0,
                     'last_monitor_error': getattr(self, 'last_monitor_error', None),
                     'last_unknown_count': getattr(self, 'last_unknown_count', 0),
+                    'alert_dropped': getattr(self, '_alert_dropped', 0),
+                    'alert_queue_size': self.alert_queue.qsize(),
                     'last_update': max((str(m[4]) for m in recent_metrics),
                                        default=None),
                     'adaptive_thresholds_count': len(self.adaptive_thresholds)
@@ -1135,22 +1200,17 @@ class EnhancedRiskMonitor:
                 _now2 = datetime.now()
                 cursor.execute('''
                     SELECT name, value FROM risk_metrics
-                    WHERE timestamp > ? AND timestamp <= ?
-                    ORDER BY timestamp DESC
+                    WHERE rowid IN (SELECT MAX(rowid) FROM risk_metrics
+                                    WHERE timestamp > ? AND timestamp <= ?
+                                    GROUP BY name)
                 ''', (_now2 - _td2(hours=1), _now2 + _td2(minutes=5)))
-                metrics = {}
-                for row in cursor.fetchall():
-                    name = row[0]
-                    value = row[1]
-                    if name not in metrics:
-                        metrics[name] = value
-                return metrics
+                return {row[0]: row[1] for row in cursor.fetchall()}
         except Exception as e:
             logger.error(f"获取最新风险指标失败: {e}")
             self.last_monitor_error = f"获取最新风险指标失败: {e}"
             return None
 
-    def get_risk_alerts(self, hours: int = 24, resolved: bool = False) -> List[Dict[str, Any]]:
+    def get_risk_alerts(self, hours: int = 24, resolved: bool = False, limit: int = 1000) -> List[Dict[str, Any]]:
         """获取风险预警"""
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
@@ -1162,9 +1222,11 @@ class EnhancedRiskMonitor:
                     FROM risk_alerts 
                     WHERE timestamp > ? AND timestamp <= ? AND resolved = ?
                     ORDER BY timestamp DESC
+                    LIMIT ?
                 ''', (__import__('datetime').datetime.now() - __import__('datetime').timedelta(hours=max(1, min(int(hours), 8760))),
                       __import__('datetime').datetime.now() + __import__('datetime').timedelta(minutes=5),
-                      1 if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(resolved) else 0))
+                      1 if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(resolved) else 0,
+                      __import__('core.limit_validation', fromlist=['validate_limit']).validate_limit(limit, allow_zero=False, max_limit=5000)))
 
                 results = cursor.fetchall()
                 return [{
@@ -1180,6 +1242,18 @@ class EnhancedRiskMonitor:
 
     def resolve_alert(self, alert_id: str, resolution_action: str = "") -> bool:
         """解决预警"""
+        # risk_alerts.id 是 TEXT 主键(uuid 等非数字 id 合法):
+        # 非空字符串原样查;int 转 str 精确匹配;bool/空/其他类型拒绝。
+        if isinstance(alert_id, bool):
+            return False
+        if isinstance(alert_id, int):
+            alert_id = str(alert_id)
+        elif isinstance(alert_id, str):
+            alert_id = alert_id.strip()
+            if not alert_id:
+                return False
+        else:
+            return False
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -1202,7 +1276,7 @@ class EnhancedRiskMonitor:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
-                if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0: return []
+                if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0: raise ValueError(f'limit非法拒绝与真空不可区分: {limit!r}')
                 limit=min(limit,1000)
                 cursor.execute('''
                     SELECT name, description, probability, impact, risk_score, 
@@ -1235,6 +1309,9 @@ class EnhancedRiskMonitor:
             风险评估结果
         """
         try:
+            if getattr(self, '_disposed', False):
+                return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
+                        'error': 'disposed: cleanup后拒绝评估'}
             # 数据缺失与真空仓必须区分:缺字段=未知,不得判LOW建议加仓
             if not isinstance(portfolio_data, dict) or 'positions' not in portfolio_data or portfolio_data.get('positions') is None:
                 return {'risk_score': None, 'risk_level': 'UNKNOWN',
@@ -1269,6 +1346,9 @@ class EnhancedRiskMonitor:
 
             # 计算综合风险评分
             risk_score = (concentration_risk * 0.3 + volatility_risk * 0.4 + liquidity_risk * 0.3)
+            if not all(_fin(x) for x in (concentration_risk, volatility_risk, liquidity_risk, risk_score, total_position_value)):
+                return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
+                        'error': '子风险非有限(溢出/NaN),组合风险未评估,不报LOW'}
 
             # 确定风险等级
             if risk_score >= 0.8:
@@ -1281,6 +1361,7 @@ class EnhancedRiskMonitor:
             return {
                 'risk_score': risk_score,
                 'risk_level': risk_level,
+                'assessed': True,
                 'portfolio_value': portfolio_value,
                 'total_position_value': total_position_value,
                 'concentration_risk': concentration_risk,
@@ -1298,6 +1379,7 @@ class EnhancedRiskMonitor:
             return {
                 'risk_score': None,  # 未知不补中性0.5
                 'risk_level': "UNKNOWN",
+                'assessed': False,
                 'error': str(e)
             }
 
@@ -1314,8 +1396,12 @@ class EnhancedRiskMonitor:
         if not denom or not _m.isfinite(denom) or not _m.isfinite(total_value):
             return 1.0  # 未知=最高风险,不冒充零集中
         _agg = {}
-        for pos in positions:  # 同股拆行聚合,防拆行绕集中度
-            _k = str(pos.get('symbol') or pos.get('code') or pos.get('stock_code') or id(pos))
+        from core.symbol_identity import canonical_key as _ck, identity_conflict as _ic
+        for pos in positions:  # 同股拆行聚合,身份规范化防后缀/ts_code拆行绕集中度
+            _vals=[pos.get(c) for c in ('symbol','code','stock_code','ts_code') if pos.get(c)]
+            if not _vals or _ic(_vals):
+                return 1.0  # 身份冲突/缺失=最高风险,不拆行稀释
+            _k = _ck(max(_vals, key=lambda v: len(str(v))))
             _agg[_k] = _agg.get(_k, 0.0) + abs(pos['quantity'] * pos['price'])
         max_position_ratio = max(_agg.values()) / denom
 
@@ -1331,23 +1417,29 @@ class EnhancedRiskMonitor:
         """
         weighted_vol = 0.0
         total_weight = 0.0
+        _ws = [abs(float(p.get('quantity',0) or 0) * float(p.get('price',0) or 0)) for p in positions]
+        _wmax = max([w for w in _ws if w == w and abs(w) != float('inf')] or [0.0]) or 1.0
         for pos in positions:
             hist = pos.get('returns_history') or pos.get('daily_returns')
-            if not hist or len(hist) < 5:
+            if isinstance(hist,(str,bytes)) or not hist or len(hist) < 5:
+                continue
+            if any(isinstance(x,bool) or isinstance(x,str) for x in hist):
                 continue
             arr = np.array([float(x) for x in hist if x is not None], dtype=float)
             arr = arr[np.isfinite(arr)]
             if len(arr) < 5:
                 continue
-            weight = abs(float(pos.get('quantity', 0) or 0) * float(pos.get('price', 0) or 0))
+            weight = abs(float(pos.get('quantity', 0) or 0) * float(pos.get('price', 0) or 0)) / _wmax
             if weight <= 0:
                 continue
             weighted_vol += float(np.std(arr, ddof=1)) * weight
             total_weight += weight
-        _all_weight = sum(abs(float(p.get('quantity',0) or 0) * float(p.get('price',0) or 0)) for p in positions)
+        _all_weight = sum(abs(float(p.get('quantity',0) or 0) * float(p.get('price',0) or 0)) / _wmax for p in positions)
         if total_weight <= 0 or (_all_weight > 0 and total_weight / _all_weight < 0.5):
             return 1.0  # 历史覆盖不足一半仓位=未评估最高风险
-        return min((weighted_vol / total_weight) / 0.02, 1.0)
+        import math as _m2
+        _r = (weighted_vol / total_weight) / 0.02
+        return min(_r, 1.0) if _m2.isfinite(_r) else 1.0
 
     def _calculate_liquidity_risk(self, positions: List[Dict]) -> float:
         """流动性风险:只认真实换手/成交量;自有持股数量与流动性无关
@@ -1357,6 +1449,8 @@ class EnhancedRiskMonitor:
         risks = []
         for pos in positions:
             _tr, _vol = pos.get('turnover_ratio'), pos.get('volume')
+            if isinstance(_tr,bool) or isinstance(_tr,str): _tr=None
+            if isinstance(_vol,bool) or isinstance(_vol,str): _vol=None
             if _tr is not None and float(_tr)==float(_tr) and abs(float(_tr))!=float('inf'):
                 risks.append(max(0.0, min(1.0, 1.0 - float(_tr))))
             elif _vol and float(_vol)==float(_vol) and abs(float(_vol))!=float('inf'):
@@ -1449,9 +1543,17 @@ class EnhancedRiskMonitor:
                     unknown.append('position_market_value')
                 else:
                     _agg = {}
-                    for pos in positions:  # 同股拆行聚合
-                        _k = str(pos.get('symbol') or pos.get('code') or pos.get('stock_code') or id(pos))
+                    from core.symbol_identity import canonical_key as _ck2, identity_conflict as _ic2
+                    _id_bad = False
+                    for pos in positions:  # 同股拆行聚合,身份规范化
+                        _vals=[pos.get(c) for c in ('symbol','code','stock_code','ts_code') if pos.get(c)]
+                        if not _vals or _ic2(_vals):
+                            _id_bad = True; break
+                        _k = _ck2(max(_vals, key=lambda v: len(str(v))))
                         _agg[_k] = _agg.get(_k, 0.0) + abs(pos['quantity'] * pos['price'])
+                    if _id_bad:
+                        unknown.append('position_identity')
+                        _agg = {'__unknown__': total_value}
                     max_position_ratio = max(_agg.values()) / denom
                     if max_position_ratio > _lim['max_single_position_ratio']:
                         violations.append({
@@ -1514,17 +1616,67 @@ class EnhancedRiskMonitor:
             warnings (list), error_code (str)
         """
         try:
+            if getattr(self, '_disposed', False):
+                return {'passed': False, 'risk_level': 'CRITICAL', 'assessed': False,
+                        'violations': [{'rule':'monitor_disposed','message':'风险监控已cleanup','severity':'CRITICAL'}],
+                        'warnings': [], 'error_code': 'MONITOR_DISPOSED'}
             violations = []
             warnings = []
 
-            if isinstance(order, dict):
-                stock_code = order.get('stock_code', order.get('symbol', ''))
-                price = order.get('order_price', order.get('price', 0))
-                quantity = order.get('order_quantity', order.get('quantity', 0))
-            else:
-                stock_code = getattr(order, 'stock_code', getattr(order, 'symbol', ''))
-                price = getattr(order, 'order_price', getattr(order, 'price', 0))
-                quantity = getattr(order, 'order_quantity', getattr(order, 'quantity', 0))
+            # 别名全列互核:身份/价格/数量/方向任一别名冲突即 violation,
+            # 不取首值静默评估另一标的/另一金额/另一方向。
+            def _alias_values(_names):
+                _out = []
+                for _n in _names:
+                    if isinstance(order, dict):
+                        if _n in order and order[_n] is not None:
+                            _out.append((_n, order[_n]))
+                    elif hasattr(order, _n):
+                        _v = getattr(order, _n)
+                        if _v is not None:
+                            _out.append((_n, _v))
+                return _out
+            _alias_conflict = False
+            _id_vals = [(n, v) for n, v in _alias_values(
+                ('stock_code', 'symbol', 'code', 'ts_code'))
+                if not (isinstance(v, str)
+                        and v.strip().lower() in ('', 'nan', 'none', '<na>'))]
+            stock_code = _id_vals[0][1] if _id_vals else ''
+            if any(isinstance(v, bool) for _, v in _id_vals):
+                _alias_conflict = True
+                violations.append({'rule': 'identity_conflict',
+                    'message': '订单身份别名含bool,拒绝串号评估', 'severity': 'HIGH'})
+            elif len(_id_vals) > 1:
+                from core.symbol_identity import symbols_match as _sm0
+                if any(not _sm0(_id_vals[0][1], _v) for _, _v in _id_vals[1:]):
+                    _alias_conflict = True
+                    violations.append({'rule': 'identity_conflict',
+                        'message': '订单身份别名冲突{}: {},拒绝串号评估'.format(
+                            [n for n, _ in _id_vals], [v for _, v in _id_vals]),
+                        'severity': 'HIGH'})
+            import math as _math_alias
+            def _numeric_alias(_names, _label):
+                nonlocal _alias_conflict
+                _vals = _alias_values(_names)
+                if not _vals:
+                    return 0
+                if len(_vals) > 1:
+                    _nums = [v for _, v in _vals]
+                    _all_num = all(isinstance(v, (int, float))
+                                   and not isinstance(v, bool)
+                                   and _math_alias.isfinite(v) for v in _nums)
+                    if not _all_num or any(
+                            abs(float(v) - float(_nums[0]))
+                            > 1e-9 * max(1.0, abs(float(_nums[0])))
+                            for v in _nums[1:]):
+                        _alias_conflict = True
+                        violations.append({'rule': _label + '_alias_conflict',
+                            'message': '订单{}别名冲突: {},拒绝取首值评估'.format(
+                                _label, _vals),
+                            'severity': 'HIGH'})
+                return _vals[0][1]
+            price = _numeric_alias(('order_price', 'price'), 'price')
+            quantity = _numeric_alias(('order_quantity', 'quantity'), 'quantity')
 
             if not stock_code:
                 violations.append({
@@ -1543,7 +1695,8 @@ class EnhancedRiskMonitor:
                 })
 
             if (isinstance(quantity, bool) or not isinstance(quantity, (int, float))
-                    or not _math.isfinite(quantity) or quantity <= 0):
+                    or not _math.isfinite(quantity) or quantity <= 0
+                    or float(quantity) != int(float(quantity))):
                 violations.append({
                     'rule': 'invalid_quantity',
                     'message': '订单数量无效: {}'.format(quantity),
@@ -1552,15 +1705,62 @@ class EnhancedRiskMonitor:
 
             # 方向: 平仓(sell/cover)豁免集中度与单笔金额拦截 (批次7);
             # 超卖核验由执行器平仓通道负责, 此处不重复拦卖出。
+            # order_type 可能是委托类型(limit/market...)而非方向:与 side
+            # 分开解析;两者同为方向且冲突时 violation,不取首值。
+            _DIR_CANON = {'buy': 'open_long', 'open': 'open_long',
+                          'open_long': 'open_long', 'short': 'open_short',
+                          'open_short': 'open_short', 'sell': 'close_long',
+                          'close_long': 'close_long', 'reduce': 'close_long',
+                          'cover': 'close_short', 'close_short': 'close_short',
+                          'close': 'close'}
+            _ORDER_KINDS = {'limit': 'limit', 'limit_order': 'limit',
+                            'market': 'market', 'market_order': 'market',
+                            'stop': 'stop', 'stop_order': 'stop',
+                            'stop_limit': 'stop_limit',
+                            'stop_loss': 'stop_loss',
+                            'take_profit': 'take_profit',
+                            'ioc': 'ioc', 'fok': 'fok', 'gtc': 'gtc'}
+            def _norm_dir(_v):
+                return str(getattr(_v, 'value', _v) or '').strip().lower()
+            _dir_vals = []
+            _kind_vals = []
+            _unknown_dir = []
+            for _n, _v in _alias_values(('order_type', 'side')):
+                _s = _norm_dir(_v)
+                if not _s:
+                    continue
+                if _s in _DIR_CANON:
+                    _dir_vals.append((_n, _s))
+                elif _n == 'order_type' and _s in _ORDER_KINDS:
+                    _kind_vals.append((_n, _s))
+                else:
+                    _unknown_dir.append((_n, _s))
+            _canons = {_DIR_CANON[_s] for _, _s in _dir_vals}
             _side = ''
-            if isinstance(order, dict):
-                _side = str(order.get('order_type', order.get('side', ''))).lower()
-            else:
-                _ot = getattr(order, 'order_type', getattr(order, 'side', ''))
-                _side = str(getattr(_ot, 'value', _ot)).lower()
-            _closing = _side in ('sell', 'cover', 'close', 'close_long', 'close_short', 'reduce')
+            _closing = False
+            if len(_canons) > 1 and _canons != {'close', 'close_long'} \
+                    and _canons != {'close', 'close_short'}:
+                _alias_conflict = True
+                violations.append({'rule': 'direction_conflict',
+                    'message': '订单方向别名冲突: {},拒绝取首值评估'.format(_dir_vals),
+                    'severity': 'HIGH'})
+            elif _dir_vals:
+                _side = _dir_vals[0][1]
+                _closing = _DIR_CANON[_side] in (
+                    'close', 'close_long', 'close_short')
+            if _unknown_dir:
+                _alias_conflict = True
+                violations.append({'rule': 'invalid_side',
+                    'message': '订单方向未知: {}'.format(_unknown_dir),
+                    'severity': 'HIGH'})
+            elif not _dir_vals and not any(
+                    v.get('rule') == 'direction_conflict' for v in violations):
+                violations.append({'rule': 'invalid_side',
+                    'message': '订单方向未知: {}'.format(
+                        _kind_vals or 'missing'),
+                    'severity': 'HIGH'})
 
-            if stock_code and quantity > 0 and price > 0 and not _closing:
+            if not _alias_conflict and stock_code and isinstance(quantity,(int,float)) and not isinstance(quantity,bool) and quantity > 0 and isinstance(price,(int,float)) and not isinstance(price,bool) and price > 0 and not _closing:
                 from core.quant_rules import risk_limits as _rl
                 _lim = _rl('live')
                 order_value = price * quantity
@@ -1570,19 +1770,30 @@ class EnhancedRiskMonitor:
                     v = float(pos.get('quantity', 0) or 0) * float(pos.get('price', 0) or 0)
                     return -abs(v) if str(pos.get('side', 'long')).lower() == 'short' else abs(v)
 
+                from core.symbol_identity import symbols_match as _sym_match
+                def _same_code(c): return _sym_match(c, stock_code)
+                def _pos_matches(pos):
+                    # 多身份列任一命中即计入(空stock_code回退symbol/code/ts_code;
+                    # 列间冲突时保守计入,不得漏计集中度)
+                    if not isinstance(pos, dict): return False
+                    return any(_sym_match(pos.get(k), stock_code)
+                               for k in ('stock_code','symbol','code','ts_code')
+                               if pos.get(k))
                 existing_value = sum(_signed_value(pos) for pos in current_positions
-                                     if pos.get('stock_code', pos.get('symbol', '')) == stock_code)
+                                     if _pos_matches(pos))
                 # L10 在途余量计入(pending卖单不抵扣,同步层已过滤)
-                existing_value += sum(
-                    float(po.get('value', 0) or 0)
-                    for po in (getattr(self, '_pending_orders', None) or [])
-                    if po.get('stock_code') == stock_code)
+                _pending_vals = [po.get('value', 0) for po in (getattr(self, '_pending_orders', None) or [])
+                                 if _pos_matches(po)]
+                if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _math.isfinite(v) or v < 0 for v in _pending_vals):
+                    violations.append({'rule':'pending_value_unknown','message':'在途敞口负值/非有限,拒绝抵扣放行','severity':'HIGH'})
+                existing_value += sum(abs(float(v)) for v in _pending_vals
+                                      if isinstance(v,(int,float)) and not isinstance(v,bool) and _math.isfinite(v))
                 # L10 同股持仓量非零但价0: 市值未知,不得隐形放行
                 _price_unknown = any(
                     float(pos.get('quantity', 0) or 0) != 0
                     and float(pos.get('price', 0) or 0) <= 0
                     for pos in current_positions
-                    if pos.get('stock_code', pos.get('symbol', '')) == stock_code)
+                    if _pos_matches(pos))
                 # 开空(short)投后权重为负, 按绝对敞口计集中度
                 delta = -order_value if _side == 'short' else order_value
                 post_value = existing_value + delta
@@ -1605,10 +1816,20 @@ class EnhancedRiskMonitor:
                     # 首笔不查且限额50%)
                     denom = sum(abs(_signed_value(pos))
                                 for pos in current_positions) + order_value
-                max_conc = float(self.config.get(
-                    'max_concentration', _lim['max_single_position_ratio']))
-                warn_conc = float(self.config.get(
-                    'concentration_warn', _lim['concentration_warn_ratio']))
+                def _cfg_num(*_args):
+                    # 主键/备键/默认值: _cfg_num('max_concentration','concentration_warn',默认)
+                    # 或 _cfg_num('key',默认)。主键缺失回退备键,备键缺失用默认;
+                    # 任一命中键值非法返回nan走invalid_risk_config,不静默换默认洗白。
+                    *_keys, _d = _args
+                    for _k in _keys:
+                        if _k in self.config:
+                            _v = self.config.get(_k)
+                            if isinstance(_v,bool) or not isinstance(_v,(int,float)): return float('nan')
+                            return float(_v)
+                    if isinstance(_d,bool) or not isinstance(_d,(int,float)): return float('nan')
+                    return float(_d)
+                max_conc = _cfg_num('max_concentration','concentration_warn', _lim['max_single_position_ratio'])
+                warn_conc = _cfg_num('concentration_warn', _lim['concentration_warn_ratio'])
                 if not (_math.isfinite(max_conc) and 0 < max_conc <= 1
                         and _math.isfinite(warn_conc) and 0 <= warn_conc <= 1):
                     violations.append({'rule': 'invalid_risk_config',
@@ -1619,15 +1840,29 @@ class EnhancedRiskMonitor:
                         'message': '同股持仓/在途敞口非有限,拒绝放行', 'severity': 'HIGH'})
                 _ord_acct = order.get('account_id') if isinstance(order, dict) else getattr(order, 'account_id', None)
                 _sync_acct = getattr(self, '_synced_account_id', None)
-                if _ord_acct and _sync_acct and str(_ord_acct) != str(_sync_acct):
+                _uses_snap = bool(current_positions or getattr(self,'_pending_orders',None)
+                                  or getattr(self,'_total_assets',None) or getattr(self,'_cash',None) is not None
+                                  or getattr(self,'_positions_synced_at',None) is not None)
+                if _uses_snap and (not _sync_acct or not _ord_acct or str(_ord_acct) != str(_sync_acct)):
                     violations.append({'rule': 'account_mismatch',
-                        'message': '同步持仓账户与订单账户不一致,拒绝串号评估', 'severity': 'HIGH'})
+                        'message': '同步持仓账户身份未知或与订单不一致,拒绝串号评估', 'severity': 'HIGH'})
+                _synced_at = getattr(self, '_positions_synced_at', None)
+                _max_age = self.config.get('max_position_snapshot_age_seconds', 900)
+                try:
+                    _max_age = float(_max_age)
+                except Exception:
+                    _max_age = 900.0
+                if _uses_snap and (_synced_at is None or not _math.isfinite(_max_age) or _max_age <= 0
+                        or (datetime.now() - _synced_at).total_seconds() > _max_age
+                        or (datetime.now() - _synced_at).total_seconds() < -60):
+                    violations.append({'rule': 'stale_position_snapshot',
+                        'message': '同步持仓快照陈旧/时间未知,拒绝按旧持仓评估', 'severity': 'HIGH'})
                 if any(pos.get('price_stale') for pos in current_positions
-                       if pos.get('stock_code', pos.get('symbol', '')) == stock_code):
-                    warnings.append({'rule': 'stale_snapshot',
+                       if _pos_matches(pos)):
+                    violations.append({'rule': 'stale_snapshot',
                         'message': '同股持仓快照陈旧/时间未知,集中度按旧价评估', 'severity': 'MEDIUM'})
                 if _price_unknown:
-                    warnings.append({
+                    violations.append({
                         'rule': 'concentration_unknown',
                         'message': '同股持仓价格未知(价0), 集中度未核验(不得冒充已通过)',
                         'severity': 'MEDIUM'
@@ -1648,16 +1883,14 @@ class EnhancedRiskMonitor:
                             'severity': 'MEDIUM'
                         })
                 else:
-                    warnings.append({
+                    violations.append({
                         'rule': 'concentration_unknown',
                         'message': '总资产/现金未知, 集中度未核验(不得冒充已通过)',
                         'severity': 'MEDIUM'
                     })
 
-                MAX_SINGLE_ORDER_VALUE = float(self.config.get(
-                    'max_single_order_value', _lim['max_single_order_value']))
-                ORDER_VALUE_WARN = float(self.config.get(
-                    'order_value_warn', _lim['order_value_warn']))
+                MAX_SINGLE_ORDER_VALUE = _cfg_num('max_single_order_value', _lim['max_single_order_value'])
+                ORDER_VALUE_WARN = _cfg_num('order_value_warn', _lim['order_value_warn'])
                 if not (_math.isfinite(MAX_SINGLE_ORDER_VALUE) and MAX_SINGLE_ORDER_VALUE > 0
                         and _math.isfinite(ORDER_VALUE_WARN) and ORDER_VALUE_WARN >= 0):
                     violations.append({'rule': 'invalid_risk_config',
@@ -1685,6 +1918,7 @@ class EnhancedRiskMonitor:
                 risk_level = 'LOW'
 
             return {
+                'assessed': not any(v.get('rule') in ('concentration_unknown','stale_snapshot') for v in violations),
                 'passed': len(violations) == 0,
                 'risk_level': risk_level,
                 'violations': violations,
@@ -1695,7 +1929,7 @@ class EnhancedRiskMonitor:
         except Exception as e:
             logger.critical("增强版风控检查异常，订单被拒绝: {}".format(e))
             return {
-                'passed': False,
+                'passed': False, 'assessed': False,
                 'risk_level': 'CRITICAL',
                 'violations': [{'rule': 'internal_error', 'message': str(e), 'severity': 'CRITICAL'}],
                 'warnings': [],
@@ -1708,10 +1942,21 @@ class EnhancedRiskMonitor:
                                    pending_orders: list = None,
                                    account_id: str = None) -> None:
         import math as _m
-        self._current_positions = __import__('copy').deepcopy(positions)
+        if getattr(self,'_disposed',False):
+            raise ValueError('风险监控已cleanup,拒绝更新快照复活')
+        if total_assets is not None and (isinstance(total_assets,bool) or not isinstance(total_assets,(int,float)) or not _m.isfinite(total_assets) or total_assets<=0):
+            raise ValueError('total_assets非法,拒绝盖新鲜戳')
+        if cash is not None and (isinstance(cash,bool) or not isinstance(cash,(int,float)) or not _m.isfinite(cash)):
+            raise ValueError('cash非法,拒绝盖新鲜戳')
+        if positions is None or not isinstance(positions,(list,tuple)):
+            raise ValueError("positions未知/非法拒绝冒充空仓盖新鲜戳")
+        if pending_orders is not None and not isinstance(pending_orders,(list,tuple)):
+            raise ValueError("pending_orders非法拒绝")
+        self._current_positions = __import__('copy').deepcopy(list(positions))
         # L10 在途委托未成交余量敞口 [{stock_code, value(带符号)}]
         self._pending_orders = __import__('copy').deepcopy(pending_orders or [])
         self._synced_account_id = account_id
+        self._positions_synced_at = datetime.now()
         self._total_assets = (float(total_assets) if total_assets
                               and isinstance(total_assets, (int, float))
                               and not isinstance(total_assets, bool)
@@ -1722,7 +1967,8 @@ class EnhancedRiskMonitor:
 
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源(终态,cleanup后拒绝复活)"""
+        self._disposed = True
         try:
             self.stop_monitoring()
             logger.info("增强版风险监控系统清理完成")
@@ -1732,14 +1978,18 @@ class EnhancedRiskMonitor:
 
 # 全局实例
 _enhanced_risk_monitor = None
+_enhanced_risk_monitor_lock = threading.Lock()
 
 
 def get_enhanced_risk_monitor(config: Optional[Dict] = None) -> EnhancedRiskMonitor:
-    """获取增强版风险监控实例"""
+    """获取增强版风险监控实例;cleanup后重建,config不一致不静默串绑"""
     global _enhanced_risk_monitor
-    if _enhanced_risk_monitor is None:
-        _enhanced_risk_monitor = EnhancedRiskMonitor(config)
-    return _enhanced_risk_monitor
+    with _enhanced_risk_monitor_lock:
+        if _enhanced_risk_monitor is None or getattr(_enhanced_risk_monitor, '_disposed', False):
+            _enhanced_risk_monitor = EnhancedRiskMonitor(config)
+        elif config and dict(config) != dict(getattr(_enhanced_risk_monitor, 'config', {}) or {}):
+            raise ValueError('增强风险监控单例已存在且config不一致,拒绝静默串绑旧配置')
+        return _enhanced_risk_monitor
 
 
 if __name__ == "__main__":

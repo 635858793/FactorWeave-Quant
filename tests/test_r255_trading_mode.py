@@ -645,6 +645,8 @@ class TestSetModeSyncsOrderExecutor(unittest.TestCase):
         container.try_resolve.return_value = executor
         ts = self._make_service(container)
 
+        executor.set_trading_mode.return_value = True
+        executor.get_trading_mode.return_value = 'live'
         ts.set_mode(TradingMode.LIVE)
 
         # R258-P0: set_mode 联动下发 enable_risk_control (LIVE 强制 True, 资金安全)
@@ -657,6 +659,8 @@ class TestSetModeSyncsOrderExecutor(unittest.TestCase):
         container.try_resolve.return_value = executor
         ts = self._make_service(container)
 
+        executor.set_trading_mode.return_value = True
+        executor.get_trading_mode.return_value = 'paper'
         ts.set_mode(TradingMode.PAPER)
 
         executor.set_trading_mode.assert_called_once_with('paper', enable_risk_control=True)
@@ -668,6 +672,8 @@ class TestSetModeSyncsOrderExecutor(unittest.TestCase):
         container.try_resolve.return_value = executor
         ts = self._make_service(container)
 
+        executor.set_trading_mode.return_value = True
+        executor.get_trading_mode.return_value = 'backtest'
         ts.set_mode(TradingMode.BACKTEST)
 
         # R258-P0: BACKTEST 默认 config 未传 enable_risk_control → False (回测可关风控)
@@ -692,7 +698,8 @@ class TestSetModeSyncsOrderExecutor(unittest.TestCase):
         del container.try_resolve
         container.resolve.return_value = executor
         ts = self._make_service(container)
-
+        executor.set_trading_mode.return_value = True
+        executor.get_trading_mode.return_value = 'live'
         ts.set_mode(TradingMode.LIVE)
 
         # R258-P0: set_mode 联动下发 enable_risk_control (LIVE 强制 True, 资金安全)

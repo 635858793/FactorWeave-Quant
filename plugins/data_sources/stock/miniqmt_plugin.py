@@ -89,13 +89,30 @@ def _ensure_xtdata_loaded():
 
 
 def _pos(v):
-    """正价或None:缺失/零价是填充,不得以0.000冒充真实报价。"""
+    """正价或None:缺失/零价/bool是填充,不得冒充真实报价。"""
+    if isinstance(v,bool): return None
     try:
         v = float(v)
     except (TypeError, ValueError):
         return None
     import math as _m
     return v if _m.isfinite(v) and v > 0 else None
+
+def _nonneg(v):
+    """量/额有限非负或None:bool/NaN/Inf/负数不原样交付,缺失不整条丢。"""
+    if isinstance(v,bool) or v is None: return None
+    try: v=float(v)
+    except (TypeError,ValueError): return None
+    import math as _m
+    return v if _m.isfinite(v) and v>=0 else None
+
+def _stale_unknown(ts):
+    if ts is None: return True
+    try:
+        from datetime import timedelta as _td
+        return ts > datetime.now()+_td(hours=1)  # 未来戳不冒充新鲜
+    except Exception:
+        return True
 
 @dataclass
 class MiniQMTConfig(PluginConfig):
@@ -542,33 +559,33 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     return {
                         'symbol': symbol,
                         'last_price': _pos(row.get('lastPrice')),
-                        'volume': float(row.get('volume', 0)),
-                        'amount': float(row.get('amount', 0)),
+                        'volume': _nonneg(row.get('volume', 0)),
+                        'amount': _nonneg(row.get('amount', 0)),
                         'bid_price': _pos(row.get('bidPrice')),
                         'ask_price': _pos(row.get('askPrice')),
-                        'bid_volume': float(row.get('bidVol', 0)),
-                        'ask_volume': float(row.get('askVol', 0)),
+                        'bid_volume': _nonneg(row.get('bidVol', 0)),
+                        'ask_volume': _nonneg(row.get('askVol', 0)),
                         'open': _pos(row.get('open')),
                         'high': _pos(row.get('high')),
                         'low': _pos(row.get('low')),
                         'pre_close': _pos(row.get('preClose')),
-                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(row,'time','timetag','timestamp','datetime') is None
+                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(row,'time','timetag','timestamp','datetime'))
                     }
             elif isinstance(quote_data, dict):
                 return {
                     'symbol': symbol,
                     'last_price': _pos(quote_data.get('lastPrice')),
-                    'volume': float(quote_data.get('volume', 0)),
-                    'amount': float(quote_data.get('amount', 0)),
+                    'volume': _nonneg(quote_data.get('volume', 0)),
+                    'amount': _nonneg(quote_data.get('amount', 0)),
                     'bid_price': _pos(quote_data.get('bidPrice')),
                     'ask_price': _pos(quote_data.get('askPrice')),
-                    'bid_volume': float(quote_data.get('bidVol', 0)),
-                    'ask_volume': float(quote_data.get('askVol', 0)),
+                    'bid_volume': _nonneg(quote_data.get('bidVol', 0)),
+                    'ask_volume': _nonneg(quote_data.get('askVol', 0)),
                     'open': _pos(quote_data.get('open')),
                     'high': _pos(quote_data.get('high')),
                     'low': _pos(quote_data.get('low')),
                     'pre_close': _pos(quote_data.get('preClose')),
-                    'timestamp': _src_ts(quote_data,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(quote_data,'time','timetag','timestamp','datetime') is None
+                    'timestamp': _src_ts(quote_data,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(quote_data,'time','timetag','timestamp','datetime'))
                 }
 
             return {}
@@ -586,14 +603,14 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     return {
                         'symbol': symbol,
                         'bids': [
-                            {'price': _pos(row.get(f'bidPrice{i}')), 'volume': float(row.get(f'bidVol{i}', 0) or 0)}
+                            {'price': _pos(row.get(f'bidPrice{i}')), 'volume': _nonneg(row.get(f'bidVol{i}'))}
                             for i in range(1, 6) if _pos(row.get(f'bidPrice{i}')) is not None
                         ],
                         'asks': [
-                            {'price': _pos(row.get(f'askPrice{i}')), 'volume': float(row.get(f'askVol{i}', 0) or 0)}
+                            {'price': _pos(row.get(f'askPrice{i}')), 'volume': _nonneg(row.get(f'askVol{i}'))}
                             for i in range(1, 6) if _pos(row.get(f'askPrice{i}')) is not None
                         ],
-                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(row,'time','timetag','timestamp','datetime') is None
+                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(row,'time','timetag','timestamp','datetime'))
                     }
 
             return {}
@@ -638,7 +655,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             for symbol in self._tick_cache:
                 self._tick_cache[symbol] = [
                     tick for tick in self._tick_cache[symbol]
-                    if tick.get('timestamp') and now - tick['timestamp'] <= ttl
+                    if tick.get('timestamp') and timedelta(0) <= now - tick['timestamp'] <= ttl
                 ]
 
         except Exception as e:

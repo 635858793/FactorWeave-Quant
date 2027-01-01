@@ -241,7 +241,7 @@ class AdvancedRiskControlService:
             advanced_risk_metrics = await self._calculate_advanced_risk_metrics(
                 market_data, basic_risk_metrics
             )
-            if not getattr(advanced_risk_metrics, 'assessed', False):
+            if getattr(advanced_risk_metrics, 'assessed', False) is not True:
                 logger.warning("高级风险未评估,跳过本轮(不以全零冒充零风险中性)")
                 return
             
@@ -461,7 +461,8 @@ class AdvancedRiskControlService:
             # 计算价格和成交量的相关性
             try:
                 correlation = np.corrcoef(prices[:-1], volumes[1:])[0, 1]
-                # 羊群效应：价格变动与成交量高度相关
+                if not np.isfinite(correlation):
+                    return 1.0  # NaN相关未知按最高风险,不返NaN分数
                 herding_indicator = abs(correlation)
                 return min(herding_indicator, 1.0)
             except Exception:
@@ -502,7 +503,9 @@ class AdvancedRiskControlService:
             volatility = advanced_metrics.volatility_forecast
             drawdown = advanced_metrics.drawdown_risk
             correlation_breakdown = advanced_metrics.correlation_breakdown
-            
+            import math as _mr
+            if any(isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _mr.isfinite(_v) for _v in (volatility,drawdown,correlation_breakdown)):
+                return MarketRegime.VOLATILE
             # 基于多个指标判断市场状态
             if volatility > 0.3 or drawdown < -0.1:
                 return MarketRegime.VOLATILE
@@ -550,8 +553,8 @@ class AdvancedRiskControlService:
                 'spectral_risk': abs(advanced_metrics.spectral_risk)
             }
             
-            if not getattr(advanced_metrics, 'assessed', False) or any(
-                    not (isinstance(v, (int, float)) and math.isfinite(v))
+            if getattr(advanced_metrics, 'assessed', False) is not True or any(
+                    isinstance(v, bool) or not (isinstance(v, (int, float)) and math.isfinite(v))
                     for v in risk_values.values()):
                 return 1.0  # 未评估/NaN 按最高风险
             # 计算加权风险评分
@@ -656,7 +659,7 @@ class AdvancedRiskControlService:
             
             latest_data = self.risk_data_history[-1]
             risk_score = latest_data['risk_score']
-            if not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
+            if isinstance(risk_score, bool) or not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
                 risk_score = 1.0  # NaN 不落入正常风险中性调整
             market_regime = latest_data['market_regime']
             advanced_metrics = latest_data['advanced_risk_metrics']
@@ -713,7 +716,10 @@ class AdvancedRiskControlService:
             advanced_metrics = latest_data['advanced_risk_metrics']
             
             alerts = []
-            
+            import math as _ma
+            for _name,_v in (('risk_score',risk_score),('volatility',advanced_metrics.volatility_forecast),('drawdown',advanced_metrics.drawdown_risk),('correlation',advanced_metrics.correlation_breakdown)):
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _ma.isfinite(_v):
+                    alerts.append({'type':'risk_metric_unassessed','level':'critical','message':f'{_name}非有限未评估按最高风险','value':None,'threshold':None})
             # 检查综合风险评分
             if risk_score > self.alert_thresholds['risk_score']:
                 alerts.append({
@@ -769,7 +775,7 @@ class AdvancedRiskControlService:
             
             latest_data = self.risk_data_history[-1]
             
-            _assessed = bool(getattr(latest_data['advanced_risk_metrics'], 'assessed', False))
+            _assessed = getattr(latest_data['advanced_risk_metrics'], 'assessed', False) is True
             _age = (datetime.now() - latest_data['timestamp']).total_seconds()
             _fresh = 0 <= _age <= max(300, getattr(self,'monitoring_interval',60)*5)
             assessment = {
@@ -809,7 +815,7 @@ class AdvancedRiskControlService:
     
     def _get_risk_level(self, risk_score: float) -> str:
         """根据风险评分确定风险等级; 非有限按最高"""
-        if not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
+        if isinstance(risk_score, bool) or not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
             return RiskLevel.CRITICAL.value
         if risk_score >= 0.8:
             return RiskLevel.CRITICAL.value

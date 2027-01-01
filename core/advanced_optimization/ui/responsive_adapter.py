@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import QApplication, QWidget, QGraphicsView, QGraphicsScene
 from PyQt5.QtCore import Qt, QRectF, QSize, QPointF, pyqtSignal, QTimer
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QPixmap
 from collections import defaultdict, deque
+from loguru import logger
 
 class ScreenType(Enum):
     """屏幕类型"""

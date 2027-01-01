@@ -48,12 +48,20 @@ def stamp_tax_rate_for_date(trade_date) -> float:
     elif isinstance(trade_date, _dt.date):
         d = trade_date
     else:
+        if isinstance(trade_date, float) and trade_date.is_integer():
+            trade_date = int(trade_date)
         s = str(trade_date).strip()
         if len(s) == 8 and s.isdigit():
             s = f"{s[:4]}-{s[4:6]}-{s[6:]}"
         d = _dt.date.fromisoformat(s[:10])
     return _STAMP_TAX_PRE_CUT if d.isoformat() < STAMP_TAX_CUT_DATE \
         else _STAMP_TAX_POST_CUT
+
+
+def _sell_flag(v):
+    if not isinstance(v,bool):
+        raise ValueError(f'is_sell 须为bool,非法方向不默认免印花税: {v!r}')
+    return v
 
 
 @dataclass(frozen=True)
@@ -89,7 +97,7 @@ class CostModel:
         # NaN comparisons are False, so check finiteness explicitly:
         # CostModel(min_commission=nan) used to be accepted.
         import math
-        if not math.isfinite(float(self.min_commission)) \
+        if isinstance(self.min_commission, bool) or not math.isfinite(float(self.min_commission)) \
                 or float(self.min_commission) < 0:
             raise ValueError(f"min_commission must be finite >= 0: {self.min_commission!r}")
         object.__setattr__(self, 'min_commission', float(self.min_commission))
@@ -103,59 +111,81 @@ class CostModel:
     def execution_price(self, price: float, is_buy: bool) -> float:
         """Slippage is always adverse: buys fill up, sells fill down."""
         import math
-        if not math.isfinite(float(price)) or float(price) <= 0:
+        if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(float(price)) or float(price) <= 0:
             raise ValueError(f"price must be finite > 0: {price!r}")
-        from core.bool_parsing import strict_bool
-        return price * (1.0 + self.slippage_pct) if strict_bool(is_buy) \
+        if not isinstance(is_buy,bool):
+            raise ValueError(f"is_buy 须为bool,非法方向不默认卖出: {is_buy!r}")
+        return price * (1.0 + self.slippage_pct) if is_buy \
             else price * (1.0 - self.slippage_pct)
 
     def stamp_tax_pct_for(self, trade_date=None) -> float:
         """Stamp rate for a trade date. Historical segmentation applies
         only to the statutory default (0.05%): an explicitly configured
         custom rate is the caller's modelling choice for all dates."""
-        if trade_date is None or self.stamp_tax_pct != _STAMP_TAX_POST_CUT:
+        if trade_date is None:
             return self.stamp_tax_pct
         try:
-            return stamp_tax_rate_for_date(trade_date)
+            _rate = stamp_tax_rate_for_date(trade_date)
         except Exception:
+            # 形似日期但非法(2023-13-01/20231301等)不得静默低税率:
+            # 抛错fail-closed;真非日期索引(bar序号等)才用默认率。
+            import re as _re
+            _s = str(trade_date).strip()
+            _date_like = bool(
+                _re.match(r'^\d{4}[-/]\d{1,2}[-/]\d{1,2}', _s)
+                or _re.match(r'^\d{8}(\.0+)?$', _s)
+                or _re.match(r'^\d{4}-\d{2}-\d{2}[T ]', _s))
+            if _date_like:
+                raise ValueError(f"trade_date形似日期但非法,拒绝静默低税率: {trade_date!r}")
             return self.stamp_tax_pct  # non-date index (bar number etc.)
+        if self.stamp_tax_pct != _STAMP_TAX_POST_CUT:
+            return self.stamp_tax_pct
+        return _rate
 
     def fees(self, trade_value: float, is_sell: bool,
              trade_date=None) -> FeeBreakdown:
         """Fees on an executed trade value. Stamp tax is sell-only; a
         zero-value (non-)trade pays nothing, not even min commission."""
         import math
-        if not math.isfinite(float(trade_value)):
-            raise ValueError(f"trade_value must be finite: {trade_value!r}")
-        value = abs(float(trade_value))
+        if isinstance(trade_value,bool) or not isinstance(trade_value,(int,float)) or not math.isfinite(float(trade_value)) or float(trade_value) < 0:
+            raise ValueError(f"trade_value must be finite >= 0: {trade_value!r}")
+        value = float(trade_value)
         if value <= 0:
             return FeeBreakdown()
         return FeeBreakdown(
             commission=max(value * self.commission_pct, self.min_commission),
-            stamp_tax=value * self.stamp_tax_pct_for(trade_date) if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(is_sell) else 0.0,
+            stamp_tax=value * self.stamp_tax_pct_for(trade_date) if _sell_flag(is_sell) else 0.0,
             transfer_fee=value * self.transfer_fee_pct,
         )
 
     def fees_for(self, shares: float, price: float, is_buy: bool,
                  trade_date=None) -> FeeBreakdown:
         """Fees for `shares` at reference `price` (slippage applied first)."""
-        value = abs(float(shares)) * self.execution_price(price, is_buy)
+        if isinstance(shares,bool) or not isinstance(shares,(int,float)) or float(shares) < 0:
+            raise ValueError(f"shares must be finite >= 0: {shares!r}")
+        value = float(shares) * self.execution_price(price, is_buy)
         return self.fees(value, is_sell=not is_buy, trade_date=trade_date)
 
     def buy_cost(self, shares: float, price: float) -> float:
         """Total cash out to buy `shares` at reference `price`."""
-        value = abs(float(shares)) * self.execution_price(price, True)
+        if isinstance(shares,bool) or not isinstance(shares,(int,float)) or float(shares) < 0:
+            raise ValueError(f"shares must be finite >= 0: {shares!r}")
+        value = float(shares) * self.execution_price(price, True)
         return value + self.fees(value, is_sell=False).total
 
     def sell_proceeds(self, shares: float, price: float) -> float:
         """Net cash in from selling `shares` at reference `price`."""
-        value = abs(float(shares)) * self.execution_price(price, False)
+        if isinstance(shares,bool) or not isinstance(shares,(int,float)) or float(shares) < 0:
+            raise ValueError(f"shares must be finite >= 0: {shares!r}")
+        value = float(shares) * self.execution_price(price, False)
         return value - self.fees(value, is_sell=True).total
 
     def cash_delta(self, shares: float, price: float, is_buy: bool) -> float:
-        """Signed cash change of a transaction (buy < 0, sell > 0)."""
-        from core.bool_parsing import strict_bool
-        return -self.buy_cost(shares, price) if strict_bool(is_buy) \
+        """Signed cash change of a transaction (buy < 0, sell > 0).
+        方向非法("false"/垃圾)拒绝,不默认卖出。"""
+        if not isinstance(is_buy, bool):
+            raise ValueError(f"is_buy 须为bool,非法方向不默认卖出: {is_buy!r}")
+        return -self.buy_cost(shares, price) if is_buy \
             else self.sell_proceeds(shares, price)
 
     def affordable_shares(self, budget: float, price: float) -> float:
@@ -164,7 +194,7 @@ class CostModel:
         Exact under the min-commission kink: buy_cost(result) == budget
         (when budget exceeds the minimum commission)."""
         import math
-        if not (math.isfinite(float(budget)) and math.isfinite(float(price))):
+        if isinstance(budget,bool) or isinstance(price,bool) or not (math.isfinite(float(budget)) and math.isfinite(float(price))):
             return 0.0
         if budget <= 0 or price <= 0:
             return 0.0
@@ -182,7 +212,7 @@ class CostModel:
         """Floor an opening quantity to whole lots (odd-lot sells stay legal:
         closing is never rounded). lot_size<=1 disables rounding."""
         import math
-        if not math.isfinite(float(shares)) or shares <= 0:
+        if isinstance(shares,bool) or not math.isfinite(float(shares)) or shares <= 0:
             return 0.0
         if self.lot_size <= 1:
             return float(shares)
@@ -200,7 +230,7 @@ class CostModel:
         """Whether `signal` may open a position from flat. Closing an
         existing position is never gated here."""
         import math
-        if not (math.isfinite(float(signal)) and math.isfinite(float(position))):
+        if isinstance(signal,bool) or isinstance(position,bool) or not (math.isfinite(float(signal)) and math.isfinite(float(position))):
             return False
         if position != 0 or signal == 0:
             return False
@@ -262,19 +292,46 @@ def stamp_tax_rates_for_dates(dates, base_pct: float):
         return np.full(len(dates), float(base_pct))
     out = np.empty(len(dates), dtype=np.float64)
     for i, d in enumerate(dates):
+        # 坏日期抛错,不用base率静默低税;与stamp_tax_pct_for同口径:
+        # 形似日期但非法必抛,真非日期索引(bar序号)才用base
         try:
             out[i] = stamp_tax_rate_for_date(d)
         except Exception:
-            out[i] = float(base_pct)  # unparseable bar date: base rate
+            import re as _re
+            _s = str(d).strip()
+            _date_like = bool(
+                _re.match(r'^\d{4}[-/]\d{1,2}[-/]\d{1,2}', _s)
+                or _re.match(r'^\d{8}(\.0+)?$', _s)
+                or _re.match(r'^\d{4}-\d{2}-\d{2}[T ]', _s)
+                or _re.match(r'^\d{4}-\d{1,2}$', _s))
+            if _date_like or d is None:
+                raise ValueError(f"trade_date形似日期但非法,拒绝静默base税率: {d!r}")
+            out[i] = float(base_pct)  # non-date index (bar number etc.)
     return out
 
 
 def lot_for_code(code) -> tuple:
-    """(lot_size, lot_step) by board: STAR 200/1, Beijing 100/1, else 100/100."""
-    digits = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
+    """(lot_size, lot_step) by board: STAR 200/1, Beijing 100/1, else 100/100.
+    严格解析:垃圾字符串抽数字冒充科创/北交拒绝;合法形态=6位数字,
+    可带SH/SZ/BJ前缀或.后缀(前后缀须一致)。"""
+    import re as _re
+    if isinstance(code, bool):
+        raise ValueError(f"code非法: {code!r}")
+    if isinstance(code, float) and code.is_integer():
+        code = int(code)
+    if isinstance(code, int):
+        if not (0 <= code <= 999999):
+            raise ValueError(f"code非法: {code!r}")
+        digits = f"{code:06d}"
+    else:
+        _s = str(code or "").strip().upper()
+        _m = _re.fullmatch(r'(?:(SH|SZ|BJ))?(\d{6})(?:\.(SH|SZ|BJ))?', _s)
+        if not _m or (_m.group(1) and _m.group(3) and _m.group(1) != _m.group(3)):
+            raise ValueError(f"code非法拒绝抽数字猜板块: {code!r}")
+        digits = _m.group(2)
     if digits.startswith(("688", "689")):
         return 200, 1
-    if digits.startswith("920") or (digits and digits[0] in "48"):
+    if digits.startswith("920") or digits[0] in "48":
         return 100, 1
     return 100, 100
 

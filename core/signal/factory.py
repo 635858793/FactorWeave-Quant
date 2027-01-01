@@ -28,7 +28,13 @@ class SignalFactory:
     @classmethod
     def register_signal_type(cls, name: str, signal_class: Type[BaseSignal]):
         """注册新的信号系统类型"""
-        if not issubclass(signal_class, BaseSignal):
+        if not isinstance(name,str) or not name.strip() or name!=name.strip():
+            raise ValueError("信号系统类型名非法")
+        if name in cls.SIGNAL_REGISTRY:
+            raise ValueError(f"信号系统类型已存在拒绝覆盖: {name}")
+        if len(cls.SIGNAL_REGISTRY)>=256:
+            raise ValueError("信号系统注册表容量上限")
+        if not (isinstance(signal_class,type) and issubclass(signal_class, BaseSignal)):
             raise ValueError(f"信号系统类必须继承自 BaseSignal")
         cls.SIGNAL_REGISTRY[name] = signal_class
         logger.info(f"成功注册信号系统类型: {name}")
@@ -99,7 +105,14 @@ class SignalFactory:
         Returns:
             BaseSignal: 信号系统实例
         """
-        signal_type = config.get('type', 'base')
+        if not isinstance(config,dict):
+            raise ValueError("信号配置须为dict")
+        _unknown=set(config)-{'type','name','params'}
+        if _unknown:
+            raise ValueError(f"信号配置未知键: {sorted(_unknown)}")
+        if 'type' not in config:
+            raise ValueError("信号配置缺type")
+        signal_type = config['type']
         signal_name = config.get('name', signal_type)
         params = config.get('params', {})
         
@@ -124,19 +137,29 @@ class SignalFactory:
             # 创建信号系统
             signal = SignalFactory.create_signal(signal_type, params)
             
-            # 如果是 DataFrame，直接使用新的 calculate 方法
             import pandas as pd
             if isinstance(data, pd.DataFrame):
-                return signal.calculate(data, symbol)
-            
-            # 如果不是 DataFrame，需要先转换为标准格式
+                result = signal.calculate(data, symbol)
             else:
                 from core.utils.data_standardizer import DataStandardizer
-                data_standardizer = DataStandardizer()
-                standardized_data = data_standardizer.standardize_kline_data(
-                    data, symbol, "D"
-                )
-                return signal.calculate(standardized_data, symbol)
+                standardized_data = DataStandardizer.standardize_kline_data(
+                    data, symbol, "D")
+                result = signal.calculate(standardized_data, symbol)
+            # 降级空结果与真无信号不可区分=假成功:空+degraded 抛错,
+            # 部分结果带 degraded/last_error 属性交付
+            if getattr(signal, 'degraded', False):
+                if not result:
+                    raise RuntimeError(
+                        f"信号计算降级无结果 {signal_type}: "
+                        f"{getattr(signal, 'last_error', None)}")
+                class _DegradedList(list):
+                    pass
+                out = _DegradedList(result)
+                out.degraded = True
+                out.partial = bool(getattr(signal, 'partial', False))
+                out.last_error = getattr(signal, 'last_error', None)
+                return out
+            return result
                 
         except Exception as e:
             logger.error(f"信号计算失败 {signal_type}: {str(e)}")

@@ -302,7 +302,7 @@ class ConfigService(BaseService):
     def _save_config_to_file(self) -> bool:
         """保存配置到文件"""
         try:
-            _tmp=str(self._config_file)+'.tmp'
+            _tmp=str(self._config_file)+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(self._config_data, f, ensure_ascii=False, indent=2)
             __import__('os').replace(_tmp, self._config_file)

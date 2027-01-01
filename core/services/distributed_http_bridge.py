@@ -44,7 +44,9 @@ from distributed_node.api.models import (
 def _downgrade_if_not_saved(result: TaskResult) -> TaskResult:
     """saved_to_db=False 不得报 completed (R8): 数据没落库就是没完成。
     内层 status 同步改 failed, 保留其余结果供排查。"""
-    if isinstance(result.result, dict) and result.result.get("saved_to_db") is False \
+    from core.bool_parsing import strict_bool as _sb
+    if isinstance(result.result, dict) and "saved_to_db" in result.result \
+            and not _sb(result.result.get("saved_to_db"), default=False) \
             and result.status == TaskStatus.COMPLETED:
         result.status = TaskStatus.FAILED
         result.error = result.error or "saved_to_db=False: data not persisted"
@@ -53,6 +55,19 @@ def _downgrade_if_not_saved(result: TaskResult) -> TaskResult:
     return result
 
 
+def _valid_symbols(symbols):
+    if not isinstance(symbols,(list,tuple)) or not symbols or len(symbols)>10000: return None
+    out=[]
+    for s in symbols:
+        if not isinstance(s,str) or not s.strip() or len(s)>32: return None
+        if s.strip() not in out: out.append(s.strip())
+    return out
+
+def _count(v):
+    import math
+    if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0 or int(v)!=v: return None
+    return int(v)
+
 class RemoteNotAcceptedError(RuntimeError):
     """远程未接单 (无节点/配置错误/选节点失败): 可安全本地执行。"""
 
@@ -60,6 +75,35 @@ class RemoteNotAcceptedError(RuntimeError):
 class RemoteResultUnknownError(RuntimeError):
     """已向节点发出执行请求但结果未知 (超时/断连/轮询失败):
     节点可能已接单执行, 本地重跑会双跑, 必须如实报失败待核。"""
+
+
+def _receipt_contradiction(tr):
+    """completed矛盾回执判定:内层failed/error/未来倒序时间/负耗时。"""
+    import math as _m
+    from datetime import datetime as _dt, timezone as _tz
+    _st = str(getattr(getattr(tr, 'status', ''), 'value', getattr(tr, 'status', '')) or '')
+    _res = getattr(tr, 'result', None)
+    if _st == 'completed':
+        if getattr(tr, 'error', None):
+            return 'completed_with_error'
+        if isinstance(_res, dict) and str(_res.get('status', '')).lower() in ('failed', 'error', 'cancelled'):
+            return 'inner_failed'
+    _et = getattr(tr, 'execution_time', 0)
+    if isinstance(_et, bool) or not isinstance(_et, (int, float)) or not _m.isfinite(float(_et)) or float(_et) < 0:
+        return 'bad_execution_time'
+    _sa, _ca = getattr(tr, 'started_at', None), getattr(tr, 'completed_at', None)
+    _now = _dt.now(_tz.utc)
+    for _t in (_sa, _ca):
+        if _t is not None:
+            _tt = _t if _t.tzinfo else _t.replace(tzinfo=_tz.utc)
+            if (_tt - _now).total_seconds() > 3600:
+                return 'future_timestamp'
+    if _sa is not None and _ca is not None:
+        _a = _sa if _sa.tzinfo else _sa.replace(tzinfo=_tz.utc)
+        _b = _ca if _ca.tzinfo else _ca.replace(tzinfo=_tz.utc)
+        if _b < _a:
+            return 'time_order'
+    return None
 
 
 class DistributedHTTPBridge:
@@ -75,6 +119,7 @@ class DistributedHTTPBridge:
         self.node_health_cache: Dict[str, NodeHealth] = {}
         self._health_fetched_at: Dict[str, float] = {}  # 本地monotonic抓取时间,节点自报心跳不作TTL
         self._health_inflight: Dict[str, asyncio.Task] = {}
+        self._closed=False
 
         if HTTP_AVAILABLE:
             self.http_client = httpx.AsyncClient(timeout=300.0, follow_redirects=False)
@@ -87,6 +132,15 @@ class DistributedHTTPBridge:
         if not key:
             raise RuntimeError('node api key not configured (NODE_API_KEY)')
         return {'X-API-Key': key}
+
+    async def _pinned(self, url, method='GET', headers=None, json_body=None,
+                      timeout=10.0, max_bytes=8*1024*1024):
+        """钉IP请求(lan_ok):校验与连接同一次解析,杜绝httpx二次解析DNS重绑定。
+        返回(status, body_bytes);3xx抛HTTPError不跟随。"""
+        from core.security.url_validator import safe_http_request
+        return await asyncio.to_thread(
+            safe_http_request, url, method, headers, json_body,
+            timeout, 'lan_ok', max_bytes)
 
     async def execute_task(self,
                            task_id: str,
@@ -109,6 +163,11 @@ class DistributedHTTPBridge:
         Returns:
             任务结果
         """
+        if task_type=="data_import" and isinstance(task_data,dict) and "symbols" in task_data:
+            _syms=_valid_symbols(task_data.get("symbols"))
+            if _syms is None:
+                return TaskResult(task_id=task_id,status=TaskStatus.FAILED,result={'status':'failed'},error='symbols须为非空去重字符串列表',started_at=datetime.now(),completed_at=datetime.now())
+            task_data={**task_data,"symbols":_syms}
         # 检查是否有可用节点
         if self.has_available_nodes():
             try:
@@ -170,17 +229,72 @@ class DistributedHTTPBridge:
             from core.asset_database_manager import (
                 get_asset_separated_database_manager, AssetType, DataType)
             import pandas as pd
+            if len(kdata)>200000: return False
             combined_data = pd.DataFrame(kdata)
+            if len(combined_data.columns)>64: return False
+            _req={str(s).strip().upper() for s in (symbols or [])}
+            _idcols=[c for c in ('symbol','stock_code','code','ts_code') if c in combined_data.columns]
+            if not _req or not _idcols: return False
+            # 全身份列互核:每列每值都须与请求一致;双方带后缀时后缀必须相同
+            # (000001.SH 不得冒充 000001.SZ),仅裸代码可补后缀
+            def _match(i):
+                i=i.strip().upper()
+                for r in _req:
+                    if i==r: return True
+                    if '.' not in i and i==r.split('.')[0]: return True
+                    if '.' not in r and r==i.split('.')[0]: return True
+                return False
+            for _col in _idcols:
+                _vals=combined_data[_col]
+                if _vals.isna().any(): return False
+                _ids={str(v).strip() for v in _vals.unique()}
+                if not _ids or not all(_match(i) for i in _ids): return False
+            # 覆盖完整性:每个请求标的须有行覆盖;同裸码多市场时裸行不可冒充任一
+            from collections import Counter as _Counter
+            _bare_counts=_Counter(r.split('.')[0] for r in _req)
+            _covered=set()
+            for _, _row in combined_data.iterrows():
+                _row_ids=[str(_row[_c]).strip().upper() for _c in _idcols]
+                for _r in _req:
+                    if all(_match(_i) and (_i==_r or ('.' not in _i and _bare_counts[_r.split('.')[0]]==1 and _i==_r.split('.')[0]) or ('.' not in _r and _r==_i.split('.')[0])) for _i in _row_ids):
+                        _covered.add(_r)
+            if _covered != _req: return False
+            import math as _math
+            for _c in ('open','high','low','close'):
+                if _c not in combined_data.columns: return False
+                _v=pd.to_numeric(combined_data[_c],errors='coerce')
+                if _v.isna().any() or (_v<=0).any() or not _v.map(_math.isfinite).all(): return False
+            _o=pd.to_numeric(combined_data['open'],errors='coerce'); _h=pd.to_numeric(combined_data['high'],errors='coerce')
+            _l=pd.to_numeric(combined_data['low'],errors='coerce'); _cl=pd.to_numeric(combined_data['close'],errors='coerce')
+            if ((_h<_o)|(_h<_cl)|(_l>_o)|(_l>_cl)|(_h<_l)).any(): return False  # OHLC关系坏行拒绝落库
+            for _c in ('volume','amount'):
+                if _c in combined_data.columns:
+                    _v=pd.to_numeric(combined_data[_c],errors='coerce')
+                    if _v.isna().any() or (_v<0).any() or not _v.map(_math.isfinite).all(): return False
+            _datecols=[c for c in ('date','trade_date','datetime','timestamp') if c in combined_data.columns]
+            if not _datecols: return False  # 无日期列不得落库报saved
+            _parsed={}
+            for _c in _datecols:
+                _d=pd.to_datetime(combined_data[_c],errors='coerce')
+                if _d.isna().any() or (_d>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): return False
+                _parsed[_c]=_d
+            _first=_parsed[_datecols[0]]
+            for _c in _datecols[1:]:
+                if not (_parsed[_c]==_first).all(): return False  # 多日期列冲突
+            _key=pd.DataFrame({'_id':combined_data[_idcols[0]].astype(str).str.strip().str.upper(),'_d':_first})
+            if _key.duplicated().any(): return False  # 同标的同日期重复/冲突拒绝
             asset_manager = get_asset_separated_database_manager()
             success = asset_manager.store_standardized_data(
                 data=combined_data,
                 asset_type=AssetType.STOCK_A,
                 data_type=DataType.HISTORICAL_KLINE)
-            if success:
+            from core.bool_parsing import receipt_ok as _rok
+            _ok = _rok(success)
+            if _ok:
                 logger.info(f"主系统已保存数据: {len(combined_data)}条记录")
             else:
-                logger.error("主系统数据保存失败")
-            return bool(success)
+                logger.error(f"主系统数据保存失败(回执未确认): {success!r}")
+            return _ok
         except Exception as e:
             logger.error(f"主系统保存数据异常: {e}")
             return False
@@ -198,8 +312,10 @@ class DistributedHTTPBridge:
         for _n in self.get_available_nodes():
             _full = self.available_nodes.get(_n.get('node_id'), _n)
             _h = await self._get_node_health(_full)
+            _caps=_full.get('capabilities')
+            if not _caps or 'data_import' not in _caps: continue  # iter178 未知能力不当全能
             if _h and _h.status in ("healthy", "active", "busy"):
-                available_nodes.append(_n)
+                available_nodes.append(_full)  # 内部派单保留per-node api_key,仅对外展示脱敏
         if not available_nodes:
             return await self._execute_on_single_node(task_id, task_type, task_data, priority, timeout)
 
@@ -248,8 +364,11 @@ class DistributedHTTPBridge:
                 if result.status != "completed":
                     failed_nodes.append(i)
                 if result.result:
-                    total_imported += result.result.get("imported_count", 0)
-                    total_records += result.result.get("total_records", 0)
+                    _ic=_count(result.result.get("imported_count",0)); _tr=_count(result.result.get("total_records",0))
+                    if _ic is None or _tr is None:
+                        failed_nodes.append(i)
+                    else:
+                        total_imported += _ic; total_records += _tr
                     # 部分失败 (degraded->failed) 也保存已到手数据, 不因
                     # 外层失败把 kdata 一起丢掉; 总状态仍如实报 failed。
                     node_kdata = result.result.get("kdata", [])
@@ -318,10 +437,11 @@ class DistributedHTTPBridge:
             raise RemoteNotAcceptedError(str(e)) from e
         _deadline=time.monotonic()+float(timeout)
         try:
-            response = await self.http_client.post(
-                url, json=task_request.dict(), headers=headers,
+            _status, _body = await self._pinned(
+                url, 'POST', headers, task_request.dict(),
                 timeout=max(0.1,_deadline-time.monotonic()))
-            response.raise_for_status()
+            if _status >= 400:
+                raise RuntimeError(f'HTTP {_status}')
             _remain=_deadline-time.monotonic()
             if _remain<=0:
                 raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
@@ -342,7 +462,7 @@ class DistributedHTTPBridge:
                                       timeout: int) -> TaskResult:
         """在远程节点上执行任务"""
         # 选择最佳节点
-        node = await self._select_best_node()
+        node = await self._select_best_node(capability=task_type)
 
         if not node:
             raise RemoteNotAcceptedError("没有可用节点")
@@ -368,10 +488,11 @@ class DistributedHTTPBridge:
             raise RemoteNotAcceptedError(str(e)) from e
         _deadline=time.monotonic()+float(timeout)
         try:
-            response = await self.http_client.post(
-                url, json=task_request.dict(), headers=headers,
+            _status, _body = await self._pinned(
+                url, 'POST', headers, task_request.dict(),
                 timeout=max(0.1,_deadline-time.monotonic()))
-            response.raise_for_status()
+            if _status >= 400:
+                raise RuntimeError(f'HTTP {_status}')
             _remain=_deadline-time.monotonic()
             if _remain<=0:
                 raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
@@ -398,21 +519,34 @@ class DistributedHTTPBridge:
                                         task_id: str,
                                         timeout: int) -> TaskResult:
         """等待任务完成"""
-        url = f"http://{node['host']}:{node['port']}/api/v1/task/{task_id}/status"
+        from urllib.parse import quote as _q
+        url = f"http://{node['host']}:{node['port']}/api/v1/task/{_q(str(task_id),safe='')}/status"
 
         start_time = datetime.now()
         poll_interval = 1.0  # 1秒轮询一次
 
         while (datetime.now() - start_time).total_seconds() < timeout:
             try:
-                _assert_node_url_safe(url)
-                response = await self.http_client.get(url, headers=self._headers(node), timeout=10.0)
-                response.raise_for_status()
-
-                result_data = response.json()
-                task_result = TaskResult(**result_data)
-
+                _status, _body = await self._pinned(
+                    url, 'GET', self._headers(node), timeout=10.0)
+                if _status >= 400:
+                    raise RuntimeError(f'HTTP {_status}')
+                import json as _json
+                result_data = _json.loads(_body.decode('utf-8'))
+                try:
+                    task_result = TaskResult(**result_data)
+                except Exception as _ve:
+                    # 矛盾/非法回执直接降级failed,不轮询到超时冒充未知
+                    return TaskResult(task_id=task_id, status=TaskStatus.FAILED,
+                                      result={'status': 'failed'},
+                                      error=f'回执校验失败降级:{_ve}')
+                if str(task_result.task_id) != str(task_id):
+                    raise RuntimeError(f"任务回执task_id不符: {task_result.task_id}!={task_id}")
                 if task_result.status in ["completed", "failed", "cancelled", "timeout_unknown"]:
+                    _bad = _receipt_contradiction(task_result)
+                    if _bad:
+                        task_result.status = TaskStatus.FAILED
+                        task_result.error = f"回执矛盾降级:{_bad}"
                     return task_result
 
                 await asyncio.sleep(poll_interval)
@@ -460,8 +594,13 @@ class DistributedHTTPBridge:
         except Exception as e:
             logger.error(f"本地执行失败: {e}")
             raise
+        finally:
+            try:
+                _r=executor.stop_scheduler()
+                if asyncio.iscoroutine(_r): await _r
+            except Exception: pass
 
-    async def _select_best_node(self) -> Optional[Dict[str, Any]]:
+    async def _select_best_node(self, capability: str = None) -> Optional[Dict[str, Any]]:
         """选择最佳节点（基于负载和健康状态）"""
         if not self.available_nodes:
             return None
@@ -475,7 +614,12 @@ class DistributedHTTPBridge:
             # 获取节点健康状态
             health = await self._get_node_health(node)
 
-            if not health or health.status not in ("healthy", "active", "busy"):  # R5: 节点返回active/busy/overloaded
+            if capability:
+                _caps=node.get('capabilities')
+                if not _caps or capability not in _caps: continue  # iter178
+            if not health or health.status not in ("healthy", "active", "busy"):
+                continue
+            if any(isinstance(getattr(health,f,None),bool) or not isinstance(getattr(health,f,None),(int,float)) for f in ('cpu_percent','memory_percent','active_tasks')):
                 continue
 
             # 计算评分（负载越低越好）
@@ -491,7 +635,7 @@ class DistributedHTTPBridge:
     async def _get_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
         """获取节点健康状态 (同节点并发探测单飞合并)。"""
         node_id = node['node_id']
-        _key=f"{node_id}@{node.get('host')}:{node.get('port')}"
+        _key=f"{len(str(node_id))}:{node_id}@{node.get('host')}:{node.get('port')}"  # iter178
         inflight = self._health_inflight.get(_key)
         if inflight is not None and not inflight.done():
             return await inflight
@@ -507,7 +651,7 @@ class DistributedHTTPBridge:
         node_id = node['node_id']
 
         # 检查缓存（30秒有效期）;键含端点,同id换host不得复用旧健康
-        _ck = f"{node_id}@{node.get('host')}:{node.get('port')}"
+        _ck = f"{len(str(node_id))}:{node_id}@{node.get('host')}:{node.get('port')}"  # iter178
         if _ck in self.node_health_cache:
             import time as _time
             if _time.monotonic() - self._health_fetched_at.get(_ck, 0.0) < 30:
@@ -519,11 +663,16 @@ class DistributedHTTPBridge:
         _assert_node_url_safe(url)
 
         try:
-            response = await self.http_client.get(url, headers=self._headers(node), timeout=5.0)
-            response.raise_for_status()
-
-            health_data = response.json()
+            _status, _body = await self._pinned(
+                url, 'GET', self._headers(node), timeout=5.0,
+                max_bytes=1024*1024)
+            if _status >= 400:
+                raise RuntimeError(f'HTTP {_status}')
+            import json as _json
+            health_data = _json.loads(_body.decode('utf-8'))
             health = NodeHealth(**health_data)
+            if str(health.node_id) != str(node_id):
+                raise RuntimeError(f"健康回执node_id不符拒绝缓存路由:{health.node_id}!={node_id}")
 
             # 更新缓存
             self.node_health_cache[_ck] = health
@@ -548,21 +697,29 @@ class DistributedHTTPBridge:
     async def cancel_task(self, task_id: str, node_id: Optional[str] = None) -> Dict[str, Any]:
         """向节点发真取消并以回执为准; 无节点/无回执不报已取消。"""
         nodes = [self.available_nodes[node_id]] if node_id and node_id in self.available_nodes else ([] if node_id else list(self.available_nodes.values()))
-        if not nodes or self.http_client is None:
+        if not nodes:  # 钉IP路径不依赖httpx客户端
             return {"cancelled": False, "status": "unconfirmed", "reason": "no_node_or_client"}
         last = None
         for node in nodes:
-            _url = f"http://{node['host']}:{node['port']}/api/v1/task/{task_id}/cancel"
+            from urllib.parse import quote as _q
+            _url = f"http://{node['host']}:{node['port']}/api/v1/task/{_q(str(task_id),safe='')}/cancel"
             try:
                 _assert_node_url_safe(_url)
-                resp = await self.http_client.post(
-                    _url,
-                    headers=self._headers(node), timeout=10.0)
-                if resp.status_code == 404:
+                _status, _body = await self._pinned(
+                    _url, 'POST', self._headers(node), timeout=10.0,
+                    max_bytes=1024*1024)
+                if _status == 404:
                     last = {"cancelled": False, "status": "not_found"}
                     continue
-                resp.raise_for_status()
-                data = resp.json()
+                if _status >= 400:
+                    raise RuntimeError(f'HTTP {_status}')
+                import json as _json
+                data = _json.loads(_body.decode('utf-8'))
+                _tid=data.get('task_id') or (data.get('data') or {}).get('task_id') if isinstance(data.get('data'),dict) else data.get('task_id')
+                if _tid is None:
+                    last={"cancelled":False,"status":"result_unknown"}; continue  # 回执无task_id不得报未取消掩盖已执行
+                if str(_tid)!=str(task_id):
+                    last={"cancelled":False,"status":"task_id_mismatch"}; continue
                 _d = data.get("data")
                 if isinstance(_d, dict) and _d:
                     _out = dict(_d)
@@ -577,12 +734,24 @@ class DistributedHTTPBridge:
         return last or {"cancelled": False, "status": "unconfirmed"}
 
     def _invalidate_health(self, node_id: str):
-        for _k in [k for k in self.node_health_cache if k.split('@')[0] == node_id]:
+        # iter178: 键为 len:node_id@host:port,精确匹配防含@串号误清/漏清
+        def _match(k):
+            try:
+                _n,_rest=k.split(':',1); return _rest[:int(_n)]==node_id and _rest[int(_n):int(_n)+1]=='@'
+            except Exception:
+                return k.split('@')[0]==node_id
+        for _k in [k for k in self.node_health_cache if _match(k)]:
             del self.node_health_cache[_k]
             self._health_fetched_at.pop(_k, None)
 
     def add_node(self, node_id: str, host: str, port: int, **kwargs):
         """添加节点"""
+        if self._closed: return False
+        if not isinstance(node_id,str) or not node_id.strip() or len(node_id)>128: return False
+        if not isinstance(host,str) or not host.strip() or len(host)>255 or any(c in host for c in ' /\\@'): return False
+        if isinstance(port,bool) or not isinstance(port,int) or not (1<=port<=65535): return False
+        _caps=kwargs.get('capabilities')
+        if _caps is not None and (not isinstance(_caps,(list,tuple,set)) or len(_caps)>64 or any(not isinstance(c,str) or len(c)>64 for c in _caps)): return False
         self._invalidate_health(node_id)  # 同id换端点旧健康失效
         if node_id not in self.available_nodes and len(self.available_nodes) >= 1000:
             logger.warning("bridge节点注册表已达上限1000,拒绝新增"); return False
@@ -605,7 +774,7 @@ class DistributedHTTPBridge:
 
     def has_available_nodes(self) -> bool:
         """是否有可用节点"""
-        return len(self.available_nodes) > 0 and HTTP_AVAILABLE
+        return not self._closed and len(self.available_nodes) > 0 and HTTP_AVAILABLE
 
     def get_available_nodes(self) -> List[Dict[str, Any]]:
         """获取可用节点列表(深拷贝,剔除api_key)"""
@@ -614,9 +783,11 @@ class DistributedHTTPBridge:
                 for n in self.available_nodes.values()]
 
     async def close(self):
-        """关闭HTTP客户端"""
+        """关闭HTTP客户端(终态,工厂重建新实例)"""
+        self._closed=True
         if self.http_client:
             await self.http_client.aclose()
+            self.http_client=None
             logger.info("HTTP桥接器已关闭")
 
 
@@ -627,6 +798,6 @@ _global_bridge: Optional[DistributedHTTPBridge] = None
 def get_distributed_bridge() -> DistributedHTTPBridge:
     """获取全局HTTP桥接器实例"""
     global _global_bridge
-    if _global_bridge is None:
+    if _global_bridge is None or getattr(_global_bridge,'_closed',False):
         _global_bridge = DistributedHTTPBridge()
     return _global_bridge

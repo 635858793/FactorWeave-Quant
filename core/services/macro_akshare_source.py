@@ -86,18 +86,22 @@ def fetch_macro_records(indicator_type: str, country: str = "CN") -> List[Dict[s
             f"AkShare 宏观接口 {spec['func']} 列结构变化，缺 {spec['column']}，现有 {list(df.columns)}")
 
     records: List[Dict[str, Any]] = []
+    _by_period={}
     for _, row in df.iterrows():
         value = row[spec["column"]]
-        if value is None or (isinstance(value, float) and value != value):
+        if value is None or isinstance(value,bool):
             continue
         try:
             period, period_end = _parse_period(row[period_col], spec["frequency"])
             numeric = float(value)
+            import math as _m
+            if not _m.isfinite(numeric) or period_end > date.today():
+                continue
         except (ValueError, TypeError) as e:
             logger.warning(f"跳过无法解析的宏观记录 {row[period_col]!r}: {e}")
             continue
         release_date = period_end + timedelta(days=spec["release_lag_days"])
-        records.append({
+        _by_period[period] = {
             # 管理器字段
             "indicator_type": indicator_type,
             "country": country,
@@ -119,7 +123,8 @@ def fetch_macro_records(indicator_type: str, country: str = "CN") -> List[Dict[s
             "data_date": period_end.isoformat(),
             "category": spec["category"],
             "data_source": "akshare:eastmoney",
-        })
+        }
+    records=list(_by_period.values())
     records.sort(key=lambda r: r["period_end"])
     logger.info(f"AkShare 宏观 {indicator_type} 抓取 {len(records)} 条"
                 f"（{records[0]['period']} ~ {records[-1]['period']}）" if records

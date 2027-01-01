@@ -483,9 +483,9 @@ class FontScaler:
         """缩放字体"""
         try:
             # 检查缓存
-            cache_key = f"{font.family()}_{font.pointSize()}_{font.pixelSize()}_{font.weight()}_{font.italic()}_{font.bold()}_{self.scale_factor}"
+            cache_key = f"{font.toString()}_{self.scale_factor}"
             if cache_key in self.font_cache:
-                return self.font_cache[cache_key]
+                return QFont(self.font_cache[cache_key])
 
             # 创建缩放后的字体
             scaled_font = QFont(font)
@@ -500,9 +500,8 @@ class FontScaler:
                     scaled_pixel_size = max(10, int(pixel_size * self.scale_factor))
                     scaled_font.setPixelSize(scaled_pixel_size)
 
-            # 缓存结果
-            self.font_cache[cache_key] = scaled_font
-
+            if len(self.font_cache)>=512: self.font_cache.pop(next(iter(self.font_cache)),None)
+            self.font_cache[cache_key] = QFont(scaled_font)
             return scaled_font
 
         except Exception as e:
@@ -726,6 +725,7 @@ class DisplayOptimizationManager(QObject):
 
     def enable_optimization(self, enabled: bool = True):
         """启用/禁用优化"""
+        enabled=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(enabled)
         self.optimization_enabled = enabled
         if enabled:
             self._apply_optimizations()
@@ -832,6 +832,7 @@ class DisplayOptimizer:
     def set_high_dpi_scaling(self, enabled: bool = True):
         """设置高DPI缩放"""
         try:
+            enabled=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(enabled)
             if enabled:
                 setup_high_dpi_support()
             logger.info(f"高DPI缩放已{'启用' if enabled else '禁用'}")
@@ -848,8 +849,13 @@ class VirtualizationManager:
     def enable_virtualization(self, widget: QWidget, enabled: bool = True):
         """启用/禁用组件虚拟化"""
         try:
+            enabled=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(enabled)
             widget_id = id(widget)
+            if len(self.virtualized_widgets)>=4096 and widget_id not in self.virtualized_widgets:
+                return False
             self.virtualized_widgets[widget_id] = enabled
+            try: widget.destroyed.connect(lambda *_a,_id=widget_id: self.virtualized_widgets.pop(_id,None))
+            except Exception: pass
 
             # 为大型表格和列表启用虚拟化
             if hasattr(widget, 'setModel') and enabled:

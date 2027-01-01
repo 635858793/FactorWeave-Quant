@@ -73,6 +73,27 @@ class UserAction:
     error_message: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        # iter178: success='false'计成功/未来时间/负duration零校验
+        import math as _m
+        if not isinstance(self.user_id,str) or not self.user_id.strip():
+            raise ValueError('user_id须非空字符串')
+        if not isinstance(self.session_id,str) or not self.session_id.strip():
+            raise ValueError('session_id须非空字符串')
+        if not isinstance(self.action_type, ActionType):
+            raise ValueError('action_type须ActionType枚举')
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError('timestamp须datetime')
+        _now=datetime.now(self.timestamp.tzinfo) if self.timestamp.tzinfo else datetime.now()
+        if (self.timestamp-_now).total_seconds()>300:
+            raise ValueError('timestamp未来拒绝')
+        if not isinstance(self.success, bool):
+            raise ValueError('success须bool')
+        if self.duration is not None and (isinstance(self.duration,bool) or not isinstance(self.duration,(int,float)) or not _m.isfinite(self.duration) or self.duration<0):
+            raise ValueError('duration须有限非负')
+        if not isinstance(self.context,dict) or not isinstance(self.metadata,dict):
+            raise ValueError('context/metadata须dict')
+
 
 @dataclass
 class UserProfile:
@@ -89,6 +110,27 @@ class UserProfile:
     total_actions: int = 0
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+
+    def __post_init__(self):
+        import math as _m
+        if not isinstance(self.user_id,str) or not self.user_id.strip():
+            raise ValueError('user_id须非空字符串')
+        if not isinstance(self.segment, UserSegment):
+            raise ValueError('segment须UserSegment枚举')
+        for _f in ('skill_level','activity_score'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0<=_v<=1):
+                raise ValueError(f'{_f}须[0,1]有限')
+        for _f in ('total_sessions','total_actions'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0:
+                raise ValueError(f'{_f}须非负整数')
+        if self.last_active is not None:
+            if not isinstance(self.last_active, datetime):
+                raise ValueError('last_active须datetime')
+            _now=datetime.now(self.last_active.tzinfo) if self.last_active.tzinfo else datetime.now()
+            if (self.last_active-_now).total_seconds()>300:
+                raise ValueError('last_active未来拒绝')
 
 
 @dataclass
@@ -238,6 +280,7 @@ class UserBehaviorStorage:
     def save_action(self, action: UserAction) -> bool:
         """保存用户行为"""
         try:
+            action.__post_init__()  # iter178 构造后篡改复检
             with self._lock:
                 db = self._get_db()
                 with db.get_connection() as conn:
@@ -253,7 +296,7 @@ class UserBehaviorStorage:
                         action.timestamp.isoformat(),
                         json.dumps(action.context),
                         action.duration,
-                        1 if action.success else 0,
+                        1 if action.success is True else 0,
                         action.error_message,
                         json.dumps(action.metadata)
                     ))
@@ -284,7 +327,7 @@ class UserBehaviorStorage:
                     query += " AND timestamp <= ?"
                     params.append(end_date.isoformat())
 
-                query += " ORDER BY timestamp DESC LIMIT ?"
+                query += " ORDER BY timestamp DESC, rowid DESC LIMIT ?"
                 params.append(limit)
 
                 cursor.execute(query, params)
@@ -387,11 +430,15 @@ class BehaviorAnalyzer:
         try:
             if not actions:
                 return {'assessed': False, 'total_actions': 0}
-
+            for _a in actions:
+                _a.__post_init__()  # iter178 篡改复检
+            _users={_a.user_id for _a in actions}
+            if len(_users)>1:
+                return {'assessed': False, 'error': 'mixed_user_ids', 'user_ids': sorted(_users)}
             # 基础统计
             total_actions = len(actions)
             action_types = Counter(action.action_type.value for action in actions)
-            success_rate = sum(1 for action in actions if action.success) / total_actions
+            success_rate = sum(1 for action in actions if action.success is True) / total_actions
 
             # 时间分析
             time_analysis = self._analyze_time_patterns(actions)
@@ -1068,6 +1115,12 @@ class UserBehaviorLearner:
                       metadata: Optional[Dict[str, Any]] = None) -> bool:
         """记录用户行为"""
         try:
+            from core.bool_parsing import strict_bool as _sb
+            success = _sb(success)
+            if duration is not None:
+                import math as _m
+                if isinstance(duration,bool) or not isinstance(duration,(int,float)) or not _m.isfinite(duration) or duration<0:
+                    return False
             action = UserAction(
                 user_id=user_id,
                 session_id=session_id,
@@ -1114,6 +1167,8 @@ class UserBehaviorLearner:
                 # 更新现有画像
                 profile = self._update_profile_from_actions(profile)
 
+            if getattr(profile, '_persisted', True) is False:
+                return profile  # 未落盘不进缓存,重启不丢且不挡重建
             # 更新缓存
             with self._lock:
                 self.profile_cache[user_id] = (__import__('copy').deepcopy(profile), datetime.now())
@@ -1159,8 +1214,9 @@ class UserBehaviorLearner:
     def get_user_behavior_analysis(self, user_id: str, days: int = 30) -> Dict[str, Any]:
         """获取用户行为分析"""
         try:
-            # 检查缓存
-            cache_key = f"{user_id}_{days}"
+            if isinstance(days,bool) or not isinstance(days,int) or not (1 <= days <= 3650) or not isinstance(user_id,str) or not user_id:
+                return {'assessed': False, 'error': 'user_id/days非法'}
+            cache_key = (user_id, days)
             if cache_key in self.analysis_cache:
                 cached_analysis, cache_time = self.analysis_cache[cache_key]
                 if is_fresh_dt(cache_time, self.cache_ttl):
@@ -1189,25 +1245,21 @@ class UserBehaviorLearner:
     def update_recommendation_feedback(self, recommendation_id: str, is_accepted: bool = False, is_dismissed: bool = False) -> bool:
         """更新推荐反馈"""
         try:
+            from core.bool_parsing import strict_bool as _sb
+            is_accepted=_sb(is_accepted); is_dismissed=_sb(is_dismissed)
+            if not isinstance(recommendation_id,str) or not recommendation_id.strip():
+                return False
             # 这里应该更新数据库中的推荐记录
             # 由于当前存储类没有实现这个方法，我们先记录日志
             logger.info(f"推荐反馈更新: {recommendation_id}, 接受: {is_accepted}, 忽略: {is_dismissed}")
 
             # 实现数据库更新逻辑
             if hasattr(self.storage, 'update_recommendation_feedback'):
-                return self.storage.update_recommendation_feedback(recommendation_id, is_accepted, is_dismissed)
-            else:
-                # 如果存储类没有实现该方法，使用内存记录
-                if not hasattr(self, '_recommendation_feedback'):
-                    self._recommendation_feedback = {}
-                self._recommendation_feedback[recommendation_id] = {
-                    'is_accepted': is_accepted,
-                    'is_dismissed': is_dismissed,
-                    'timestamp': datetime.now()
-                }
-                while len(self._recommendation_feedback) > 10000:
-                    self._recommendation_feedback.pop(next(iter(self._recommendation_feedback)))
-                return True
+                from core.bool_parsing import strict_bool as _sb2
+                return _sb2(self.storage.update_recommendation_feedback(recommendation_id, is_accepted, is_dismissed))
+            # 存储无反馈落盘能力且无推荐登记可核身份:诚实返False,不内存假成功
+            logger.warning("推荐反馈存储未实现,未落盘")
+            return False
 
         except Exception as e:
             logger.error(f"更新推荐反馈失败: {e}")
@@ -1228,9 +1280,10 @@ class UserBehaviorLearner:
             total_actions=0
         )
 
-        # 保存到存储
-        self.storage.save_user_profile(profile)
-
+        # 保存到存储:失败标未持久化,上层不进缓存冒充已存
+        profile._persisted = __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.storage.save_user_profile(profile))
+        if not profile._persisted:
+            logger.error(f"用户画像落盘失败未持久化: {user_id}")
         return profile
 
     def _update_profile_from_actions(self, profile: UserProfile) -> UserProfile:
@@ -1285,26 +1338,45 @@ class UserBehaviorLearner:
             profile.updated_at = datetime.now()
 
             # 保存更新
-            self.storage.save_user_profile(profile)
-
+            profile._persisted = __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.storage.save_user_profile(profile))
+            if not profile._persisted:
+                logger.error(f"用户画像更新落盘失败: {profile.user_id}")
             return profile
 
         except Exception as e:
             logger.error(f"更新用户画像失败: {e}")
             return profile
 
+    @staticmethod
+    def _rate_or_none(v):
+        import math as _m
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v) or not (0.0 <= v <= 1.0):
+            raise ValueError(f'rate须0..1有限非bool: {v!r}')
+        return float(v)
+
+    @staticmethod
+    def _count_or_raise(v, name):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f'{name}须非负有限数: {v!r}')
+        import math as _m
+        if not _m.isfinite(v) or v < 0:
+            raise ValueError(f'{name}须非负有限数: {v!r}')
+        return float(v)
+
     def _calculate_skill_level(self, profile: UserProfile, behavior_analysis: Dict[str, Any]):  # 未校准规则评分
         """计算技能水平"""
         try:
             # 基础因子
-            base_score = min(profile.total_actions / 1000.0, 0.5)  # 操作数量
+            base_score = min(self._count_or_raise(profile.total_actions, 'total_actions') / 1000.0, 0.5)
 
-            # 成功率因子
-            success_rate = behavior_analysis.get('success_rate')
-            success_score = success_rate * 0.3 if success_rate is not None else 0.0  # 缺失不假设满分
+            # 成功率因子:越界不clamp成满分,整评未评估
+            success_rate = self._rate_or_none(behavior_analysis.get('success_rate'))
+            success_score = success_rate * 0.3 if success_rate is not None else 0.0
 
             # 错误率因子（反向）
-            error_rate = behavior_analysis.get('error_patterns', {}).get('error_rate')
+            error_rate = self._rate_or_none(behavior_analysis.get('error_patterns', {}).get('error_rate'))
             error_score = max(0, 0.2 - error_rate * 2) if error_rate is not None else 0.0
 
             # 操作多样性因子
@@ -1314,7 +1386,8 @@ class UserBehaviorLearner:
             # 效率因子
             efficiency_metrics = behavior_analysis.get('efficiency_metrics', {})
             if efficiency_metrics:
-                avg_durations = [metrics.get('avg_duration', 60) for metrics in efficiency_metrics.values()]
+                avg_durations = [self._count_or_raise(metrics.get('avg_duration', 60), 'avg_duration')
+                                 for metrics in efficiency_metrics.values()]
                 avg_duration = np.mean(avg_durations)
                 efficiency_score = max(0, 0.2 - (avg_duration - 30) / 300)  # 30秒为基准
             else:
@@ -1339,17 +1412,19 @@ class UserBehaviorLearner:
 
             # 频率因子
             time_patterns = behavior_analysis.get('time_patterns', {})
-            daily_frequency = time_patterns.get('daily_frequency', 0)
-            frequency_score = min(daily_frequency / 5.0, 0.5)  # 每天5次操作为满分
+            daily_frequency = self._count_or_raise(time_patterns.get('daily_frequency', 0), 'daily_frequency')
+            frequency_score = min(daily_frequency / 5.0, 0.5)
 
             # 会话因子
             session_patterns = behavior_analysis.get('session_patterns', {})
-            avg_session_length = session_patterns.get('avg_actions_per_session', 0)
-            session_score = min(avg_session_length / 20.0, 0.3)  # 每会话20次操作为满分
+            avg_session_length = self._count_or_raise(session_patterns.get('avg_actions_per_session', 0), 'avg_actions_per_session')
+            session_score = min(avg_session_length / 20.0, 0.3)
 
             # 持续性因子
             date_range = time_patterns.get('date_range_days', 1)
-            consistency_score = min(profile.total_sessions / date_range, 0.2)
+            if isinstance(date_range, bool) or not isinstance(date_range, (int, float)) or date_range <= 0:
+                raise ValueError(f'date_range_days须正数: {date_range!r}')
+            consistency_score = min(self._count_or_raise(profile.total_sessions, 'total_sessions') / date_range, 0.2)
 
             total_score = time_score * 0.4 + frequency_score + session_score + consistency_score
             return min(max(total_score, 0.0), 1.0)
@@ -1389,7 +1464,7 @@ class UserBehaviorLearner:
                 del self.profile_cache[user_id]
 
             # 清除分析缓存
-            keys_to_remove = [key for key in self.analysis_cache.keys() if key.startswith(f"{user_id}_")]
+            keys_to_remove = [key for key in self.analysis_cache.keys() if isinstance(key,tuple) and key and key[0]==user_id]
             for key in keys_to_remove:
                 del self.analysis_cache[key]
 
@@ -1458,7 +1533,7 @@ class UserBehaviorLearner:
                 if total == 0:
                     return None  # 无反馈不编造0接受率
                 accepted = sum(1 for feedback in self._recommendation_feedback.values()
-                               if feedback.get('is_accepted', False))
+                               if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feedback.get('is_accepted', False)))
                 return accepted / total
             else:
                 return None  # 无反馈数据，接受率未知

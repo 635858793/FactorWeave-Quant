@@ -61,6 +61,9 @@ class StrategyManager:
         self._strategy_cache: Dict[str, Strategy] = {}
         self._cache_lock = threading.RLock()
         self.last_error = None
+        self.last_degraded = None
+        self.last_skipped = 0
+        self.last_conflicts = []
 
         logger.info("策略管理器初始化完成")
 
@@ -119,6 +122,11 @@ class StrategyManager:
                                 strategy_id, owner_id=owner_id or '')
                         except Exception:
                             _cfg = None
+                        if _cfg and (getattr(_cfg,'strategy_id',None) != strategy_id
+                                     or ((_cfg.metadata or {}).get('owner_id') or '') != (owner_id or '')):
+                            del self._strategy_cache[_ck]
+                            self.last_strategy_error = 'strategy_identity_mismatch'
+                            return None
                         if not _cfg or not strict_bool(getattr(_cfg, 'enabled', False)):
                             del self._strategy_cache[_ck]
                             if not _cfg:
@@ -155,6 +163,11 @@ class StrategyManager:
             if not strategy_config:
                 self.last_error = None
                 logger.debug(f"策略配置不存在: {strategy_id}")
+                return None
+            if getattr(strategy_config,'strategy_id',None) != strategy_id or \
+                    ((strategy_config.metadata or {}).get('owner_id') or '') != (owner_id or ''):
+                self.last_strategy_error = 'strategy_identity_mismatch'
+                logger.error(f"策略身份不符拒绝缓存: 请求{strategy_id}/{owner_id} 返回{getattr(strategy_config,'strategy_id',None)}")
                 return None
 
             # 创建 Strategy 对象
@@ -205,25 +218,50 @@ class StrategyManager:
             strategy_configs = strategy_service.get_all_strategy_configs()
             strategies = {}
 
+            _skipped = 0
+            _conflicts = []
             for config in strategy_configs:
-                if (config.metadata.get('owner_id') or '') != (owner_id or ''):
+                _meta = config.metadata if isinstance(getattr(config,'metadata',None), dict) else {}
+                if getattr(config,'metadata',None) is not None and not isinstance(config.metadata, dict):
+                    _skipped += 1
+                    continue  # 单条坏配置隔离,不拖死全表
+                if (_meta.get('owner_id') or '') != (owner_id or ''):
                     continue  # 只列本租户/本地策略, 不跨租户枚举
+                _sid = getattr(config, 'strategy_id', None)
+                if not _sid or not str(_sid).strip():
+                    _skipped += 1
+                    continue
+                if _sid in strategies:
+                    # 同 owner 重复 strategy_id:保留首条,重复计 conflict/
+                    # skipped 并披露 degraded,不静默 last-wins 覆盖
+                    # 启用状态/默认账户(禁用策略不得被重复条复活)
+                    _skipped += 1
+                    _conflicts.append(str(_sid))
+                    continue
                 strategy = Strategy(
-                    strategy_id=config.strategy_id,
-                    name=config.strategy_id,
+                    strategy_id=_sid,
+                    name=_sid,
                     plugin_type=config.plugin_type,
-                    default_account_id=config.metadata.get('default_account_id'),
-                    metadata=__import__('copy').deepcopy(config.metadata or {}),
+                    default_account_id=_meta.get('default_account_id'),
+                    metadata=__import__('copy').deepcopy(_meta),
                     enabled=strict_bool(getattr(config, 'enabled', False)),
-                    owner_id=config.metadata.get('owner_id')
+                    owner_id=_meta.get('owner_id')
                 )
-                strategies[config.strategy_id] = strategy
+                strategies[_sid] = strategy
                 with self._cache_lock:
-                    self._strategy_cache[(owner_id or '', config.strategy_id)] = (__import__('copy').deepcopy(strategy), time.time())
+                    self._strategy_cache[(owner_id or '', _sid)] = (__import__('copy').deepcopy(strategy), time.time())
                     while len(self._strategy_cache) > 512:
                         self._strategy_cache.pop(next(iter(self._strategy_cache)), None)
 
-            self.last_error = None
+            self.last_skipped = _skipped
+            self.last_conflicts = _conflicts
+            self.last_degraded = (
+                f'duplicate_strategy_id:{",".join(_conflicts)}' if _conflicts
+                else (f'skipped_bad_configs:{_skipped}' if _skipped else None))
+            self.last_error = (
+                f'重复strategy_id保留首条,跳过{_skipped}条: {_conflicts}'
+                if _conflicts else
+                (f'跳过{_skipped}条坏配置(metadata非dict)' if _skipped else None))
             logger.debug(f"成功获取 {len(strategies)} 个策略")
             return strategies
 
@@ -254,6 +292,8 @@ class StrategyManager:
 
 
 _strategy_manager_instance: Optional[StrategyManager] = None
+import threading as _threading
+_strategy_manager_lock = _threading.RLock()
 
 
 def get_strategy_manager(service_container=None) -> Optional[StrategyManager]:
@@ -267,23 +307,30 @@ def get_strategy_manager(service_container=None) -> Optional[StrategyManager]:
         StrategyManager: 策略管理器实例，如果未初始化且未提供容器则返回 None
     """
     global _strategy_manager_instance
-
-    if _strategy_manager_instance is not None and not getattr(_strategy_manager_instance, '_disposed', False):
-        return _strategy_manager_instance
-    if _strategy_manager_instance is not None and service_container is None:
-        return None  # 已dispose不返死单例
-
-    if service_container is not None:
-        _strategy_manager_instance = StrategyManager(service_container)
-        logger.info("全局策略管理器实例已创建")
-        return _strategy_manager_instance
-
-    logger.warning("策略管理器未初始化且未提供服务容器")
-    return None
+    with _strategy_manager_lock:
+        if _strategy_manager_instance is not None and not getattr(_strategy_manager_instance, '_disposed', False):
+            if service_container is not None and getattr(
+                    _strategy_manager_instance, 'service_container', None) is not service_container:
+                raise RuntimeError(
+                    'StrategyManager单例已绑其他容器,拒绝静默串绑;先reset再切换')
+            return _strategy_manager_instance
+        if _strategy_manager_instance is not None and service_container is None:
+            return None  # 已dispose不返死单例
+        if service_container is not None:
+            _strategy_manager_instance = StrategyManager(service_container)
+            logger.info("全局策略管理器实例已创建")
+            return _strategy_manager_instance
+        logger.warning("策略管理器未初始化且未提供服务容器")
+        return None
 
 
 def reset_strategy_manager():
     """重置全局策略管理器实例"""
+    global _strategy_manager_instance
+    with _strategy_manager_lock:
+        return _reset_strategy_manager_locked()
+
+def _reset_strategy_manager_locked():
     global _strategy_manager_instance
     if _strategy_manager_instance is not None:
         # HVD-241-P1-A: clear_cache() → dispose() (仅清缓存不解引用, 容器注册的

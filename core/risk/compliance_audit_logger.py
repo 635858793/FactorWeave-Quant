@@ -117,18 +117,68 @@ class AuditRecord:
     # 上下文信息
     context: Dict[str, Any] = field(default_factory=dict)
     request_details: Dict[str, Any] = field(default_factory=dict)
-    
+
+
     # 数据完整性
     checksum: Optional[str] = None
     
     def __post_init__(self):
         """后初始化处理"""
+        import math as _m
+        if not isinstance(self.context, dict) or not isinstance(self.request_details, dict):
+            raise ValueError('AuditRecord context/request_details须dict')
+        self.context = __import__('copy').deepcopy(self.context)
+        self.request_details = __import__('copy').deepcopy(self.request_details)
+        self.compliance_flags = list(self.compliance_flags or [])
+        if self.event_id is not None and not isinstance(self.event_id, str):
+            raise ValueError('event_id须字符串')
+        self.checksum = None  # 外部自带校验和不接受,入账重算
+        from core.bool_parsing import strict_bool as _sb
+        if not isinstance(self.success, bool):
+            # 字符串banana等不得静默False;合法字符串归一,其余拒绝
+            if isinstance(self.success,str) and self.success.strip().lower() in ('true','false','1','0','yes','no'):
+                self.success=_sb(self.success)
+            else:
+                raise ValueError('AuditRecord success须bool')
+        if isinstance(self.event_id,str) and not self.event_id.strip():
+            self.event_id = ''
         if not self.event_id:
             self.event_id = self._generate_event_id()
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError('审计timestamp须为datetime')
+        if isinstance(self.event_type,str):
+            try: self.event_type=EventType(self.event_type)
+            except Exception: raise ValueError(f'未知审计event_type: {self.event_type}')
+        if not isinstance(self.event_type, EventType):
+            raise ValueError('审计event_type须为枚举')
+        if self.approval_timestamp is not None:
+            if not isinstance(self.approval_timestamp, datetime):
+                raise ValueError('approval_timestamp须为datetime')
+            _an=datetime.now(self.approval_timestamp.tzinfo) if getattr(self.approval_timestamp,'tzinfo',None) else datetime.now()
+            if (self.approval_timestamp-_an).total_seconds()>60:
+                raise ValueError('approval_timestamp在未来')
+        if True:
+            _now = datetime.now(self.timestamp.tzinfo) if getattr(self.timestamp,'tzinfo',None) else datetime.now()
+            if (self.timestamp - _now).total_seconds() > 60:
+                raise ValueError('审计时间戳在未来,拒绝落盘')
+        if self.response_time_ms is not None and (isinstance(self.response_time_ms,bool) or not isinstance(self.response_time_ms,(int,float)) or not _m.isfinite(self.response_time_ms) or self.response_time_ms < 0):
+            raise ValueError('response_time_ms须有限非负')
+        if self.data_size is not None and (isinstance(self.data_size,bool) or not isinstance(self.data_size,int) or self.data_size < 0):
+            raise ValueError('data_size须非负整数')
+        if self.symbols is not None:
+            if isinstance(self.symbols,(str,bytes)) or not isinstance(self.symbols,(list,tuple)) or any(not isinstance(x,str) or not x.strip() for x in self.symbols):
+                raise ValueError('symbols须为非空字符串列表')
+            self.symbols = list(self.symbols)
+        for _ctx in (self.context, self.request_details):
+            if _ctx:
+                json.dumps(_ctx, allow_nan=False)  # 非严格JSON拒绝
         
         from core.bool_parsing import strict_bool as _sb
         try: self.success = _sb(self.success)
         except Exception: self.success = False
+        for _f in ('sensitive_data_accessed','requires_approval'):
+            try: setattr(self,_f,_sb(getattr(self,_f)))
+            except Exception: setattr(self,_f,True)  # 非法按需审批/敏感fail-closed
         if not self.checksum:
             self.checksum = self._calculate_checksum()
     
@@ -228,7 +278,15 @@ class ComplianceRuleEngine:
             try:
                 rule_result = rule_func(record)
                 if rule_result:
-                    flags.extend(rule_result if isinstance(rule_result, list) else [rule_result])
+                    if not isinstance(rule_result, list) or not all(
+                            isinstance(f, ComplianceFlag) for f in rule_result):
+                        flags.append(ComplianceFlag(
+                            regulation="INTERNAL",
+                            requirement=f"rule_result_invalid:{rule_name}",
+                            compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
+                            description=f"合规规则返回非list[ComplianceFlag],本记录未完整评估: {type(rule_result).__name__}"))
+                    else:
+                        flags.extend(rule_result)
             except Exception as e:
                 # 规则崩溃不得等于无标志=账面合规, 记CRITICAL未评估标志
                 logger.warning(f"合规规则检查失败 {rule_name}: {e}")
@@ -335,9 +393,20 @@ class ComplianceRuleEngine:
         
         return flags
     
+    _BUILTIN_RULES = frozenset({"data_access_logging", "sensitive_data_protection",
+                                "user_authentication", "data_retention", "access_control"})
+
     def add_custom_rule(self, name: str, rule_func: Callable) -> None:
-        """添加自定义合规规则"""
-        self.rules[name] = rule_func
+        """添加自定义合规规则;内置规则名禁覆盖防账面合规。"""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"规则名无效: {name!r}")
+        if name.strip() in self._BUILTIN_RULES:
+            raise ValueError(f"内置合规规则禁覆盖: {name!r}")
+        if not callable(rule_func):
+            raise ValueError(f"规则须可调用: {rule_func!r}")
+        if name.strip() not in self.rules and len(self.rules) >= 256:
+            raise ValueError("合规规则数超上限256")
+        self.rules[name.strip()] = rule_func
         logger.info(f"添加自定义合规规则: {name}")
 
 class ComplianceAuditLogger:
@@ -356,7 +425,13 @@ class ComplianceAuditLogger:
             db_path: 数据库文件路径
             audit_level: 审计级别
         """
+        self.db_path = db_path
         self.db = UnifiedSQLiteAccess.get_instance(db_path)
+        if isinstance(audit_level,str):
+            try: audit_level=AuditLevel(audit_level)
+            except Exception: raise ValueError(f'未知audit_level: {audit_level}')
+        if not isinstance(audit_level, AuditLevel):
+            raise ValueError('audit_level须为枚举')
         self.audit_level = audit_level
         self.compliance_engine = ComplianceRuleEngine()
 
@@ -380,6 +455,18 @@ class ComplianceAuditLogger:
         self._init_database()
 
         self.logger = logger.bind(module="ComplianceAuditLogger")
+        # 真订阅风险/订单事件:此前从未调用,事件永远不进审计(假覆盖)
+        self.event_subscription_active = False
+        self.event_subscription_error = None
+        try:
+            if self._event_bus is None:
+                raise RuntimeError('event_bus_unavailable')
+            self._subscribe_risk_events()
+            self._subscribe_order_events()
+            self.event_subscription_active = len(self._event_subscriptions) > 0
+        except Exception as _se:
+            self.event_subscription_error = str(_se)
+            self.logger.error(f"审计事件订阅失败(仅手动记录,不得冒充全覆盖): {_se}")
         self.logger.info("合规性审计日志系统初始化完成")
     
     def _init_database(self) -> None:
@@ -440,12 +527,30 @@ class ComplianceAuditLogger:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_event_type ON audit_records (event_type)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_plugin_id ON audit_records (plugin_id)")
 
+    def _subscribe_each(self, pairs):
+        """逐个订阅逐个登记;任一失败回滚退订本批已订阅,不留未登记handler。
+        subscribe回执strict(None=void合法,"false"/False失败)。"""
+        _done = []
+        try:
+            for _evt, _handler in pairs:
+                _receipt = self._event_bus.subscribe(_evt, _handler)
+                if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                        _receipt, none_ok=True):
+                    raise RuntimeError(f'订阅回执失败: {_evt}={_receipt!r}')
+                self._event_subscriptions.append((_evt, _handler))
+                _done.append((_evt, _handler))
+        except Exception:
+            for _evt, _handler in reversed(_done):
+                try:
+                    self._event_bus.unsubscribe(_evt, _handler)
+                except Exception:
+                    pass
+                if (_evt, _handler) in self._event_subscriptions:
+                    self._event_subscriptions.remove((_evt, _handler))
+            raise
+
     def _subscribe_risk_events(self):
-        self._event_bus.subscribe('risk.monitor', self._on_risk_monitor)
-        self._event_bus.subscribe('risk.reduce_position', self._on_risk_reduce_position)
-        self._event_bus.subscribe('risk.stop_trading', self._on_risk_stop_trading)
-        self._event_bus.subscribe('risk.emergency_liquidation', self._on_risk_emergency_liquidation)
-        self._event_subscriptions.extend([
+        self._subscribe_each([
             ('risk.monitor', self._on_risk_monitor),
             ('risk.reduce_position', self._on_risk_reduce_position),
             ('risk.stop_trading', self._on_risk_stop_trading),
@@ -453,18 +558,7 @@ class ComplianceAuditLogger:
         ])
 
     def _subscribe_order_events(self):
-        self._event_bus.subscribe('order.executed', self._on_order_executed)
-        self._event_bus.subscribe('order_submitted_success', self._on_order_submitted_success)
-        self._event_bus.subscribe('order_submitted_failed', self._on_order_submitted_failed)
-        self._event_bus.subscribe('order_filled', self._on_order_filled)
-        self._event_bus.subscribe('order_partially_filled', self._on_order_partially_filled)
-        self._event_bus.subscribe('order_cancelled', self._on_order_cancelled)
-        self._event_bus.subscribe('order_cancel_failed', self._on_order_cancel_failed)
-        self._event_bus.subscribe('order_terminal_state', self._on_order_terminal_state)
-        self._event_bus.subscribe('trading_interface_circuit_breaker', self._on_trading_circuit_breaker)
-        self._event_bus.subscribe('batch_orders_submitted_success', self._on_batch_orders_success)
-        self._event_bus.subscribe('batch_orders_submitted_failed', self._on_batch_orders_failed)
-        self._event_subscriptions.extend([
+        self._subscribe_each([
             ('order.executed', self._on_order_executed),
             ('order_submitted_success', self._on_order_submitted_success),
             ('order_submitted_failed', self._on_order_submitted_failed),
@@ -554,12 +648,13 @@ class ComplianceAuditLogger:
             context={
                 'order_id': getattr(event, 'order_id', ''),
                 'stock_code': getattr(event, 'stock_code', ''),
-                'order_price': getattr(event, 'order_price', 0),
-                'order_quantity': getattr(event, 'order_quantity', 0),
-                'filled_price': getattr(event, 'filled_price', 0),
+                'order_price': getattr(event, 'order_price', None),
+                'order_quantity': getattr(event, 'order_quantity', None),
+                'filled_price': getattr(event, 'filled_price', None),
                 'asset_type': getattr(event, 'asset_type', ''),
                 'account_id': getattr(event, 'account_id', ''),
-                'exchange_order_id': getattr(event, 'exchange_order_id', ''),
+                'exchange_order_id': getattr(event, 'exchange_order_id', None),
+                'simulated': getattr(event, 'simulated', None) is True,
                 'timestamp': str(getattr(event, 'timestamp', ''))
             }
         )
@@ -575,9 +670,10 @@ class ComplianceAuditLogger:
             success=True,
             context={
                 'order_id': getattr(event, 'order_id', ''),
-                'exchange_order_id': getattr(event, 'exchange_order_id', ''),
+                'exchange_order_id': getattr(event, 'exchange_order_id', None),
                 'asset_type': getattr(event, 'asset_type', ''),
-                'account_id': getattr(event, 'account_id', '')
+                'account_id': getattr(event, 'account_id', ''),
+                'simulated': getattr(event, 'simulated', None) is True
             }
         )
         self._log_record(record)
@@ -692,7 +788,10 @@ class ComplianceAuditLogger:
             success=True,
             context={
                 'count': getattr(event, 'count', 0),
-                'order_ids': getattr(event, 'order_ids', [])
+                'order_ids': getattr(event, 'order_ids', []),
+                'simulated': getattr(event, 'simulated', None) is True,
+                'simulated_count': getattr(event, 'simulated_count', None),
+                'partial_count': getattr(event, 'partial_count', None)
             }
         )
         self._log_record(record)
@@ -891,14 +990,47 @@ class ComplianceAuditLogger:
             with self._lock:
                 if getattr(self, '_closed', False):
                     raise RuntimeError("审计日志已关闭,拒绝写入(须重建实例)")
-                if record.event_id and any(r.event_id == record.event_id for r in self._record_cache):
-                    return record.event_id  # 同事件重试去重,不重复append
+                if record.event_id:
+                    _exist=[r for r in self._record_cache if r.event_id==record.event_id]
+                    if _exist:
+                        if _exist[0]._calculate_checksum() != record._calculate_checksum():
+                            raise RuntimeError(f"审计同ID不同内容拒绝假成功: {record.event_id}")
+                        # 未落盘重试须真flush,以落盘结果为准
+                        self._flush_cache()
+                        if any(r.event_id==record.event_id for r in self._record_cache):
+                            raise RuntimeError(f"审计记录落盘失败仍在缓存: {record.event_id}")
+                        return record.event_id
+                # 毒记录预检:不可JSON序列化当场拒绝,不入缓存堵死全部审计
+                try:
+                    json.dumps(record.context, allow_nan=False); json.dumps(record.request_details, allow_nan=False); json.dumps(record.symbols, allow_nan=False)
+                except Exception as _je:
+                    raise ValueError(f"审计context不可序列化拒绝入队: {_je}") from _je
+                # audit_level真生效:BASIC剥离context/request_details明细后落盘
+                if self.audit_level == AuditLevel.BASIC:
+                    record.context = {'audit_level': 'basic_details_stripped'}
+                    record.request_details = {}
                 # 合规性检查
                 compliance_flags = self.compliance_engine.check_compliance(record)
+                if self.audit_level == AuditLevel.COMPREHENSIVE and not record.user_id:
+                    compliance_flags = list(compliance_flags) + [ComplianceFlag(
+                        regulation="INTERNAL", requirement="comprehensive_user_id",
+                        compliance_level=ComplianceLevel.HIGH, mandatory=True,
+                        description="全面审计级别要求每条记录带user_id")]
                 record.compliance_flags = compliance_flags
                 
                 # 重新计算校验和（包含合规标志）
                 record.checksum = record._calculate_checksum()
+                try:
+                    with self._get_connection() as _conn:
+                        _row=_conn.execute('SELECT checksum FROM audit_records WHERE event_id=?',(record.event_id,)).fetchone()
+                    if _row is not None:
+                        if _row[0]==record.checksum:
+                            return record.event_id
+                        raise RuntimeError(f"审计同ID不同内容拒绝假成功: {record.event_id}")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
                 
                 # 缓存记录
                 if self.enable_cache:
@@ -906,10 +1038,10 @@ class ComplianceAuditLogger:
                         self.last_flush_error = "audit_cache_full"
                         raise RuntimeError("审计缓存已满(DB持续故障),拒绝无界增长")
                     self._record_cache.append(record)
-                    if len(self._record_cache) >= self.cache_size:
-                        self._flush_cache()
-                        if any(r.event_id == record.event_id for r in self._record_cache):
-                            raise RuntimeError(f"审计记录落盘失败仍在缓存: {record.event_id}")
+                    # 合规审计同步落盘:仅进缓存返回成功,崩溃丢近千条
+                    self._flush_cache()
+                    if any(r.event_id == record.event_id for r in self._record_cache):
+                        raise RuntimeError(f"审计记录落盘失败仍在缓存: {record.event_id}")
                 else:
                     self._save_record(record)
                 
@@ -1005,8 +1137,14 @@ class ComplianceAuditLogger:
                     except Exception as e:
                         try: cursor.execute('ROLLBACK TO audit_rec'); cursor.execute('RELEASE audit_rec')
                         except Exception: pass
-                        self.logger.error(f"保存缓存记录失败 {record.event_id}: {e}")
-                        _failed.append(record)
+                        _dup=False
+                        try:
+                            _row=cursor.execute('SELECT checksum FROM audit_records WHERE event_id=?',(record.event_id,)).fetchone()
+                            _dup=_row is not None and _row[0]==record.checksum
+                        except Exception: pass
+                        if not _dup:
+                            self.logger.error(f"保存缓存记录失败 {record.event_id}: {e}")
+                            _failed.append(record)
                 conn.commit()
             # 失败记录保留缓存重试,不假装落盘
             self._record_cache = _failed
@@ -1074,12 +1212,13 @@ class ComplianceAuditLogger:
     
     def _is_sensitive_data(self, data_type: str, symbols: List[str] = None) -> bool:
         """判断是否为敏感数据"""
-        sensitive_data_types = [
-            "portfolio", "position", "trade", "account", 
+        sensitive_data_types = {
+            "portfolio", "position", "trade", "account",
             "balance", "pnl", "risk_metrics"
-        ]
-        
-        return data_type.lower() in sensitive_data_types
+        }
+        if not isinstance(data_type, str) or not data_type.strip():
+            return True  # 类型未知按敏感fail-closed
+        return data_type.strip().lower() in sensitive_data_types
     
     def query_records(self, start_time: datetime = None, end_time: datetime = None,
                      user_id: str = None, event_type: EventType = None,
@@ -1098,6 +1237,8 @@ class ComplianceAuditLogger:
         Returns:
             List[Dict[str, Any]]: 审计记录列表
         """
+        if not (isinstance(limit,int) and not isinstance(limit,bool) and limit>0):
+            raise ValueError(f'limit须为正整数: {limit!r}')
         with self._lock:
             self._flush_cache()  # 先落盘,近期记录可查
             # 落盘失败时查询结果不完整, 标记供调用方判读
@@ -1114,7 +1255,9 @@ class ComplianceAuditLogger:
             conditions.append("timestamp <= ?")
             params.append(end_time.isoformat())
         
-        if user_id:
+        if user_id is not None:
+            if not isinstance(user_id, str) or user_id == '':
+                raise ValueError('user_id空过滤拒绝放宽查询')
             conditions.append("user_id = ?")
             params.append(user_id)
         
@@ -1122,7 +1265,9 @@ class ComplianceAuditLogger:
             conditions.append("event_type = ?")
             params.append(event_type.value)
         
-        if plugin_id:
+        if plugin_id is not None:
+            if not isinstance(plugin_id, str) or plugin_id == '':
+                raise ValueError('plugin_id空过滤拒绝放宽查询')
             conditions.append("plugin_id = ?")
             params.append(plugin_id)
         
@@ -1134,8 +1279,11 @@ class ComplianceAuditLogger:
             ORDER BY timestamp DESC
             LIMIT ?
         """
-        limit=min(limit,1000) if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0
-        params.append(limit)
+        if not (isinstance(limit,int) and not isinstance(limit,bool) and limit>0):
+            raise ValueError(f'limit须为正整数: {limit!r}')  # 非法limit不静默返空冒充无记录
+        self.last_query_truncated = limit > 1000
+        limit=min(limit,1000)
+        params.append(limit+1)  # 多取一行判截断
         
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -1156,7 +1304,9 @@ class ComplianceAuditLogger:
                     record_dict['request_details'] = json.loads(record_dict['request_details'])
                 
                 records.append(record_dict)
-            
+            if len(records) > limit:
+                self.last_query_truncated = True
+                records = records[:limit]
             return records
     
     def generate_compliance_report(self, start_time: datetime, end_time: datetime,
@@ -1172,9 +1322,13 @@ class ComplianceAuditLogger:
         Returns:
             Dict[str, Any]: 合规性报告
         """
+        _degraded_reasons = []
+        if not isinstance(start_time, datetime) or not isinstance(end_time, datetime) or end_time < start_time:
+            return {'degraded': True, 'degraded_reasons': ['invalid_time_window'],
+                    'total_events': None, 'pending_records': len(getattr(self,'_record_cache',[]) or []),
+                    'last_flush_error': getattr(self, 'last_flush_error', None)}
         with self._lock:
             self._flush_cache()
-        
         conditions = ["timestamp >= ?", "timestamp <= ?"]
         params = [start_time.isoformat(), end_time.isoformat()]
         
@@ -1252,7 +1406,9 @@ class ComplianceAuditLogger:
                 "regulation_filter": regulation,
                 # 落盘失败的近期记录不在DB内, 报告须披露不完整
                 "degraded": bool(getattr(self, 'last_flush_error', None)
-                                 or self._record_cache),
+                                 or self._record_cache or _degraded_reasons
+                                 or (regulation and not compliance_stats)),
+                "degraded_reasons": _degraded_reasons + (['regulation_no_match'] if regulation and not compliance_stats else []),
                 "pending_records": len(self._record_cache),
                 "last_flush_error": getattr(self, 'last_flush_error', None)
             }
@@ -1269,12 +1425,18 @@ class ComplianceAuditLogger:
         """
         if older_than_days is None:
             older_than_days = self.retention_days
-        if isinstance(older_than_days,bool) or not isinstance(older_than_days,(int,float)) or older_than_days<0:
+        import math as _m
+        if isinstance(older_than_days,bool) or not isinstance(older_than_days,(int,float)) or not _m.isfinite(float(older_than_days)) or older_than_days<0:
             raise ValueError('older_than_days须为非负数')
+        if older_than_days < self.retention_days:
+            raise ValueError(f'保留期下限{self.retention_days}天,普通清理不得提前删除审计')
         
         cutoff_date = datetime.now() - timedelta(days=older_than_days)
         with self._lock:
+            _before = len(self._record_cache)
             self._flush_cache()
+            if getattr(self, 'last_flush_error', None) and self._record_cache:
+                raise OSError(f'审计落盘失败,中止清理保留未落盘记录: {self.last_flush_error}')
             self._record_cache = [r for r in self._record_cache if r.timestamp >= cutoff_date]
         
         with self._get_connection() as conn:
@@ -1336,9 +1498,12 @@ class ComplianceAuditLogger:
     def close(self) -> bool:
         """关闭审计日志记录器; 落盘失败返False不报已关闭"""
         with self._lock:
-            self._unsubscribe_all()
+            _unsub_ok = self._unsubscribe_all()
             self._flush_cache()
             self._closed = True
+            if not _unsub_ok:
+                self.logger.error("审计日志关闭时退订未确认")
+                return False
             if getattr(self, 'last_flush_error', None) or self._record_cache:
                 self.logger.error(
                     f"审计日志关闭时仍有{len(self._record_cache)}条记录未落盘: "
@@ -1347,23 +1512,47 @@ class ComplianceAuditLogger:
             self.logger.info("合规性审计日志系统已关闭")
             return True
 
-    def _unsubscribe_all(self) -> None:
-        for event_type, handler in self._event_subscriptions:
+    def _unsubscribe_all(self) -> bool:
+        _failed = []
+        for event_type, handler in list(self._event_subscriptions):
             try:
-                self._event_bus.unsubscribe(event_type, handler)
+                if self._event_bus.unsubscribe(event_type, handler) is False:
+                    raise RuntimeError('unsubscribe返False')
             except Exception as e:
+                _failed.append((event_type, handler))
                 self.logger.warning(f"取消订阅失败 {event_type}: {e}")
-        self._event_subscriptions.clear()
+        self._event_subscriptions = _failed
+        if _failed:
+            self.last_unsubscribe_error = f'{len(_failed)}项退订失败'
+            return False
+        return True
         self.logger.info(f"已取消所有EventBus订阅")
 
 # 全局审计日志记录器实例
 _audit_logger: Optional[ComplianceAuditLogger] = None
 
+_audit_logger_lock = __import__('threading').Lock()
 def get_audit_logger() -> ComplianceAuditLogger:
     """获取全局审计日志记录器"""
     global _audit_logger
-    if _audit_logger is None or (getattr(_audit_logger, '_closed', False) and not getattr(_audit_logger,'_record_cache',None)):
-        _audit_logger = ComplianceAuditLogger()
+    with _audit_logger_lock:
+        return _get_audit_logger_locked()
+
+def _get_audit_logger_locked() -> ComplianceAuditLogger:
+    global _audit_logger
+    if _audit_logger is None or getattr(_audit_logger, '_closed', False):
+        _old = _audit_logger
+        _audit_logger = ComplianceAuditLogger(
+            db_path=getattr(_old, 'db_path', 'audit_logs.db')) if _old is not None else ComplianceAuditLogger()
+        if _old is not None and getattr(_old, '_record_cache', None):
+            # 关闭失败的待落盘记录转入新实例重试,不永久毒化单例也不丢审计
+            _audit_logger._record_cache = list(_old._record_cache) + list(_audit_logger._record_cache)
+            _audit_logger.last_flush_error = getattr(_old, 'last_flush_error', None)
+            _old._record_cache = []
+            try:
+                _audit_logger._flush_cache()
+            except Exception:
+                pass
     return _audit_logger
 
 def audit_log(event_type: EventType):
@@ -1377,12 +1566,27 @@ def audit_log(event_type: EventType):
         装饰器函数
     """
     def decorator(func):
+        import inspect as _ins
+        if _ins.iscoroutinefunction(func) or _ins.isgeneratorfunction(func) or _ins.isasyncgenfunction(func) or _ins.iscoroutinefunction(getattr(func,'__call__',None)):
+            raise TypeError('audit_log不支持async/生成器函数,拒绝未执行假成功审计')
         def wrapper(*args, **kwargs):
             start_time = datetime.now()
             audit_logger = get_audit_logger()
             
             try:
                 result = func(*args, **kwargs)
+                import inspect as _ins2
+                if _ins2.isawaitable(result) or _ins2.isgenerator(result) or _ins2.isasyncgen(result):
+                    _c = getattr(result, 'close', None)
+                    if callable(_c):
+                        try: _c()
+                        except Exception: pass
+                    raise TypeError('audit_log不支持async/生成器结果,拒绝未执行假成功审计')
+                # 回执 strict 判定:error/status=failed/degraded/False/
+                # 'false' 不记成功;无标记数据载荷/None(void)算成功。
+                # 审计记录失败在下方 except 吞掉,不翻转业务结果。
+                _ok = __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    result, none_ok=True, payload_ok=True)
                 
                 # 记录成功执行
                 response_time = (datetime.now() - start_time).total_seconds() * 1000
@@ -1394,13 +1598,13 @@ def audit_log(event_type: EventType):
                             data_type=kwargs.get('data_type', 'unknown'),
                             user_id=kwargs.get('user_id'),
                             response_time_ms=response_time,
-                            success=True
+                            success=_ok
                         )
                     else:
                         audit_logger._log_record(AuditRecord(
                             event_id="", timestamp=datetime.now(), event_type=event_type,
                             user_id=kwargs.get('user_id'), plugin_id=kwargs.get('plugin_id'),
-                            success=True, response_time_ms=response_time,
+                            success=_ok, response_time_ms=response_time,
                             context={"function": func.__name__}))
                 except Exception as _ae:
                     audit_logger.last_audit_error = str(_ae)  # 审计失败不翻转业务成败

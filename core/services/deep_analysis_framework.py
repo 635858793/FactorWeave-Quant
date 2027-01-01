@@ -35,14 +35,22 @@ class DeepAnalysisFramework:
     - 优化建议
     """
     
+    # 无已知可配置键:任意 config 键拒绝,不忽略报成功
+    _ALLOWED_CONFIG_KEYS = frozenset()
+
     def __init__(self):
         self._coordinator = None
         self._analytics = None
         self._initialized = False
+        self._config = {}
         logger.info("DeepAnalysisFramework 实例已创建")
-    
-    def initialize(self) -> bool:
+
+    def initialize(self, config: Optional[Dict[str, Any]] = None) -> bool:
         """初始化深度分析框架"""
+        if config is not None:
+            if not isinstance(config, dict) or set(config) - self._ALLOWED_CONFIG_KEYS:
+                logger.error(f"DeepAnalysisFramework未知config拒绝: {config!r}")
+                return False
         if self._initialized:
             logger.warning("DeepAnalysisFramework 已经初始化")
             return True
@@ -89,20 +97,11 @@ class DeepAnalysisFramework:
     
     def get_capabilities(self) -> Dict[str, List[str]]:
         """获取框架能力"""
+        _ready = bool(getattr(self,'_initialized',False) or self._coordinator is not None)
         capabilities = {
-            'performance_monitoring': [
-                'system_metrics',
-                'cpu_tracking',
-                'memory_tracking',
-                'thread_monitoring',
-                'ui_performance'
-            ],
+            'performance_monitoring': ['system_metrics','cpu_tracking','memory_tracking','thread_monitoring','ui_performance'] if _ready else [],
             'analytics': [],
-            'alerts': [
-                'performance_alerts',
-                'threshold_alerts',
-                'anomaly_alerts'
-            ]
+            'alerts': ['performance_alerts','threshold_alerts','anomaly_alerts'] if _ready else []
         }
         
         # 添加高级分析能力
@@ -215,7 +214,7 @@ def initialize_deep_analysis_framework(config: Optional[Dict[str, Any]] = None) 
         bool: 初始化是否成功
     """
     framework = get_deep_analysis_framework()
-    return framework.initialize()
+    return framework.initialize(config)
 
 
 def get_framework_status() -> Dict[str, Any]:

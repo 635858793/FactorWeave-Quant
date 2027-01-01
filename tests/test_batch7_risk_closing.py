@@ -29,6 +29,9 @@ def _executor(positions=None, total_assets=100000.0, cash=0.0, mode='paper'):
     ex.service_container.resolve = MagicMock(return_value=mgr)
     ex._acct_mgr = mgr
     ex._account = account
+    ex.repository = MagicMock()
+    ex.repository.get_active_orders = MagicMock(return_value=[])
+    ex.repository.save_order = MagicMock(return_value=True)
     return ex
 
 
@@ -133,7 +136,8 @@ def _validator(account=None, orders=None, live=False):
     from core.trading.order_validator import OrderValidator
     v = OrderValidator.__new__(OrderValidator)
     v._config = {'max_daily_loss_ratio': None, 'max_position_ratio': None,
-                 'live_mode': live}
+                 'live_mode': live,
+                 'trading_mode': 'live' if live else 'paper'}
     v.event_bus = MagicMock()
     mgr = MagicMock()
     mgr.get_account = MagicMock(return_value=account)
@@ -142,7 +146,8 @@ def _validator(account=None, orders=None, live=False):
     repo.query_orders = MagicMock(return_value=orders or [])
     v.service_container = MagicMock()
     v.service_container.try_resolve = MagicMock(
-        side_effect=lambda cls: repo if 'OrderRepository' in str(cls) else mgr)
+        side_effect=lambda cls: repo if 'OrderRepository' in str(cls)
+        else None if 'OrderExecutor' in str(cls) else mgr)
     v.service_container.get_service = MagicMock(return_value=mgr)
     return v
 
@@ -163,9 +168,11 @@ def test_daily_loss_live_fail_closed_paper_warns():
 
 
 def test_daily_loss_equity_change_and_closing_exempt():
-    account = SimpleNamespace(total_assets=90000.0, balance=90000.0,
-                              market_value=0.0,
-                              metadata={'day_start_equity': 100000.0})
+    from core.quant_rules import market_now
+    account = SimpleNamespace(
+        total_assets=90000.0, balance=90000.0, market_value=0.0,
+        metadata={'day_start_equity': 100000.0,
+                  'day_start_date': market_now().strftime('%Y-%m-%d')})
     v = _validator(account=account, live=True)
     r = v._validate_daily_loss_limit(_request())
     assert r.passed is False and r.error_code == 'DAILY_LOSS_LIMIT_EXCEEDED'
@@ -181,11 +188,10 @@ def test_concentration_first_trade_total_assets_denominator():
     from core.risk_monitoring.enhanced_risk_monitor import EnhancedRiskMonitor
     mon = EnhancedRiskMonitor.__new__(EnhancedRiskMonitor)
     mon.config = {}
-    mon._current_positions = []
-    mon._total_assets = 100000.0  # 全现金首笔
-    mon._cash = 100000.0
+    mon.update_portfolio_positions([], total_assets=100000.0, cash=100000.0,
+                                   account_id='acc1')  # 全现金首笔,带身份/新鲜戳
     big = {'stock_code': '600000', 'order_price': 10.0, 'order_quantity': 5000,
-           'order_type': 'buy'}  # 5万/10万=50% > 30%
+           'order_type': 'buy', 'account_id': 'acc1'}  # 5万/10万=50% > 30%
     assert mon.check_order_risk(big)['passed'] is False
     ok = dict(big, order_quantity=2000)  # 20% 放行
     assert mon.check_order_risk(ok)['passed'] is True

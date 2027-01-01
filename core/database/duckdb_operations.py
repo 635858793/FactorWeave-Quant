@@ -316,7 +316,8 @@ class DuckDBOperations:
             )
 
     def delete_kline_data(self, stock_code: str, period: str,
-                          database_path: Optional[str] = None) -> bool:
+                          database_path: Optional[str] = None,
+                          start_date=None, end_date=None) -> bool:
         """
         删除指定股票指定周期的历史K线数据
 
@@ -342,16 +343,14 @@ class DuckDBOperations:
                 return False
 
             with self.connection_manager.get_connection(database_path) as conn:
+                _sql=f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ?"; _params=[stock_code]
                 if frequency:
-                    _cur = conn.execute(
-                        f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ? AND frequency = ?",
-                        [stock_code, frequency]
-                    )
-                else:
-                    _cur = conn.execute(
-                        f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ?",
-                        [stock_code]
-                    )
+                    _sql += " AND frequency = ?"; _params.append(frequency)
+                if start_date:
+                    _sql += " AND timestamp >= ?"; _params.append(str(start_date))
+                if end_date:
+                    _sql += " AND timestamp <= ?"; _params.append(str(end_date) + (' 23:59:59' if len(str(end_date))==10 else ''))
+                _cur = conn.execute(_sql, _params)
                 _row = _cur.fetchone() if hasattr(_cur, 'fetchone') else None
                 if _row is not None and len(_row) == 1 and isinstance(_row[0], int) and _row[0] == 0:
                     logger.warning(f"K线删除零行(无数据): {stock_code}, frequency={frequency}")
@@ -620,8 +619,11 @@ class DuckDBOperations:
             sql_parts.append(f"ORDER BY {col} {direction}")
 
         # 添加LIMIT
-        if query_filter and query_filter.limit:
-            sql_parts.append(f"LIMIT {int(query_filter.limit)}")
+        if query_filter and query_filter.limit is not None:
+            _lim = query_filter.limit
+            if isinstance(_lim,bool) or not isinstance(_lim,int) or not (1 <= _lim <= 200000):
+                raise ValueError(f"limit须为1..200000整数: {_lim!r}")
+            sql_parts.append(f"LIMIT {_lim}")
 
         return " ".join(sql_parts), params
 

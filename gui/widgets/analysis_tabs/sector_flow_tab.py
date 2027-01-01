@@ -50,6 +50,9 @@ class SectorFlowTab(SectorFlowTabPro):
             _t=getattr(self,_n,None)
             if _t is not None: _t.setRowCount(0)
         if hasattr(self,'prediction_text'): self.prediction_text.clear()
+        for _a in ('inflow_label','total_inflow_label','outflow_label','total_outflow_label','net_label','net_flow_label','active_label','activity_label'):
+            _w=getattr(self,_a,None)
+            if _w is not None: _w.setText('--')
     def _update_flow_display(self, results):
         """更新资金流显示;先清旧,缺键不残留冒充当前。"""
         self._clear_stale_display()
@@ -164,16 +167,17 @@ class SectorFlowTab(SectorFlowTabPro):
     def _update_statistics(self, ranking_data):
         """更新统计数据"""
         if not ranking_data:
-            return
-
-        # 计算统计数据
-        total_inflow = sum(max(0, data.get('net_inflow', 0))
-                           for data in ranking_data)
-        total_outflow = sum(abs(min(0, data.get('net_inflow', 0)))
-                            for data in ranking_data)
+            self._clear_stale_display(); return
+        import math as _m
+        _vals=[data.get('net_inflow') for data in ranking_data if isinstance(data,dict)]
+        _vals=[v for v in _vals if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)]
+        if not _vals:
+            self._clear_stale_display(); return
+        total_inflow = sum(max(0, v) for v in _vals)
+        total_outflow = sum(abs(min(0, v)) for v in _vals)
         net_inflow = total_inflow - total_outflow
         active_sectors = len(
-            [data for data in ranking_data if data.get('activity', 0) > 0.6])
+            [data for data in ranking_data if isinstance(data,dict) and isinstance(data.get('activity'),(int,float)) and not isinstance(data.get('activity'),bool) and data.get('activity')==data.get('activity') and data.get('activity', 0) > 0.6])
 
         # 更新显示(两组控件名都写,防键名错位永不刷新停在假0)
         for _attr, _txt in (

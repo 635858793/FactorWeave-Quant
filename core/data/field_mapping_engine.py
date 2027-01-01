@@ -320,7 +320,9 @@ class FieldMappingEngine:
             映射后的数据
         """
         if raw_data.empty:
-            return raw_data
+            _out=raw_data.copy(); _out.attrs=dict(getattr(raw_data,'attrs',{}) or {})
+            _out.attrs.update({'empty':True,'degraded':True,'validation_passed':False})
+            return _out
 
         self.logger.info(f"开始映射 {data_type} 类型的数据，原始字段数: {len(raw_data.columns)}")
 
@@ -362,7 +364,10 @@ class FieldMappingEngine:
         validation_passed = self.validate_mapping_result(mapped_data, data_type)
 
         self.logger.info(f"字段映射完成，映射后字段数: {len(mapped_data.columns)}, 验证通过: {validation_passed}")
-
+        mapped_data.attrs=dict(getattr(mapped_data,'attrs',{}) or {})
+        mapped_data.attrs['validation_passed']=bool(validation_passed)
+        if not validation_passed:
+            mapped_data.attrs['degraded']=True
         return mapped_data
 
     # 已是标准名的字段永不模糊改名 (prev_close->adj_close 类污染)
@@ -590,6 +595,9 @@ class FieldMappingEngine:
                     if float(valid.mean()) < 0.8:
                         return False
                     vals = numeric_data[valid]
+                    import numpy as _np
+                    if not bool(_np.isfinite(vals).all()):
+                        return False
                     if column_name in ('open', 'high', 'low', 'close') and bool((vals <= 0).any()):
                         return False
                     if column_name == 'volume' and bool((vals < 0).any()):

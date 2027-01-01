@@ -30,7 +30,9 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     Args:
         conn: SQLite连接对象
     """
-    conn.execute("PRAGMA journal_mode=WAL")
+    _mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    if not _mode or str(_mode[0]).lower() != 'wal':
+        raise RuntimeError(f"WAL启用失败,实际模式={_mode}")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA cache_size=-64000")
@@ -47,6 +49,11 @@ def create_configured_connection(db_path: str, check_same_thread: bool = False) 
     Returns:
         已配置的SQLite连接对象
     """
+    if not isinstance(check_same_thread, bool):
+        raise ValueError("check_same_thread 须为bool,字符串不反转语义")
     conn = sqlite3.connect(db_path, check_same_thread=check_same_thread)
-    configure_connection(conn)
+    try:
+        configure_connection(conn)
+    except Exception:
+        conn.close(); raise
     return conn

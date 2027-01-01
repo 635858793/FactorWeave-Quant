@@ -713,13 +713,27 @@ class AdaptivePandasStrategy(BaseStrategy):
         return ['open', 'high', 'low', 'close', 'volume']
 
     def initialize_strategy(self, context, parameters=None):
-
         try:
-            if parameters:
-                for param_name, param_value in parameters.items():
-                    if param_name in self.parameters:
-                        self.set_parameter(param_name, param_value)
-            
+            if parameters is None:
+                parameters = {}
+            if not isinstance(parameters, dict):
+                logger.error(f"参数须为dict: {type(parameters).__name__}")
+                return False
+            _unknown = set(parameters) - set(self.parameters)
+            if _unknown:
+                logger.error(f"未知参数拒绝静默忽略: {sorted(map(str, _unknown))}")
+                return False
+            # 整批应用:任一 set_parameter 失败回滚,不半应用冒充成功
+            _snapshot = self.get_parameters_dict()
+            from core.bool_parsing import strict_bool as _sb_set
+            for param_name, param_value in parameters.items():
+                if not _sb_set(self.set_parameter(param_name, param_value)):
+                    for _k, _v in _snapshot.items():
+                        if _k in self.parameters:
+                            self.parameters[_k].value = __import__('copy').deepcopy(_v)
+                    logger.error(f"参数设置失败已回滚: {param_name}={param_value!r}")
+                    return False
+
             logger.info(f"策略初始化成功: {self.name}")
             return True
         except Exception as e:

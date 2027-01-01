@@ -23,7 +23,7 @@ class JITConfigManager:
             config_path: 配置文件路径，默认为config/jit_config.yaml
         """
         if config_path is None:
-            config_path = "config/jit_config.yaml"
+            config_path = str(Path(__file__).resolve().parents[1] / "config" / "jit_config.yaml")  # 锚定仓库根,不随CWD漂移
         
         self.config_path = Path(config_path)
         self._config: Dict[str, Any] = {}
@@ -44,8 +44,11 @@ class JITConfigManager:
                 logger.warning(f"配置文件不存在: {self.config_path}")
                 # 文件已删/失效:旧配置不得继续冒充当前配置
                 self._config = self._get_default_config()
-                self._config['global']['enabled'] = False
+                for _k in ('enabled','cache_enabled','fastmath_enabled','parallel_enabled'):
+                    self._config['global'][_k] = False
                 self._config.setdefault('auto_discovery',{})['enabled']=False
+                self._config.setdefault('monitoring',{})['enabled']=False
+                self._config.setdefault('cache_management',{})['auto_cleanup']=False
                 self._last_fingerprint=None
                 self._last_modified = None
                 self.last_config_error = 'config_missing'
@@ -54,7 +57,11 @@ class JITConfigManager:
             # 检查文件是否被修改
             _st=self.config_path.stat()
             import hashlib as _h
-            _fp=(_st.st_mtime_ns,_st.st_size,_h.sha256(self.config_path.read_bytes()).hexdigest())
+            if _st.st_size>10*1024*1024: raise ValueError('JIT config too large')
+            _hh=_h.sha256()
+            with open(self.config_path,'rb') as _fh:
+                for _chunk in iter(lambda:_fh.read(65536),b''): _hh.update(_chunk)
+            _fp=(_st.st_mtime_ns,_st.st_size,_hh.hexdigest())
             current_modified = _st.st_mtime
             if _fp == getattr(self,'_last_fingerprint',None):
                 return True
@@ -64,18 +71,66 @@ class JITConfigManager:
                 _loaded = yaml.safe_load(f)
                 if not isinstance(_loaded, dict):
                     raise ValueError('JIT config empty/not a mapping')
+                _unknown=set(_loaded)-{'global','auto_discovery','monitoring','cache_management','functions'}
+                if _unknown:
+                    raise ValueError(f'JIT config未知顶层键(拼写?): {sorted(_unknown)}')
+                for _sec in ('global','auto_discovery','monitoring','cache_management'):
+                    if _sec in _loaded and not isinstance(_loaded[_sec],dict):
+                        raise ValueError(f'JIT config section {_sec} must be mapping')
+                _mods=(_loaded.get('auto_discovery') or {}).get('modules')
+                if _mods is not None and (not isinstance(_mods,list) or any(not isinstance(x,dict) for x in _mods)):
+                    raise ValueError('JIT auto_discovery.modules must be list of mappings')
+                _fns=_loaded.get('functions')
+                if _fns is not None and (not isinstance(_fns,list) or any(not isinstance(x,dict) for x in _fns)):
+                    raise ValueError('JIT config functions must be list of mappings')
+                _inner={'global':{'enabled','cache_enabled','fastmath_enabled','parallel_enabled','cache_dir'},
+                        'auto_discovery':{'enabled','modules','scan_interval','exclude_patterns','include_patterns'},
+                        'monitoring':{'enabled','stats_interval','performance_warning_threshold','detailed_logging','log_file'},
+                        'cache_management':{'auto_cleanup','cleanup_interval','max_cache_size','compress_cache','cache_dir'}}
+                for _sec,_allowed in _inner.items():
+                    _d=_loaded.get(_sec)
+                    if isinstance(_d,dict):
+                        _unk=set(_d)-_allowed
+                        if _unk: raise ValueError(f'JIT config {_sec}未知键(拼写?): {sorted(_unk)}')
+                _fn_allowed={'name','module','enabled','category','description','priority','cache','fastmath','parallel','signature','options'}
+                _seen=set()
+                for _fn in _fns or []:
+                    _unk=set(_fn)-_fn_allowed
+                    if _unk: raise ValueError(f'JIT function未知键(拼写?): {sorted(_unk)}')
+                    _nm=_fn.get('name')
+                    if not isinstance(_nm,str) or not _nm.strip(): raise ValueError('JIT function name须非空字符串')
+                    if _nm in _seen: raise ValueError(f'JIT function重名拒绝静默吞: {_nm}')
+                    _seen.add(_nm)
                 from core.bool_parsing import strict_bool as _sb
                 for _sec in ('global','auto_discovery','monitoring','cache_management'):
                     _d = _loaded.get(_sec)
                     if isinstance(_d, dict):
                         for _k in list(_d):
                             if _k in ('enabled','cache_enabled','fastmath_enabled','parallel_enabled','detailed_logging','auto_cleanup','compress_cache'):
-                                try: _d[_k] = _sb(_d[_k])
-                                except Exception: _d[_k] = False
+                                _d[_k] = _sb(_d[_k])  # iter178 垃圾bool静默改False报成功,改整份拒绝
                 for _fn in _loaded.get('functions') or []:
-                    if isinstance(_fn, dict) and 'enabled' in _fn:
-                        try: _fn['enabled'] = _sb(_fn['enabled'])
-                        except Exception: _fn['enabled'] = False
+                    if isinstance(_fn, dict):
+                        for _bk in ('enabled','cache','fastmath','parallel'):
+                            if _bk in _fn: _fn[_bk] = _sb(_fn[_bk])
+                import math as _math
+                _num_rules={('monitoring','stats_interval'):(0,None,True),('monitoring','performance_warning_threshold'):(0,None,False),('cache_management','cleanup_interval'):(0,None,True),('cache_management','max_cache_size'):(0,None,True),('auto_discovery','scan_interval'):(0,None,False)}
+                _ad=_loaded.get('auto_discovery')
+                if isinstance(_ad,dict):
+                    for _pk in ('exclude_patterns','include_patterns'):
+                        if _pk in _ad and (not isinstance(_ad[_pk],list) or len(_ad[_pk])>256 or any(not isinstance(x,str) for x in _ad[_pk])):
+                            raise ValueError(f'JIT auto_discovery.{_pk}须字符串列表')
+                for _fn in _loaded.get('functions') or []:
+                    if 'priority' in _fn and (isinstance(_fn['priority'],bool) or not isinstance(_fn['priority'],(int,float)) or not _math.isfinite(_fn['priority'])):
+                        raise ValueError('JIT function priority须有限数值')
+                    if 'options' in _fn and not isinstance(_fn['options'],dict):
+                        raise ValueError('JIT function options须mapping')
+                for (_sec,_k),(_lo,_hi,_int) in _num_rules.items():
+                    _d=_loaded.get(_sec)
+                    if isinstance(_d,dict) and _k in _d:
+                        _v=_d[_k]
+                        if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _math.isfinite(_v) or _v<=_lo or (_int and int(_v)!=_v):
+                            raise ValueError(f'JIT config {_sec}.{_k}数值非法: {_v!r}')
+                        if _int: _d[_k]=int(_v)
                 self._config = _loaded
             
             self._last_modified = current_modified; self._last_fingerprint=_fp; self.last_config_error=None
@@ -86,8 +141,11 @@ class JITConfigManager:
         except Exception as e:
             logger.error(f"加载配置文件失败: {e}")
             self._config = self._get_default_config()
-            self._config['global']['enabled'] = False
+            for _k in ('enabled','cache_enabled','fastmath_enabled','parallel_enabled'):
+                self._config['global'][_k] = False
             self._config.setdefault('auto_discovery',{})['enabled']=False
+            self._config.setdefault('monitoring',{})['enabled']=False
+            self._config.setdefault('cache_management',{})['auto_cleanup']=False
             self._last_fingerprint=None
             self.last_config_error = str(e)
             return False
@@ -319,6 +377,28 @@ class JITConfigManager:
             bool: 是否成功更新
         """
         try:
+            if not isinstance(updates,dict) or 'name' in updates:
+                logger.warning("update_function_config禁止改名/非dict updates"); return False
+            updates=dict(updates)
+            _allowed={'module','enabled','category','description','priority','cache','fastmath','parallel','signature','options'}
+            _unk=set(updates)-_allowed
+            if _unk:
+                logger.warning(f"update_function_config未知键拒绝(防写坏整份配置): {sorted(_unk)}")
+                return False
+            from core.bool_parsing import strict_bool as _sb
+            for _bk in ('enabled','cache','fastmath','parallel'):
+                if _bk in updates:
+                    try: updates[_bk]=_sb(updates[_bk])
+                    except Exception: return False
+            for _sk in ('module','category','description','signature'):
+                if _sk in updates and not isinstance(updates[_sk], str):
+                    return False
+            import math as _math
+            if 'priority' in updates and (isinstance(updates['priority'],bool)
+                    or not isinstance(updates['priority'],(int,float)) or not _math.isfinite(updates['priority'])):
+                return False
+            if 'options' in updates and not isinstance(updates['options'], dict):
+                return False
             functions = self.get_functions_config()
             
             # 查找并更新函数配置
@@ -401,5 +481,14 @@ class JITConfigManager:
         }
 
 
-# 全局配置管理器实例
-jit_config_manager = JITConfigManager()
+# 全局配置管理器:惰性单例,导入期不读文件
+_jit_config_manager = None
+def get_jit_config_manager():
+    global _jit_config_manager
+    if _jit_config_manager is None:
+        _jit_config_manager = JITConfigManager()
+    return _jit_config_manager
+def __getattr__(name):
+    if name == 'jit_config_manager':
+        return get_jit_config_manager()
+    raise AttributeError(name)

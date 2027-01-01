@@ -39,7 +39,7 @@ def _import_theme_manager():
 class ModernMetricCard(QFrame):
     """现代化指标卡片 - 参考TradingView设计"""
 
-    def __init__(self, title: str, value: str = "0", unit: str = "", color: str = "#3498db", trend: str = "neutral"):
+    def __init__(self, title: str, value: str = "--", unit: str = "", color: str = "#3498db", trend: str = "neutral"):
         super().__init__()
         self.title = title
         self.value = value
@@ -229,7 +229,9 @@ class ModernMetricCard(QFrame):
 
     def update_value(self, value: str, trend: str = "neutral"):
         """更新数值和趋势"""
-        self.value_label.setText(value)
+        _v=str(value).strip() if value is not None else "--"
+        if _v.lower() in ("","nan","none","inf","-inf","+inf"): _v="--"
+        self.value=_v; self.value_label.setText(_v)
         self.trend = trend
         
         # 更新趋势指示器文本

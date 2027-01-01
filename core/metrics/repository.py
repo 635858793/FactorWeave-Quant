@@ -1,4 +1,5 @@
 # core/metrics/repository.py
+import math
 import threading
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional
@@ -13,12 +14,11 @@ from ..database.unified_sqlite_access import UnifiedSQLiteAccess
 
 # 获取项目根目录的绝对路径
 try:
-    PROJECT_ROOT = Path(__file__).resolve().parents[3]
+    PROJECT_ROOT = Path(__file__).resolve().parents[2]
 except IndexError:
     PROJECT_ROOT = Path.cwd()
 
-DB_FILE = PROJECT_ROOT / "db" / "metrics.sqlite"
-DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+DB_FILE = PROJECT_ROOT / "db" / "metrics.sqlite"  # 导入期不建目录,首次使用时建
 
 class MetricsRepository:
     """
@@ -69,26 +69,39 @@ class MetricsRepository:
 
         except Exception as e:
             logger.error(f"数据库初始化失败: {e}")
+            raise  # 坏路径不假成功构造,上抛由调用方处理
 
-    def store_metric(self, metric_name: str, value: float, category: str = None, metadata: Dict = None):
-        """存储单个指标"""
+    @staticmethod
+    def _valid_metric(metric_name, value) -> bool:
+        return (isinstance(metric_name, str) and bool(metric_name.strip())
+                and not isinstance(value, bool) and isinstance(value, (int, float))
+                and math.isfinite(value))
+
+    def store_metric(self, metric_name: str, value: float, category: str = None, metadata: Dict = None) -> bool:
+        """存储单个指标;成功 True/失败 False,NaN/bool/空名拒绝"""
+        if not self._valid_metric(metric_name, value):
+            logger.error(f"存储指标拒绝: name={metric_name!r} value={value!r}")
+            return False
         try:
             timestamp = int(time.time())
             metadata_json = json.dumps(metadata) if metadata else None
-
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO metrics (metric_name, value, timestamp, category, metadata)
-                    VALUES (?, ?, ?, ?, ?)
-                ''', (metric_name, value, timestamp, category, metadata_json))
-
+                cursor.execute(
+                    "INSERT INTO metrics (metric_name, value, timestamp, category, metadata)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (metric_name.strip(), float(value), timestamp, category, metadata_json))
+            return True
         except Exception as e:
             logger.error(f"存储指标失败: {e}")
+            return False
 
     def update_metric(self, metric_id: int, value: float, metadata: Dict = None) -> bool:
         """更新单个指标"""
+        if not self._valid_metric("value", value):
+            logger.error(f"更新指标拒绝坏值: {value!r}")
+            return False
         try:
             timestamp = int(time.time())
             metadata_json = json.dumps(metadata) if metadata else None
@@ -151,6 +164,8 @@ class MetricsRepository:
         Returns:
             指标数据列表
         """
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)  # 负 limit=全表,入口拒绝不吞成 []
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
@@ -302,18 +317,15 @@ class MetricsRepository:
             logger.error(f"获取最新指标失败: {e}")
             return None
 
-    def cleanup_old_data(self, days: int = 30):
-        """清理旧数据"""
-        try:
-            cutoff_time = int(time.time()) - (days * 24 * 3600)
-
-            db = UnifiedSQLiteAccess.get_instance(self.db_path)
-            with db.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute("DELETE FROM metrics WHERE timestamp < ?", (cutoff_time,))
-                deleted_count = cursor.rowcount
-
-                logger.info(f"清理了 {deleted_count} 条旧数据")
-
-        except Exception as e:
-            logger.error(f"清理旧数据失败: {e}")
+    def cleanup_old_data(self, days: int = 30) -> int:
+        """清理旧数据;days 须正整数(负/零会删光),返回删除数"""
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+            raise ValueError(f"days 须为正整数: {days!r}")
+        cutoff_time = int(time.time()) - (days * 24 * 3600)
+        db = UnifiedSQLiteAccess.get_instance(self.db_path)
+        with db.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM metrics WHERE timestamp < ?", (cutoff_time,))
+            deleted_count = cursor.rowcount
+        logger.info(f"清理了 {deleted_count} 条旧数据")
+        return deleted_count

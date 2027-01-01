@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import (
     Qt, pyqtSignal, QTimer, QThread, QMutex, QMutexLocker,
     QPropertyAnimation, QEasingCurve, QParallelAnimationGroup,
-    QDateTime, QTime, QDate, QSize, QSortFilterProxyModel, QAbstractTableModel
+    QDateTime, QTime, QDate, QSize, QSortFilterProxyModel, QAbstractTableModel, QRectF
 )
 from PyQt5.QtGui import (
     QFont, QColor, QPalette, QPixmap, QIcon, QPainter, QBrush, QPen,

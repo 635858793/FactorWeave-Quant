@@ -116,9 +116,8 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
         )
 
     def update_network_config(self, config: 'PluginNetworkConfig') -> bool:
-        """更新网络配置"""
-        # TA-Lib是本地库，不需要网络配置
-        return True
+        """更新网络配置: 本地库无网络配置可应用, 诚实返False(iter169)"""
+        return False
 
     def test_network_connectivity(self) -> bool:
         """测试网络连通性"""
@@ -140,6 +139,27 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
             if not is_valid:
                 raise ValueError(f"参数验证失败: {error_msg}")
 
+            # 身份/时序/数值门(同MACD/RSI插件):未来/重复/非单调索引、bool/NaN/非正价拒绝
+            import pandas as _pd
+            _idx = kline_data.datetime_index
+            if not isinstance(context.symbol, str) or not context.symbol.strip():
+                raise ValueError(f"context.symbol无效拒绝错票标注: {context.symbol!r}")
+            if _idx is None or len(_idx) == 0 or _idx.has_duplicates or not _idx.is_monotonic_increasing:
+                raise ValueError("TA-Lib K线索引空/重复/非单调拒绝计算")
+            if isinstance(_idx, _pd.DatetimeIndex) and _idx.max() > _pd.Timestamp.now(tz=_idx.tz) + _pd.Timedelta(hours=1):
+                raise ValueError("TA-Lib K线含未来时间戳拒绝计算")
+            for _n, _s in (('open', kline_data.open), ('high', kline_data.high),
+                           ('low', kline_data.low), ('close', kline_data.close),
+                           ('volume', kline_data.volume)):
+                if _s.dtype == bool or (_s.dtype == object and any(isinstance(v, bool) for v in _s)):
+                    raise ValueError(f"TA-Lib {_n} bool非法")
+                _arr = _s.values.astype(np.float64)
+                if not np.isfinite(_arr).all():
+                    raise ValueError(f"TA-Lib {_n}含非有限值拒绝计算")
+                if _n != 'volume' and (_arr <= 0).any():
+                    raise ValueError(f"TA-Lib {_n}须正数")
+                if _n == 'volume' and (_arr < 0).any():
+                    raise ValueError("TA-Lib volume须非负")
             # 准备输入数据
             high = kline_data.high.values.astype(np.float64)
             low = kline_data.low.values.astype(np.float64)
@@ -154,6 +174,9 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
 
             # 转换结果格式
             result_df = self._convert_result_to_dataframe(result_data, kline_data.datetime_index, indicator_name)
+            _num = result_df.select_dtypes(include=[np.number])
+            if len(_num.columns) and not np.isfinite(_num.to_numpy(dtype=float)).any():
+                raise ValueError("TA-Lib结果全非有限,拒绝冒充成功")
 
             calculation_time = (time.time() - start_time) * 1000
             self._total_calculation_time += calculation_time
@@ -200,7 +223,7 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
                 return talib.RSI(close, timeperiod=timeperiod)
 
             elif indicator_name == 'BBANDS':
-                timeperiod = params.get('timeperiod', 5)
+                timeperiod = params.get('timeperiod', 20)  # iter169: 与元数据默认一致
                 nbdevup = params.get('nbdevup', 2)
                 nbdevdn = params.get('nbdevdn', 2)
                 matype = params.get('matype', 0)

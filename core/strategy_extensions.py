@@ -182,6 +182,23 @@ class ParameterDef:
     choices: Optional[List[Any]] = None
     required: bool = True
 
+    def __post_init__(self):
+        import math as _m
+        for _n in ('min_value', 'max_value'):
+            _v = getattr(self, _n)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v)):
+                raise ValueError(f"ParameterDef {_n}须有限数值或None: {_v!r}")
+        if self.min_value is not None and self.max_value is not None and self.min_value > self.max_value:
+            raise ValueError("ParameterDef min_value不得大于max_value")
+        if isinstance(self.default_value, float) and not _m.isfinite(self.default_value):
+            raise ValueError(f"ParameterDef default_value须有限: {self.default_value!r}")
+        if self.choices is not None:
+            if not isinstance(self.choices, (list, tuple)):
+                raise ValueError("ParameterDef choices须list")
+            for _c in self.choices:
+                if isinstance(_c, float) and not _m.isfinite(_c):
+                    raise ValueError(f"ParameterDef choices含非有限值: {_c!r}")
+
 @dataclass
 class StrategyInfo:
     """策略信息"""
@@ -216,6 +233,61 @@ class Signal:
     score: Optional[float] = None  # 未校准评分,非概率
     confidence: Optional[float] = None  # 无概率校准恒None
     confidence_calibrated: bool = False
+
+    def __post_init__(self):
+        import math as _m
+        from datetime import datetime as _dt, timedelta as _td
+        if not isinstance(self.symbol, str) or not self.symbol.strip():
+            raise ValueError(f"Signal symbol无效: {self.symbol!r}")
+        if not isinstance(self.signal_type, SignalType):
+            raise ValueError(f"Signal signal_type须枚举: {self.signal_type!r}")
+        for _n, _v in (('strength', self.strength), ('price', self.price)):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v):
+                raise ValueError(f"Signal {_n}须有限数值: {_v!r}")
+        if self.price <= 0:
+            raise ValueError(f"Signal price须正数: {self.price!r}")
+        if not isinstance(self.timestamp, _dt):
+            raise ValueError(f"Signal timestamp须datetime: {self.timestamp!r}")
+        _now = _dt.now(self.timestamp.tzinfo) if self.timestamp.tzinfo else _dt.now()
+        if self.timestamp > _now + _td(minutes=5):
+            raise ValueError(f"Signal timestamp未来拒绝: {self.timestamp!r}")
+        if not isinstance(self.confidence_calibrated, bool):
+            raise ValueError(f"Signal confidence_calibrated须bool: {self.confidence_calibrated!r}")
+        for _n in ('stop_loss', 'take_profit', 'position_size', 'score', 'confidence'):
+            _v = getattr(self, _n)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v)):
+                raise ValueError(f"Signal {_n}须有限数值或None: {_v!r}")
+        # 域校验:越界值不得构造成功冒充可交易信号
+        if not (0.0 <= float(self.strength) <= 1.0):
+            raise ValueError(f"Signal strength须∈[0,1]: {self.strength!r}")
+        if self.volume is not None and (isinstance(self.volume, bool) or not isinstance(self.volume, int) or self.volume < 0):
+            raise ValueError(f"Signal volume须非负整数或None: {self.volume!r}")
+        if self.position_size is not None and float(self.position_size) < 0:
+            raise ValueError(f"Signal position_size须非负: {self.position_size!r}")
+        if self.score is not None and not (-1.0 <= float(self.score) <= 1.0):
+            raise ValueError(f"Signal score须∈[-1,1]: {self.score!r}")
+        if self.confidence is not None and not (0.0 <= float(self.confidence) <= 1.0):
+            raise ValueError(f"Signal confidence须∈[0,1]: {self.confidence!r}")
+        if self.stop_loss is not None and float(self.stop_loss) <= 0:
+            raise ValueError(f"Signal stop_loss须正数: {self.stop_loss!r}")
+        if self.take_profit is not None and float(self.take_profit) <= 0:
+            raise ValueError(f"Signal take_profit须正数: {self.take_profit!r}")
+        _buy = self.signal_type in (SignalType.BUY, SignalType.STRONG_BUY, SignalType.CLOSE_SHORT)
+        _sell = self.signal_type in (SignalType.SELL, SignalType.STRONG_SELL, SignalType.CLOSE_LONG)
+        if _buy:
+            if self.stop_loss is not None and self.stop_loss >= self.price:
+                raise ValueError("买入Signal stop_loss须低于price")
+            if self.take_profit is not None and self.take_profit <= self.price:
+                raise ValueError("买入Signal take_profit须高于price")
+        if _sell:
+            if self.stop_loss is not None and self.stop_loss <= self.price:
+                raise ValueError("卖出Signal stop_loss须高于price")
+            if self.take_profit is not None and self.take_profit >= self.price:
+                raise ValueError("卖出Signal take_profit须低于price")
+        if self.metadata is None:
+            self.metadata = {}
+        elif not isinstance(self.metadata, dict):
+            raise ValueError("Signal metadata须dict")
 
 @dataclass
 class Position:
@@ -337,10 +409,49 @@ class StandardMarketData:
         """从DataFrame创建StandardMarketData，支持20字段标准"""
         if not isinstance(df.index, pd.DatetimeIndex):
             raise ValueError("DataFrame index must be DatetimeIndex")
-
+        if len(df) == 0:
+            raise ValueError("StandardMarketData空表拒绝")
+        if not df.index.is_monotonic_increasing or df.index.has_duplicates:
+            raise ValueError("StandardMarketData索引须严格递增无重复")
+        _now = pd.Timestamp.now(tz=df.index.tz) if df.index.tz is not None else pd.Timestamp.now()
+        if df.index[-1] > _now + pd.Timedelta(days=1):
+            raise ValueError("StandardMarketData未来索引拒绝")
         required_cols = ['open', 'high', 'low', 'close', 'volume']
         if not all(col in df.columns for col in required_cols):
             raise ValueError(f"Missing required columns: {', '.join(set(required_cols) - set(df.columns))}")
+        # 身份列互核:表内身份与声明symbol冲突拒绝错票
+        for _idc in ('symbol', 'code', 'stock_code', 'ts_code'):
+            if _idc in df.columns:
+                _vals = {str(v).strip() for v in df[_idc].dropna().unique()}
+                if len(_vals) != 1:
+                    raise ValueError(f"StandardMarketData身份列{_idc}多值/空拒绝: {_vals!r}")
+                _v = next(iter(_vals))
+                if symbol not in (None, '', 'unknown'):
+                    from core.symbol_identity import symbols_match
+                    if not symbols_match(_v, symbol):
+                        raise ValueError(f"StandardMarketData身份冲突: 表内{_v!r} vs 声明{symbol!r}")
+                elif symbol in (None, '', 'unknown'):
+                    symbol = _v
+        if not isinstance(symbol, str) or not symbol.strip() or symbol == 'unknown':
+            raise ValueError("StandardMarketData symbol未知拒绝编造")
+        # OHLCV数值门:bool/非有限/非正价/负量整批拒绝
+        import numpy as _np
+        for _c in required_cols:
+            _s = df[_c]
+            if _s.dtype == bool or not pd.api.types.is_numeric_dtype(_s):
+                raise ValueError(f"StandardMarketData {_c}须数值列")
+            _arr = _s.to_numpy(dtype=float)
+            if not _np.isfinite(_arr).all():
+                raise ValueError(f"StandardMarketData {_c}含非有限值")
+            if _c != 'volume' and (_arr <= 0).any():
+                raise ValueError(f"StandardMarketData {_c}须正数")
+            if _c == 'volume' and (_arr < 0).any():
+                raise ValueError("StandardMarketData volume须非负")
+        if (df['high'] < df['low']).any() or (df['high'] < df['open']).any() \
+                or (df['high'] < df['close']).any() or (df['low'] > df['open']).any() \
+                or (df['low'] > df['close']).any():
+            raise ValueError("StandardMarketData OHLC关系不一致")
+        df = df.copy()  # 复制防源表活引用毒化
 
         return cls(
             symbol=symbol,
@@ -356,7 +467,7 @@ class StandardMarketData:
             adj_factor=df.get('adj_factor'),
             vwap=df.get('vwap'),
             turnover_rate=df.get('turnover_rate'),
-            data_source=df.get('data_source'),
+            data_source=(str(df['data_source'].iloc[0]) if 'data_source' in df.columns and len(df) and pd.notna(df['data_source'].iloc[0]) else None),
             open_interest=df.get('open_interest'),
             pre_close=df.get('pre_close'),
             change=df.get('change'),
@@ -367,7 +478,7 @@ class StandardMarketData:
             total_share=df.get('total_share'),
             circ_share=df.get('circ_share'),
             trade_date=df.get('trade_date'),
-            list_date=df.get('list_date')
+            list_date=(str(df['list_date'].iloc[0]) if 'list_date' in df.columns and len(df) and pd.notna(df['list_date'].iloc[0]) else None)
         )
 
     def to_dataframe(self) -> pd.DataFrame:
@@ -599,7 +710,12 @@ class IStrategyPlugin(ABC, ModeAwareMixin):
                 elif not isinstance(value, param_def.type):
                     return False, f"Parameter '{param_name}' must be of type {param_def.type.__name__}"
 
-                # 范围检查
+                # 范围检查(NaN/inf边界比较恒False会穿透,先拒边界本身)
+                for _bn, _bv in (('min_value', param_def.min_value), ('max_value', param_def.max_value)):
+                    if _bv is not None and (isinstance(_bv, bool) or not isinstance(_bv, (int, float)) or not _m.isfinite(_bv)):
+                        return False, f"Parameter '{param_name}' {_bn} boundary invalid: {_bv!r}"
+                if isinstance(value, float) and not _m.isfinite(value):
+                    return False, f"Parameter '{param_name}' must be finite"
                 if param_def.min_value is not None and value < param_def.min_value:
                     return False, f"Parameter '{param_name}' must be >= {param_def.min_value}"
                 if param_def.max_value is not None and value > param_def.max_value:
@@ -642,10 +758,17 @@ class StrategyPluginAdapter:
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
         try:
-            # 验证参数
-            is_valid, error_msg = self.plugin.validate_parameters(parameters)
-            if not is_valid:
+            # 验证参数(回执strict:("false",..)字符串真值不得继续初始化)
+            _receipt = self.plugin.validate_parameters(parameters)
+            if not isinstance(_receipt, (tuple, list)) or len(_receipt) != 2:
+                self.logger.error(f"参数验证回执形态非法: {_receipt!r}")
+                self._error_count += 1
+                return False
+            is_valid, error_msg = _receipt
+            from core.bool_parsing import strict_bool as _sbv, is_valid_bool_value as _ivbv
+            if not _ivbv(is_valid) or not _sbv(is_valid):
                 self.logger.error(f"参数验证失败: {error_msg}")
+                self._error_count += 1
                 return False
 
             result = self.plugin.initialize_strategy(context, parameters)
@@ -666,11 +789,22 @@ class StrategyPluginAdapter:
         start_time = time.time()
         self.last_signal_error = None
         try:
+            if hasattr(self.plugin, 'last_signal_error'):
+                self.plugin.last_signal_error = None  # 清陈旧错误防毒化本次成功
             signals = self.plugin.generate_signals(market_data, context)
             _err = getattr(self.plugin, 'last_signal_error', None)
             if _err:
                 self._error_count += 1
                 self.last_signal_error = _err
+                return []
+            if isinstance(signals, (str, bytes)) or not isinstance(signals, (list, tuple)):
+                self._error_count += 1
+                self.last_signal_error = f'plugin_signals_type_invalid:{type(signals).__name__}'
+                return []
+            signals = list(signals)
+            if len(signals) > 10000 or not all(isinstance(x, Signal) for x in signals):
+                self._error_count += 1
+                self.last_signal_error = 'plugin_signals_element_invalid_or_too_many'
                 return []
 
             # 更新统计

@@ -1035,11 +1035,16 @@ class StrategyDevelopmentWorkflow(QWidget):
             
             layout = QVBoxLayout(dialog)
             editor = StrategyCodeEditor(theme_manager=self.theme_manager)
+            # iter169: 载入已有代码, 取消不清空
+            editor.code_editor.setPlainText(self.code_preview.toPlainText())
             layout.addWidget(editor)
-            
-            dialog.exec_()
-            
-            self.code_preview.setPlainText(editor.code_editor.toPlainText())
+            from PyQt5.QtWidgets import QDialogButtonBox
+            _btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            _btns.accepted.connect(dialog.accept)
+            _btns.rejected.connect(dialog.reject)
+            layout.addWidget(_btns)
+            if dialog.exec_() == QDialog.Accepted:
+                self.code_preview.setPlainText(editor.code_editor.toPlainText())
             
         except Exception as e:
             logger.error(f"打开代码编辑器失败: {e}")

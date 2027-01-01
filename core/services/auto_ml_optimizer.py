@@ -9,6 +9,7 @@ import numpy as np
 from dataclasses import dataclass, field
 from enum import Enum
 import copy
+import time
 
 
 class OptimizationMethod(Enum):
@@ -24,26 +25,61 @@ class ObjectiveType(Enum):
 
 @dataclass
 class ParameterSpace:
-    """参数空间定义"""
+    """参数空间定义(构造校验:未知 type/坏界/空类别抛错,不静默 default)"""
     name: str
     type: str
     low: Optional[float] = None
     high: Optional[float] = None
     values: Optional[List[Any]] = None
     default: Any = None
-    
+
+    _TYPES = ('uniform', 'loguniform', 'categorical', 'int_uniform')
+
+    def __post_init__(self):
+        import math as _m
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(f"ParameterSpace name非法: {self.name!r}")
+        if self.type not in self._TYPES:
+            raise ValueError(f"ParameterSpace未知type拒绝静默default: {self.type!r}")
+        if self.type == 'categorical':
+            if not isinstance(self.values, (list, tuple)) or len(self.values) == 0:
+                raise ValueError("categorical values须非空list/tuple")
+            self.values = list(self.values)
+            if self.default is not None and self.default not in self.values:
+                raise ValueError(f"categorical default不在values: {self.default!r}")
+            return
+        for _k, _v in (('low', self.low), ('high', self.high)):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(float(_v)):
+                raise ValueError(f"{self.type} {_k}须有限数: {_v!r}")
+        if not float(self.low) < float(self.high):
+            raise ValueError(f"{self.type} 须low<high: {self.low!r}..{self.high!r}")
+        if self.type == 'loguniform' and float(self.low) <= 0:
+            raise ValueError(f"loguniform low须>0: {self.low!r}")
+        if self.type == 'int_uniform':
+            if int(self.low) != self.low or int(self.high) != self.high:
+                raise ValueError(f"int_uniform界须整数: {self.low!r}..{self.high!r}")
+            self.low, self.high = int(self.low), int(self.high)
+        if self.default is not None and (
+                isinstance(self.default, bool)
+                or not isinstance(self.default, (int, float))
+                or not _m.isfinite(float(self.default))):
+            raise ValueError(f"default须有限数或None: {self.default!r}")
+
     def sample(self, method: str = "random", rng=None) -> Any:
         """从参数空间采样 (own Generator; never reseed global RNG)"""
+        # 构造后被篡改的空间同样拒绝,不静默 default
+        self.__post_init__()
         rng = rng if rng is not None else np.random.default_rng()
         if self.type == "uniform":
             return rng.uniform(self.low, self.high)
         elif self.type == "loguniform":
             return np.exp(rng.uniform(np.log(self.low), np.log(self.high)))
         elif self.type == "categorical":
-            return rng.choice(self.values)
+            return self.values[int(rng.integers(0, len(self.values)))]
         elif self.type == "int_uniform":
-            return int(rng.uniform(self.low, self.high))
-        return self.default
+            return int(rng.integers(self.low, self.high + 1))
+        raise ValueError(f"ParameterSpace未知type: {self.type!r}")
 
 
 @dataclass
@@ -123,6 +159,26 @@ class AutoMLOptimizer:
         n_jobs: int = -1,
         label_horizon: int = 1
     ):
+        # 构造校验:cv/label_horizon bool/inf/截断拒绝,不钳制冒充
+        if isinstance(cv, bool) or (isinstance(cv, (int, float)) and not isinstance(cv, int)) \
+                or (isinstance(cv, int) and not (2 <= cv <= 100)) \
+                or (not isinstance(cv, int) and not callable(getattr(cv, 'split', None))):
+            raise ValueError(f"cv须2..100整数或带split的CV对象: {cv!r}")
+        if isinstance(label_horizon, bool) or not isinstance(label_horizon, int) \
+                or not (0 <= label_horizon <= 1000):
+            raise ValueError(f"label_horizon须0..1000整数: {label_horizon!r}")
+        if not isinstance(method, OptimizationMethod):
+            raise ValueError(f"method须OptimizationMethod: {method!r}")
+        if not isinstance(objective, ObjectiveType):
+            raise ValueError(f"objective须ObjectiveType: {objective!r}")
+        if not isinstance(scoring, str) or not scoring.strip():
+            raise ValueError(f"scoring须非空字符串: {scoring!r}")
+        if random_state is not None and (isinstance(random_state, bool)
+                or not isinstance(random_state, int) or random_state < 0):
+            raise ValueError(f"random_state须非负整数或None: {random_state!r}")
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, int) \
+                or n_jobs == 0 or not (-1 <= n_jobs <= 64):
+            raise ValueError(f"n_jobs须-1或1..64整数: {n_jobs!r}")
         self.algorithm = algorithm
         self.method = method
         self.n_iter = n_iter
@@ -134,13 +190,14 @@ class AutoMLOptimizer:
         # Label horizon (bars) for purge gap: a train label at t reads
         # prices to t+horizon+1 (entry t+1), so CV folds need
         # gap=horizon+1 or train labels peek into the test fold.
-        self.label_horizon = max(0, int(label_horizon))
+        self.label_horizon = label_horizon
         
         if algorithm not in self.SUPPORTED_ALGORITHMS:
             raise ValueError(f'未知algorithm拒绝空空间假成功: {algorithm}')
         if isinstance(n_iter,bool) or not isinstance(n_iter,int) or not 1<=n_iter<=10000:
             raise ValueError('n_iter须1..10000整数')
-        self.param_space = self.SUPPORTED_ALGORITHMS[algorithm]
+        import copy as _copy
+        self.param_space = _copy.deepcopy(self.SUPPORTED_ALGORITHMS[algorithm])
         self.trials: List[Dict[str, Any]] = []
         self.best_score = -float('inf') if objective == ObjectiveType.MAXIMIZE else float('inf')
         self.best_params: Dict[str, Any] = {}

@@ -116,21 +116,58 @@ class RealtimeWriteConfigPanel(QGroupBox):
                 'write_strategy': self.write_strategy_combo.currentText()
             }
 
-    def set_config(self, config: Dict[str, Any]):
-        """设置配置"""
-        from core.bool_parsing import strict_bool as _sb
-        _vals=(int(config.get('batch_size',100)),int(config.get('concurrency',4)),int(config.get('timeout',300)),
-               _sb(config.get('enable_memory_monitor',True),True),_sb(config.get('enable_performance_monitor',True),True),_sb(config.get('enable_quality_monitor',True),True),config.get('write_strategy'))
+    def set_config(self, config: Dict[str, Any]) -> bool:
+        """设置配置:整批校验后应用;未知键/域外/截断/bool/非法策略拒绝,
+        不半应用、不钳制冒充、不 emit,返回 False 并记 last_config_error。"""
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _is_bool
+        _known = {'batch_size', 'concurrency', 'timeout', 'enable_memory_monitor',
+                  'enable_performance_monitor', 'enable_quality_monitor', 'write_strategy'}
+        def _reject(msg):
+            self.last_config_error = msg
+            logger.error(f"实时写入配置拒绝应用: {msg}")
+            return False
+        if not isinstance(config, dict):
+            return _reject(f"config须为dict: {type(config).__name__}")
+        _unknown = set(config) - _known
+        if _unknown:
+            return _reject(f"未知配置键: {sorted(map(str, _unknown))}")
+        _int_spec = {'batch_size': (100, 1, 1000), 'concurrency': (4, 1, 16),
+                     'timeout': (300, 10, 3600)}
+        _vals = {}
+        for _k, (_default, _lo, _hi) in _int_spec.items():
+            _v = config.get(_k, _default)
+            if isinstance(_v, bool) or not isinstance(_v, int) or not (_lo <= _v <= _hi):
+                return _reject(f"{_k}须严格整数[{_lo},{_hi}]: {_v!r}")
+            _vals[_k] = _v
+        for _k in ('enable_memory_monitor', 'enable_performance_monitor',
+                   'enable_quality_monitor'):
+            _v = config.get(_k, True)
+            if not _is_bool(_v):
+                return _reject(f"{_k}须bool: {_v!r}")
+            _vals[_k] = _sb(_v)
+        _strategy = config.get('write_strategy')
+        if _strategy is not None:
+            _options = [self.write_strategy_combo.itemText(i)
+                        for i in range(self.write_strategy_combo.count())]
+            if _strategy not in _options:
+                return _reject(f"write_strategy不在选项{_options}: {_strategy!r}")
+        self.last_config_error = None
         with self.config_lock:
             _ws=[self.batch_size_spinbox,self.concurrency_spinbox,self.timeout_spinbox,self.enable_memory_monitor,self.enable_performance_monitor,self.enable_quality_monitor,self.write_strategy_combo]
             for w in _ws: w.blockSignals(True)
             try:
-                self.batch_size_spinbox.setValue(_vals[0]); self.concurrency_spinbox.setValue(_vals[1]); self.timeout_spinbox.setValue(_vals[2])
-                self.enable_memory_monitor.setChecked(_vals[3]); self.enable_performance_monitor.setChecked(_vals[4]); self.enable_quality_monitor.setChecked(_vals[5])
-                if _vals[6] and self.write_strategy_combo.findText(str(_vals[6]))>=0: self.write_strategy_combo.setCurrentText(str(_vals[6]))
+                self.batch_size_spinbox.setValue(_vals['batch_size'])
+                self.concurrency_spinbox.setValue(_vals['concurrency'])
+                self.timeout_spinbox.setValue(_vals['timeout'])
+                self.enable_memory_monitor.setChecked(_vals['enable_memory_monitor'])
+                self.enable_performance_monitor.setChecked(_vals['enable_performance_monitor'])
+                self.enable_quality_monitor.setChecked(_vals['enable_quality_monitor'])
+                if _strategy is not None:
+                    self.write_strategy_combo.setCurrentText(_strategy)
             finally:
                 for w in _ws: w.blockSignals(False)
         self.on_config_changed()
+        return True
 
 
 class RealtimeWriteControlPanel(QGroupBox):

@@ -41,11 +41,15 @@ def main():
         config_file = input("请输入配置文件路径: ").strip()
         try:
             config = NodeConfig.load_from_file(config_file)
+            if getattr(config,'config_load_error',None):
+                print(f"\n加载配置失败: {config.config_load_error}")
+                sys.exit(1)
             print(f"\n已加载配置: {config_file}")
+        except SystemExit:
+            raise
         except Exception as e:
             print(f"\n加载配置失败: {e}")
-            print("使用默认配置...")
-            config = NodeConfig()
+            sys.exit(1)
     
     elif choice == "3":
         print("\n自定义配置:")

@@ -16,6 +16,15 @@ from loguru import logger
 from core.database.unified_sqlite_access import UnifiedSQLiteAccess
 
 
+
+def _normalize_bool_fields(obj):
+    """bool 注解字段统一 strict_bool:字符串"false"/0 不得按真值复活。"""
+    from core.bool_parsing import strict_bool
+    for _f in obj.__dataclass_fields__.values():
+        if _f.type is bool or _f.type == 'bool':
+            _d = _f.default if isinstance(_f.default, bool) else False
+            setattr(obj, _f.name, strict_bool(getattr(obj, _f.name), default=_d))
+
 @dataclass
 class DuckDBConfigProfile:
     """DuckDB配置配置文件"""
@@ -73,6 +82,9 @@ class DuckDBConfigProfile:
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     created_by: str = "system"
+
+    def __post_init__(self):
+        _normalize_bool_fields(self)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""

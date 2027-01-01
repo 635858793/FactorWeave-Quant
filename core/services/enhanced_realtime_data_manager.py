@@ -128,6 +128,29 @@ class EnhancedRealtimeDataManager:
 
         logger.info("EnhancedRealtimeDataManager 初始化完成，集成 TET 框架，启用 Level-2 缓存和智能降级策略")
 
+    # 键数上限(与既有 _fallback_stats/data_buffers 5000 口径一致):防无界增长 OOM
+    _MAX_KEYS = 5000
+
+    @classmethod
+    def _trim_mapping(cls, mapping, keep_key=None):
+        """淘汰最旧键至上限;keep_key(刚写入)不淘汰。"""
+        while len(mapping) > cls._MAX_KEYS:
+            _victim = next((k for k in mapping if k != keep_key), None)
+            if _victim is None:
+                break
+            mapping.pop(_victim, None)
+
+    def _append_buffer(self, symbol, item):
+        """data_buffers 键数上限淘汰后追加(单键 deque 已有 maxlen=1000)。"""
+        if symbol not in self.data_buffers:
+            # 先淘汰再建键,保证写入后总数 <= 上限
+            while len(self.data_buffers) >= self._MAX_KEYS:
+                self.data_buffers.pop(next(iter(self.data_buffers)), None)
+        else:
+            _buf = self.data_buffers.pop(symbol)
+            self.data_buffers[symbol] = _buf  # 刷新活跃顺序,淘汰最久未活跃
+        self.data_buffers[symbol].append(item)
+
     async def register_realtime_plugin(self, plugin_id: str, plugin: IDataSourcePlugin) -> bool:
         """注册实时插件: 回执真实, 同ID异对象拒绝串绑, 禁用拒绝 (迭代112)"""
         if not isinstance(plugin_id,str) or not plugin_id.strip() or plugin is None:
@@ -647,7 +670,7 @@ class EnhancedRealtimeDataManager:
                     # 添加到缓冲区
                     symbol = standard_data.get('symbol')
                     if symbol:
-                        self.data_buffers[symbol].append(standard_data)
+                        self._append_buffer(symbol, standard_data)
 
                     # 发布事件
                     event = RealtimeDataEvent(realtime_data=standard_data)
@@ -709,7 +732,7 @@ class EnhancedRealtimeDataManager:
 
                 if is_valid:
                     # 添加到缓冲区
-                    self.data_buffers[symbol].append(standard_tick)
+                    self._append_buffer(symbol, standard_tick)
 
                     # 发布事件
                     event = TickDataEvent(tick_data=standard_tick)
@@ -746,7 +769,7 @@ class EnhancedRealtimeDataManager:
 
             if is_valid:
                 # 添加到缓冲区
-                self.data_buffers[symbol].append(standard_level2)
+                self._append_buffer(symbol, standard_level2)
 
                 # 发布事件（使用 RealtimeDataEvent，因为前端期望这个事件类型）
                 # 注意：realtime_data 字典必须包含 symbol 字段，前端从这里获取股票代码
@@ -771,6 +794,7 @@ class EnhancedRealtimeDataManager:
                 self._level2_error_stats[symbol] = {'errors': 0, 'last_error': None}
             self._level2_error_stats[symbol]['errors'] += 1
             self._level2_error_stats[symbol]['last_error'] = str(e)
+            self._trim_mapping(self._level2_error_stats, keep_key=symbol)
     
     async def _process_order_book_data(self, plugin_id: str, symbol: str, order_book: Dict):
         """处理订单簿数据"""
@@ -790,7 +814,7 @@ class EnhancedRealtimeDataManager:
 
             if is_valid:
                 # 添加到缓冲区
-                self.data_buffers[symbol].append(standard_order_book)
+                self._append_buffer(symbol, standard_order_book)
 
                 # 发布事件
                 event = OrderBookEvent(order_book_data=standard_order_book)
@@ -1098,8 +1122,15 @@ class EnhancedRealtimeDataManager:
             return
         with self._cache_lock:
             import copy as _c
+            self._level2_cache.pop(symbol, None)
+            self._cache_timestamps.pop(symbol, None)
             self._level2_cache[symbol] = _c.deepcopy(data)
             self._cache_timestamps[symbol] = datetime.now()
+            while len(self._level2_cache) > self._MAX_KEYS:
+                _victim = next(iter(self._level2_cache))
+                self._level2_cache.pop(_victim, None)
+                self._cache_timestamps.pop(_victim, None)
+            self._trim_mapping(self._cache_timestamps, keep_key=symbol)
             logger.debug(f"缓存更新：{symbol}")
     
     def _record_fallback(self, symbol: str, reason: str):
@@ -1236,6 +1267,7 @@ class EnhancedRealtimeDataManager:
         # 初始化轮询参数
         for symbol in symbols:
             self._poll_intervals[symbol] = max(initial_interval, min_interval)
+            self._trim_mapping(self._poll_intervals, keep_key=symbol)
             # 添加错误计数器
             if not hasattr(self, '_poll_error_counts'):
                 self._poll_error_counts = {}
@@ -1312,6 +1344,8 @@ class EnhancedRealtimeDataManager:
                     
                     # 记录上次轮询时间
                     self._last_poll_times[symbol] = current_time
+                    self._trim_mapping(self._last_poll_times, keep_key=symbol)
+                    self._trim_mapping(getattr(self, '_poll_error_counts', {}), keep_key=symbol)
                     
                     # 检查是否超过最大连续错误次数
                     if consecutive_errors >= max_consecutive_errors:

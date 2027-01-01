@@ -145,7 +145,12 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
                                if key in data.source), "default")
             weight = source_weights.get(weight_key, 0.05)
 
-            confidence = data.score if data.score else 0.0  # 缺失不得补权重
+            if (isinstance(data.score,bool) or not isinstance(data.score,(int,float))
+                    or not math.isfinite(data.score) or data.score<0
+                    or isinstance(data.value,bool) or not isinstance(data.value,(int,float))
+                    or not math.isfinite(data.value)):
+                continue  # 负权重/坏值剔除
+            confidence = min(1.0, data.score)
             adjusted_weight = weight * confidence
 
             # VIX反向处理

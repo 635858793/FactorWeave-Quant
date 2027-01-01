@@ -54,14 +54,14 @@ NODE_HEARTBEAT_TTL_SECONDS = 30.0
 def _node_api_headers(node: "NodeInfo") -> Dict[str, str]:
     """健康探测带 X-API-Key: 节点专属 key 优先, 其次环境 NODE_API_KEY。
     无 key 时不带头, 节点端 fail-closed 回 401/503, 探测失败走降级。"""
-    key = getattr(node, "api_key", None) or os.environ.get("NODE_API_KEY")
+    key = getattr(node, "api_key", None)  # 只用节点专属凭据,共享凭据不发往节点地址
     return {"X-API-Key": key} if key else {}
 
 
 def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool:
     """心跳过期降 inactive (原地改 status), 返回是否刚降级。
     无心跳记录的 active/busy 同样不可信, 一并降级。"""
-    if node.status not in ("active", "busy"):
+    if node.status not in ("active", "busy", "overloaded"):
         return False
     now = now or datetime.now()
     hb = node.last_heartbeat
@@ -70,6 +70,7 @@ def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool
     logger.warning(
         f"节点 {node.node_id} 心跳过期 (last={hb}), {node.status} -> inactive")
     node.status = "inactive"
+    node.expired = True  # 过期降级可同端点心跳/重注册复活,区别于告别墓碑
     return True
 
 
@@ -83,17 +84,18 @@ class NodeInfo:
     node_type: str = "worker"  # master, worker, hybrid
     cpu_count: int = 0
     memory_total: int = 0
-    cpu_usage: float = 0.0
-    memory_usage: float = 0.0
-    task_count: int = 0
+    cpu_usage: float = None
+    memory_usage: float = None
+    task_count: int = None
     last_heartbeat: Optional[datetime] = None
     capabilities: List[str] = None
     created_at: Optional[datetime] = None  # 节点创建时间，用于计算uptime
+    expired: bool = False  # 心跳过期/探活失败降级标记(可复活);告别/禁用不置
     api_key: Optional[str] = None  # 节点 X-API-Key (健康探测/任务下发用, 不序列化外泄)
 
     def __post_init__(self):
         if self.capabilities is None:
-            self.capabilities = ["analysis", "backtest", "optimization"]
+            self.capabilities = []
         if self.created_at is None:
             self.created_at = datetime.now()
 
@@ -287,7 +289,7 @@ class NodeDiscovery:
                     or not (1 <= port <= 65535):
                 logger.warning(f"丢弃非法发现报文 port={port!r}")
                 return
-            caps = message.get('capabilities', ["analysis", "backtest"])
+            caps = message.get('capabilities', [])
             if not isinstance(caps, list) or len(caps) > 32 or not all(
                     isinstance(c, str) and len(c) <= 64 for c in caps):
                 logger.warning("丢弃非法发现报文 capabilities")
@@ -361,8 +363,12 @@ class DistributedTaskScheduler:
                     if (not node.node_id or not node.ip_address or isinstance(node.port,bool)
                         or not isinstance(node.port,int) or not 1<=node.port<=65535
                         or node.status not in ('active','busy','overloaded','inactive','unknown',None,'')
-                        or isinstance(node.task_count,bool) or not isinstance(node.task_count,int) or node.task_count<0
-                        or not _m.isfinite(node.cpu_usage or 0) or not _m.isfinite(node.memory_usage or 0)):
+                        or (node.task_count is not None and (isinstance(node.task_count,bool) or not isinstance(node.task_count,int) or node.task_count<0))
+                        or (node.cpu_usage is not None and (isinstance(node.cpu_usage,bool) or not _m.isfinite(node.cpu_usage)))
+                        or (node.memory_usage is not None and (isinstance(node.memory_usage,bool) or not _m.isfinite(node.memory_usage)))
+                        or (node.cpu_usage is not None and not (0<=node.cpu_usage<=100))
+                        or (node.memory_usage is not None and not (0<=node.memory_usage<=100))
+                        or not isinstance(node.capabilities,list) or len(node.capabilities)>32 or not all(isinstance(c,str) and c in ('data_import','analysis','backtest','optimization','data_processing','ml_training') for c in node.capabilities)):
                         return False
                     node=_cp.deepcopy(node)
                 if node_id and host and port:
@@ -370,59 +376,64 @@ class DistributedTaskScheduler:
                         return False
                     if node_id not in self.nodes and len(self.nodes)>=1000:
                         return False
-            if node is not None:
-                # 方式1: 直接使用NodeInfo对象
-                # 检查节点是否已存在
-                if node.node_id in self.nodes:
-                    # 重注册更新地址/能力 (节点换 IP/端口后旧址失效)
-                    existing = self.nodes[node.node_id]
-                    existing.ip_address = node.ip_address
-                    existing.port = node.port
-                    if node.capabilities:
-                        existing.capabilities = list(node.capabilities)
-                    # 重注册只更新地址/能力:状态与指标以探活/心跳为准,
-                    # 缺省值(unknown/0)不得复活 inactive 或抹掉真实指标
-                    if node.status not in (None,'','unknown'):
-                        existing.status = node.status
-                    if api_key:
-                        existing.api_key = api_key
-                    return True
+            with self._lock:
+                if node is not None:
+                    # 方式1: 直接使用NodeInfo对象
+                    # 检查节点是否已存在
+                    if node.node_id in self.nodes:
+                        # 重注册更新地址/能力 (节点换 IP/端口后旧址失效)
+                        existing = self.nodes[node.node_id]
+                        # 先校验状态转移再改任何字段:被拒重注册不得移动端点/改能力
+                        _revive = existing.status == 'inactive' and getattr(existing, 'expired', False)
+                        if existing.status in ('inactive','disabled') and not _revive and node.status not in (None,'','unknown',existing.status):
+                            return False
+                        existing.ip_address = node.ip_address
+                        existing.port = node.port
+                        if node.capabilities:
+                            existing.capabilities = list(node.capabilities)
+                        if node.status not in (None,'','unknown'):
+                            existing.status = node.status
+                            if existing.status != 'inactive':
+                                existing.expired = False
+                        if api_key:
+                            existing.api_key = api_key
+                        return True
 
-                if api_key and not node.api_key:
-                    node.api_key = api_key
-                self.nodes[node.node_id] = node
-                logger.info(f"添加节点: {node.node_id} ({node.ip_address}:{node.port})")
-            elif node_id and host and port:
-                if node_id in self.nodes:
-                    existing = self.nodes[node_id]
-                    existing.ip_address = host
-                    existing.port = port
-                    # 地址更新不冒充探活成功:保留旧状态/心跳
-                    if api_key:
-                        existing.api_key = api_key
-                    logger.info(f"节点重注册更新地址: {node_id} ({host}:{port})")
-                    return True
+                    if api_key and not node.api_key:
+                        node.api_key = api_key
+                    self.nodes[node.node_id] = node
+                    logger.info(f"添加节点: {node.node_id} ({node.ip_address}:{node.port})")
+                elif node_id and host and port:
+                    if node_id in self.nodes:
+                        existing = self.nodes[node_id]
+                        existing.ip_address = host
+                        existing.port = port
+                        # 地址更新不冒充探活成功:保留旧状态/心跳
+                        if api_key:
+                            existing.api_key = api_key
+                        logger.info(f"节点重注册更新地址: {node_id} ({host}:{port})")
+                        return True
 
-                # 方式2: 从参数构建NodeInfo
-                new_node = NodeInfo(
-                    node_id=node_id,
-                    ip_address=host,
-                    port=port,
-                    status="unknown",
-                    node_type=node_type,
-                    cpu_usage=0.0,
-                    memory_usage=0.0,
-                    task_count=0,
-                    last_heartbeat=datetime.now(),
-                    capabilities=[],  # 待节点申报, 不编造
-                    api_key=api_key
-                )
-                self.nodes[node_id] = new_node
-                logger.info(f"添加节点: {node_id} ({host}:{port})")
-            else:
-                logger.error("添加节点失败: 参数不足")
-                return False
-            return True
+                    # 方式2: 从参数构建NodeInfo
+                    new_node = NodeInfo(
+                        node_id=node_id,
+                        ip_address=host,
+                        port=port,
+                        status="unknown",
+                        node_type=node_type,
+                        cpu_usage=None,
+                        memory_usage=None,
+                        task_count=None,
+                        last_heartbeat=datetime.now(),
+                        capabilities=[],  # 待节点申报, 不编造
+                        api_key=api_key
+                    )
+                    self.nodes[node_id] = new_node
+                    logger.info(f"添加节点: {node_id} ({host}:{port})")
+                else:
+                    logger.error("添加节点失败: 参数不足")
+                    return False
+                return True
         except Exception as e:
             logger.error(f"添加节点失败: {e}")
             return False
@@ -430,11 +441,16 @@ class DistributedTaskScheduler:
     def register_node(self, payload: Dict[str, Any],
                       api_key: str = None) -> NodeInfo:
         """节点注册/重注册 (主控端点调用): 更新地址/能力/心跳。"""
+        if not isinstance(payload, dict):
+            raise ValueError('payload must be object')
         node_id = str(payload.get('node_id') or '').strip()
         host = str(payload.get('host') or payload.get('ip_address') or '').strip()
         port = payload.get('port')
+        _status = str(payload.get('status') or 'unknown').strip().lower()
+        if _status not in ('active','busy','overloaded','unavailable','inactive','disabled','unknown'):
+            raise ValueError(f'unknown node status: {_status}')
         if not node_id or not host or not isinstance(port, int) \
-                or not (1 <= port <= 65535):
+                or isinstance(port, bool) or not (1 <= port <= 65535):
             raise ValueError('node_id/host/port invalid')
         if any(ch in host for ch in '/@:?#[] \\') or len(host) > 253:
             raise ValueError('host invalid')
@@ -453,17 +469,28 @@ class DistributedTaskScheduler:
                         raise ValueError('node registry full')
                 node = NodeInfo(node_id=node_id, ip_address=host, port=port)
                 self.nodes[node_id] = node
+            if (node.ip_address and node.ip_address != host) or (node.port and node.port != port):
+                raise ValueError('node endpoint identity mismatch, admin remove required to move')
+            if node.status == 'disabled' or (node.status == 'inactive' and not getattr(node, 'expired', False)):
+                raise ValueError('node inactive/disabled, heartbeat/register cannot revive')
             node.ip_address = host
             node.port = port
-            node.capabilities = list(caps)
-            node.status = 'active'
+            _known_caps = ('data_import','analysis','backtest','optimization','data_processing','ml_training')
+            node.capabilities = [c for c in caps if c in _known_caps]
+            node.dropped_capabilities = [c for c in caps if c not in _known_caps]
+            if node.dropped_capabilities:
+                logger.warning(f"节点 {node_id} 未知capabilities已过滤披露: {node.dropped_capabilities}")
+            # 自报unavailable/inactive/disabled不得标active复活;缺省unknown不冒充active
+            node.status = _status
+            node.expired = False if _status in ('active','busy','overloaded') else getattr(node, 'expired', False)
             node.last_heartbeat = datetime.now()
-            if api_key:
-                node.api_key = api_key
+            # master/shared key 不落节点记录,防任务下发时扩散到节点地址
             return node
 
     def node_heartbeat(self, payload: Dict[str, Any]) -> bool:
         """心跳: 未知节点返回 False (节点应重新注册)。"""
+        if not isinstance(payload, dict):
+            return False
         node_id = str(payload.get('node_id') or '').strip()
         with self._lock:
             node = self.nodes.get(node_id)
@@ -475,10 +502,32 @@ class DistributedTaskScheduler:
             if 'port' in payload and not (isinstance(port,int) and not isinstance(port,bool) and 1<=port<=65535): return False
             caps = payload.get('capabilities')
             if 'capabilities' in payload and not (isinstance(caps,list) and len(caps)<=32 and all(isinstance(c,str) and len(c)<=64 for c in caps)): return False
-            if host: node.ip_address = host
-            if isinstance(port,int): node.port = port
-            if isinstance(caps,list): node.capabilities = list(caps)
-            if node.status not in ('busy','overloaded'): node.status = 'active'
+            if node.status == 'disabled' or (node.status == 'inactive' and not getattr(node, 'expired', False)):
+                return False
+            if host and node.ip_address and host != node.ip_address: return False
+            if isinstance(port,int) and node.port and port != node.port: return False
+            _status = payload.get('status')
+            if _status is not None:
+                _status = str(_status).strip().lower()
+                if _status not in ('active','busy','overloaded','unavailable','inactive','disabled'):
+                    return False
+            if isinstance(caps,list):
+                _known_caps = ('data_import','analysis','backtest','optimization','data_processing','ml_training')
+                node.capabilities = [c for c in caps if c in _known_caps]
+                node.dropped_capabilities = [c for c in caps if c not in _known_caps]
+                if node.dropped_capabilities:
+                    logger.warning(f"节点 {node_id} 心跳未知capabilities已过滤披露: {node.dropped_capabilities}")
+            if _status in ('unavailable','inactive','disabled'):
+                node.status = _status  # 停机告别心跳:置不可用,不复活
+                node.expired = False
+            elif _status in ('busy','overloaded'):
+                node.status = _status; node.expired = False
+            elif _status == 'active':
+                node.status = 'active'; node.expired = False  # 显式自报active清除busy/overloaded/过期
+            elif node.status in ('unavailable','unknown'):
+                pass  # 裸心跳不复活unavailable/unknown,须显式自报active
+            elif node.status not in ('busy','overloaded'):
+                node.status = 'active'; node.expired = False
             node.last_heartbeat = datetime.now()
             return True
 
@@ -501,9 +550,10 @@ class DistributedTaskScheduler:
     def remove_node(self, node_id: str) -> bool:
         """移除节点:同步注销 bridge 注册表与健康缓存,防移除后仍被路由"""
         removed = False
-        if node_id in self.nodes:
-            del self.nodes[node_id]
-            removed = True
+        with self._lock:
+            if node_id in self.nodes:
+                del self.nodes[node_id]
+                removed = True
         bridge = getattr(self, 'http_bridge', None)
         if bridge is not None and hasattr(bridge, 'remove_node'):
             if node_id in getattr(bridge, 'available_nodes', {}):
@@ -534,8 +584,9 @@ class DistributedTaskScheduler:
                 # Fallback: 使用心跳时间
                 uptime_seconds = (datetime.now() - node.last_heartbeat).total_seconds()
 
-            # 确保uptime不为负数
-            uptime_seconds = max(0, uptime_seconds)
+            _clock_skew = uptime_seconds < 0
+            if _clock_skew or not (hasattr(node,'created_at') and node.created_at) and not node.last_heartbeat:
+                uptime_seconds = None
 
             # 在后台线程中异步更新节点状态（不阻塞）
             self._schedule_node_stats_update(node_id)
@@ -549,7 +600,9 @@ class DistributedTaskScheduler:
                 'cpu_usage_percent': node.cpu_usage,
                 'memory_usage_percent': node.memory_usage,
                 'current_tasks': node.task_count,
-                'uptime_seconds': int(uptime_seconds),
+                'uptime_seconds': int(uptime_seconds) if uptime_seconds is not None else None,
+                'metrics_known': node.cpu_usage is not None and node.memory_usage is not None,
+                'clock_skew': _clock_skew,
                 'last_heartbeat': node.last_heartbeat,
                 'capabilities': __import__('copy').deepcopy(node.capabilities)
             })
@@ -588,21 +641,28 @@ class DistributedTaskScheduler:
         node = self.nodes[node_id]
         if node.status == "discovered":
             return  # 未鉴权候选: 不探活, 更不带 key
+        _ep=(node.ip_address,node.port)
         try:
             import requests
-            url = f"http://{node.ip_address}:{node.port}/api/v1/health"
-            _assert_node_url_safe(url)
-            response = requests.get(
-                url, headers=_node_api_headers(node), timeout=1,
-                allow_redirects=False)
+            url = f"http://{_ep[0]}:{_ep[1]}/api/v1/health"
+            from core.security.url_validator import safe_http_request as _shr
+            _status, _body = _shr(url, headers=_node_api_headers(node),
+                                  timeout=1, mode='lan_ok', max_bytes=1024*1024)
+            class _R:  # 兼容下方 status_code/json 用法
+                status_code = _status
+                def json(self):
+                    import json as _j; return _j.loads(_body.decode('utf-8'))
+            response = _R()
+            if self.nodes.get(node_id) is not node or (node.ip_address,node.port)!=_ep:
+                logger.warning(f"节点 {node_id} 探活期间端点变更,旧响应不刷新端点"); return
             if response.status_code == 200:
                 data = response.json()
                 # 迭代125: 节点自报字段校验,非法整包拒绝且不刷新心跳防毒化调度
                 import math as _m
-                if not isinstance(data, dict) or not all(
+                if not isinstance(data, dict) or data.get('node_id') != node_id or not all(
                         k in data for k in ('status','cpu_percent','memory_percent','active_tasks')):
                     logger.warning(f"节点 {node_id} 健康字段缺失,拒绝更新不刷新心跳")
-                    node.status = 'inactive'
+                    node.status = 'inactive'; node.expired = True
                     return
                 _st = data.get('status')
                 _cpu = data.get('cpu_percent'); _mem = data.get('memory_percent')
@@ -617,7 +677,7 @@ class DistributedTaskScheduler:
                         or (_caps is not None and (not isinstance(_caps,list) or len(_caps)>32
                             or not all(isinstance(c,str) for c in _caps)))):
                     logger.warning(f"节点 {node_id} 健康字段非法,拒绝更新不刷新心跳")
-                    node.status = 'inactive'
+                    node.status = 'inactive'; node.expired = True
                     return
                 node.cpu_usage = float(_cpu)
                 node.memory_usage = float(_mem)
@@ -631,10 +691,10 @@ class DistributedTaskScheduler:
                 return
             logger.warning(
                 f"节点 {node_id} 健康探测 HTTP {response.status_code}, 降 inactive")
-            node.status = 'inactive'
+            node.status = 'inactive'; node.expired = True
         except Exception as e:
             logger.warning(f"节点 {node_id} 健康探测失败 ({type(e).__name__}), 降 inactive")
-            node.status = 'inactive'
+            node.status = 'inactive'; node.expired = True
 
     def test_node_connection(self, node_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -673,6 +733,9 @@ class DistributedTaskScheduler:
                 result = loop.run_until_complete(test())
 
                 _st = result.get('status') if isinstance(result, dict) else None
+                if isinstance(result, dict) and result.get('node_id') != node_id:
+                    node.status = 'inactive'; node.expired = True
+                    return {'success': False, 'error': 'node_id_mismatch', 'node_status': 'inactive'}
                 if result and _st in ('healthy', 'active', 'busy', 'idle', 'online'):
                     response_time = (datetime.now() - start_time).total_seconds() * 1000
                     logger.info(f"节点 {node_id} 连接成功，响应时间: {response_time:.2f}ms")
@@ -694,14 +757,21 @@ class DistributedTaskScheduler:
                 # 真实HTTP请求测试节点健康
                 url = f"http://{node.ip_address}:{node.port}/api/v1/health"
                 # R240-P0: SSRF 校验节点 URL (lan_ok: 允许内网, 拦回环/元数据)
-                _assert_node_url_safe(url)
-                response = requests.get(
-                    url, headers=_node_api_headers(node), timeout=5,
-                    allow_redirects=False)
+                from core.security.url_validator import safe_http_request as _shr
+                _status, _body = _shr(url, headers=_node_api_headers(node),
+                                      timeout=5, mode='lan_ok', max_bytes=1024*1024)
+                class _R:
+                    status_code = _status
+                    def json(self):
+                        import json as _j; return _j.loads(_body.decode('utf-8'))
+                response = _R()
                 response_time = (time.time() - start_time) * 1000
 
                 if response.status_code == 200:
                     health_data = response.json()
+                    if not isinstance(health_data, dict) or health_data.get('node_id') != node_id:
+                        node.status = 'inactive'; node.expired = True
+                        return {'success': False, 'error': 'node_id_mismatch', 'node_status': 'inactive'}
                     node_status = health_data.get('status')
                     if node_status not in ('healthy', 'active', 'busy', 'idle', 'online'):
                         node.status = node_status or 'unknown'
@@ -715,9 +785,10 @@ class DistributedTaskScheduler:
                     node.last_heartbeat = datetime.now()
 
                     # 获取节点能力（第一次测试时）
-                    if 'capabilities' in health_data:
+                    _caps = health_data.get('capabilities')
+                    if isinstance(_caps, list) and len(_caps) <= 32 and all(isinstance(c, str) for c in _caps):
                         if not node.capabilities or node.capabilities == [""]:
-                            node.capabilities = health_data['capabilities']
+                            node.capabilities = list(_caps)
                             logger.info(f"节点 {node_id} 能力已获取: {node.capabilities}")
 
                     return {
@@ -727,14 +798,14 @@ class DistributedTaskScheduler:
                         'capabilities': __import__('copy').deepcopy(node.capabilities)
                     }
                 else:
-                    node.status = 'inactive'
+                    node.status = 'inactive'; node.expired = True
                     return {
                         'success': False,
                         'error': f"HTTP {response.status_code}"
                     }
-            except requests.RequestException as e:
+            except Exception as e:
                 logger.warning(f"节点 {node_id} HTTP测试失败: {e}，节点可能离线")
-                node.status = 'inactive'
+                node.status = 'inactive'; node.expired = True
                 return {
                     'success': False,
                     'error': str(e),
@@ -742,7 +813,7 @@ class DistributedTaskScheduler:
                 }
             except Exception as e:
                 logger.error(f"节点 {node_id} 测试异常: {e}")
-                node.status = 'inactive'
+                node.status = 'inactive'; node.expired = True
                 return {
                     'success': False,
                     'error': str(e),
@@ -919,6 +990,9 @@ class DistributedTaskScheduler:
     def _execute_task_on_node(self, task: DistributedTask, node: NodeInfo):
         """在节点上执行任务 - 使用HTTP Bridge真正分布式执行"""
         try:
+            _reg=self.nodes.get(node.node_id)
+            if node.node_id!="local" and (_reg is None or (_reg.ip_address,_reg.port)!=(node.ip_address,node.port)):
+                raise RuntimeError('节点端点已变更/已移除,拒绝派发防串址')
             is_local = node.node_type == "local" or node.node_id == "local"
             # 使用HTTP Bridge进行真正的分布式执行
             if not is_local and self.http_bridge and hasattr(self.http_bridge, '_execute_distributed'):
@@ -1490,6 +1564,8 @@ class DistributedService:
                         self.rfile.read(length) or b'{}')
                 except Exception:
                     return self._reply(400, {'error': 'bad json'})
+                if not isinstance(payload, dict):
+                    return self._reply(400, {'error': 'payload must be object'})
                 if self.path == '/api/v1/nodes/register':
                     try:
                         node = service.task_scheduler.register_node(
@@ -1497,7 +1573,7 @@ class DistributedService:
                     except ValueError as e:
                         return self._reply(400, {'error': str(e)})
                     return self._reply(200, {
-                        'node_id': node.node_id, 'status': 'registered'})
+                        'node_id': node.node_id, 'status': node.status})
                 if self.path == '/api/v1/nodes/heartbeat':
                     if service.task_scheduler.node_heartbeat(payload):
                         return self._reply(200, {'status': 'ok'})
@@ -1889,8 +1965,8 @@ class DistributedService:
             required_capabilities = requirements.get('capabilities', [])
             if required_capabilities:
                 node_capabilities = node.capabilities or []
-                # 检查节点是否支持任一所需能力（更灵活的匹配）
-                has_capability = any(cap in node_capabilities for cap in required_capabilities)
+                # 必需能力须全部具备,任一匹配会把导入任务派给无导入能力节点
+                has_capability = all(cap in node_capabilities for cap in required_capabilities)
                 if not has_capability:
                     logger.debug(f"节点 {node.node_id} 缺少能力: 需要{required_capabilities}, 有{node_capabilities}")
                     continue

@@ -77,7 +77,10 @@ def test_ai_drawdown_not_dominated_by_high_price_stock():
 
 def test_concentration_more_stocks_lower_risk():
     svc = _risk_service([])
-    svc._get_sector_data = lambda stocks: []
+    # 行业数据齐全(每股一行业等权);缺失时按最高风险1.0不比较分散度
+    svc._get_sector_data = lambda stocks: [
+        {'sector': f'S{i}', 'weight': 1.0 / len(stocks)}
+        for i in range(len(stocks))]
     from unittest.mock import MagicMock
     few = svc._assess_concentration_risk(['A', 'B'], MagicMock())
     many = svc._assess_concentration_risk([f'S{i}' for i in range(20)], MagicMock())
@@ -90,14 +93,19 @@ def test_rebalance_daily_differs_from_buy_hold_and_weights_actual():
     idx = pd.bdate_range('2024-01-01', periods=3)
     a = pd.Series([100.0, 200.0, 100.0], index=idx, name='A')
     b = pd.Series([100.0, 100.0, 200.0], index=idx, name='B')
-    hold, _, w_hold = S._simulate_sleeves([a, b], 100.0, 'none')
-    daily, _, w_daily = S._simulate_sleeves([a, b], 100.0, 'daily')
+    zero_cost = dict(commission_pct=0.0, slippage_pct=0.0, min_commission=0.0,
+                     stamp_tax_pct=0.0, transfer_fee_pct=0.0)
+    hold, _, w_hold = S._simulate_sleeves([a, b], 100.0, 'none', **zero_cost)
+    daily, _, w_daily = S._simulate_sleeves([a, b], 100.0, 'daily', **zero_cost)
     assert hold.iloc[-1] == pytest.approx(150.0)
     assert daily.iloc[-1] == pytest.approx(187.5)  # 每日回等权: 150->75/75->37.5+150
     assert w_hold['A'] == pytest.approx(1 / 3)  # 实际漂移权重非 1/2
     assert sum(w_daily.values()) == pytest.approx(1.0)
     with pytest.raises(ValueError):
-        S._simulate_sleeves([a, b], 100.0, 'weekly')
+        S._simulate_sleeves([a, b], 100.0, 'weekly', **zero_cost)
+    # 默认成本口径下再平衡净值低于零成本(换手成本真扣)
+    daily_cost, _, _ = S._simulate_sleeves([a, b], 100.0, 'daily')
+    assert daily_cost.iloc[-1] < daily.iloc[-1]
 
 
 def test_money_manager_state_actually_scales():

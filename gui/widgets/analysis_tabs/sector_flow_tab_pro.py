@@ -415,15 +415,15 @@ class SectorFlowTabPro(BaseAnalysisTab):
         advanced_group = QGroupBox("高级选项")
         advanced_layout = QVBoxLayout(advanced_group)
 
-        self.enable_prediction_cb = QCheckBox("启用流向预测")
+        self.enable_prediction_cb = QCheckBox("启用流向预测（未接入）"); self.enable_prediction_cb.setEnabled(False)
         self.enable_prediction_cb.setChecked(True)
         advanced_layout.addWidget(self.enable_prediction_cb)
 
-        self.enable_alerts_cb = QCheckBox("启用异常预警")
+        self.enable_alerts_cb = QCheckBox("启用异常预警（未接入）"); self.enable_alerts_cb.setEnabled(False)
         self.enable_alerts_cb.setChecked(True)
         advanced_layout.addWidget(self.enable_alerts_cb)
 
-        self.auto_refresh_cb = QCheckBox("自动刷新")
+        self.auto_refresh_cb = QCheckBox("自动刷新（未接入）"); self.auto_refresh_cb.setEnabled(False)
         advanced_layout.addWidget(self.auto_refresh_cb)
 
         layout.addWidget(advanced_group)
@@ -686,10 +686,59 @@ class SectorFlowTabPro(BaseAnalysisTab):
                         names.add(item.text(0))
         return names
 
+    @staticmethod
+    def _finite_or_none(value):
+        """缺失/NaN/inf/bool/解析失败 -> None(未评估),不填0判方向。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            _f = float(value)
+        except (TypeError, ValueError):
+            return None
+        import math as _m
+        return _f if _m.isfinite(_f) else None
+
+    @staticmethod
+    def _df_attrs_unusable(df):
+        """df.attrs 带 error/degraded/stale/partial 时数据不可判方向。"""
+        _attrs = getattr(df, 'attrs', None) or {}
+        if _attrs.get('error'):
+            return True
+        try:
+            from core.bool_parsing import strict_bool as _sb
+            return bool(_sb(_attrs.get('degraded')) or _sb(_attrs.get('stale'))
+                        or _sb(_attrs.get('partial')))
+        except Exception:
+            return True
+
+    def _process_stock_data_to_sector_monitor(self, sector_data_list):
+        """iter178: 此前调用不存在方法回退恒死;基本面表无板块资金流字段时
+        明示未评估返空,不编造板块监控数据。"""
+        if not sector_data_list:
+            return []
+        _out=[]
+        for _df in sector_data_list:
+            try:
+                if self._df_attrs_unusable(_df):
+                    _out.append({'sector_name': '未评估', 'flow_status': '未评估',
+                                 'main_net_inflow': None})
+                    continue
+                _cols=set(getattr(_df,'columns',[]))
+                if not ({'sector','sector_name','板块'} & _cols):
+                    continue
+                for _,_row in _df.iterrows():
+                    _out.append(dict(_row))
+            except Exception:
+                continue
+        if not _out:
+            logger.info("基本面数据无板块字段,板块监控未评估(不编造)")
+        return _out
+
     def _process_new_sector_flow_data(self, ranking_data):
         """处理新的SectorDataService返回的数据"""
         try:
             monitor_data = []
+            _unusable = self._df_attrs_unusable(ranking_data)
 
             for _, row in ranking_data.iterrows():
                 # R254-P3: 字段映射兼容双插件 (插件仅提供净流入口径, 无流入/流出拆分)
@@ -697,30 +746,24 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 #     change_percent / super_large_net_inflow / ... / timestamp
                 #   - eastmoney_plugin (plugins/data_sources/stock/eastmoney_plugin.py:1239-1253):
                 #     change_pct / super_large_net_inflow / ... (无 timestamp)
-                _mni = row.get('main_net_inflow')
-                try:
-                    _mni = float(_mni)
-                    if _mni != _mni or _mni in (float('inf'), float('-inf')):
-                        _mni = None
-                except (TypeError, ValueError):
-                    _mni = None
+                _mni = None if _unusable else self._finite_or_none(row.get('main_net_inflow'))
                 sector_data = {
                     'sector_id': row.get('sector_id', row.get('sector_code', '')),
                     'sector_name': row.get('sector_name', ''),
                     'main_net_inflow': _mni,
-                    'super_large_inflow': row.get('super_large_net_inflow', 0),
-                    'super_large_outflow': 0,  # 数据源无流入/流出拆分, 恒置 0
-                    'large_inflow': row.get('large_net_inflow', 0),
-                    'large_outflow': 0,  # 数据源无流入/流出拆分, 恒置 0
-                    'medium_inflow': row.get('medium_net_inflow', 0),
-                    'medium_outflow': 0,  # 数据源无流入/流出拆分, 恒置 0
-                    'small_inflow': row.get('small_net_inflow', 0),
-                    'small_outflow': 0,  # 数据源无流入/流出拆分, 恒置 0
-                    'stock_count': 0,  # 插件无该字段来源, 恒置 0
-                    'avg_change_percent': row.get('change_pct', row.get('change_percent', 0)),  # 兼容双插件
-                    'turnover_rate': 0,  # 插件无该字段来源, 恒置 0
-                    'ranking': 0,  # 插件无该字段来源, 恒置 0
-                    'trade_date': row.get('timestamp', row.get('trade_date', '')),
+                    'super_large_inflow': row.get('super_large_net_inflow'),
+                    'super_large_outflow': None,
+                    'large_inflow': row.get('large_net_inflow'),
+                    'large_outflow': None,
+                    'medium_inflow': row.get('medium_net_inflow'),
+                    'medium_outflow': None,
+                    'small_inflow': row.get('small_net_inflow'),
+                    'small_outflow': None,
+                    'stock_count': None,
+                    'avg_change_percent': row.get('change_pct', row.get('change_percent')),
+                    'turnover_rate': None,
+                    'ranking': None,
+                    'trade_date': row.get('as_of') or row.get('trade_date'),
                     'update_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 }
 
@@ -729,7 +772,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 abs_main_inflow = abs(sector_data['main_net_inflow']) if sector_data['main_net_inflow'] is not None else None
                 if abs_main_inflow is None:
                     sector_data['flow_strength'] = None
-                    sector_data['flow_status'] = '未知'
+                    sector_data['flow_status'] = '未评估'
                     monitor_data.append(sector_data)
                     continue
                 if abs_main_inflow >= 100000000:  # >=1亿
@@ -980,20 +1023,22 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
                     monitor_data = []
 
+                    _unusable = self._df_attrs_unusable(sector_flow_df)
                     for _, row in sector_flow_df.head(10).iterrows():
-                        # 获取板块名称
                         sector_name = str(row.get('板块', '未知板块'))
-
-                        # 获取净流入金额
-                        net_inflow_str = str(row.get('今日主力净流入-净额', '0'))
-                        net_inflow = self._parse_money_amount(net_inflow_str)
-
-                        # 获取净流入占比
-                        net_ratio_str = str(row.get('今日主力净流入-净占比', '0%'))
-                        net_ratio = self._parse_percentage(net_ratio_str)
+                        _raw_inflow = row.get('今日主力净流入-净额')
+                        net_inflow = (None if _unusable or _raw_inflow is None
+                                      else self._parse_money_amount(_raw_inflow))
+                        _raw_ratio = row.get('今日主力净流入-净占比')
+                        net_ratio = (None if _raw_ratio is None
+                                     else self._parse_percentage(_raw_ratio))
                         if net_inflow is None:
+                            monitor_data.append({
+                                'time': datetime.now().strftime('%H:%M:%S'),
+                                'sector': sector_name, 'event': '未评估',
+                                'amount': None, 'impact': '未评估',
+                                'status': '未评估', 'ratio': net_ratio})
                             continue
-                        net_ratio = net_ratio if net_ratio is not None else 0
 
                         # 判断事件类型和影响程度
                         if abs(net_inflow) > 100000000:  # 1亿以上
@@ -1006,8 +1051,8 @@ class SectorFlowTabPro(BaseAnalysisTab):
                             event = '小额流入' if net_inflow > 0 else '小额流出'
                             impact = '低'
 
-                        # 判断活跃状态
-                        status = '活跃' if abs(net_inflow) > 10000000 and abs(net_ratio) > 1 else '一般'
+                        status = ('活跃' if abs(net_inflow) > 10000000
+                                  and net_ratio is not None and abs(net_ratio) > 1 else '一般')
 
                         monitor_data.append({
                             'time': datetime.now().strftime('%H:%M:%S'),
@@ -1039,23 +1084,36 @@ class SectorFlowTabPro(BaseAnalysisTab):
             return []
 
     def _parse_money_amount(self, amount_str):
-        """解析金额字符串"""
+        """解析金额;缺失/NaN/bool/解析失败返None(未评估)"""
+        if amount_str is None or isinstance(amount_str, bool):
+            return None
         try:
-            amount_str = str(amount_str).replace(',', '').replace(' ', '')
-            if '万' in amount_str:
-                return float(amount_str.replace('万', '')) * 10000
-            elif '亿' in amount_str:
-                return float(amount_str.replace('亿', '')) * 100000000
+            if isinstance(amount_str, (int, float)):
+                return self._finite_or_none(amount_str)
+            _s = str(amount_str).replace(',', '').replace(' ', '')
+            if not _s or _s.lower() in ('nan', 'none', '--', '-'):
+                return None
+            if '万' in _s:
+                return self._finite_or_none(float(_s.replace('万', '')) * 10000)
+            elif '亿' in _s:
+                return self._finite_or_none(float(_s.replace('亿', '')) * 100000000)
             else:
-                return float(amount_str)
+                return self._finite_or_none(float(_s))
         except (ValueError, TypeError) as e:
             logger.debug(f"金额解析失败: {amount_str}, {e}")
             return None
 
     def _parse_percentage(self, percent_str):
-        """解析百分比字符串"""
+        """解析百分比;缺失/NaN/bool/解析失败返None(未评估)"""
+        if percent_str is None or isinstance(percent_str, bool):
+            return None
         try:
-            return float(str(percent_str).replace('%', ''))
+            if isinstance(percent_str, (int, float)):
+                return self._finite_or_none(percent_str)
+            _s = str(percent_str).replace('%', '').strip()
+            if not _s or _s.lower() in ('nan', 'none', '--', '-'):
+                return None
+            return self._finite_or_none(float(_s))
         except (ValueError, TypeError) as e:
             logger.debug(f"百分比解析失败: {percent_str}, {e}")
             return None
@@ -1141,7 +1199,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 sector_id = 'BK0001'
 
             trend_df = self.get_sector_historical_trend(sector_id, period=30)
-            if trend_df is not None and not trend_df.empty:
+            if trend_df is not None and not trend_df.empty and not self._df_attrs_unusable(trend_df):
                 inflow_col = next(
                     (c for c in ('main_net_inflow', '主力净流入', 'net_inflow', '净流入')
                      if c in trend_df.columns), None)
@@ -1159,13 +1217,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
             series = []
             for item in ranking:
                 if isinstance(item, dict):
-                    try:
-                        _v = float(item.get('net_inflow', item.get('main_net_inflow')))
-                        import math as _m
-                        if _m.isfinite(_v):
-                            series.append(_v)  # 缺失/非有限剔除不填0冒充平盘
-                    except (ValueError, TypeError):
-                        continue
+                    _v = self._finite_or_none(item.get('net_inflow', item.get('main_net_inflow')))
+                    if _v is not None:
+                        series.append(_v)  # 缺失/非有限剔除不填0冒充平盘
             if series:
                 return series
         return []
@@ -1185,11 +1239,8 @@ class SectorFlowTabPro(BaseAnalysisTab):
         import math as _m
         _clean = []
         for _v in list(values):
-            try:
-                _fv = float(_v)
-            except (TypeError, ValueError):
-                continue
-            if _m.isfinite(_fv):
+            _fv = self._finite_or_none(_v)
+            if _fv is not None:
                 _clean.append(_fv)
         _dropped = len(list(values)) - len(_clean)
         if len(_clean) < 10:
@@ -1206,7 +1257,8 @@ class SectorFlowTabPro(BaseAnalysisTab):
                            for i in range(1, horizon + 1)]
 
         # 预测方向: 预测末值相对当前 EWMA 均线的升降
-        direction = 'up' if forecast_values[-1] >= last else 'down'
+        direction = ('up' if forecast_values[-1] > last
+                     else 'down' if forecast_values[-1] < last else 'flat')
 
         if not (_m.isfinite(last) and _m.isfinite(slope)):
             return {'insufficient': True, 'message': '预测非有限, 不编造方向',
@@ -1235,8 +1287,10 @@ class SectorFlowTabPro(BaseAnalysisTab):
     def _format_flow_prediction(self, prediction):
         """将结构化预测结果渲染为可读文本"""
         try:
-            direction_text = {'up': '上行', 'down': '下行'}.get(
-                prediction.get('direction', ''), '震荡')
+            if prediction.get('insufficient') or not prediction.get('direction'):
+                return "板块资金流预测: 未评估(数据不足/缺失,不判方向)"
+            direction_text = {'up': '上行', 'down': '下行', 'flat': '基本平衡'}.get(
+                prediction.get('direction', ''), '未评估')
             lines = [
                 "# 板块资金流预测报告",
                 f"预测模型: {prediction.get('model', 'ewma_trend')} (EWMA 趋势外推)",
@@ -1401,27 +1455,16 @@ class SectorFlowTabPro(BaseAnalysisTab):
             if fund_flow_data and 'sector_flow_rank' in fund_flow_data:
                 df = fund_flow_data['sector_flow_rank']
 
-                if not df.empty:
-                    # 分析流入和流出板块
+                if not df.empty and not self._df_attrs_unusable(df):
                     inflow_sectors = []
                     outflow_sectors = []
 
                     for _, row in df.iterrows():
                         sector_name = row.get('板块', row.get('sector_name', '未知板块'))
-                        net_inflow = row.get('今日主力净流入-净额', row.get('main_net_inflow', 0))
-
-                        # 处理数值
-                        if isinstance(net_inflow, str):
-                            try:
-                                if '万' in net_inflow:
-                                    net_inflow = float(net_inflow.replace('万', '')) * 10000
-                                elif '亿' in net_inflow:
-                                    net_inflow = float(net_inflow.replace('亿', '')) * 100000000
-                                else:
-                                    net_inflow = float(net_inflow)
-                            except (ValueError, TypeError) as e:
-                                logger.debug(f"净流入解析失败: {e}")
-                                net_inflow = 0
+                        _raw = row.get('今日主力净流入-净额', row.get('main_net_inflow'))
+                        net_inflow = self._parse_money_amount(_raw)
+                        if net_inflow is None:
+                            continue  # 未评估不判流入/流出方向
 
                         # 分类流入和流出板块
                         if net_inflow > 10000000:  # 1000万以上算显著流入
@@ -1549,38 +1592,23 @@ class SectorFlowTabPro(BaseAnalysisTab):
             if fund_flow_data and 'sector_flow_rank' in fund_flow_data:
                 df = fund_flow_data['sector_flow_rank']
 
-                if not df.empty:
-                    # 分析主力资金流
+                if not df.empty and not self._df_attrs_unusable(df):
                     for _, row in df.head(8).iterrows():
                         sector_name = row.get('板块', row.get('sector_name', '未知板块'))
-
-                        # 获取主力净流入数据
-                        main_inflow = row.get('今日主力净流入-净额', row.get('main_net_inflow', 0))
-                        main_ratio = row.get('今日主力净流入-净占比', row.get('main_net_inflow_ratio', 0))
-
-                        # 处理数值
-                        if isinstance(main_inflow, str):
-                            try:
-                                if '万' in main_inflow:
-                                    main_inflow = float(main_inflow.replace('万', '')) * 10000
-                                elif '亿' in main_inflow:
-                                    main_inflow = float(main_inflow.replace('亿', '')) * 100000000
-                                else:
-                                    main_inflow = float(main_inflow)
-                            except (ValueError, TypeError) as e:
-                                logger.debug(f"主力流入解析失败: {e}")
-                                main_inflow = 0
-
-                        if isinstance(main_ratio, str):
-                            try:
-                                main_ratio = float(main_ratio.replace('%', ''))
-                            except (ValueError, TypeError) as e:
-                                logger.debug(f"主力占比解析失败: {e}")
-                                main_ratio = 0
-
-                        # 判断资金类型和方向
+                        main_inflow = self._parse_money_amount(
+                            row.get('今日主力净流入-净额', row.get('main_net_inflow')))
+                        main_ratio = self._parse_percentage(
+                            row.get('今日主力净流入-净占比', row.get('main_net_inflow_ratio')))
+                        if main_inflow is None:
+                            smart_money_data.append({
+                                'time': datetime.now().strftime('%H:%M'),
+                                'sector': sector_name, 'money_type': '未评估',
+                                'amount': None, 'direction': '未评估',
+                                'confidence': None, 'impact': '未评估'})
+                            continue
                         abs_inflow = abs(main_inflow)
-                        direction = '流入' if main_inflow > 0 else '流出'
+                        direction = ('流入' if main_inflow > 0
+                                     else '流出' if main_inflow < 0 else '基本平衡')
 
                         # 根据资金规模和占比判断资金类型
                         # 无账户级数据不能判定机构/外资/私募/游资,只按金额中性描述
@@ -1593,13 +1621,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                         else:
                             continue  # 金额太小，不算聪明资金
 
-                        # 计算置信度（基于金额和占比）
-                        confidence = min(abs(main_ratio) / 100, 1.0)  # 未校准评分=占比,无0.7地板
-
-                        # 判断影响程度
-                        if abs_inflow > 100000000 and abs(main_ratio) > 15:
+                        confidence = (min(abs(main_ratio) / 100, 1.0)
+                                      if main_ratio is not None else None)
+                        if abs_inflow > 100000000 and main_ratio is not None and abs(main_ratio) > 15:
                             impact = '高'
-                        elif abs_inflow > 50000000 and abs(main_ratio) > 8:
+                        elif abs_inflow > 50000000 and main_ratio is not None and abs(main_ratio) > 8:
                             impact = '中'
                         else:
                             impact = '低'
@@ -1690,32 +1716,20 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 df = fund_flow_data['sector_flow_rank']
 
                 if not df.empty:
-                    # 处理真实数据
+                    _unusable = self._df_attrs_unusable(df)
                     for i, (_, row) in enumerate(df.head(8).iterrows()):
                         sector_name = row.get('板块', row.get('sector_name', f'板块{i+1}'))
-
-                        # 获取净流入数据
-                        net_inflow = row.get('今日主力净流入-净额', row.get('main_net_inflow', 0))
-                        if isinstance(net_inflow, str):
-                            try:
-                                if '万' in net_inflow:
-                                    net_inflow = float(net_inflow.replace('万', '')) * 10000
-                                elif '亿' in net_inflow:
-                                    net_inflow = float(net_inflow.replace('亿', '')) * 100000000
-                                else:
-                                    net_inflow = float(net_inflow)
-                            except (ValueError, TypeError) as e:
-                                logger.debug(f"板块净流入解析失败: {e}")
-                                net_inflow = 0
-
-                        # 获取涨跌幅
-                        change_pct = row.get('今日涨跌幅', row.get('change_pct', 0))
-                        if isinstance(change_pct, str):
-                            try:
-                                change_pct = float(change_pct.replace('%', ''))
-                            except (ValueError, TypeError) as e:
-                                logger.debug(f"涨跌幅解析失败: {e}")
-                                change_pct = 0
+                        net_inflow = (None if _unusable else self._parse_money_amount(
+                            row.get('今日主力净流入-净额', row.get('main_net_inflow'))))
+                        change_pct = (None if _unusable else self._parse_percentage(
+                            row.get('今日涨跌幅', row.get('change_pct'))))
+                        if net_inflow is None:
+                            ranking_data.append({
+                                'rank': i + 1, 'sector': sector_name,
+                                'net_inflow': None, 'inflow_intensity': None,
+                                'activity': None, 'change_pct': change_pct,
+                                'leading_stock': '未评估', 'status': '未评估'})
+                            continue
 
                         # 计算流入强度
                         abs_inflow = abs(net_inflow)
@@ -1727,12 +1741,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                             intensity = abs_inflow / 50000000 * 0.6
                         intensity = min(intensity, 1.0)
 
-                        # 计算活跃度（基于成交量或其他指标）
-                        activity = 0.5 + abs(change_pct) / 10 * 0.5
-                        activity = min(activity, 1.0)
-
-                        # 判断状态
-                        if net_inflow > 50000000 and change_pct > 2:
+                        activity = (min(0.5 + abs(change_pct) / 10 * 0.5, 1.0)
+                                    if change_pct is not None else None)
+                        if change_pct is None:
+                            status = '未评估'
+                        elif net_inflow > 50000000 and change_pct > 2:
                             status = '强势'
                         elif net_inflow > 10000000 and change_pct > 0:
                             status = '活跃'
@@ -1752,8 +1765,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
                             'status': status
                         })
 
-                    # 按净流入排序
-                    ranking_data.sort(key=lambda x: x['net_inflow'], reverse=True)
+                    ranking_data.sort(
+                        key=lambda x: (x['net_inflow'] is not None, x['net_inflow'] or 0),
+                        reverse=True)
 
                     # 重新分配排名
                     for i, data in enumerate(ranking_data):
@@ -2022,30 +2036,22 @@ class SectorFlowTabPro(BaseAnalysisTab):
         """处理实时资金流数据"""
         try:
             monitor_data = []
-
+            _unusable = self._df_attrs_unusable(fund_flow_data)
             for _, row in fund_flow_data.head(10).iterrows():
-                # 获取股票或板块名称
                 name = row.get('name', row.get('名称', row.get('symbol', '未知')))
-
-                # 获取净流入金额
-                net_inflow = row.get('net_inflow', row.get('净流入', 0))
-                if isinstance(net_inflow, str):
-                    net_inflow = self._parse_money_amount(net_inflow)
-
-                # 获取流入强度
-                intensity = row.get('inflow_intensity', row.get('流入强度', 0))
-                if isinstance(intensity, str):
-                    intensity = self._parse_percentage(intensity)
-
-                # 获取活跃度
-                activity = row.get('activity', row.get('活跃度', 0))
-                if isinstance(activity, str):
-                    activity = self._parse_percentage(activity)
-
+                net_inflow = (None if _unusable else self._parse_money_amount(
+                    row.get('net_inflow', row.get('净流入'))))
+                intensity = self._parse_percentage(
+                    row.get('inflow_intensity', row.get('流入强度')))
+                activity = self._parse_percentage(
+                    row.get('activity', row.get('活跃度')))
                 if net_inflow is None:
+                    monitor_data.append({
+                        'time': datetime.now().strftime('%H:%M:%S'),
+                        'sector': name, 'event': '未评估', 'amount': None,
+                        'impact': '未评估', 'status': '未评估',
+                        'intensity': intensity, 'activity': activity})
                     continue
-                intensity = intensity if intensity is not None else 0
-                activity = activity if activity is not None else 0
                 # 判断事件类型和影响程度
                 if abs(net_inflow) > 100000000:  # 1亿以上
                     event = '大额流入' if net_inflow > 0 else '大额流出'
@@ -2057,8 +2063,8 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     event = '小额流入' if net_inflow > 0 else '小额流出'
                     impact = '低'
 
-                # 判断活跃状态
-                status = '活跃' if abs(net_inflow) > 10000000 and activity > 50 else '一般'
+                status = ('活跃' if abs(net_inflow) > 10000000
+                          and activity is not None and activity > 50 else '一般')
 
                 monitor_data.append({
                     'time': datetime.now().strftime('%H:%M:%S'),
@@ -2159,7 +2165,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     end_date=end_date
                 )
 
-                if import_result.get('success', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(import_result.get('success')) and isinstance(import_result.get('processed_count',0),int) and not isinstance(import_result.get('processed_count',0),bool) and import_result.get('processed_count',0)>=0:
                     processed_count = import_result.get('processed_count', 0)
                     logger.info(f"成功导入 {processed_count} 条板块历史数据")
 
@@ -2595,7 +2601,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     download_btn.setEnabled(True)
                     close_btn.setEnabled(True)
 
-                    if result.get('success', False):
+                    if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')) and isinstance(result.get('processed_count',0),int) and not isinstance(result.get('processed_count',0),bool) and result.get('processed_count',0)>=0:
                         count = result.get('processed_count', 0)
                         log_text.append(f"下载成功! 共处理 {count} 条数据")
                         status_label.setText(f"下载完成 - {count} 条数据")

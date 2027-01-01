@@ -157,7 +157,7 @@ class TdxServerManager:
                     LEFT JOIN tdx_server_stats st ON s.id = st.server_id
                 """
 
-                if active_only:
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(active_only, default=True):
                     query += " WHERE s.is_active = 1"
 
                 query += " ORDER BY s.priority DESC, s.response_time ASC"
@@ -202,10 +202,15 @@ class TdxServerManager:
                              COALESCE(s.response_time, st.avg_response_time, 999) ASC
                 """
 
-                if limit:
-                    query += f" LIMIT {limit}"
+                if limit is not None:
+                    if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                        return []
+                    query += " LIMIT ?"
+                    _params=(limit,)
+                else:
+                    _params=()
 
-                cursor.execute(query)
+                cursor.execute(query, _params)
                 rows = cursor.fetchall()
 
                 columns = [description[0] for description in cursor.description]

@@ -15,7 +15,8 @@ from PyQt5.QtWidgets import (
     QTabWidget, QFrame, QPushButton, QComboBox, QDateEdit, QTextEdit,
     QGroupBox, QGridLayout, QProgressBar, QSplitter,
     QCheckBox, QSpinBox, QSlider, QSizePolicy,
-    QFileDialog, QMessageBox, QDialogButtonBox, QDialog, QHeaderView
+    QFileDialog, QMessageBox, QDialogButtonBox, QDialog, QHeaderView,
+    QFormLayout, QLineEdit
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QDate
 from PyQt5.QtGui import QFont, QColor
@@ -957,6 +958,7 @@ class DataQualityMonitorTab(QWidget):
         try:
             if not data or 'quality_metrics' not in data:
                 _get_logger().warning("update_data: 数据格式不正确或为空")
+                self._clear_quality_metrics_unevaluated()
                 return
 
             quality_metrics = data['quality_metrics']
@@ -965,6 +967,7 @@ class DataQualityMonitorTab(QWidget):
             
             if not quality_metrics:
                 _get_logger().warning("update_data: quality_metrics 为空")
+                self._clear_quality_metrics_unevaluated()
                 return
 
             # 更新质量指标进度条
@@ -1000,6 +1003,24 @@ class DataQualityMonitorTab(QWidget):
 
         except Exception as e:
             _get_logger().exception(f"更新数据质量监控数据失败: {e}")
+            self._clear_quality_metrics_unevaluated()
+
+    def _clear_quality_metrics_unevaluated(self):
+        """刷新失败/空结果:清旧进度条与表格,显未评估不留陈旧值。"""
+        self._raw_quality_metrics = {}
+        for _bar in getattr(self, 'quality_metrics', {}).values():
+            try:
+                _bar.setValue(0)
+                _bar.setFormat("未评估")
+            except Exception:
+                pass
+        for _tbl_name in ('sources_table', 'datatypes_table'):
+            _tbl = getattr(self, _tbl_name, None)
+            if _tbl is not None:
+                try:
+                    _tbl.setRowCount(0)
+                except Exception:
+                    pass
 
     def _update_quality_metrics(self):
         """更新质量指标（使用真实数据质量监控，优化：添加加载进度和刷新动画）
@@ -1033,6 +1054,7 @@ class DataQualityMonitorTab(QWidget):
 
             if not metrics_data:
                 _get_logger().warning("无法获取真实质量指标，跳过更新")
+                self._clear_quality_metrics_unevaluated()
                 self._hide_loading_progress()
                 self._stop_refresh_animation('quality_metrics')
                 return
@@ -1045,6 +1067,11 @@ class DataQualityMonitorTab(QWidget):
                     self.quality_metrics[key].setFormat("未评估")
             for key, value in metrics_data.items():
                 if key in self.quality_metrics and value is not None:
+                    import math as _m181
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m181.isfinite(float(value)) or not (0 <= float(value) <= 1):
+                        self.quality_metrics[key].setValue(0)
+                        self.quality_metrics[key].setFormat("未评估")
+                        continue
                     progress_value = int(value * 100)
                     self.quality_metrics[key].setFormat("%p%")
                     self.quality_metrics[key].setValue(progress_value)
@@ -1099,6 +1126,7 @@ class DataQualityMonitorTab(QWidget):
 
         except Exception as e:
             _get_logger().exception(f"更新质量指标失败: {e}")
+            self._clear_quality_metrics_unevaluated()
             self._hide_loading_progress()
             self._stop_refresh_animation('quality_metrics')
             self._stop_refresh_animation('sources_table')
@@ -1475,7 +1503,9 @@ class DataQualityMonitorTab(QWidget):
             _raw = getattr(self, '_raw_quality_metrics', {}) or {}
             def _fmt(k):
                 v = _raw.get(k)
-                return "未评估" if v is None else f"{v:.0%}"
+                return (f"{v:.0%}" if not isinstance(v, bool)
+                        and isinstance(v, (int, float)) and v == v
+                        and abs(v) != float('inf') else "未评估")
             _unknown = [k for k in self.quality_metrics if _raw.get(k) is None]
             report_content = f"""
 # 数据质量监控报告
@@ -1511,24 +1541,30 @@ class DataQualityMonitorTab(QWidget):
             _get_logger().exception(f"生成质量报告失败: {e}")
 
     def _generate_detailed_report(self):
-        """生成详细报告"""
+        """生成详细报告:类型/日期/格式如实标注,非Markdown导出未接入不假应用"""
         report_type = self.report_type_combo.currentText()
         start_date = self.report_start_date.date().toPyDate()
         end_date = self.report_end_date.date().toPyDate()
         output_format = self.report_format_combo.currentText()
-
+        if end_date < start_date:
+            self.report_preview.setText("日期范围非法:结束早于开始,未生成报告")
+            return
         _get_logger().info(f"生成详细报告: {report_type}, 格式: {output_format}")
-
-        # 实现详细报告生成逻辑
         self._generate_quality_report()
+        _note = (f"\n\n---\n报告类型: {report_type}\n日期范围: {start_date} 至 {end_date}"
+                 f"\n输出格式: {output_format}" + ("" if output_format == "Markdown" else "（该格式导出未接入,以上为Markdown预览,未生成文件）"))
+        self.report_preview.setText(self.report_preview.toPlainText() + _note)
 
     def _filter_anomalies(self):
-        """过滤异常"""
+        """过滤异常:按严重程度(列3)/数据源(列1)真隐藏行"""
         severity = self.severity_filter.currentText()
         source = self.source_filter.currentText()
-
-        _get_logger().debug(f"过滤异常: 严重程度={severity}, 数据源={source}")
-        # 实现异常过滤逻辑
+        for _r in range(self.anomaly_table.rowCount()):
+            _sev = self.anomaly_table.item(_r, 3)
+            _src = self.anomaly_table.item(_r, 1)
+            _show = (severity == "全部" or (_sev and _sev.text() == severity)) and \
+                    (source == "全部" or (_src and _src.text() == source))
+            self.anomaly_table.setRowHidden(_r, not _show)
 
     def _clear_anomaly_history(self):
         """清除异常历史"""
@@ -2331,7 +2367,7 @@ class DataQualityMonitorTab(QWidget):
                 capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size else None
 
                 # 获取真实的响应时间统计（基于实际测量）
-                avg_response_time = cache_stats.get('avg_response_time', 0)
+                avg_response_time = cache_stats.get('avg_response_time')
                 max_response_time = cache_stats.get('max_response_time', 0)
                 response_time_samples = cache_stats.get('response_time_samples', 0)
                 async_operations = cache_stats.get('async_operations', 0)
@@ -2427,14 +2463,14 @@ class DataQualityMonitorTab(QWidget):
                         # 使用ModernPerformanceChart更新图表
                         if hit_rate is not None: self.cache_chart.add_data_point("缓存命中率", hit_rate)
                         self.cache_chart.add_data_point("缓存大小", self.cache_size)
-                        self.cache_chart.add_data_point("响应时间", avg_response_time)
+                        self.cache_chart.add_data_point("响应时间", avg_response_time) if avg_response_time is not None else None
                         if capacity_usage is not None: self.cache_chart.add_data_point("容量使用率", capacity_usage)
                         self.cache_chart.update_chart()
                     else:
                         # 使用原有图表更新
                         if hit_rate is not None: self.cache_chart.add_data_point("命中率", hit_rate)
                         self.cache_chart.add_data_point("缓存大小", self.cache_size)
-                        self.cache_chart.add_data_point("响应时间", avg_response_time)
+                        self.cache_chart.add_data_point("响应时间", avg_response_time) if avg_response_time is not None else None
 
                 # 更新缓存概览面板（新增）
                 self._update_cache_overview_panel(data)
@@ -2524,38 +2560,38 @@ class DataQualityMonitorTab(QWidget):
             total_hits = l1_stats.get('hits', 0) + l2_stats.get('hits', 0)
             total_misses = l1_stats.get('misses', 0) + l2_stats.get('misses', 0)
             total_requests = total_hits + total_misses
-            overall_hit_rate = (total_hits / total_requests * 100) if total_requests > 0 else 0
+            overall_hit_rate = (total_hits / total_requests * 100) if total_requests > 0 else None
 
             status_item = QTableWidgetItem("✅ 活跃")
             status_item.setForeground(QColor("#27ae60"))
             self.cache_overview_table.setItem(0, 2, status_item)
 
             namespace_count = stats.get('namespace_count', len(namespace_stats))
-            metrics_text = f"命中率: {overall_hit_rate:.1f}% | 命名空间: {namespace_count}"
+            metrics_text = (f"命中率: {overall_hit_rate:.1f}% | 命名空间: {namespace_count}" if overall_hit_rate is not None else f"命中率: 无样本 | 命名空间: {namespace_count}")
             metrics_item = QTableWidgetItem(metrics_text)
             metrics_item.setForeground(QColor("#3498db"))
             self.cache_overview_table.setItem(0, 3, metrics_item)
 
-            l1_hit_rate = l1_stats.get('hit_rate', 0) * 100
+            _hr=l1_stats.get('hit_rate'); l1_hit_rate = _hr*100 if isinstance(_hr,(int,float)) and not isinstance(_hr,bool) and _hr==_hr and abs(_hr)!=float('inf') else None
             l1_entry_count = l1_stats.get('entry_count', 0)
             l1_status = "✅ 活跃" if l1_entry_count > 0 or l1_stats.get('hits', 0) > 0 else "⚠️ 空闲"
             status_item1 = QTableWidgetItem(l1_status)
             status_item1.setForeground(QColor("#27ae60") if "活跃" in l1_status else QColor("#f39c12"))
             self.cache_overview_table.setItem(1, 2, status_item1)
 
-            l1_metrics = f"命中率: {l1_hit_rate:.1f}% | 条目: {l1_entry_count}"
+            l1_metrics = (f"命中率: {l1_hit_rate:.1f}% | 条目: {l1_entry_count}" if l1_hit_rate is not None else f"命中率: 未评估 | 条目: {l1_entry_count}")
             l1_metrics_item = QTableWidgetItem(l1_metrics)
             l1_metrics_item.setForeground(QColor("#3498db"))
             self.cache_overview_table.setItem(1, 3, l1_metrics_item)
 
-            l2_hit_rate = l2_stats.get('hit_rate', 0) * 100
+            _hr=l2_stats.get('hit_rate'); l2_hit_rate = _hr*100 if isinstance(_hr,(int,float)) and not isinstance(_hr,bool) and _hr==_hr and abs(_hr)!=float('inf') else None
             l2_entry_count = l2_stats.get('entry_count', 0)
             l2_status = "✅ 活跃" if l2_entry_count > 0 or l2_stats.get('hits', 0) > 0 else "⚠️ 空闲"
             status_item2 = QTableWidgetItem(l2_status)
             status_item2.setForeground(QColor("#27ae60") if "活跃" in l2_status else QColor("#f39c12"))
             self.cache_overview_table.setItem(2, 2, status_item2)
 
-            l2_metrics = f"命中率: {l2_hit_rate:.1f}% | 条目: {l2_entry_count}"
+            l2_metrics = (f"命中率: {l2_hit_rate:.1f}% | 条目: {l2_entry_count}" if l2_hit_rate is not None else f"命中率: 未评估 | 条目: {l2_entry_count}")
             l2_metrics_item = QTableWidgetItem(l2_metrics)
             l2_metrics_item.setForeground(QColor("#e74c3c"))
             self.cache_overview_table.setItem(2, 3, l2_metrics_item)
@@ -2565,7 +2601,7 @@ class DataQualityMonitorTab(QWidget):
                 for ns_name, ns_data in namespace_stats.items():
                     key_count = ns_data.get('key_count', 0)
                     group_count = ns_data.get('group_count', 0)
-                    priority = ns_data.get('priority', 5)
+                    priority = ns_data.get('priority', '--')
                     ns_parts.append(f"{ns_name}({key_count}键/{group_count}组/P{priority})")
                 namespace_text = "命名空间统计：" + " | ".join(ns_parts)
             else:
@@ -3292,30 +3328,25 @@ class DataQualityMonitorTab(QWidget):
         self.next_check_time_label.setText(f"下次检查: {next_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
     def _run_scheduled_quality_check(self):
-        """执行调度的质量检查"""
+        """执行调度的质量检查:引擎不可用时不弹框/不冒充已检查"""
         try:
             logger.info("开始执行调度的质量检查")
-            self.last_check_time = datetime.now()
-            self.last_check_time_label.setText(f"上次检查: {self.last_check_time.strftime('%Y-%m-%d %H:%M:%S')}")
-
-            # 执行质量检查
-            self._run_quality_check()
-
-            # 更新下次检查时间
+            _ok = self._run_quality_check(scheduled=True)
             self._update_next_check_time()
-
-            # 记录检查历史
             self.scheduled_checks_history.append({
-                'time': self.last_check_time,
+                'time': datetime.now(),
                 'interval': self.auto_check_interval,
-                'results': self._get_current_check_results()
+                'status': 'completed' if _ok else 'degraded_engine_unavailable',
+                'results': self._get_current_check_results() if _ok else []
             })
-
-            # 保持历史记录不超过100条
             if len(self.scheduled_checks_history) > 100:
                 self.scheduled_checks_history.pop(0)
-
-            logger.info("调度的质量检查完成")
+            if _ok:
+                self.last_check_time = datetime.now()
+                self.last_check_time_label.setText(f"上次检查: {self.last_check_time.strftime('%Y-%m-%d %H:%M:%S')}")
+                logger.info("调度的质量检查完成")
+            else:
+                logger.warning("调度的质量检查降级:引擎不可用,未执行真实检查")
 
         except Exception as e:
             logger.error(f"执行调度的质量检查失败: {e}")
@@ -3450,7 +3481,8 @@ class DataQualityMonitorTab(QWidget):
         layout.addWidget(schedule_group)
 
         # 检查选项
-        options_group = QGroupBox("检查选项")
+        options_group = QGroupBox("检查选项（未接入）")
+        options_group.setEnabled(False)
         options_layout = QGridLayout(options_group)
 
         self.check_nulls = QCheckBox("检查空值")
@@ -3500,16 +3532,19 @@ class DataQualityMonitorTab(QWidget):
 
         return widget
 
-    def _run_quality_check(self):
+    def _run_quality_check(self, scheduled=False):
+        """引擎不可用恒返False;定时路径不弹模态框"""
         try:
             logger.warning("数据质量检查引擎不可用，无法执行真实检查。请配置数据质量检查引擎以获取真实数据。")
             self.quality_check_results_table.setRowCount(0)
-            QMessageBox.warning(self, "引擎不可用", "数据质量检查引擎当前不可用。\n请配置数据质量检查引擎。")
-
-            logger.info("数据质量检查请求已发出（引擎不可用）")
+            if not scheduled:
+                QMessageBox.warning(self, "引擎不可用", "数据质量检查引擎当前不可用。\n请配置数据质量检查引擎。")
+            return False
         except Exception as e:
             logger.error(f"运行数据质量检查失败: {e}")
-            show_user_error(self, "错误", e, context='运行数据质量检查失败:', level='warning')
+            if not scheduled:
+                show_user_error(self, "错误", e, context='运行数据质量检查失败:', level='warning')
+            return False
 
     def _export_quality_report(self):
         """导出质量检查报告"""

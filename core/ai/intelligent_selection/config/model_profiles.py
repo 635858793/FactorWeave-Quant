@@ -39,7 +39,7 @@ class ModelProfile:
     description: str
     
     # 性能特征
-    accuracy_range: tuple  # (min, max)
+    accuracy_range: tuple  # None=未实测评估,禁止编造区间
     speed_class: str  # fast, medium, slow
     memory_usage: int  # MB
     
@@ -82,7 +82,7 @@ class ModelProfiles:
                 model_type='lstm',
                 name='长短期记忆网络',
                 description='适合复杂时间序列模式识别，对长期依赖关系建模效果好',
-                accuracy_range=(0.75, 0.95),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='slow',
                 memory_usage=256,
                 suitable_conditions=[
@@ -114,7 +114,7 @@ class ModelProfiles:
                 model_type='gru',
                 name='门控循环单元',
                 description='LSTM的简化版本，训练更快，适合实时应用',
-                accuracy_range=(0.70, 0.90),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='medium',
                 memory_usage=128,
                 suitable_conditions=[
@@ -146,7 +146,7 @@ class ModelProfiles:
                 model_type='xgboost',
                 name='梯度提升决策树',
                 description='对非线性关系建模能力强，适合中高频交易策略',
-                accuracy_range=(0.65, 0.88),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='fast',
                 memory_usage=64,
                 suitable_conditions=[
@@ -179,7 +179,7 @@ class ModelProfiles:
                 model_type='random_forest',
                 name='随机森林',
                 description='集成学习方法，稳定性好，适合基准策略',
-                accuracy_range=(0.60, 0.85),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='fast',
                 memory_usage=32,
                 suitable_conditions=[
@@ -211,7 +211,7 @@ class ModelProfiles:
                 model_type='linear_regression',
                 name='线性回归',
                 description='简单快速，适合平稳市场的基础预测',
-                accuracy_range=(0.50, 0.75),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='fast',
                 memory_usage=8,
                 suitable_conditions=[
@@ -241,7 +241,7 @@ class ModelProfiles:
                 model_type='ensemble',
                 name='集成模型',
                 description='多个模型的组合，通过加权或投票方式提高预测准确性',
-                accuracy_range=(0.70, 0.95),
+                accuracy_range=None,  # 未实测评估,不编造准确率区间
                 speed_class='medium',
                 memory_usage=512,
                 suitable_conditions=[
@@ -297,6 +297,7 @@ class ModelProfiles:
             'name': profile.name,
             'description': profile.description,
             'accuracy_range': profile.accuracy_range,
+            'accuracy_assessed': profile.accuracy_range is not None,
             'speed_class': profile.speed_class,
             'memory_usage': profile.memory_usage,
             'suitable_conditions': [c.value for c in profile.suitable_conditions],

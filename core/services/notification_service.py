@@ -79,6 +79,20 @@ class NotificationChannel:
     rate_limit: Optional[int] = None  # 每分钟发送限制
     last_sent: Optional[datetime] = None
     send_count: int = 0
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        if not isinstance(self.channel_id, str) or not self.channel_id.strip():
+            raise ValueError('channel_id须非空字符串')
+        if not is_valid_bool_value(self.enabled):
+            raise ValueError('enabled须布尔')
+        self.enabled = strict_bool(self.enabled)
+        if not isinstance(self.config, dict):
+            raise ValueError('config须dict')
+        self.config = __import__('copy').deepcopy(self.config)
+        if self.rate_limit is not None and (isinstance(self.rate_limit, bool) or not isinstance(self.rate_limit, int) or not (1 <= self.rate_limit <= 100000)):
+            raise ValueError('rate_limit须正整数')
+        if isinstance(self.send_count, bool) or not isinstance(self.send_count, int) or self.send_count < 0:
+            raise ValueError('send_count须非负整数')
 
 
 @dataclass
@@ -99,6 +113,26 @@ class AlertRule:
     last_triggered: Optional[datetime] = None
     trigger_count: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    def __post_init__(self):
+        import math as _m
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        if not isinstance(self.rule_id, str) or not self.rule_id.strip():
+            raise ValueError('rule_id须非空字符串')
+        if not is_valid_bool_value(self.enabled):
+            raise ValueError('enabled须布尔')
+        self.enabled = strict_bool(self.enabled)
+        if isinstance(self.threshold_value, (int, float)) and (isinstance(self.threshold_value, bool) or not _m.isfinite(float(self.threshold_value))):
+            raise ValueError('threshold_value须有限')
+        if not isinstance(self.channels, (list, tuple)) or len(self.channels) > 100 or any(not isinstance(c, str) or not c.strip() for c in self.channels):
+            raise ValueError('channels须限长字符串列表')
+        self.channels = list(self.channels)
+        for _f, _lo, _hi in (('cooldown_minutes',0,100000),('consecutive_triggers',1,10000),('trigger_count',0,10**9)):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or not isinstance(_v, int) or not (_lo <= _v <= _hi):
+                raise ValueError(f'{_f}域非法')
+        if not isinstance(self.metadata, dict):
+            raise ValueError('metadata须dict')
+        self.metadata = __import__('copy').deepcopy(self.metadata)
 
 
 @dataclass
@@ -708,6 +742,7 @@ class NotificationService(BaseService):
                         logger.error(f"渠道配置验证失败: {error}")
                     return False
             
+            channel = __import__('copy').deepcopy(channel); channel.__post_init__()
             with self._channel_lock:
                 self._channels[channel.channel_id] = channel
 
@@ -747,6 +782,7 @@ class NotificationService(BaseService):
     def add_alert_rule(self, rule: AlertRule) -> bool:
         """添加警报规则"""
         try:
+            rule = __import__('copy').deepcopy(rule); rule.__post_init__()
             with self._rule_lock:
                 self._alert_rules[rule.rule_id] = rule
 
@@ -778,10 +814,15 @@ class NotificationService(BaseService):
                 if rule_id not in self._alert_rules:
                     return False
 
-                rule = self._alert_rules[rule_id]
+                if 'rule_id' in kwargs:
+                    return False
+                _cand = __import__('copy').deepcopy(self._alert_rules[rule_id])
                 for key, value in kwargs.items():
-                    if hasattr(rule, key):
-                        setattr(rule, key, value)
+                    if not hasattr(_cand, key):
+                        return False
+                    setattr(_cand, key, value)
+                _cand.__post_init__()
+                self._alert_rules[rule_id] = _cand
 
             logger.info(f"Alert rule updated: {rule_id}")
             return True
@@ -800,7 +841,7 @@ class NotificationService(BaseService):
         with self._rule_lock:
             rules = list(self._alert_rules.values())
             if enabled_only:
-                rules = [rule for rule in rules if rule.enabled]
+                rules = [rule for rule in rules if rule.enabled is True]
             return __import__('copy').deepcopy(rules)
 
     # 消息发送接口
@@ -1346,7 +1387,14 @@ class NotificationService(BaseService):
         try:
             import urllib.request
             import json
-            
+            def _redact_meta(obj, _depth=0):
+                _bad=('webhook_url','dingtalk_webhook_url','email_recipients','sms_recipients','secret','password','api_key','apikey','token','access_token','refresh_token','authorization','credential','private_key')
+                if _depth>6: return '[redacted-depth]'
+                if isinstance(obj, dict):
+                    return {k: ('[redacted]' if any(b in str(k).lower() for b in _bad) else _redact_meta(v,_depth+1)) for k,v in obj.items()}
+                if isinstance(obj,(list,tuple)):
+                    return [_redact_meta(v,_depth+1) for v in obj[:100]]
+                return obj
             config = channel.config
             webhook_url = message.metadata.get('webhook_url', config.get('webhook_url', ''))
             
@@ -1362,7 +1410,7 @@ class NotificationService(BaseService):
                 'title': message.title,
                 'content': message.content,
                 'timestamp': message.created_time.isoformat(),
-                'metadata': {k: v for k, v in (message.metadata or {}).items() if k not in ('webhook_url','dingtalk_webhook_url','email_recipients','sms_recipients','secret','password','api_key')}
+                'metadata': _redact_meta(message.metadata or {})
             }
             
             # 发送HTTP POST请求
@@ -1504,11 +1552,14 @@ class NotificationService(BaseService):
             else:
                 duration = dismiss_timeout if isinstance(dismiss_timeout, int) else 5000
             
-            show_title = config.get("show_title", True)
-            show_content = config.get("show_content", True)
+            from core.bool_parsing import strict_bool as _sbn
+            show_title = _sbn(config.get("show_title", True), default=True)
+            show_content = _sbn(config.get("show_content", True), default=True)
             max_content_length = config.get("max_content_length", 200)
-            critical_popup = config.get("critical_popup", True)
-            sound_with_desktop = config.get("sound_with_desktop", True)
+            if isinstance(max_content_length,bool) or not isinstance(max_content_length,int) or not (1<=max_content_length<=10000):
+                max_content_length = 200
+            critical_popup = _sbn(config.get("critical_popup", True), default=True)
+            sound_with_desktop = _sbn(config.get("sound_with_desktop", True), default=True)
             
             app = QApplication.instance()
             if not app:
@@ -1831,7 +1882,7 @@ class NotificationService(BaseService):
         """
         try:
             with self._history_lock:
-                records = list(self._notification_history)
+                records = __import__('copy').deepcopy(list(self._notification_history))
             
             # 应用过滤条件
             if level:
@@ -2082,37 +2133,48 @@ def get_notification_service() -> Optional['NotificationService']:
         return _global_notification_service
 
 def init_notification_service(service_container=None) -> 'NotificationService':
-    """初始化全局 NotificationService 实例（线程安全，优先使用服务容器）"""
+    """初始化全局 NotificationService:disposed重建,container串绑抛错。"""
     global _global_notification_service
     with _global_notification_service_lock:
         if _global_notification_service is not None:
-            return _global_notification_service
-        
+            if getattr(_global_notification_service, '_disposed', False):
+                _global_notification_service = None  # disposed 不原样返回
+            else:
+                if service_container is not None and \
+                        getattr(_global_notification_service, '_service_container', None) is not service_container:
+                    raise RuntimeError("NotificationService已绑定其他service_container,拒绝串绑静默忽略")
+                return _global_notification_service
+
         if service_container is not None:
             try:
                 from ..containers import ServiceContainer
                 if isinstance(service_container, ServiceContainer):
                     existing_service = service_container.try_resolve(NotificationService)
-                    if existing_service is not None:
+                    if existing_service is not None and not getattr(existing_service, '_disposed', False):
+                        if getattr(existing_service, '_service_container', None) is not service_container:
+                            raise RuntimeError("容器内NotificationService绑定其他container,拒绝串绑")
                         _global_notification_service = existing_service
                         logger.info("NotificationService obtained from service container")
                         return _global_notification_service
+            except RuntimeError:
+                raise
             except Exception as e:
                 logger.warning(f"Failed to get NotificationService from container: {e}")
-        
-        _global_notification_service = NotificationService(service_container)
-        _global_notification_service._do_initialize()
-        
+
+        _new_service = NotificationService(service_container)
+        _new_service.initialize()  # 真初始化置 _initialized,不直调 _do_initialize
+        _global_notification_service = _new_service
+
         if service_container is not None:
             try:
                 from ..containers import ServiceContainer
                 if isinstance(service_container, ServiceContainer):
-                    if not service_container.is_registered(NotificationService):
-                        service_container.register_instance(NotificationService, _global_notification_service)
-                        logger.info("NotificationService registered to service container")
+                    # 覆盖容器内 disposed 旧实例,全局与容器不分叉
+                    service_container.register_instance(NotificationService, _global_notification_service)
+                    logger.info("NotificationService registered to service container")
             except Exception as e:
                 logger.warning(f"Failed to register NotificationService to container: {e}")
-        
+
         return _global_notification_service
 
 def get_notification_service_from_container(service_container=None) -> Optional['NotificationService']:
@@ -2134,15 +2196,7 @@ def get_notification_service_from_container(service_container=None) -> Optional[
         return None
 
 def get_or_create_notification_service(service_container=None) -> 'NotificationService':
-    """获取或创建 NotificationService 实例（统一入口）"""
-    service = get_notification_service()
-    if service is not None:
-        return service
-    
-    service = get_notification_service_from_container(service_container)
-    if service is not None:
-        return service
-    
+    """获取或创建 NotificationService 实例（统一入口,经 init 做 disposed/container 校验）"""
     return init_notification_service(service_container)
 
 def dispose_notification_service() -> None:

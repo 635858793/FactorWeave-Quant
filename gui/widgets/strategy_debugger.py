@@ -426,9 +426,11 @@ class DebuggerThread(QThread, bdb.Bdb):
         self._original_stdout = None
         self._original_stderr = None
         
+        self._timed_out=False; self._stop_reason=None
+        self._logical_filename=self.filename or next(iter(breakpoints),'<string>')
         for file_path, lines in breakpoints.items():
             for line in lines:
-                self.set_break(file_path, line)
+                self.set_break(self._logical_filename, line)
     
     def get_state(self) -> DebugState:
         with QMutexLocker(self._state_lock):
@@ -466,7 +468,7 @@ class DebuggerThread(QThread, bdb.Bdb):
     
     def stop(self):
         """停止调试"""
-        self._running = False
+        self._stop_reason='stopped'; self._running = False
         self.set_state(DebugState.STOPPED)
         self._wait_condition.wakeAll()
     
@@ -499,7 +501,7 @@ class DebuggerThread(QThread, bdb.Bdb):
             sys.stderr = self._original_stderr
     
     def _on_timeout(self):
-        self._running = False
+        self._timed_out=True; self._stop_reason='timeout'; self._running = False
         self.signal_error.emit("代码执行超时（30秒限制）")
         self._wait_condition.wakeAll()
     
@@ -525,7 +527,7 @@ class DebuggerThread(QThread, bdb.Bdb):
                 timeout_timer.start()
 
                 try:
-                    code_obj = compile(self.code, temp_file, 'exec')
+                    code_obj = compile(self.code, self._logical_filename, 'exec')
                     self.set_trace()
                     exec(code_obj, self.global_vars, self.local_vars)
                 finally:
@@ -533,7 +535,8 @@ class DebuggerThread(QThread, bdb.Bdb):
                     sys.meta_path = saved_hooks
 
                 result = {
-                    'success': True,
+                    'success': not self._timed_out and self._running,
+                    'timed_out': self._timed_out, 'stopped': not self._running,
                     'local_vars': self._safe_copy_vars(self.local_vars),
                     'global_vars': self._safe_copy_vars(self.global_vars),
                 }
@@ -547,7 +550,7 @@ class DebuggerThread(QThread, bdb.Bdb):
                     
         except bdb.BdbQuit:
             self._restore_output()
-            self.signal_execution_complete.emit({'success': True, 'stopped': True})
+            self.signal_execution_complete.emit({'success': False, 'stopped': True, 'timed_out': getattr(self,'_timed_out',False), 'stop_reason': getattr(self,'_stop_reason',None)})
         except Exception as e:
             error_msg = f"{type(e).__name__}: {str(e)}"
             self.signal_error.emit(error_msg)
@@ -626,7 +629,7 @@ class DebuggerThread(QThread, bdb.Bdb):
         """异常发生时调用"""
         exc_type, exc_value, exc_tb = exc_info
         error_msg = f"{exc_type.__name__}: {str(exc_value)}"
-        self.signal_error.emit(error_msg)
+        self._last_exception=error_msg  # 只记录,被捕获异常不置终态
     
     def _update_call_stack(self, frame):
         """更新调用栈"""
@@ -1500,9 +1503,10 @@ class StrategyDebugger(QWidget, ThemeAwareWidget):
 
     def _start_debug(self):
         """开始调试"""
-        if self.debug_state != DebugState.IDLE:
+        if self.debug_state not in (DebugState.IDLE, DebugState.STOPPED):
             return
-
+        if self.debug_thread and self.debug_thread.isRunning():
+            return
         self._set_debug_state(DebugState.RUNNING)
         self.debug_started.emit()
         self.output_viewer.clear_output()
@@ -1931,7 +1935,13 @@ class StrategyDebugger(QWidget, ThemeAwareWidget):
                     self.output_viewer.append_output('请选择CSV文件', '#f44747')
                     return
                 
+                if os.path.getsize(file_path) > 50 * 1024 * 1024:
+                    self.output_viewer.append_output('CSV文件超过50MB,拒绝全量物化', '#f44747')
+                    return
                 data = pd.read_csv(file_path)
+                if len(data) > 500000 or len(data.columns) > 128:
+                    self.output_viewer.append_output('数据行列超预算(50万行/128列),拒绝加载', '#f44747')
+                    return
                 
                 if self._current_strategy_instance:
                     valid, errors = self._current_strategy_instance.validate_data(data)

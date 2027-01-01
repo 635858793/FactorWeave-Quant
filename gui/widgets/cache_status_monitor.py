@@ -662,6 +662,9 @@ class CacheHotspotWidget(QWidget):
     def update_statistics(self):
         """更新统计信息"""
         if not self.hotspots:
+            for _a in ('total_hotspots_label','avg_hit_rate_label','total_cache_size_label','hotspot_contribution_label'):
+                _w=getattr(self,_a,None)
+                if _w is not None: _w.setText('--')
             return
 
         # 总热点数
@@ -992,7 +995,7 @@ class CacheStatusMonitor(QWidget):
         current_layout.addRow("默认TTL:", self.ttl_spin)
 
         # 自适应状态
-        self.adaptive_status_label = QLabel("启用")
+        self.adaptive_status_label = QLabel("未接入（未评估）")
         current_layout.addRow("自适应优化:", self.adaptive_status_label)
 
         layout.addWidget(current_group)
@@ -1027,6 +1030,10 @@ class CacheStatusMonitor(QWidget):
         self.memory_limit_spin.setSuffix("MB")
         config_layout.addRow("内存限制:", self.memory_limit_spin)
 
+        for _w in (self.adaptive_enabled_check, self.adjustment_interval_spin,
+                   self.hit_rate_threshold_spin, self.memory_limit_spin):
+            _w.setEnabled(False); _w.setToolTip("未接入后端,禁用防假应用")
+        config_group.setTitle("策略配置（自适应项未接入）")
         layout.addWidget(config_group)
 
         # 策略效果评估
@@ -1036,20 +1043,7 @@ class CacheStatusMonitor(QWidget):
         self.strategy_evaluation = QTextEdit()
         self.strategy_evaluation.setReadOnly(True)
         self.strategy_evaluation.setMaximumHeight(150)
-        self.strategy_evaluation.setText("""
- 当前策略效果评估：
-
-• 自适应策略启用状态:已启用
-• L1内存缓存效率: 87.3% (目标: >85%)
-• L2磁盘缓存效率: 72.1% (目标: >70%)
-• 策略调整次数: 23次（过去24小时）
-• 性能提升效果: +15.2%（相比固定策略）
-
-[INFO] 优化建议:
-• L1内存命中率良好，建议保持当前策略
-• L2磁盘可考虑增加缓存大小
-• 自适应调整频率可适当降低到5分钟
-        """)
+        self.strategy_evaluation.setText("策略效果未评估：暂无真实统计数据，不展示编造效率数字。")
         evaluation_layout.addWidget(self.strategy_evaluation)
 
         layout.addWidget(evaluation_group)

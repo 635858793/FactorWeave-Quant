@@ -248,7 +248,7 @@ class DependencyResolver:
 
         # 导出服务信息
         for service_type, node in self._dependency_graph.items():
-            export_data['services'][service_type.__name__] = {
+            export_data['services'][f"{service_type.__module__}.{service_type.__qualname__}"] = {
                 'service_name': node.service_name,
                 'state': node.state.value,
                 'initialization_order': node.initialization_order,

@@ -20,6 +20,43 @@ except ImportError:  # headless import must not require loguru
     import logging
     logger = logging.getLogger(__name__)
 
+_IDENTITY_COLS = ('symbol', 'code', 'stock_code', 'ts_code')
+_MISSING_ID = ('', 'nan', 'None', 'NaN', '<NA>', 'nat', 'NaT')
+
+
+def _identity_row_key(vals):
+    """一行全身份列互核 -> 规范分组键;未知/冲突返 None(不参与分组/去重)。"""
+    if any(v is None or str(v).strip() in _MISSING_ID for v in vals):
+        return None
+    try:
+        from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code
+        if identity_conflict(vals):
+            return None
+        _market, _code = None, None
+        for v in vals:
+            _m, _c = parse_symbol(v)
+            if _c:
+                _code = _c
+            if _m and _m != 'CONFLICT':
+                _market = _m
+        if not _code:
+            return None
+        if _market is None and len(_code) == 6 and _code.isdigit():
+            _market = a_share_market_code(_code)[0]
+        return f"{_code}.{_market}" if _market else _code
+    except Exception:
+        return None
+
+
+def _identity_group_keys(df):
+    """每行规范身份键列表(无身份列返 None);未知/冲突行键为 None。"""
+    _cols = [c for c in _IDENTITY_COLS if c in df.columns]
+    if not _cols:
+        return None
+    return [_identity_row_key([df[c].iloc[i] for c in _cols])
+            for i in range(len(df))]
+
+
 @dataclass
 class DataValidationResult:
     """数据验证结果"""
@@ -121,16 +158,60 @@ class DataSourceValidator:
     
     @staticmethod
     def _remove_duplicates(df: pd.DataFrame, context: str) -> pd.DataFrame:
-        """去除重复数据"""
+        """按全身份列+日期去重:未知身份/NaT 行不参与去重保留并标 degraded;
+        同键冲突(其余列不一致)保留首行但计数披露,不静默取首。"""
         original_count = len(df)
-        df = df.drop_duplicates()
-        removed_count = original_count - len(df)
-        
-        if removed_count > 0:
-            logger.info(f"{context}去除了{removed_count}个重复行")
-        
-        return df
-    
+        _keys = _identity_group_keys(df)
+        _dt = [c for c in ('date', 'datetime', 'trade_date', 'timestamp')
+               if c in df.columns]
+        _has_id = _keys is not None
+        _use_index_dt = not _dt and isinstance(df.index, pd.DatetimeIndex)
+        if not _dt and not _use_index_dt:
+            # 无日期身份不删:无法区分合法相同行情与真重复
+            df = df.copy()
+            df.attrs = dict(getattr(df, 'attrs', {}) or {})
+            df.attrs['duplicates_removed'] = 0
+            return df
+        _seen = {}
+        _keep = []
+        _unknown = 0
+        _conflicts = 0
+        _other_cols = [c for c in df.columns if c not in _IDENTITY_COLS and c not in _dt]
+        for i in range(len(df)):
+            _id_key = _keys[i] if _has_id else '__single__'
+            if _dt:
+                _dvals = tuple(df[c].iloc[i] for c in _dt)
+                _date_bad = any(v is None or (isinstance(v, float) and pd.isna(v))
+                                or str(v).strip() in _MISSING_ID for v in _dvals)
+                _date_key = tuple(str(v) for v in _dvals)
+            else:
+                _iv = df.index[i]
+                _date_bad = pd.isna(_iv)
+                _date_key = (str(_iv),)
+            if _id_key is None or _date_bad:
+                _unknown += 1
+                _keep.append(i)  # 未知行不折叠,原样保留
+                continue
+            _key = (_id_key, _date_key)
+            _sig = tuple(repr(df[c].iloc[i]) for c in _other_cols)
+            if _key in _seen:
+                if _seen[_key] != _sig:
+                    _conflicts += 1
+                continue
+            _seen[_key] = _sig
+            _keep.append(i)
+        out = df.iloc[_keep].copy()
+        removed_count = original_count - len(out)
+        out.attrs = dict(getattr(df, 'attrs', {}) or {})
+        out.attrs['duplicates_removed'] = int(removed_count)
+        out.attrs['duplicate_conflicts'] = int(_conflicts)
+        out.attrs['unknown_identity_rows'] = int(_unknown)
+        if removed_count > 0 or _conflicts or _unknown:
+            out.attrs['degraded'] = True
+            logger.info(f"{context}去重 removed={removed_count} "
+                        f"conflicts={_conflicts} unknown_rows={_unknown}")
+        return out
+
     @staticmethod
     def _check_specific_problematic_strings(df: pd.DataFrame, context: str) -> pd.DataFrame:
         """检查并修复已知的特定问题字符串（如'000158'等）"""
@@ -178,16 +259,28 @@ class DataSourceValidator:
             logger.error(f"{context}强制数值转换失败: {str(e)}")
             return df
 
+_data_cache = None
+_data_cache_tried = False
 def _get_data_cache():
-    """获取数据缓存实例（延迟加载）"""
+    """惰性获取数据缓存:导入期零线程,首次使用才建;异常降级无缓存。"""
+    global _data_cache, _data_cache_tried
+    if _data_cache is not None:
+        return _data_cache
+    # 失败不永久毒化:瞬时故障后下次调用重试(成功才置tried)
     try:
         from core.services.unified_cache_provider import get_unified_cache_provider
         provider = get_unified_cache_provider()
-        return provider.get_cache_service()
-    except ImportError:
-        return None
+        _data_cache = provider.get_cache_service()
+        _data_cache_tried = _data_cache is not None
+    except Exception:
+        _data_cache = None
+        _data_cache_tried = False
+    return _data_cache
 
-data_cache = _get_data_cache()
+def __getattr__(name):
+    if name == 'data_cache':
+        return _get_data_cache()
+    raise AttributeError(name)
 
 def retry_on_failure(max_retries: int = 3, delay_seconds: int = 1):
     """重试装饰器"""
@@ -195,6 +288,10 @@ def retry_on_failure(max_retries: int = 3, delay_seconds: int = 1):
         def wrapper(*args, **kwargs):
             if not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries <= 0:
                 raise ValueError(f"max_retries须正整数: {max_retries!r}")
+            import math as _m
+            if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, (int, float)) \
+                    or not _m.isfinite(delay_seconds) or not (0 <= delay_seconds <= 60):
+                raise ValueError(f"delay_seconds须有限且∈[0,60]: {delay_seconds!r}")
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
@@ -223,18 +320,47 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
     """
     try:
         from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
-        _mkt = getattr(stock, 'market', None) or getattr(stock, 'exchange', None)
-        cache_key = f"fundamental_{_mkt}_{stock.code}" if _mkt else None  # 市场未知不共享缓存防串号
-        if use_cache and data_cache and cache_key:
-            cached_data = data_cache.get(cache_key, namespace="data_loader")
+        _mkt_raw = getattr(stock, 'market', None) or getattr(stock, 'exchange', None)
+        from core.symbol_identity import a_share_market_code as _amc
+        _infer_mkt,_bare=_amc(getattr(stock,'code',''))
+        if _infer_mkt is None:
+            raise DataLoadError(f"基本面身份非法/市场冲突拒绝贴标签: {getattr(stock,'code',None)!r}")
+        _alias={'SH':'SH','SSE':'SH','上海':'SH','上交所':'SH','SZ':'SZ','SZSE':'SZ','深圳':'SZ','深交所':'SZ','BJ':'BJ','BSE':'BJ','北京':'BJ','北交所':'BJ'}
+        if _mkt_raw:
+            _mkt=_alias.get(str(_mkt_raw).strip().upper()) or _alias.get(str(_mkt_raw).strip())
+            if _mkt is None or _mkt!=_infer_mkt:
+                raise DataLoadError(f"基本面market与代码段不一致拒绝错票: code={stock.code} market={_mkt_raw} infer={_infer_mkt}")
+        else:
+            _mkt=_infer_mkt
+        cache_key = f"fundamental:{len(str(_mkt))}:{_mkt}:{len(str(stock.code))}:{stock.code}" if _mkt else None
+        _dc=_get_data_cache()
+        if use_cache and _dc and cache_key:
+            cached_data = _dc.get(cache_key, namespace="data_loader")
             if cached_data is not None:
                 _v=validate_fundamental_data(cached_data.copy() if hasattr(cached_data,'copy') else cached_data)
-                if _v.is_valid: return cached_data.copy()
+                _id_ok = False  # 无身份列/attrs不得默认通过
+                try:
+                    _cols = getattr(cached_data, 'columns', [])
+                    from core.symbol_identity import symbols_match as _sm
+                    _want = f"{stock.code}.{_mkt}" if _mkt and '.' not in str(stock.code) else stock.code
+                    _id_cols=[_c for _c in ('code','symbol','stock_code','ts_code') if _c in _cols]
+                    _id_ok = bool(_id_cols) and all(
+                        bool({str(x) for x in cached_data[_c].dropna().unique()})
+                        and all(_sm(_v,_want) for _v in {str(x) for x in cached_data[_c].dropna().unique()})
+                        for _c in _id_cols)
+                    _attrs = getattr(cached_data, 'attrs', {}) or {}
+                    if _attrs.get('code') is not None:
+                        _id_ok = _id_ok and _sm(_attrs['code'], _want)
+                except Exception:
+                    _id_ok = False
+                if _v.is_valid and _id_ok: return cached_data.copy()
+                if not _id_ok:
+                    logger.warning(f"基本面缓存身份不符丢弃: 请求{stock.code}")
                 logger.warning(f"基本面缓存毒化丢弃: {_v.errors}")
 
         # DEPRECATED: 不再注入模拟基本面数据（模拟数据会干扰真实场景）。
         # 改调真实 akshare 数据源；真实数据不可用时由下方校验显式报错。
-        df = fetch_fundamental_data_akshare(stock.code, use_cache=False)
+        df = fetch_fundamental_data_akshare(_bare, use_cache=False)
         if df.empty:
             raise DataLoadError(f"真实基本面数据源不可用（akshare 无返回），请检查数据源配置: {stock.code}")
 
@@ -251,10 +377,12 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
             raise DataLoadError(f"基本面数据验证失败: {validation.errors}")
 
         df = handle_outliers(df)
-
-        if use_cache and data_cache and cache_key:
+        df.attrs=dict(getattr(df,'attrs',{}) or {}); df.attrs['code']=_bare; df.attrs['market']=_mkt
+        _cacheable = not df.attrs.get('degraded') and df.attrs.get('pit_known') is not False and 'degraded' not in df.columns
+        _dc=_get_data_cache()
+        if use_cache and _dc and cache_key and _cacheable:
             from datetime import timedelta
-            data_cache.set(cache_key, df.copy(), namespace="data_loader", ttl=timedelta(minutes=30))
+            _dc.set(cache_key, df.copy(), namespace="data_loader", ttl=timedelta(minutes=30))
 
         return df.copy()  # 调用方改df不污染缓存
 
@@ -288,14 +416,21 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
             _v=pd.to_numeric(df[col],errors='coerce')
             if not np.isfinite(_v).all(): errors.append(f"核心列 {col} 含NaN/Inf")
 
-    # 检查负值
-    for col in ['revenue', 'assets']:
-        if col in df.columns and (df[col] < 0).any():
+    # 检查负值:liabilities 负负债同样非法
+    for col in ['revenue', 'assets', 'liabilities']:
+        if col in df.columns and (pd.to_numeric(df[col], errors='coerce') < 0).any():
             errors.append(f"列 {col} 包含负值")
     if 'assets' in df.columns and len(df) and not (df['assets'] > 0).all():
         errors.append('assets须>0,全零行非真实基本面')
+    if 'assets' in df.columns and 'liabilities' in df.columns:
+        _a = pd.to_numeric(df['assets'], errors='coerce')
+        _l = pd.to_numeric(df['liabilities'], errors='coerce')
+        if (_l > _a).any():
+            errors.append('liabilities大于assets资不抵债,拒绝放行')
     if 'report_period' in df.columns:
         _rp = pd.to_datetime(df['report_period'], errors='coerce')
+        if _rp.isna().any():
+            errors.append('report_period含NaT/不可解析日期')
         if (_rp > pd.Timestamp.now()).any():
             errors.append('report_period含未来日期')
 
@@ -307,42 +442,86 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
 
 def handle_outliers(df: pd.DataFrame, method: str = 'zscore', threshold: float = 3.0) -> pd.DataFrame:
     """
-    处理异常值
+    处理异常值(因果 expanding 统计,shift1 不用未来行)。
 
-    参数:
-        df: 输入数据
-        method: 异常值检测方法 ('zscore' 或 'iqr')
-        threshold: 异常值阈值
+    面板按全身份列互核的规范键分组,未知/冲突行不参与不改写;
+    回写按原始位置对齐(重复索引/乱序不串位);价格与
+    target_*/label_*/future_* 标签列永不改写。
     """
-    if method not in ('zscore','iqr'): raise ValueError(f'未知异常处理方法: {method}')
+    if method not in ('zscore', 'iqr'):
+        raise ValueError(f'未知异常处理方法: {method}')
     import math as _m
-    if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not _m.isfinite(threshold) or threshold<=0: raise ValueError('threshold须有限正数')
-    df_clean = df.copy(); _replaced=0
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
+            or not _m.isfinite(threshold) or threshold <= 0:
+        raise ValueError('threshold须有限正数')
+    if len(df) > 2000000:
+        raise ValueError('handle_outliers行数超预算200万')
+    df_clean = df.copy()
+    _replaced = 0
+    _id_keys = _identity_group_keys(df)
+    _unknown_rows = sum(1 for k in _id_keys if k is None) if _id_keys else 0
+    _pos_col = '__xiami_pos__'
+    while _pos_col in df.columns:
+        _pos_col += '_'
+    _key_col = '__xiami_idkey__'
+    while _key_col in df.columns:
+        _key_col += '_'
+    work = df.assign(**{_pos_col: np.arange(len(df)),
+                        _key_col: [k or '' for k in _id_keys] if _id_keys
+                        else ['__single__'] * len(df)})
+    _dcol = next((c for c in ('date', 'datetime', 'timestamp', 'trade_date')
+                  if c in df.columns), None)
+    if _dcol:
+        _ord = pd.to_datetime(df[_dcol], errors='coerce')
+        if _ord.isna().any():
+            raise ValueError('handle_outliers日期不可解析拒绝')
+        work = work.assign(__xiami_ord__=_ord.values).sort_values(
+            [_key_col, '__xiami_ord__'], kind='stable').drop(columns=['__xiami_ord__'])
+    elif isinstance(df.index, pd.DatetimeIndex):
+        work = work.sort_values([_key_col], kind='stable') if _id_keys else work
+        # 组内按日期:先按索引稳定排序再按身份键稳定排序
+        work = df.assign(**{_pos_col: np.arange(len(df)),
+                            _key_col: [k or '' for k in _id_keys] if _id_keys
+                            else ['__single__'] * len(df)}).sort_index(kind='stable')
+        if _id_keys:
+            work = work.sort_values([_key_col], kind='stable')
+    _pos = work[_pos_col].to_numpy()
+    _known = (work[_key_col] != '').to_numpy() if _id_keys else np.ones(len(df), bool)
+    _never = {'open', 'high', 'low', 'close', 'volume', 'amount', 'symbol',
+              'code', 'stock_code', 'ts_code', 'timestamp', 'date', 'datetime',
+              'trade_date', 'time', 'label', 'y', 'target', 'future_return',
+              'next_return', 'signal', 'is_latest'}
     for col in df.select_dtypes(include=[np.number]).columns:
-        if col in ('open', 'high', 'low', 'close', 'volume'):
-            # Full-sample median replacement rewrites real prices (and
-            # leaks the future). Price outliers are a validation issue,
-            # not something to silently overwrite.
+        _lc = str(col).lower()
+        if _lc in _never or _lc.startswith(('future_', 'target_', 'label_')):
             continue
-        # 因果expanding统计(shift1):全样本统计让未来决定历史特征
-        _hist = df[col].expanding(min_periods=5)
+        _g = work.groupby(_key_col, sort=False)[col]
         if method == 'zscore':
-            _m, _sd = _hist.mean().shift(1), _hist.std().shift(1)
-            mask = (_sd>0) & ((df[col]-_m).abs() > threshold*_sd)
-            _repl = _m
+            _hist_mean = _g.transform(lambda x: x.expanding(min_periods=5).mean().shift(1))
+            _hist_std = _g.transform(lambda x: x.expanding(min_periods=5).std().shift(1))
+            mask = ((_hist_std > 0) & ((work[col] - _hist_mean).abs() > threshold * _hist_std)) \
+                | ((_hist_std == 0) & (work[col] != _hist_mean))
+            _repl = _hist_mean
         else:
-            Q1, Q3 = _hist.quantile(0.25).shift(1), _hist.quantile(0.75).shift(1)
-            IQR = Q3-Q1
-            mask = (IQR>0) & ((df[col] < Q1-threshold*IQR) | (df[col] > Q3+threshold*IQR))
-            _repl = _hist.median().shift(1)
-        mask = mask.fillna(False)
-        if mask.any():
-            logger.warning(f"列 {col} 发现 {mask.sum()} 个异常值")
-            _replaced+=int(mask.sum())
-            df_clean.loc[mask, col] = _repl[mask]
-    df_clean.attrs=dict(getattr(df,'attrs',{}) or {})
-    df_clean.attrs['outlier_replaced']=_replaced; df_clean.attrs['outlier_method']=method
-    if _replaced: df_clean.attrs['degraded']=True
+            _hist_med = _g.transform(lambda x: x.expanding(min_periods=5).median().shift(1))
+            _q1 = _g.transform(lambda x: x.expanding(min_periods=5).quantile(0.25).shift(1))
+            _q3 = _g.transform(lambda x: x.expanding(min_periods=5).quantile(0.75).shift(1))
+            _iqr = _q3 - _q1
+            mask = (_iqr > 0) & ((work[col] < _q1 - threshold * _iqr)
+                                 | (work[col] > _q3 + threshold * _iqr))
+            _repl = _hist_med
+        _mask = mask.fillna(False).to_numpy(dtype=bool) & _known
+        if _mask.any():
+            _replaced += int(_mask.sum())
+            _vals = df_clean[col].to_numpy(dtype=float, copy=True)
+            _vals[_pos[_mask]] = _repl.to_numpy(dtype=float)[_mask]  # 位置对齐回写
+            df_clean[col] = _vals
+    df_clean.attrs = dict(getattr(df, 'attrs', {}) or {})
+    df_clean.attrs['outlier_replaced'] = _replaced
+    df_clean.attrs['outlier_method'] = method
+    df_clean.attrs['unknown_identity_rows'] = int(_unknown_rows)
+    if _replaced or _unknown_rows:
+        df_clean.attrs['degraded'] = True
     return df_clean
 
 @retry_on_failure(max_retries=3)
@@ -355,20 +534,6 @@ def fetch_macroeconomic_data(use_cache: bool = True) -> pd.DataFrame:
         raise NotImplementedError(
             "已移除模拟宏观经济数据，请接入真实宏观经济数据源（如 akshare 宏观接口）"
         )
-        
-        df = DataSourceValidator.validate_and_clean_data(df, "宏观经济数据")
-
-        validation = validate_macroeconomic_data(df)
-        if not validation.is_valid:
-            raise DataLoadError(f"宏观经济数据验证失败: {validation.errors}")
-
-        df = handle_outliers(df)
-
-        if use_cache and data_cache:
-            from datetime import timedelta
-            data_cache.set(cache_key, df, namespace="data_loader", ttl=timedelta(minutes=30))
-
-        return df
 
     except Exception as e:
         logger.error(f"获取宏观经济数据失败: {str(e)}")
@@ -378,7 +543,9 @@ def validate_macroeconomic_data(df: pd.DataFrame) -> DataValidationResult:
     """验证宏观经济数据"""
     errors = []
     warnings = []
-
+    if df is None or len(df)==0:
+        errors.append("宏观数据为空")
+        return DataValidationResult(is_valid=False, errors=errors, warnings=warnings)
     # 检查必需的列
     required_columns = ['gdp_growth', 'inflation',
                         'unemployment', 'interest_rate']
@@ -387,10 +554,12 @@ def validate_macroeconomic_data(df: pd.DataFrame) -> DataValidationResult:
     if missing_columns:
         errors.append(f"缺少必需的列: {', '.join(missing_columns)}")
 
-    # 检查数据类型
+    # 检查数据类型与有限性(NaN比较恒False不得漏过)
     for col in df.columns:
         if not np.issubdtype(df[col].dtype, np.number):
             errors.append(f"列 {col} 不是数值类型")
+        elif len(df) and not np.isfinite(pd.to_numeric(df[col],errors='coerce')).all():
+            errors.append(f"列 {col} 含NaN/Inf")
 
     # 检查数据范围
     if 'inflation' in df.columns and ((df['inflation'] < -10) | (df['inflation'] > 30)).any():
@@ -499,11 +668,47 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
         raise DataLoadError(f"整合数据失败: {str(e)}")
 
 def merge_chunk_data(chunk: pd.DataFrame, data: pd.DataFrame, prefix: str) -> pd.DataFrame:
-    """合并数据块"""
-    # 只保留chunk日期范围内的数据
+    """合并数据块:源带标的身份时须与K线身份核对,不得广播给其他标的"""
+    _src_sym = next((c for c in ('symbol','code','stock_code','ts_code') if c in data.columns), None)
+    _chk_sym = next((c for c in ('symbol','code','stock_code','ts_code') if c in chunk.columns), None)
+    # 全身份列互核:第二身份列冲突不得合并
+    from core.symbol_identity import identity_conflict as _ic170
+    for _df170,_name170 in ((chunk,'chunk'),(data,'source')):
+        _cols170=[c for c in ('symbol','code','stock_code','ts_code') if c in _df170.columns]
+        if len(_cols170)>1:
+            for _i170 in range(len(_df170)):
+                _vals170=[_df170[c].iloc[_i170] for c in _cols170]
+                if _ic170(_vals170):
+                    raise ValueError(f'{_name170}身份列冲突拒绝合并: {_vals170!r}')
+    _common170=[c for c in ('symbol','code','stock_code','ts_code') if c in chunk.columns and c in data.columns]
+    for _c170 in _common170:
+        _sv=set(data[_c170].dropna().astype(str)); _cv=set(chunk[_c170].dropna().astype(str))
+        from core.symbol_identity import symbols_match as _sm170
+        if not _sv or not all(any(_sm170(_a,_b) for _b in _cv) for _a in _sv):
+            raise ValueError(f'源身份列{_c170}与K线不一致拒绝合并')
+    if _src_sym:
+        if not _chk_sym:
+            raise ValueError('源数据带标的身份但K线无身份列,拒绝广播合并')
+        _src_vals = set(data[_src_sym].dropna().astype(str))
+        _chk_vals = set(chunk[_chk_sym].dropna().astype(str))
+        if not _src_vals or not _src_vals.issubset(_chk_vals):
+            raise ValueError(f'源标的{_src_vals}与K线标的{_chk_vals}不一致,拒绝错票合并')
+        # 按(日期,标的)合并
+        _left = chunk.reset_index().rename(columns={'index':'_date'})
+        _date_col = _left.columns[0]
+        _right = data.reset_index().rename(columns={'index':'_date'})
+        _right = _right.rename(columns={_src_sym:'_sym'})
+        _left['_sym'] = _left[_chk_sym].astype(str); _right['_sym']=_right['_sym'].astype(str)
+        if _right.duplicated(subset=['_date','_sym']).any():
+            raise ValueError('源数据同日期同标的重复行,拒绝合并行爆炸')
+        _right = _right.add_prefix(prefix).rename(columns={prefix+'_date':'_date', prefix+'_sym':'_sym'})
+        _merged = _left.merge(_right, on=['_date','_sym'], how='left')
+        if len(_merged) != len(_left):
+            raise ValueError('合并后行数变化,拒绝行爆炸')
+        return _merged.drop(columns=['_sym']).set_index(_date_col)
+    if data.index.has_duplicates:
+        raise ValueError('源数据索引重复,拒绝合并行爆炸')
     filtered_data = data.loc[data.index.isin(chunk.index)]
-
-    # 添加前缀并合并
     filtered_data = filtered_data.add_prefix(prefix)
     return chunk.join(filtered_data, how='left')
 
@@ -522,20 +727,64 @@ def handle_missing_data(df: pd.DataFrame) -> pd.DataFrame:
     # in any backtest) and 0-fill fabricates prices; both removed.
     # Leading NaNs stay NaN. 价格列不填,防陈旧价冒充真实close。
     df = df.copy()
-    _price_cols = {'open', 'high', 'low', 'close', 'volume'}
-    _num_fill = [c for c in numeric_cols if c not in _price_cols]
-    _filled = int(df[_num_fill].isna().sum().sum()) if _num_fill else 0
-    if _num_fill:
-        df[_num_fill] = df[_num_fill].ffill(limit=5)  # 陈旧值不无限冒充当前
-    df[categorical_cols] = df[categorical_cols].ffill(limit=5)
+    _price_cols = {c for c in df.columns if str(c).lower() in ('open','high','low','close','volume','amount','turnover')}
+    _never = {c for c in df.columns if str(c).lower() in ('target','label','y','signal','next_return') or str(c).lower().startswith(('future_','label_','target_'))}
+    _id_cols={c for c in df.columns if str(c).lower() in ('symbol','code','stock_code','ts_code')}
+    _num_fill = [c for c in numeric_cols if c not in _price_cols and c not in _never and c not in _id_cols]
+    _cat_all = [c for c in categorical_cols if c not in _never
+                and str(c).lower() not in ('symbol','code','stock_code','ts_code')]
+    # Inf/-Inf 是缺失不是真值:先转 NaN 再计数填充,filled 计数含 Inf 格;
+    # 价格/标签列转 NaN 后不填充(诚实缺失),不留 Inf 冒充数值
+    _inf_count = int(sum(
+        np.isinf(pd.to_numeric(df[_c], errors='coerce')).sum()
+        for _c in numeric_cols)) if len(numeric_cols) else 0
+    if _inf_count:
+        df[numeric_cols] = df[numeric_cols].replace([np.inf, -np.inf], np.nan)
+    _before = int(df[_num_fill].isna().sum().sum()) if _num_fill else 0
+    _before_cat = int(df[_cat_all].isna().sum().sum()) if _cat_all else 0
+    # 全身份列互核规范键分组:第二身份列冲突/未知行键为 None 不填充,
+    # 不只按首身份列分组跨票填充
+    _id_keys = _identity_group_keys(df)
+    _unknown_rows = sum(1 for k in _id_keys if k is None) if _id_keys else 0
+    _key_col = '__xiami_idkey__'
+    while _key_col in df.columns:
+        _key_col += '_'
+    if _id_keys is not None:
+        df = df.assign(**{_key_col: _id_keys})
+    _pos_col = '__xiami_orig_pos__'
+    while _pos_col in df.columns:
+        _pos_col += '_'
+    df = df.assign(**{_pos_col: range(len(df))})  # 输出恢复输入原序,不留排序重排
+    _dcol=next((c for c in ('date','datetime','timestamp','trade_date') if c in df.columns),None)
+    if _dcol:
+        _ord=pd.to_datetime(df[_dcol],errors='coerce')
+        if _ord.notna().all(): df=df.assign(_sort_ts=_ord).sort_values('_sort_ts',kind='stable').drop(columns=['_sort_ts'])
+    elif isinstance(df.index,pd.DatetimeIndex):
+        df=df.sort_index(kind='stable')
+    if _id_keys is not None:
+        # 面板按规范身份键分组填充(dropna:未知行不填),防跨股串号
+        # 只回填原 NaN 格:groupby dropna 对未知行返 NaN,整列赋值会抹掉其原值
+        for _c in _num_fill + _cat_all:
+            _filled_s = df.groupby(_key_col, sort=False, dropna=True)[_c].ffill(limit=5)
+            df[_c] = df[_c].where(df[_c].notna(), _filled_s)
+        df = df.drop(columns=[_key_col])
+    else:
+        if _num_fill: df[_num_fill] = df[_num_fill].ffill(limit=5)
+        if _cat_all: df[_cat_all] = df[_cat_all].ffill(limit=5)
+    _filled=_before-(int(df[_num_fill].isna().sum().sum()) if _num_fill else 0)
+    _filled_cat=_before_cat-(int(df[_cat_all].isna().sum().sum()) if _cat_all else 0)
+    df = df.sort_values(_pos_col, kind='stable').drop(columns=[_pos_col])
     df.attrs = dict(getattr(df, 'attrs', {}) or {})
-    df.attrs['filled_cells'] = _filled
-    if _filled:
+    df.attrs['filled_cells'] = _filled + _filled_cat  # 分类列填充也计数,不报未填充
+    df.attrs['filled_categorical_cells'] = _filled_cat
+    df.attrs['unknown_identity_rows'] = int(_unknown_rows)
+    df.attrs['inf_cells_converted'] = int(_inf_count)
+    if _filled or _filled_cat or _unknown_rows or _inf_count:
         df.attrs['degraded'] = True
     return df
 
-@lru_cache(maxsize=100)
-def _load_stock_data_cached(file_path: str, _mtime_ns: int, _size: int) -> pd.DataFrame:
+@lru_cache(maxsize=8)
+def _load_stock_data_cached(file_path: str, _mtime_ns: int, _size: int, _hash: str = '') -> pd.DataFrame:
     """
     加载股票数据（使用缓存）
 
@@ -543,7 +792,11 @@ def _load_stock_data_cached(file_path: str, _mtime_ns: int, _size: int) -> pd.Da
         file_path: 数据文件路径
     """
     try:
-        df = pd.read_csv(file_path, parse_dates=['date'], index_col='date')
+        if _size > 50 * 1024 * 1024:
+            raise DataLoadError(f"股票数据文件超过50MB拒绝物化: {_size}")
+        df = pd.read_csv(file_path, parse_dates=['date'], index_col='date', nrows=500001)
+        if len(df) > 500000 or len(df.columns) > 128:
+            raise DataLoadError(f"股票数据行列超预算: {df.shape}")
 
         # 验证数据
         validation = validate_stock_data(df)
@@ -559,10 +812,69 @@ def _load_stock_data_cached(file_path: str, _mtime_ns: int, _size: int) -> pd.Da
         logger.error(f"加载股票数据失败: {str(e)}")
         raise DataLoadError(f"加载股票数据失败: {str(e)}")
 
+_HASH_CACHE={}
 def load_stock_data(file_path: str) -> pd.DataFrame:
     import os as _os
     _st = _os.stat(file_path)
-    return _load_stock_data_cached(file_path, _st.st_mtime_ns, _st.st_size).copy()
+    if _st.st_size > 50 * 1024 * 1024:
+        raise DataLoadError(f"股票数据文件超过50MB拒绝物化: {_st.st_size}")
+    # 每次按内容哈希(文件已限50MB):mtime+size键在rsync -t/打包还原下同键改内容返陈旧
+    import hashlib as _hl
+    _h = _hl.sha256()
+    with open(file_path,'rb') as _fh:
+        for _chunk in iter(lambda: _fh.read(1<<20), b''):
+            _h.update(_chunk)
+    _digest=_h.hexdigest()
+    return _load_stock_data_cached(file_path, _st.st_mtime_ns, _st.st_size, _digest).copy()
+
+_TIME_COL_NAMES = ('date', 'datetime', 'timestamp', 'trade_date', 'report_date', 'announce_date', 'time')
+
+def _all_time_series(df):
+    """全部业务时间列+DatetimeIndex;RangeIndex不解析成1970。"""
+    out = {}
+    for _c in df.columns:
+        if str(_c).lower() in _TIME_COL_NAMES or 'date' in str(_c).lower() or 'timestamp' in str(_c).lower() \
+                or pd.api.types.is_datetime64_any_dtype(df[_c]):
+            out[str(_c)] = pd.Series(pd.to_datetime(df[_c], errors='coerce').values, index=df.index)
+    if isinstance(df.index, pd.DatetimeIndex):
+        out['__index__'] = pd.Series(df.index, index=df.index)
+    return out
+
+def _time_series_problems(df):
+    """逐列未来/NaT/重复/乱序 + 全列互核,返回问题标签列表。"""
+    problems = []
+    tmap = _all_time_series(df)
+    if not tmap:
+        return ['no_time_column'], tmap
+    _sym = next((c for c in ('symbol', 'code', 'stock_code') if c in df.columns), None)
+    for _name, _t in tmap.items():
+        if _t.isna().any():
+            problems.append(f'{_name}_unparseable')
+        if _t.notna().any():
+            _tz = getattr(_t.dtype, 'tz', None)
+            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
+            if (_t > _now + pd.Timedelta(days=1)).any():
+                problems.append(f'{_name}_future')
+        _dup = df.assign(_t=_t.values).duplicated(subset=[_sym, '_t']).any() if _sym else _t.duplicated().any()
+        if _dup:
+            problems.append(f'{_name}_duplicated')
+        # 乱序:有symbol按组内,无则整体降序步
+        if _sym:
+            _tmp = df.assign(_t=_t.values)
+            _desc = _tmp.groupby(_sym, sort=False)['_t'].apply(
+                lambda x: bool((x.diff() < pd.Timedelta(0)).any()))
+            if bool(_desc.any()):
+                problems.append(f'{_name}_descending')
+        elif len(_t) > 1 and bool((_t.diff().iloc[1:] < pd.Timedelta(0)).any()):
+            problems.append(f'{_name}_descending')
+    _names = list(tmap)
+    for _i in range(len(_names)):
+        for _j in range(_i + 1, len(_names)):
+            _a, _b = tmap[_names[_i]], tmap[_names[_j]]
+            _both = _a.notna() & _b.notna()
+            if bool((_both & (_a.dt.normalize() != _b.dt.normalize())).any()):
+                problems.append(f'time_columns_mismatch:{_names[_i]}!={_names[_j]}')
+    return problems, tmap
 
 def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
     """验证股票数据"""
@@ -587,16 +899,13 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
             _v=pd.to_numeric(df[col],errors='coerce')
             if not np.isfinite(_v).all(): errors.append(f"{col}含NaN/Inf")
             elif col!='volume' and (_v<=0).any(): errors.append(f"{col}含非正价")
-    if df.index.has_duplicates: errors.append('索引重复')
-    if not df.index.is_monotonic_increasing: errors.append('索引乱序')
+    # 全部业务时间列逐列查+互核;非DatetimeIndex不得1970冒充,无时间列身份未证明
     try:
-        _idx=pd.to_datetime(df.index,errors='coerce')
-        if _idx.notna().any():
-            _tz = getattr(_idx, 'tz', None)
-            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
-            if (_idx>_now+pd.Timedelta(days=1)).any(): errors.append('索引含未来日期')
+        _tprobs, _ = _time_series_problems(df)
+        for _prob in _tprobs:
+            errors.append(f'时间列问题:{_prob}')
     except Exception as _e:
-        errors.append(f'未来日期检查失败未评估:{_e}')
+        errors.append(f'时间列检查失败未评估:{_e}')
     if 'close' in df.columns:
         if (df['close'] <= 0).any():
             errors.append("收盘价包含无效值")
@@ -852,22 +1161,17 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         elif _rel_bad > 0:
             report['quality_score'] = min(report['quality_score'], 59)
             report['errors'].append(f'price_relation_bad_ratio_{_rel_bad:.2f}')
-    # 重复/乱序日期
-    for _dc in ('date','datetime','timestamp'):
-        if _dc in df.columns and len(df):
-            _t = pd.to_datetime(df[_dc], errors='coerce')
-            if _t.isna().any():
-                report['errors'].append(f'{_dc}_unparseable')
-                report['quality_score'] = min(report['quality_score'], 59)
-            if (_t > pd.Timestamp.now() + pd.Timedelta(days=1)).any():
-                report['errors'].append(f'{_dc}_future')
-                report['quality_score'] = min(report['quality_score'], 59)
-            _sym = next((c for c in ('symbol','code','stock_code') if c in df.columns), None)
-            _dup = df.assign(_t=_t).duplicated(subset=[_sym,'_t']).any() if _sym else _t.duplicated().any()
-            if _dup:
-                report['errors'].append(f'{_dc}_duplicated')
-                report['quality_score'] = min(report['quality_score'], 59)
-            break
+    # 全部时间列逐列未来/重复/乱序/NaT+互核(不break只查首列);
+    # 非DatetimeIndex不解析1970,无时间列明示未评估
+    if len(df):
+        try:
+            _tprobs, _tmap = _time_series_problems(df)
+        except Exception as _e:
+            _tprobs, _tmap = [f'time_check_failed:{_e}'], {}
+        report['time_columns_checked'] = list(_tmap.keys())
+        for _prob in _tprobs:
+            report['errors'].append(_prob)
+            report['quality_score'] = min(report['quality_score'], 59)
     report['is_valid'] = not report['errors'] and report['quality_score'] >= 60
     if len(df) == 0:
         report['quality_score'] = 0

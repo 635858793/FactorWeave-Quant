@@ -30,8 +30,10 @@ class AlertRuleHotLoader(BaseService):
             check_interval: 检查间隔（秒）
         """
         super().__init__()
-
-        self.check_interval = check_interval
+        import math as _m
+        if isinstance(check_interval,bool) or not isinstance(check_interval,(int,float)) or not _m.isfinite(check_interval) or not (0 < check_interval <= 3600):
+            raise ValueError(f"check_interval须有限正数<=3600: {check_interval!r}")
+        self.check_interval = float(check_interval)
         self.db = get_alert_config_database()
 
         # 规则缓存和状态
@@ -92,6 +94,8 @@ class AlertRuleHotLoader(BaseService):
 
     def start(self):
         """启动热加载服务"""
+        if getattr(self,'_disposed',False):
+            logger.warning("热加载服务已dispose拒绝复活"); return False
         if self._running:
             logger.warning("热加载服务已在运行")
             return
@@ -255,17 +259,12 @@ class AlertRuleHotLoader(BaseService):
 
     def force_reload(self) -> bool:
         """强制重新加载规则"""
+        if getattr(self,'_disposed',False):
+            return False
         try:
             logger.info("强制重新加载告警规则")
             rules = self.db.load_alert_rules()
-
-            # 更新缓存
-            self._update_rules_cache(rules)
-
-            # 记录强制重载
-            logger.info(f"强制重新加载完成，共 {len(rules)} 个规则")
-
-            # 调用回调函数: 任一失败=下游未同步,不得报热加载成功
+            # 回调全部成功后才提交缓存,失败保留旧哈希下轮重试同步
             _cb_fail=0
             for callback in self._update_callbacks:
                 try:
@@ -275,8 +274,9 @@ class AlertRuleHotLoader(BaseService):
                     logger.error(f"执行强制重载回调失败: {e}")
             self.last_reload_callback_failures=_cb_fail
             if _cb_fail:
-                logger.error(f"强制重载下游未同步 {_cb_fail} 个回调")
+                logger.error(f"强制重载下游未同步 {_cb_fail} 个回调,保留旧缓存待重试")
                 return False
+            self._update_rules_cache(rules)
             logger.info(f" 强制重新加载了 {len(rules)} 个告警规则")
             return True
         except Exception as e:
@@ -304,20 +304,37 @@ class AlertRuleHotLoader(BaseService):
 
 # 全局热加载服务实例
 _hot_loader_instance: Optional[AlertRuleHotLoader] = None
+import threading as _threading
+_hot_loader_lock = _threading.Lock()
 
 
 def get_alert_rule_hot_loader() -> AlertRuleHotLoader:
     """获取告警规则热加载服务实例"""
     global _hot_loader_instance
-    if _hot_loader_instance is None:
-        _hot_loader_instance = AlertRuleHotLoader()
-    return _hot_loader_instance
+    with _hot_loader_lock:
+        if _hot_loader_instance is None or getattr(_hot_loader_instance, '_disposed', False):
+            _hot_loader_instance = AlertRuleHotLoader()
+        return _hot_loader_instance
 
 
 def initialize_alert_rule_hot_loader(check_interval: int = 5) -> AlertRuleHotLoader:
-    """初始化告警规则热加载服务"""
+    """初始化告警规则热加载服务:已存在未初始化真初始化,参数不一致抛错,disposed重建。"""
     global _hot_loader_instance
-    if _hot_loader_instance is None:
-        _hot_loader_instance = AlertRuleHotLoader(check_interval)
-        _hot_loader_instance.initialize()
-    return _hot_loader_instance
+    import math as _m
+    if isinstance(check_interval, bool) or not isinstance(check_interval, (int, float)) \
+            or not _m.isfinite(check_interval) or not (0 < check_interval <= 3600):
+        raise ValueError(f"check_interval须有限正数<=3600: {check_interval!r}")
+    with _hot_loader_lock:
+        if _hot_loader_instance is not None and getattr(_hot_loader_instance, '_disposed', False):
+            _hot_loader_instance = None  # disposed 不原样返回,重建
+        if _hot_loader_instance is None:
+            _hot_loader_instance = AlertRuleHotLoader(check_interval)
+            _hot_loader_instance.initialize()
+        else:
+            if float(check_interval) != _hot_loader_instance.check_interval:
+                raise ValueError(
+                    f"热加载已存在,check_interval={check_interval}与现有"
+                    f"{_hot_loader_instance.check_interval}不一致,拒绝静默忽略")
+            if not getattr(_hot_loader_instance, '_initialized', False):
+                _hot_loader_instance.initialize()  # 先 get 后 initialize 须真初始化
+        return _hot_loader_instance

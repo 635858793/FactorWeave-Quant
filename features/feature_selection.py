@@ -18,7 +18,11 @@ def optimize_features_with_pca(X, variance_threshold=0.95):
         X_pca: 降维后的特征矩阵
         pca: 训练好的PCA模型，可用于转换新数据
     """
-    # 标准化数据（PCA对特征尺度敏感）
+    if isinstance(variance_threshold,bool) or not isinstance(variance_threshold,(int,float)) or not (0<variance_threshold<=1):
+        raise ValueError("variance_threshold 须∈(0,1]")
+    _std=X.std(axis=0) if hasattr(X,'std') else np.std(X,axis=0)
+    if np.any(~np.isfinite(np.asarray(_std,dtype=float))) or np.any(np.asarray(_std,dtype=float)==0):
+        raise ValueError("PCA 含常数/非有限列,先剔除再降维")
     X_std = (X - X.mean(axis=0)) / X.std(axis=0)
 
     # 创建PCA模型
@@ -203,9 +207,11 @@ def enhanced_feature_selection(X, y, label_horizon=1):
         if not np.isfinite(_max_final) or _max_final <= 0:
             raise RuntimeError("特征选择无正有限分数,拒绝凑数冒充选中")
         threshold = max(0.3 * _max_final, 0.05)
+        if len(set(feature_names)) != len(feature_names):
+            raise ValueError("特征重名列拒绝,索引会串列")
         selected_features = feature_importance[
             np.isfinite(feature_importance['final_score'])
-            & (feature_importance['final_score'] >= threshold)]
+            & (feature_importance['final_score'] >= threshold)].head(k)  # 上限50真截断
         if selected_features.empty:
             raise RuntimeError("特征选择无达标特征,拒绝凑满冒充选中")
 
@@ -214,9 +220,7 @@ def enhanced_feature_selection(X, y, label_horizon=1):
         for i, (index, row) in enumerate(selected_features.head(10).iterrows()):
             logger.info(f"{i+1}. {row['feature']} (分数: {row['final_score']:.4f})")
 
-        # 返回选择的特征索引和完整的特征重要性DataFrame
-        name_to_index = {name: idx for idx, name in enumerate(feature_names)}
-        selected_indices = [name_to_index[feature] for feature in selected_features['feature']]
+        selected_indices = [int(i) for i in selected_features.index] if False else [list(feature_names).index(f) for f in selected_features['feature']]
 
         return selected_indices, feature_importance
 
@@ -289,10 +293,12 @@ def select_features_pca(X, n_components=10):
         feature_names = [f"feature_{i}" for i in range(X.shape[1])]
         X_values = X
 
-    # 标准化数据
-    X_std = (X_values - np.mean(X_values, axis=0)) / np.std(X_values, axis=0)
-
-    # 应用PCA
+    if isinstance(n_components,bool) or not isinstance(n_components,int) or n_components<=0:
+        raise ValueError("n_components 须正整数")
+    _sd=np.std(X_values,axis=0)
+    if np.any(~np.isfinite(_sd)) or np.any(_sd==0):
+        raise ValueError("PCA 含常数/非有限列")
+    X_std = (X_values - np.mean(X_values, axis=0)) / _sd
     pca = PCA(n_components=min(n_components, X_std.shape[1]))
     pca.fit(X_std)
 
@@ -327,9 +333,12 @@ def select_features_importance(X, y, n_features=20, model_type='random_forest', 
     返回:
         list: 选中的特征名称
     """
-    # 确保X是DataFrame
+    if isinstance(n_features,bool) or not isinstance(n_features,int) or n_features<=0:
+        raise ValueError("n_features 须正整数")
     if not isinstance(X, pd.DataFrame):
         raise ValueError("X必须是pandas DataFrame")
+    if X.columns.duplicated().any():
+        raise ValueError("特征重名列拒绝")
 
     # 处理缺失值(全NaN列均值仍NaN,后续分数非有限一律剔除不入选)
     X = X.fillna(X.mean())

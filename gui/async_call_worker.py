@@ -30,7 +30,10 @@ class AsyncCall(QObject):
 
     def __init__(self, fn, on_done=None, on_error=None,
                  timeout_ms=120_000, parent=None):
+        if isinstance(timeout_ms,bool) or not isinstance(timeout_ms,int) or timeout_ms<=0:
+            raise ValueError("timeout_ms 须正整数")
         super().__init__(parent)
+        self._started=False
         self._on_done = on_done
         self._on_error = on_error
         self._settled = False
@@ -43,6 +46,9 @@ class AsyncCall(QObject):
         self._timeout_ms = timeout_ms
 
     def start(self):
+        if self._started:
+            return self  # 重复start不重启计时
+        self._started=True
         self._thread.start()
         if self._timeout_ms:
             self._timer.start(self._timeout_ms)

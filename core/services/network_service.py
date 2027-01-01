@@ -185,6 +185,11 @@ class CircuitBreaker:
                 self._half_open_inflight = getattr(self,'_half_open_inflight',0)+1
                 return True
 
+    def release_reservation(self):
+        """归还half-open预留(未真正执行被限流等早退时调用,防永久卡HALF_OPEN)"""
+        with self.lock:
+            self._half_open_inflight = max(0, getattr(self, '_half_open_inflight', 0) - 1)
+
     def record_success(self):
         with self.lock:
             self._half_open_inflight = max(0,getattr(self,'_half_open_inflight',0)-1)
@@ -213,6 +218,11 @@ class RateLimiter:
     """速率限制器"""
 
     def __init__(self, config: RateLimitConfig):
+        import math as _m
+        for _f in ('requests_per_second', 'requests_per_minute', 'burst_size'):
+            _v = getattr(config, _f)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(float(_v)) or float(_v) <= 0:
+                raise ValueError(f'RateLimitConfig.{_f}须有限正数: {_v!r}')
         self.config = config
         self.requests = deque()
         self.lock = threading.RLock()
@@ -246,6 +256,14 @@ class RateLimiter:
         """记录请求"""
         with self.lock:
             self.requests.append(time.time())
+
+    def try_acquire(self) -> bool:
+        """原子检查+记账,防can_proceed/record分锁TOCTOU超发"""
+        with self.lock:
+            if not self.can_proceed():
+                return False
+            self.requests.append(time.time())
+            return True
 
 
 class NetworkService(BaseService):
@@ -411,6 +429,7 @@ class NetworkService(BaseService):
                 total=self._config["max_retry_attempts"],
                 backoff_factor=1,
                 status_forcelist=[429, 500, 502, 503, 504],
+                allowed_methods=["HEAD", "GET", "OPTIONS", "PUT", "DELETE"],
             )
 
             adapter = HTTPAdapter(
@@ -439,7 +458,7 @@ class NetworkService(BaseService):
     def _initialize_rate_limiters(self) -> None:
         """初始化速率限制器"""
         try:
-            if self._config["enable_rate_limiting"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_rate_limiting',True),default=True):
                 self._global_rate_limiter = RateLimiter(self._rate_limit_config)
                 logger.info("✓ Rate limiters initialized")
             else:
@@ -451,7 +470,7 @@ class NetworkService(BaseService):
     def _initialize_circuit_breakers(self) -> None:
         """初始化熔断器"""
         try:
-            if self._config["enable_circuit_breaker"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_circuit_breaker',True),default=True):
                 # 为不同的主机创建熔断器
                 logger.info("✓ Circuit breakers initialized")
             else:
@@ -539,7 +558,7 @@ class NetworkService(BaseService):
 
             _has_cookie = any(str(k).lower()=='cookie' for k in (kwargs.get('headers') or {})) or bool(getattr(getattr(self,'_session',None),'cookies',None) and len(self._session.cookies))
             if _has_cookie: _bypass_cache=True
-            if self._config["enable_cache"] and method == RequestMethod.GET and not _bypass_cache:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_cache',True),default=True) and method == RequestMethod.GET and not _bypass_cache:
                 cached_response = self._get_from_cache(self._cache_key(request))
                 if cached_response:
                     self._network_metrics.cached_requests += 1
@@ -551,7 +570,7 @@ class NetworkService(BaseService):
             host = urlparse(url).netloc
 
             # 检查熔断器
-            if self._config["enable_circuit_breaker"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_circuit_breaker',True),default=True):
                 circuit_breaker = self._get_circuit_breaker(host)
                 if not circuit_breaker.can_execute():
                     error_response = NetworkResponse(
@@ -565,8 +584,8 @@ class NetworkService(BaseService):
                     return error_response
 
             # 检查速率限制
-            if self._config["enable_rate_limiting"] and self._global_rate_limiter:
-                if not self._global_rate_limiter.can_proceed():
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_rate_limiting',True),default=True) and self._global_rate_limiter:
+                if not self._global_rate_limiter.try_acquire():
                     error_response = NetworkResponse(
                         request_id=request_id,
                         error="Rate limit exceeded",
@@ -580,20 +599,22 @@ class NetworkService(BaseService):
                     with self._request_lock:
                         self._active_requests.pop(request_id, None)
                     return error_response
-                self._global_rate_limiter.record_request()
 
             response = self._execute_request(request)
             _rc = getattr(request,'retry_count',0)
             if isinstance(_rc,bool) or not isinstance(_rc,int): _rc=0
             _rc=max(0,min(_rc,10))
             from core.bool_parsing import strict_bool as _sb2
-            if _sb2(self._config.get("enable_retry",True),default=True):
-                for _ in range(_rc):
+            # 非幂等方法不自动重试(防重复下单/创建);retry_count为总尝试上限口径
+            if _sb2(self._config.get("enable_retry",True),default=True) and method in (
+                    RequestMethod.GET, RequestMethod.HEAD, RequestMethod.OPTIONS,
+                    RequestMethod.PUT, RequestMethod.DELETE):
+                for _ in range(max(0, _rc - 1)):
                     if not response.error: break
                     response = self._execute_request(request)
 
             # 更新熔断器状态
-            if self._config["enable_circuit_breaker"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_circuit_breaker',True),default=True):
                 circuit_breaker = self._get_circuit_breaker(host)
                 if response.error:
                     circuit_breaker.record_failure()
@@ -601,7 +622,7 @@ class NetworkService(BaseService):
                     circuit_breaker.record_success()
 
             # 更新缓存
-            if (self._config["enable_cache"] and method == RequestMethod.GET and not _bypass_cache and
+            if (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_cache',True),default=True) and method == RequestMethod.GET and not _bypass_cache and
                     response and not response.error and getattr(response,'status_code',200) == 200
                     and not any(t in str((response.headers or {}).get('Cache-Control','')).lower() for t in ('no-store','private'))
                     and not (response.headers or {}).get('Set-Cookie')):
@@ -662,9 +683,17 @@ class NetworkService(BaseService):
                     error="HTTP session not initialized"
                 )
 
+            import math as _m
+            _to = request.timeout
+            if _to is None:
+                _to = self._config.get("default_timeout", 30.0)
+            if isinstance(_to, bool) or not isinstance(_to, (int, float)) or not _m.isfinite(float(_to)) or not (0 < float(_to) <= 300):
+                return NetworkResponse(request_id=request.request_id,
+                                       error=f"timeout须有限(0,300]秒: {request.timeout!r}")
             # 准备请求参数
             kwargs = {
-                'timeout': request.timeout,
+                'timeout': float(_to),
+                'stream': True,
                 'headers': request.headers,
                 'verify': self._config["enable_ssl_verification"]
             }
@@ -685,20 +714,43 @@ class NetworkService(BaseService):
                 **kwargs
             )
 
+            # 流式读取封顶10MiB,防响应体无上限物化
+            _cap = 10 * 1024 * 1024
+            _chunks, _size = [], 0
+            if not callable(getattr(response, 'iter_content', None)):
+                _raw = response.content or b''
+                if len(_raw) > _cap:
+                    return NetworkResponse(request_id=request.request_id,
+                                           error="响应体超10MiB上限")
+                _chunks = [_raw]
+            try:
+                for _chunk in (response.iter_content(chunk_size=65536) if _chunks == [] else []):
+                    if not _chunk:
+                        continue
+                    _size += len(_chunk)
+                    if _size > _cap:
+                        return NetworkResponse(request_id=request.request_id,
+                                               error="响应体超10MiB上限")
+                    _chunks.append(_chunk)
+            finally:
+                try: response.close()
+                except Exception: pass
+            _content = b''.join(_chunks)
+            _text = _content.decode(response.encoding or 'utf-8', errors='replace')
             # 构建响应对象
             network_response = NetworkResponse(
                 request_id=request.request_id,
                 status_code=response.status_code,
                 headers=dict(response.headers),
-                content=response.content,
-                text=response.text,
+                content=_content,
+                text=_text,
                 timestamp=datetime.now()
             )
 
             # 尝试解析JSON
             try:
                 if response.headers.get('content-type', '').startswith('application/json'):
-                    network_response.json_data = response.json()
+                    network_response.json_data = json.loads(_text)
             except Exception:
                 pass
 
@@ -923,14 +975,14 @@ class NetworkService(BaseService):
                 "status": "healthy" if connectivity_test else "degraded",
                 "connectivity_test": connectivity_test,
                 "active_requests": len(self._active_requests),
-                "cached_responses": len(self._response_cache),
+                "cached_responses": getattr(self._network_metrics,"cached_requests",0),
                 "circuit_breakers": len(self._circuit_breakers),
                 "open_circuits": open_circuits,
-                "total_requests": self._metrics.total_requests,
+                "total_requests": self._network_metrics.total_requests,
                 "success_rate": (
-                    self._metrics.successful_requests / self._metrics.total_requests * 100 if self._metrics.total_requests else None
+                    self._network_metrics.successful_requests / self._network_metrics.total_requests * 100 if self._network_metrics.total_requests else None
                 ),
-                "avg_response_time": self._metrics.avg_response_time,
+                "avg_response_time": self._network_metrics.avg_response_time,
                 "uptime_seconds": (datetime.now() - self._start_time).total_seconds()
             }
 

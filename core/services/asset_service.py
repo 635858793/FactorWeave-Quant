@@ -41,6 +41,7 @@ class AssetService:
         self.unified_data_manager = unified_data_manager
         self.stock_service = stock_service
         self.service_container = service_container
+        self.crypto_service = self.forex_service = self.fund_service = self.futures_service = None
 
         # 资产类型到服务的映射（用于优化特定资产类型的处理）
         self.asset_service_mapping = {
@@ -482,17 +483,27 @@ class AssetService:
 
                 # 检查各个子服务状态
                 service_states = {
-                    'unified_data_manager': self.unified_data_manager.health_check(),
+                    'unified_data_manager': self.unified_data_manager.health_check() if self.unified_data_manager else {'status': 'not_configured'},
                     'stock_service': self.stock_service.health_check() if self.stock_service else False,
-                    'crypto_service': self.crypto_service.health_check() if self.crypto_service else False,
-                    'forex_service': self.forex_service.health_check() if self.forex_service else False,
-                    'fund_service': self.fund_service.health_check() if self.fund_service else False,
-                    'futures_service': self.futures_service.health_check() if self.futures_service else False
+                    'crypto_service': self.crypto_service.health_check() if getattr(self,'crypto_service',None) else {'status':'not_configured'},
+                    'forex_service': self.forex_service.health_check() if getattr(self,'forex_service',None) else {'status':'not_configured'},
+                    'fund_service': self.fund_service.health_check() if getattr(self,'fund_service',None) else {'status':'not_configured'},
+                    'futures_service': self.futures_service.health_check() if getattr(self,'futures_service',None) else {'status':'not_configured'}
                 }
 
+                # 子服务状态全量披露进返回体:not_configured 不得藏在 healthy 后面
+                status['service_states'] = service_states
+                status['not_configured'] = [
+                    _n for _n, _s in service_states.items()
+                    if isinstance(_s, dict) and _s.get('status') == 'not_configured']
+                if status['not_configured']:
+                    status['issues'].append(
+                        f"子服务未配置: {', '.join(status['not_configured'])}")
+                    if status.get('status') == 'healthy':
+                        status['status'] = 'degraded'
                 all_healthy = True
                 for service_name, state in service_states.items():
-                    _ok = state.get('status') in ('healthy', 'ok') if isinstance(state, dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(state)
+                    _ok = state.get('status') in ('healthy', 'ok', 'not_configured') if isinstance(state, dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(state)
                     if not _ok:
                         logger.warning(f"服务 {service_name} 状态异常: {state}")
                         all_healthy = False

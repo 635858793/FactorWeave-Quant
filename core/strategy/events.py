@@ -56,10 +56,12 @@ def publish_strategy_event(event: BaseEvent) -> bool:
         if not bus:
             last_publish_error = 'event_bus_unavailable'; return False
         _r = bus.publish(event)
-        if _r is False or (isinstance(_r, dict) and (_r.get('published') is False or _r.get('errors'))):
-            last_publish_error = 'publish_rejected' if not isinstance(_r, dict) else f"publish_failed: published={_r.get('published')} errors={_r.get('errors')} deduplicated={_r.get('deduplicated')}"
+        from core.bool_parsing import receipt_delivered
+        if not receipt_delivered(_r):
+            last_publish_error = f'publish_not_delivered: {_r!r}'
             return False
-        _update_metrics(event)
+        try: _update_metrics(event)
+        except Exception as _me: logger.warning(f"事件指标更新失败不翻转发布结果: {_me}")
         last_publish_error = None
         return True
     except Exception as e:
@@ -73,12 +75,13 @@ def _update_metrics(event: BaseEvent) -> None:
     with lock:
         if hasattr(event, 'strategy_id'):
             _t = type(event).__name__
-            if _t == 'StrategyStartedEvent':
+            if isinstance(event, StrategyStartedEvent):
                 _event_metrics['strategy_starts'] += 1
-            if _t == 'StrategyStoppedEvent':
+            if isinstance(event, StrategyStoppedEvent):
                 _event_metrics['strategy_stops'] += 1
-            if hasattr(event, 'signals'):
-                _event_metrics['signals_generated'] += len(getattr(event, 'signals', []))
+            if isinstance(event, SignalGeneratedEvent):
+                _sigs=getattr(event,'signals',None)
+                _event_metrics['signals_generated'] += len(_sigs) if isinstance(_sigs,(list,tuple)) else 0
             if hasattr(event, 'trade_result'):
                 _event_metrics['trades_executed'] += 1
             if hasattr(event, 'error_message'):

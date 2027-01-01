@@ -24,6 +24,7 @@ import json
 import requests
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
+import numpy as np
 import pandas as pd
 def _empty_marked(reason="empty"):
     _d=pd.DataFrame(); _d.attrs["error"]=reason; _d.attrs["degraded"]=True; return _d
@@ -407,9 +408,19 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
             url = f"{base_url}{api['realtime']}"
 
-            from core.quant_rules import infer_market as _im
+            from core.symbol_identity import a_share_market_code as _amc
             _mkt_id = {'SH': '1', 'SZ': '0', 'BJ': '2'}
-            secids = ','.join([f"{_mkt_id[_im(s)]}.{s}" for s in symbols if _im(s)])
+            _seen=set(); _secids=[]; _failed=[]
+            for _s in symbols:
+                _m,_c=_amc(_s)
+                if _m is None:
+                    _failed.append(str(_s)); continue
+                _secid=f"{_mkt_id[_m]}.{_c}"
+                if _secid not in _seen:
+                    _seen.add(_secid); _secids.append(_secid)
+            if not _secids:
+                _e=_empty_marked('unknown_market'); _e.attrs['failed_symbols']=_failed; return _e
+            secids = ','.join(_secids)
 
             params = {
                 'fltt': '2',
@@ -423,6 +434,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 data = response.json()
                 if data.get('data') and data['data'].get('diff'):
                     df = pd.DataFrame(data['data']['diff'])
+                    # 身份互核:f12代码+f13市场须在请求集内,错票整批拒绝
+                    _want={x.split('.',1)[1]:x.split('.',1)[0] for x in _secids}
+                    if 'f12' in df.columns:
+                        for _,_r in df.iterrows():
+                            _c=str(_r.get('f12') or '').zfill(6)
+                            if _c not in _want or ('f13' in df.columns and str(_r.get('f13')) not in (_want[_c], _want[_c]+'.0')):
+                                _e=_empty_marked('identity_mismatch'); _e.attrs['failed_symbols']=_failed; return _e
+                    if _failed:
+                        df.attrs['partial']=True; df.attrs['failed_symbols']=_failed
                     return df
 
             logger.warning("东方财富实时行情获取失败")
@@ -471,7 +491,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'po': '1', 'np': '1', 'fltt': '2', 'invt': '2',
                     'fid': 'f3',
                     'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81',  # +北交所段
-                    'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
+                    'fields': 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
                 }
                 response = self.session.get(url, params=params, timeout=self.timeout)
                 if response.status_code != 200:
@@ -493,7 +513,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             if not rows:
                 return _empty_marked()
             df = pd.DataFrame(rows).rename(columns={
-                'f12': 'code', 'f14': 'name', 'f2': 'close',
+                'f12': 'code', 'f13': 'market_id', 'f14': 'name', 'f2': 'close',
                 'f3': 'pct_change', 'f4': 'change', 'f5': 'volume',
                 'f6': 'amount', 'f7': 'amplitude', 'f8': 'turnover',
                 'f9': 'pe_ratio', 'f10': 'volume_ratio', 'f11': 'total_mv',
@@ -507,11 +527,44 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     df[col] = pd.to_numeric(df[col], errors='coerce')
             if 'volume' in df.columns:
                 df['volume'] = df['volume'] * 100  # 手 -> 股
-            df = df.drop_duplicates(subset=['code'], keep='first')
-            if total is not None and len(df) < int(total):
-                logger.warning(
-                    f"股票列表不完整: {len(df)}/{total} (分页未取全)")
-            logger.info(f"获取东方财富股票列表成功，共 {len(df)} 只股票")
+            _raw_n = len(df)
+            # 身份/数值门:空码空名/非有限价/负量额垃圾行剔除并标partial
+            df['code'] = df['code'].fillna('').astype(str).str.strip().str.zfill(6)
+            df['name'] = df['name'].fillna('').astype(str).str.strip()
+            _mkt_map = {'1': 'SH', '0': 'SZ', '2': 'BJ'}
+            if 'market_id' in df.columns:
+                df['market'] = df['market_id'].astype(str).str.replace(r'\.0$', '', regex=True).map(_mkt_map)
+            else:
+                df['market'] = None
+            _bad = (df['code'].str.fullmatch(r'\d{6}') != True) | (df['name'] == '') \
+                | df['market'].isna()
+            for _nc in ('close', 'volume', 'amount'):
+                if _nc in df.columns:
+                    _v = pd.to_numeric(df[_nc], errors='coerce')
+                    _bad = _bad | ~np.isfinite(_v.astype(float)) | (_v < 0)
+            _dropped = int(_bad.sum())
+            df = df[~_bad].copy()
+            df['symbol'] = df['code'] + '.' + df['market']
+            _dup = int(df.duplicated(subset=['symbol']).sum())
+            df = df.drop_duplicates(subset=['symbol'], keep='first')
+            _partial = _dropped > 0 or _dup > 0 or page > 50
+            if total is not None:
+                try:
+                    if len(df) < int(total):
+                        _partial = True
+                        logger.warning(
+                            f"股票列表不完整: {len(df)}/{total} (分页未取全/垃圾行剔除)")
+                except (TypeError, ValueError):
+                    _partial = True
+            if _partial:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = True
+                df.attrs['dropped_rows'] = _dropped + _dup
+                df.attrs['expected_total'] = total
+            if df.empty:
+                return _empty_marked('stock_list_all_invalid')
+            logger.info(f"获取东方财富股票列表成功，共 {len(df)} 只股票"
+                        + ("(partial)" if _partial else ""))
             return df
         except Exception as e:
             self.last_error = str(e)
@@ -519,30 +572,11 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             return _empty_marked()
 
     def _normalize_stock_code(self, symbol: str) -> str:
-        """标准化股票代码格式
-
-        东方财富需要纯数字格式的股票代码，需要移除sz/sh前缀
-
-        Args:
-            symbol: 原始股票代码，如 'sz300110', 'sh000001', '000001'
-
-        Returns:
-            标准化后的股票代码，如 '300110', '000001'
-        """
-        if not symbol:
-            return symbol
-
-        # 转换为小写进行处理
-        symbol_lower = symbol.lower()
-
-        # 移除sz/sh前缀
-        if symbol_lower.startswith('sz'):
-            return symbol[2:]
-        elif symbol_lower.startswith('sh'):
-            return symbol[2:]
-
-        # 如果没有前缀，直接返回
-        return symbol
+        """身份校验后返裸码;冲突/未知返''由调用方空标记拒绝。
+        禁止先剥前后缀再猜市场(000001.SH冒充深市个股)。"""
+        from core.symbol_identity import a_share_market_code
+        _m, _code = a_share_market_code(symbol)
+        return _code
 
     def get_kline_data(self, symbol: str, period: str = 'daily',
                        start_date: str = None, end_date: str = None,
@@ -717,11 +751,17 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
     def shutdown(self) -> None:
         """关闭插件，释放资源"""
         try:
-            # 清理资源
             if hasattr(self, '_disconnect_wind'):
                 self._disconnect_wind()
         except Exception as e:
             self.logger.error(f"插件关闭失败: {e}")
+        finally:
+            try:
+                if getattr(self,'session',None): self.session.close()
+            except Exception: pass
+            self.session=None; self.initialized=False; self._probe_ok_at=None
+            try: self.plugin_state=PluginLifecycle.STOPPED
+            except Exception: pass
 
     def fetch_data(self, symbol: str, data_type: str,
                    start_date: Optional[datetime] = None,
@@ -833,6 +873,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
             # 标准化股票代码
             normalized_code = self._normalize_stock_code(symbol)
+            if not normalized_code:
+                return {'error':'unknown_market','degraded':True}
 
             # 尝试获取个股基本信息（使用东方财富API）
             try:
@@ -857,7 +899,22 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         # 迭代125: 按报告期排序取最新,记录报告期/公告日PIT
                         def _rd(_it):
                             return str(_it.get('REPORT_DATE') or _it.get('REPORTDATE') or '')
-                        items = sorted([i for i in items if isinstance(i, dict)], key=_rd, reverse=True)
+                        from core.symbol_identity import symbols_match as _sm
+                        from datetime import date as _date
+                        def _ok_item(_it):
+                            _sec=_it.get('SECUCODE') or _it.get('SECURITY_CODE') or _it.get('CODE')
+                            if _sec and not _sm(str(_sec), symbol): return False
+                            for _dk in ('REPORT_DATE','REPORTDATE','NOTICE_DATE','NOTICEDATE'):
+                                _dv=str(_it.get(_dk) or '')[:10]
+                                if _dv:
+                                    try:
+                                        if _date.fromisoformat(_dv)>_date.today(): return False
+                                    except ValueError: return False
+                            return True
+                        _raw_items=[i for i in items if isinstance(i, dict)]
+                        items = sorted([i for i in _raw_items if _ok_item(i)], key=_rd, reverse=True)
+                        if len(items)<len(_raw_items): fundamental_data['degraded']='identity_or_future_rows_dropped'
+                        if not items: raise ValueError('基本面行身份/时点全不合格')
                         item = items[0]
                         if _rd(item):
                             fundamental_data['report_period'] = _rd(item)[:10]
@@ -894,8 +951,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                                 fundamental_data['circulating_market_cap'] = None
 
                         # 提取行业信息
-                        if 'INDUSTRY' in item:
-                            fundamental_data['industry'] = str(item['INDUSTRY'])
+                        _ind=item.get('INDUSTRY')
+                        fundamental_data['industry'] = str(_ind).strip() if _ind is not None and str(_ind).strip() not in ('','None','-','nan') else None
 
                         # 提取上市日期
                         if 'LIST_DATE' in item:
@@ -930,7 +987,22 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         # 迭代125: 按报告期排序取最新,记录报告期/公告日PIT
                         def _rd(_it):
                             return str(_it.get('REPORT_DATE') or _it.get('REPORTDATE') or '')
-                        items = sorted([i for i in items if isinstance(i, dict)], key=_rd, reverse=True)
+                        from core.symbol_identity import symbols_match as _sm
+                        from datetime import date as _date
+                        def _ok_item(_it):
+                            _sec=_it.get('SECUCODE') or _it.get('SECURITY_CODE') or _it.get('CODE')
+                            if _sec and not _sm(str(_sec), symbol): return False
+                            for _dk in ('REPORT_DATE','REPORTDATE','NOTICE_DATE','NOTICEDATE'):
+                                _dv=str(_it.get(_dk) or '')[:10]
+                                if _dv:
+                                    try:
+                                        if _date.fromisoformat(_dv)>_date.today(): return False
+                                    except ValueError: return False
+                            return True
+                        _raw_items=[i for i in items if isinstance(i, dict)]
+                        items = sorted([i for i in _raw_items if _ok_item(i)], key=_rd, reverse=True)
+                        if len(items)<len(_raw_items): fundamental_data['degraded']='identity_or_future_rows_dropped'
+                        if not items: raise ValueError('基本面行身份/时点全不合格')
                         item = items[0]
                         if _rd(item):
                             fundamental_data['report_period'] = _rd(item)[:10]
@@ -969,8 +1041,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 
                 # 东方财富实时行情API（包含估值指标）
                 url = f"{self.config['base_url']}/api/qt/stock/get"
+                from core.symbol_identity import a_share_market_code as _amc2
+                _fm,_fc=_amc2(symbol)
                 params = {
-                    'secid': normalized_code,
+                    'secid': f"{ {'SH':'1','SZ':'0','BJ':'2'}.get(_fm,'') }.{_fc}",
                     'fields': 'f43,f57,f58,f169,f170,f46,f60,f162,f167,f168,f169,f170'
                 }
 
@@ -980,6 +1054,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
                 if data.get('data') and data.get('data'):
                     item = data['data']
+                    from core.symbol_identity import symbols_match as _sm2
+                    if item.get('f57') and not _sm2(str(item.get('f57')), symbol):
+                        raise ValueError('估值接口错票拒绝')
                     
                     # 提取市盈率/市净率:f162=市盈率(动) f167=市净率,东财x100缩放;
                     # f43是最新价 f57是代码,旧版读错冒充估值
@@ -1005,6 +1082,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 _v = fundamental_data[_k]
                 if isinstance(_v, float) and not _m121.isfinite(_v):
                     fundamental_data[_k] = None
+            for _pk in ('total_shares','circulating_shares','total_market_cap','circulating_market_cap'):
+                _pv=fundamental_data.get(_pk)
+                if isinstance(_pv,(int,float)) and (not _m121.isfinite(_pv) or _pv<=0):
+                    fundamental_data[_pk]=None; fundamental_data['degraded']='nonpositive_shares_or_cap'
+            if fundamental_data.get('circulating_shares') and fundamental_data.get('total_shares') and fundamental_data['circulating_shares']>fundamental_data['total_shares']:
+                fundamental_data['circulating_shares']=None; fundamental_data['degraded']='circulating_exceeds_total'
+            from core.symbol_identity import a_share_market_code as _amc3
+            _fm3,_fc3=_amc3(symbol)
+            fundamental_data['symbol']=_fc3; fundamental_data['code']=_fc3; fundamental_data['market']=_fm3
             def _core_ok(_k):
                 _v = fundamental_data.get(_k)
                 if _v is None:
@@ -1022,7 +1108,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 return {'error': 'fundamental_all_failed', 'degraded': True}
             fundamental_data['data_source'] = 'eastmoney'
             fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')  # 迭代129: 抓取时刻非数据时点
-            if len(_core) < 3:
+            if len(_core) < 3 and not fundamental_data.get('degraded'):
                 fundamental_data['degraded'] = 'partial_fundamental'
             if not fundamental_data.get('degraded'):
                 if not hasattr(self, 'cached_fundamental_data'):
@@ -1155,7 +1241,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             params = {
                 'lmt': 100,
                 'klt': 101,
-                'secid': f"1.{symbol}" if symbol.startswith('6') else f"0.{symbol}" if symbol.startswith(('0', '3')) else f"2.{symbol}",
+                'secid': (lambda _mc: f"{ {'SH':'1','SZ':'0','BJ':'2'}[_mc[0]] }.{_mc[1]}" if _mc[0] else '')(__import__('core.symbol_identity',fromlist=['a_share_market_code']).a_share_market_code(symbol)),
                 'fields1': 'f1,f2,f3,f7',
                 'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63'
             }
@@ -1362,33 +1448,41 @@ def _add_network_config_methods():
     def apply_network_config(self, config: PluginNetworkConfig) -> bool:
         """应用网络配置"""
         try:
-            # 获取最佳端点
-            from core.network.universal_network_config import get_universal_network_manager
-            network_manager = get_universal_network_manager()
-            best_endpoint = network_manager.get_available_endpoint(self.plugin_id)
+            if config is None:
+                self.logger.error("应用网络配置失败: config为空")
+                return False
+            # 获取最佳端点:UniversalNetworkManager 无 get_available_endpoint,
+            # 从传入 config.endpoints 按 priority 选(注册表 apply 路径即传此 config)
+            _endpoints = getattr(config, 'endpoints', None) or []
+            best_endpoint = max(_endpoints, key=lambda e: getattr(e, 'priority', 0)) if _endpoints else None
 
+            _timeout = getattr(best_endpoint, 'timeout', None) or getattr(config, 'timeout', None) or 30
             if best_endpoint:
-                # 更新基础URL
                 self.config['base_url'] = best_endpoint.url
-                self.config['timeout'] = best_endpoint.timeout
                 self.logger.info(f"应用网络配置成功，使用端点: {best_endpoint.name}")
+            self.config['timeout'] = _timeout
+            self.timeout = int(_timeout)
 
-            # 应用会话配置
+            # 应用会话配置(PluginNetworkConfig 字段为 default_headers,无 custom_headers)
             if hasattr(self, 'session') and self.session:
-                # 更新超时设置
-                self.session.timeout = (config.request_delay, best_endpoint.timeout if best_endpoint else 30)
-
-                # 更新请求头
-                if config.user_agent:
+                if getattr(config, 'user_agent', None):
                     self.session.headers.update({'User-Agent': config.user_agent})
-
-                self.session.headers.update(config.custom_headers)
+                _headers = getattr(config, 'custom_headers', None) or getattr(config, 'default_headers', None) or {}
+                if not isinstance(_headers, dict):
+                    self.logger.error("应用网络配置失败: headers非dict")
+                    return False
+                self.session.headers.update(_headers)
 
             return True
 
         except Exception as e:
             self.logger.error(f"应用网络配置失败: {e}")
             return False
+
+    # 真赋值到类:此前只定义嵌套函数从未挂载,三方法为死能力
+    EastMoneyStockPlugin.get_default_endpoints = get_default_endpoints
+    EastMoneyStockPlugin.get_network_config_schema = get_network_config_schema
+    EastMoneyStockPlugin.apply_network_config = apply_network_config
 
 # 插件注册函数
 

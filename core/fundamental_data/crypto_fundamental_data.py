@@ -22,6 +22,7 @@ from core.plugin_types import AssetType
 
 class CryptoFundamentalData(FundamentalDataBase):
     """加密货币基本面数据类"""
+    EXPECTED_INDICATOR_COUNT = 16
 
     def __init__(self, symbol: str, data_date: date, raw_data: Dict[str, Any]):
         super().__init__(asset_type='crypto', asset_code=symbol, raw_data=raw_data)
@@ -36,7 +37,7 @@ class CryptoFundamentalData(FundamentalDataBase):
         logger.debug(f"初始化加密货币基本面指标: {self.symbol}")
 
         try:
-            market_cap = float(self.raw_data.get('market_cap', 0) or 0)
+            market_cap = self._coerce_raw_number('market_cap')
             if 'market_cap' in self.raw_data and self.raw_data.get('market_cap') is not None and market_cap >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="MARKET_CAP",
@@ -47,7 +48,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="市值：衡量加密货币的市场规模和影响力"
                 ))
 
-            volume_24h = float(self.raw_data.get('volume_24h', 0) or 0)
+            volume_24h = self._coerce_raw_number('volume_24h')
             if 'volume_24h' in self.raw_data and self.raw_data.get('volume_24h') is not None and volume_24h >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="VOLUME_24H",
@@ -58,7 +59,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="24小时成交量：衡量市场活跃度和流动性"
                 ))
 
-            circulating_supply = float(self.raw_data.get('circulating_supply', 0) or 0)
+            circulating_supply = self._coerce_raw_number('circulating_supply')
             if 'circulating_supply' in self.raw_data and self.raw_data.get('circulating_supply') is not None and circulating_supply >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="CIRCULATING_SUPPLY",
@@ -69,7 +70,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="流通供应量：衡量市场流通的代币数量"
                 ))
 
-            total_supply = float(self.raw_data.get('total_supply', 0) or 0)
+            total_supply = self._coerce_raw_number('total_supply')
             if 'total_supply' in self.raw_data and self.raw_data.get('total_supply') is not None and total_supply >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="TOTAL_SUPPLY",
@@ -80,7 +81,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="总供应量：衡量代币的总发行量"
                 ))
 
-            max_supply = float(self.raw_data.get('max_supply', 0) or 0)
+            max_supply = self._coerce_raw_number('max_supply')
             if 'max_supply' in self.raw_data and self.raw_data.get('max_supply') is not None and max_supply >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="MAX_SUPPLY",
@@ -91,7 +92,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="最大供应量：衡量代币的发行上限"
                 ))
 
-            active_addresses = float(self.raw_data.get('active_addresses', 0) or 0)
+            active_addresses = self._coerce_raw_number('active_addresses')
             if 'active_addresses' in self.raw_data and self.raw_data.get('active_addresses') is not None and active_addresses >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="ACTIVE_ADDRESSES",
@@ -102,7 +103,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="活跃地址数：衡量网络用户活跃度"
                 ))
 
-            transactions_per_day = float(self.raw_data.get('transactions_per_day', 0) or 0)
+            transactions_per_day = self._coerce_raw_number('transactions_per_day')
             if 'transactions_per_day' in self.raw_data and self.raw_data.get('transactions_per_day') is not None and transactions_per_day >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="TRANSACTIONS_PER_DAY",
@@ -113,7 +114,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="每日交易数：衡量网络使用频率"
                 ))
 
-            hashrate = float(self.raw_data.get('hashrate', 0) or 0)
+            hashrate = self._coerce_raw_number('hashrate')
             if 'hashrate' in self.raw_data and self.raw_data.get('hashrate') is not None and hashrate >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="HASHRATE",
@@ -124,7 +125,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="算力：衡量网络安全性和挖矿难度"
                 ))
 
-            difficulty = float(self.raw_data.get('difficulty', 0) or 0)
+            difficulty = self._coerce_raw_number('difficulty')
             if 'difficulty' in self.raw_data and self.raw_data.get('difficulty') is not None and difficulty >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="DIFFICULTY",
@@ -135,7 +136,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="难度：衡量挖矿难度"
                 ))
 
-            block_height = float(self.raw_data.get('block_height', 0) or 0)
+            block_height = self._coerce_raw_number('block_height')
             if 'block_height' in self.raw_data and self.raw_data.get('block_height') is not None and block_height >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="BLOCK_HEIGHT",
@@ -146,7 +147,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="区块高度：衡量区块链的发展程度"
                 ))
 
-            developer_activity = float(self.raw_data.get('developer_activity', 0) or 0)
+            developer_activity = self._coerce_raw_number('developer_activity')
             if 'developer_activity' in self.raw_data and self.raw_data.get('developer_activity') is not None and developer_activity >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="DEVELOPER_ACTIVITY",
@@ -157,7 +158,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="开发者活动：衡量项目开发活跃度"
                 ))
 
-            github_commits = float(self.raw_data.get('github_commits', 0) or 0)
+            github_commits = self._coerce_raw_number('github_commits')
             if 'github_commits' in self.raw_data and self.raw_data.get('github_commits') is not None and github_commits >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="GITHUB_COMMITS",
@@ -168,7 +169,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="GitHub提交数：衡量代码开发活跃度"
                 ))
 
-            community_score = float(self.raw_data.get('community_score', 0) or 0)
+            community_score = self._coerce_raw_number('community_score')
             if 'community_score' in self.raw_data and self.raw_data.get('community_score') is not None and community_score >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="COMMUNITY_SCORE",
@@ -179,7 +180,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="社区评分：衡量社区活跃度和影响力"
                 ))
 
-            social_sentiment = float(self.raw_data.get('social_sentiment', 0) or 0)
+            social_sentiment = self._coerce_raw_number('social_sentiment')
             if 'social_sentiment' in self.raw_data and self.raw_data.get('social_sentiment') is not None and social_sentiment == social_sentiment:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="SOCIAL_SENTIMENT",
@@ -190,7 +191,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="社交媒体情绪：衡量市场情绪倾向"
                 ))
 
-            network_growth = float(self.raw_data.get('network_growth', 0) or 0)
+            network_growth = self._coerce_raw_number('network_growth')
             if 'network_growth' in self.raw_data and self.raw_data.get('network_growth') is not None and network_growth == network_growth:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="NETWORK_GROWTH",
@@ -201,7 +202,7 @@ class CryptoFundamentalData(FundamentalDataBase):
                     description="网络增长率：衡量网络扩张速度"
                 ))
 
-            whale_activity = float(self.raw_data.get('whale_activity', 0) or 0)
+            whale_activity = self._coerce_raw_number('whale_activity')
             if 'whale_activity' in self.raw_data and self.raw_data.get('whale_activity') is not None and whale_activity >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="WHALE_ACTIVITY",
@@ -227,7 +228,9 @@ class CryptoFundamentalData(FundamentalDataBase):
             "score": self.get_score(),
             "score_level": self.get_score_level().value,
             "indicators": self.get_key_indicators(),
-            "raw_data": self.raw_data
+            "coverage": self.coverage,
+            "invalid_fields": self.invalid_fields,
+            "raw_data": __import__("copy").deepcopy(self.raw_data)
         }
 
     def get_key_indicators(self) -> Dict[str, float]:
@@ -238,52 +241,11 @@ class CryptoFundamentalData(FundamentalDataBase):
         }
 
     def get_score(self) -> float:
-        """获取基本面评分（0-100）"""
-        if self._score is not None:
-            return self._score
-
-        if not self._indicators:
-            return None  # 无指标未评估,不报0分极差
-
-        total_weight = 0.0
-        weighted_score = 0.0
-
-        for indicator in self._indicators.values():
-            normalized_score = indicator.get_normalized_value()
-            if normalized_score is None or not (indicator.weight and indicator.weight > 0):
-                continue  # 未评估指标不以0分参与评分
-            weighted_score += normalized_score * indicator.weight
-            total_weight += indicator.weight
-
-        if total_weight > 0:
-            self._score = weighted_score / total_weight * 100  # 0-100量纲与等级阈值一致
-        else:
-            return None  # 无有效指标未评估
-
-        logger.debug(f"加密货币基本面评分: {self.symbol} = {self._score}")
-        return self._score
+        """评分走基类:覆盖率门+invalid 拉低+披露(子类旧实现绕过覆盖门)"""
+        return super().get_score()
 
     def get_score_level(self) -> FundamentalScoreLevel:
-        """获取基本面评分等级"""
-        if self._score_level is not None:
-            return self._score_level
-
-        score = self.get_score()
-        if score is None:
-            return FundamentalScoreLevel.UNKNOWN
-        if score >= 80:
-            self._score_level = FundamentalScoreLevel.EXCELLENT
-        elif score >= 60:
-            self._score_level = FundamentalScoreLevel.GOOD
-        elif score >= 40:
-            self._score_level = FundamentalScoreLevel.MODERATE
-        elif score >= 20:
-            self._score_level = FundamentalScoreLevel.POOR
-        else:
-            self._score_level = FundamentalScoreLevel.VERY_POOR
-
-        return self._score_level
-
+        return super().get_score_level()
     def validate(self) -> bool:
         """验证基本面数据是否有效"""
         if not self.raw_data:

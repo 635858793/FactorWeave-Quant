@@ -115,7 +115,8 @@ class CTPTradingInterface(TradingInterface):
             config: CTP配置对象，如果为None则使用默认配置
             event_bus: 事件总线，用于发布订单事件
         """
-        self.config = config if config else get_ctp_config()
+        import copy as _copy
+        self.config = _copy.deepcopy(config) if config else get_ctp_config()  # iter178: 活引用可绕模拟/实盘身份锁
         self.event_bus = event_bus
 
         self._connected = False
@@ -154,6 +155,8 @@ class CTPTradingInterface(TradingInterface):
     @broker_id.setter
     def broker_id(self, value: str):
         """设置期货公司代码"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'broker_id',None):
+            raise ValueError('已登录禁止改broker_id,须先disconnect')  # iter178
         self.config.broker_id = value
 
     @property
@@ -164,6 +167,8 @@ class CTPTradingInterface(TradingInterface):
     @investor_id.setter
     def investor_id(self, value: str):
         """设置投资者代码"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'investor_id',None):
+            raise ValueError('已登录禁止改investor_id,须先disconnect')  # iter178
         self.config.investor_id = value
 
     @property
@@ -174,6 +179,8 @@ class CTPTradingInterface(TradingInterface):
     @password.setter
     def password(self, value: str):
         """设置密码"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'password',None):
+            raise ValueError('已登录禁止改password,须先disconnect')  # iter178
         self.config.password = value
 
     @property
@@ -184,6 +191,8 @@ class CTPTradingInterface(TradingInterface):
     @trade_front.setter
     def trade_front(self, value: str):
         """设置交易前置地址"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'trade_front',None):
+            raise ValueError('已登录禁止改trade_front,须先disconnect')  # iter178
         self.config.trade_front = value
 
     @property
@@ -194,6 +203,8 @@ class CTPTradingInterface(TradingInterface):
     @quote_front.setter
     def quote_front(self, value: str):
         """设置行情前置地址"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'quote_front',None):
+            raise ValueError('已登录禁止改quote_front,须先disconnect')  # iter178
         self.config.quote_front = value
 
     @property
@@ -204,6 +215,8 @@ class CTPTradingInterface(TradingInterface):
     @app_id.setter
     def app_id(self, value: str):
         """设置应用ID"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'app_id',None):
+            raise ValueError('已登录禁止改app_id,须先disconnect')  # iter178
         self.config.app_id = value
 
     @property
@@ -214,6 +227,8 @@ class CTPTradingInterface(TradingInterface):
     @auth_code.setter
     def auth_code(self, value: str):
         """设置认证码"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'auth_code',None):
+            raise ValueError('已登录禁止改auth_code,须先disconnect')  # iter178
         self.config.auth_code = value
 
     @property
@@ -224,6 +239,8 @@ class CTPTradingInterface(TradingInterface):
     @product_info.setter
     def product_info(self, value: str):
         """设置产品信息"""
+        if getattr(self,'_logged_in',False) and value != getattr(self.config,'product_info',None):
+            raise ValueError('已登录禁止改product_info,须先disconnect')  # iter178
         self.config.product_info = value
 
     def connect(self) -> bool:
@@ -729,7 +746,8 @@ class CTPTradingInterface(TradingInterface):
                 # 迭代123 P0: 市值/成本须乘合约乘数,查不到整批None不按1算
                 _contract = None
                 for _ck, _cv in (getattr(self, '_contracts', {}) or {}).items():
-                    if _ck == symbol or str(_ck).split('.')[0] == str(symbol).split('.')[0]:
+                    from core.symbol_identity import symbols_match as _sm
+                    if _sm(_ck, symbol):
                         _contract = _cv; break
                 _mult = None
                 if _contract is not None:
@@ -878,9 +896,17 @@ class CTPTradingInterface(TradingInterface):
                 self._position_snapshot_at=getattr(self,'_session_started_at',None) if _first else datetime.now()
             if _raw:
                 self._position_snapshot_ready = True
+                self._position_snapshot_generation = getattr(self,'_session_generation',0)
             else:
-                # 空center无法区分真空仓/断线清空/部分更新:未知不冒充空仓防假清仓
-                logger.error("CTP持仓快照为空,未知不冒充空仓")
+                # 空center:仅快照完成信号已到(ready+同世代+年龄新鲜)
+                # 才报真空仓;否则未知不冒充空仓防假清仓
+                _at0=getattr(self,'_position_snapshot_at',None)
+                if (getattr(self,'_position_snapshot_ready',False) is True
+                        and getattr(self,'_position_snapshot_generation',None)==getattr(self,'_session_generation',0)
+                        and _at0 is not None
+                        and -60 <= (datetime.now()-_at0).total_seconds() <= getattr(self,'_snapshot_stale_seconds',600)):
+                    return {} if not symbol else None
+                logger.error("CTP持仓快照为空且未就绪,未知不冒充空仓")
                 return None
             _at=getattr(self,'_position_snapshot_at',None); _act=getattr(self,'_last_activity_at',None)
             if not _at or not (-60 <= (datetime.now()-_at).total_seconds() <= getattr(self,'_snapshot_stale_seconds',600)):  # 迭代129: 无源时间/首见无会话起点=年龄未知不交付
@@ -1097,6 +1123,10 @@ class CTPTradingInterface(TradingInterface):
         self._last_activity_at = datetime.now()
         self._init_complete = init is True
         if init is True:
+            # 初始化回调=查询快照完成信号:真空仓可达(此前ready只写不读)
+            self._position_snapshot_ready = True
+            self._position_snapshot_generation = getattr(self,'_session_generation',0)
+            self._position_snapshot_at = getattr(self,'_session_started_at',None) or datetime.now()
             logger.info("CTP交易API初始化完成")
         else:
             self._connected = False
@@ -1179,12 +1209,20 @@ class CTPTradingInterface(TradingInterface):
                     logger.warning(f"CTP回报未匹配入待对账队列: {ctpbee_id}")
                     self._queue_pending_callback('order', {
                         'order_id': order.order_id, 'status': getattr(order, 'status', None),
+                        'symbol': getattr(order, 'symbol', None),
                         'traded_volume': getattr(order, 'traded_volume', getattr(order, 'traded', None)),
                         'traded': getattr(order, 'traded', None),
                         'volume': getattr(order, 'volume', None)})
                     return
 
                 local_order = self._orders[local_id]
+                _sym=getattr(order,'symbol',None)
+                if _sym:
+                    from core.symbol_identity import symbols_match as _sm
+                    if not _sm(str(_sym), str(getattr(local_order,'stock_code',''))):
+                        local_order.metadata['reconciliation_required']=True
+                        self.last_error=f"CTP订单回报标的不符拒绝记账:{_sym}!={getattr(local_order,'stock_code','')}"
+                        logger.error(self.last_error); return
 
                 # R261-P1: ctpbee Status 枚举 (constant.py:60-63) 无 'SUBMITTED',
                 # 该键为死键 (永不出现), 移除避免误导
@@ -1303,7 +1341,8 @@ class CTPTradingInterface(TradingInterface):
         _done = 0
         for _item in list(_pend):
             try:
-                if _fcb(*_item) is not False:
+                from core.bool_parsing import strict_bool as _sb181
+                if _sb181(_fcb(*_item)):
                     _pend.remove(_item); _done += 1
             except Exception as e:
                 logger.warning(f"CTP成交落账重试失败保留: {_item[0]} {e}")
@@ -1331,17 +1370,28 @@ class CTPTradingInterface(TradingInterface):
                     logger.warning(f"CTP成交回报未匹配入待对账队列: {ctpbee_id}")
                     self._queue_pending_callback('trade', {
                         'order_id': trade.order_id, 'price': getattr(trade, 'price', None),
+                        'symbol': getattr(trade, 'symbol', None),
                         'volume': getattr(trade, 'volume', None),
                         'trade_id': getattr(trade, 'trade_id', None)})
                     return
 
                 # 迭代121: 无 trade_id 时合成键(价:量:时)会误杀同价同量
                 # 同秒的合法多笔成交;不硬去重,记账并标对账
-                _dedup_key = (local_id, str(trade_id)) if trade_id is not None else None
+                _tid_s = '' if trade_id is None else str(trade_id).strip()
+                if isinstance(trade_id,float) and trade_id.is_integer(): _tid_s=str(int(trade_id))
+                _tid_missing = _tid_s in ('','0','0.0')
+                _dedup_key = None if _tid_missing else (local_id, _tid_s.lstrip('0') or '0')
                 if _dedup_key is not None and _dedup_key in self._processed_trades:
                     logger.debug(f"重复成交回报已忽略: {_dedup_key}")
                     return
                 order = self._orders[local_id]
+                _sym=getattr(trade,'symbol',None)
+                if _sym:
+                    from core.symbol_identity import symbols_match as _sm
+                    if not _sm(str(_sym), str(getattr(order,'stock_code',''))):
+                        order.metadata['reconciliation_required']=True
+                        self.last_error=f"CTP成交回报标的不符拒绝记账:{_sym}!={getattr(order,'stock_code','')}"
+                        logger.error(self.last_error); return
                 if order.is_completed:
                     logger.warning(f"CTP终态订单成交回报拒绝记账: {local_id}")
                     return
@@ -1353,6 +1403,7 @@ class CTPTradingInterface(TradingInterface):
                     logger.warning(f"CTP成交超量拒绝: {local_id}")
                     return
                 order.filled_quantity += trade.volume
+                if _tid_missing: order.metadata['fill_pending_reconcile']=True
                 _bc = order.metadata.get('broker_cumulative_filled')
                 if isinstance(_bc, int) and order.filled_quantity >= _bc:
                     order.metadata.pop('fill_pending_reconcile', None)

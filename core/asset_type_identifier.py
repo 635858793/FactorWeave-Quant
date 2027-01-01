@@ -182,6 +182,12 @@ class AssetTypeIdentifier:
                 priority=65
             ),
 
+            IdentificationRule(
+                asset_type=AssetType.STOCK_A,
+                pattern=r'^(920[0-9]{3}|43[0-9]{4}|83[0-9]{4}|87[0-9]{4}|88[0-9]{4})(\.(BJ|bj))?$',
+                description="北交所A股: 920xxx/43/83/87/88xxxx",
+                priority=12
+            ),
             # 债券识别规则
             IdentificationRule(
                 asset_type=AssetType.BOND,
@@ -204,13 +210,6 @@ class AssetTypeIdentifier:
                 priority=90
             ),
 
-            # 默认股票类型 (优先级最低)
-            IdentificationRule(
-                asset_type=AssetType.STOCK_A,
-                pattern=r'^[A-Za-z0-9]+.*$',
-                description="通用股票代码",
-                priority=999
-            ),
         ]
 
         # 按优先级排序
@@ -234,9 +233,8 @@ class AssetTypeIdentifier:
         Returns:
             AssetType: 识别出的资产类型
         """
-        if not symbol or not isinstance(symbol, str):
-            self.logger.warning(f"无效的股票代码: {symbol}")
-            return AssetType.STOCK_A
+        if not symbol or not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(f"无效的股票代码: {symbol!r}")
 
         # 检查缓存
         symbol_upper = symbol.upper().strip()
@@ -247,13 +245,11 @@ class AssetTypeIdentifier:
         for rule in self._identification_rules:
             if re.match(rule.pattern, symbol_upper):
                 self.logger.debug(f"股票代码 {symbol} 匹配规则: {rule.description} -> {rule.asset_type.value}")
+                if len(self._symbol_cache) >= 10000:
+                    self._symbol_cache.clear()
                 self._symbol_cache[symbol_upper] = rule.asset_type
                 return rule.asset_type
-
-        # 如果没有匹配到任何规则，返回默认股票类型
-        self.logger.warning(f"无法识别股票代码 {symbol} 的资产类型，使用默认股票类型")
-        self._symbol_cache[symbol_upper] = AssetType.STOCK_A
-        return AssetType.STOCK_A
+        raise ValueError(f"无法识别股票代码 {symbol!r} 的资产类型,拒绝默认归类")
 
     def identify_asset_type_by_exchange(self, symbol: str, exchange: str) -> AssetType:
         """
@@ -295,6 +291,12 @@ class AssetTypeIdentifier:
 
         if exchange_upper in exchange_mapping:
             asset_type = exchange_mapping[exchange_upper]
+            try:
+                _by_symbol = self.identify_asset_type_by_symbol(symbol)
+            except ValueError:
+                _by_symbol = None
+            if _by_symbol is not None and _by_symbol != asset_type:
+                raise ValueError(f"代码{symbol}识别为{_by_symbol.value}与交易所{exchange}的{asset_type.value}冲突")
             self.logger.debug(f"根据交易所 {exchange} 识别股票 {symbol} 为 {asset_type.value}")
             return asset_type
 
@@ -311,6 +313,8 @@ class AssetTypeIdentifier:
         Returns:
             Dict[str, AssetType]: 股票代码到资产类型的映射
         """
+        if isinstance(symbols, (str, bytes)) or symbols is None:
+            raise ValueError("symbols须为代码列表,拒绝字符串逐字拆分")
         results = {}
         for symbol in symbols:
             results[symbol] = self.identify_asset_type_by_symbol(symbol)
@@ -328,6 +332,8 @@ class AssetTypeIdentifier:
         Returns:
             Dict[AssetType, List[str]]: 资产类型到股票代码列表的映射
         """
+        if isinstance(symbols, (str, bytes)) or symbols is None:
+            raise ValueError("symbols须为代码列表,拒绝字符串逐字拆分")
         statistics = {}
         for symbol in symbols:
             asset_type = self.identify_asset_type_by_symbol(symbol)
@@ -359,12 +365,9 @@ class AssetTypeIdentifier:
         if len(symbol_clean) < 1 or len(symbol_clean) > 20:
             return False
 
-        # 检查是否能识别出有效的资产类型
         try:
-            asset_type = self.identify_asset_type_by_symbol(symbol)
-            return asset_type is not None
-        except Exception as e:
-            self.logger.error(f"验证股票代码 {symbol} 时出错: {e}")
+            return self.identify_asset_type_by_symbol(symbol) is not None
+        except Exception:
             return False
 
     def get_database_for_asset_type(self, asset_type: AssetType) -> str:
@@ -437,11 +440,6 @@ def get_asset_type_identifier() -> AssetTypeIdentifier:
 def identify_asset_type(symbol: str) -> AssetType:
     """便捷函数：识别单个股票代码的资产类型"""
     return get_asset_type_identifier().identify_asset_type_by_symbol(symbol)
-
-
-def get_asset_type_identifier() -> AssetTypeIdentifier:
-    """获取资产类型识别器实例"""
-    return AssetTypeIdentifier.get_instance()
 
 
 def batch_identify_asset_types(symbols: List[str]) -> Dict[str, AssetType]:

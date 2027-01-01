@@ -130,6 +130,7 @@ class AsyncPluginDiscoveryWorker(QThread):
         try:
             plugin_dir = self.plugin_manager.plugin_dir
             if not plugin_dir.exists():
+                self._scan_error = f'plugin_dir_missing: {plugin_dir}'  # iter169: 不报success loaded=0
                 return plugin_files
 
             excluded_files = ["plugin_interface.py", "plugin_market.py", "__init__.py"]
@@ -221,9 +222,13 @@ class AsyncPluginDiscoveryService(QObject):
             self.worker.discovery_completed.connect(self._on_discovery_completed)
             self.worker.discovery_failed.connect(self._on_discovery_failed)
 
-            # 启动工作线程
-            self.worker.start()
+            # 启动工作线程(iter169: 先置位防完成回调先到后被置True永久卡死)
             self.is_discovering = True
+            try:
+                self.worker.start()
+            except Exception:
+                self.is_discovering = False
+                raise
             self.discovery_started.emit()
 
             logger.info("异步插件发现服务已启动")

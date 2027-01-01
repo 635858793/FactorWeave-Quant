@@ -134,6 +134,34 @@ class MarketState:
         }
 
 
+def _panel_ok(kdata) -> bool:
+    """身份单标的+时间单调不未来;多标的拼接/倒序/未来不得报measured。"""
+    try:
+        for _idc in ('symbol','stock_code','code','ts_code'):
+            if _idc in kdata.columns:
+                _vals=[str(v).strip().upper() for v in kdata[_idc]
+                       if str(v).strip() and str(v).strip().lower() not in ('nan','none','<na>')]
+                if len(_vals)!=len(kdata) or len(set(_vals))>1:
+                    from core.symbol_identity import symbols_match as _sm
+                    _u=list(set(_vals))
+                    if len(_vals)!=len(kdata) or any(not _sm(_u[0],x) for x in _u[1:]):
+                        return False
+        _tcol=next((c for c in ('date','timestamp','time','datetime') if c in kdata.columns),None)
+        if _tcol is not None:
+            _ts=pd.to_datetime(kdata[_tcol],errors='coerce')
+            if _ts.isna().any() or not _ts.is_monotonic_increasing or _ts.duplicated().any():
+                return False
+            if (_ts>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                return False
+        elif isinstance(kdata.index,pd.DatetimeIndex):
+            if not kdata.index.is_monotonic_increasing or kdata.index.has_duplicates:
+                return False
+            if (kdata.index>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                return False
+        return True
+    except Exception:
+        return False
+
 class VolatilityAnalyzer:
     """波动率分析器"""
     
@@ -142,13 +170,16 @@ class VolatilityAnalyzer:
         self.high_threshold = config.get('high_vol_threshold', 0.25)
         self.low_threshold = config.get('low_vol_threshold', 0.05)
         self.window_size = config.get('window_size', 20)
+        import math as _m
+        if isinstance(self.window_size,bool) or not isinstance(self.window_size,int) or self.window_size<=0: self.window_size=None
+        if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not _m.isfinite(x) or x<0 for x in (self.high_threshold,self.low_threshold)) or not (self.low_threshold<self.high_threshold):
+            self.high_threshold=self.low_threshold=None
     
     def analyze(self, kdata: pd.DataFrame) -> VolatilityAnalysis:
         """分析波动率状态"""
         try:
-            if len(kdata) < self.window_size:
+            if self.window_size is None or self.high_threshold is None or len(kdata) < self.window_size or not _panel_ok(kdata):
                 return self._get_default_analysis()
-            
             # 迭代101: NaN/Inf收盘价不得判NORMAL measured
             _close = pd.to_numeric(kdata['close'], errors='coerce')
             if not np.isfinite(_close.to_numpy(dtype=float)).all() or (_close <= 0).any():
@@ -203,14 +234,17 @@ class TrendStrengthAnalyzer:
         self.strong_threshold = config.get('strong_threshold', 0.8)
         self.weak_threshold = config.get('weak_threshold', 0.2)
         self.lookback_period = config.get('lookback_period', 50)
+        import math as _m
+        if isinstance(self.lookback_period,bool) or not isinstance(self.lookback_period,int) or self.lookback_period<2: self.lookback_period=None
+        if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not _m.isfinite(x) or x<0 for x in (self.strong_threshold,self.weak_threshold)) or not (self.weak_threshold<self.strong_threshold):
+            self.strong_threshold=self.weak_threshold=None
     
     def analyze(self, kdata: pd.DataFrame, market_data: Dict[str, Any]) -> TrendStrengthAnalysis:
         """分析趋势强度"""
         try:
-            if len(kdata) < self.lookback_period:
+            if self.lookback_period is None or self.strong_threshold is None or len(kdata) < self.lookback_period or not _panel_ok(kdata):
                 return self._get_default_analysis()
-            
-            close_prices = pd.to_numeric(kdata['close'], errors='coerce')
+            close_prices = pd.to_numeric(kdata['close'], errors='coerce').tail(self.lookback_period)
             if not np.isfinite(close_prices.to_numpy(dtype=float)).all() or (close_prices <= 0).any():
                 return self._get_default_analysis()
             # 计算线性回归斜率
@@ -272,19 +306,21 @@ class MarketRegimeClassifier:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.classification_period = config.get('classification_period', 30)
+        if isinstance(self.classification_period,bool) or not isinstance(self.classification_period,int) or self.classification_period<2: self.classification_period=None
     
     def classify(self, kdata: pd.DataFrame, 
                 volatility_analysis: VolatilityAnalysis,
                 trend_analysis: TrendStrengthAnalysis) -> MarketRegimeAnalysis:
         """分类市场体制"""
         try:
-            if (len(kdata) < self.classification_period
+            if (self.classification_period is None or len(kdata) < self.classification_period
                     or volatility_analysis.status != 'measured'
                     or trend_analysis.status != 'measured'):
                 return self._get_default_analysis()
             
-            close_prices = kdata['close']
-            
+            close_prices = pd.to_numeric(kdata['close'],errors='coerce').tail(self.classification_period)
+            if not np.isfinite(close_prices.to_numpy(dtype=float)).all() or (close_prices<=0).any():
+                return self._get_default_analysis()
             # 计算总收益率
             total_return = (close_prices.iloc[-1] - close_prices.iloc[0]) / close_prices.iloc[0]
             if not np.isfinite(total_return):
@@ -355,6 +391,8 @@ class LiquidityStateAssessor:
             if 'volume' in market_data:
                 volume = market_data['volume']
                 if isinstance(volume, (list, np.ndarray)) and len(volume) > 0:
+                    if any(isinstance(v,bool) for v in list(volume)):
+                        return self._get_default_analysis()
                     avg_volume = np.mean(volume)
                     recent_volume = volume[-1] if len(volume) > 0 else avg_volume
                     

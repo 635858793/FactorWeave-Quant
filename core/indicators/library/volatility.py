@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
+from ._common import validated_copy
 
 # 尝试导入TA-Lib
 try:
@@ -30,11 +31,11 @@ def calculate_atr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了ATR列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
+        high = result['high']
+        low = result['low']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             result['ATR'] = pd.Series(
@@ -66,7 +67,7 @@ def calculate_atr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['ATR'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['ATR'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -81,11 +82,11 @@ def calculate_natr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了NATR列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
+        high = result['high']
+        low = result['low']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             result['NATR'] = pd.Series(
@@ -119,7 +120,7 @@ def calculate_natr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['NATR'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['NATR'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -135,9 +136,9 @@ def calculate_stddev(df: pd.DataFrame, timeperiod: int = 5, nbdev: float = 1.0) 
     返回:
         DataFrame: 添加了STDDEV列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['close'])
     try:
-        close = df['close']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             result['STDDEV'] = pd.Series(
@@ -153,6 +154,6 @@ def calculate_stddev(df: pd.DataFrame, timeperiod: int = 5, nbdev: float = 1.0) 
 
     except Exception as e:
         # 返回全NaN
-        result['STDDEV'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['STDDEV'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result

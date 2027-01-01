@@ -1619,10 +1619,12 @@ class PluginManagerDialogUnified(BaseDialog):
 
         status = plugin_info['status']
         if status == "\u672a\u5b89\u88c5":
-            install_btn = QPushButton("\u5b89\u88c5")
+            install_btn = QPushButton("\u5b89\u88c5\uff08\u672a\u63a5\u5165\uff09")
+            install_btn.setEnabled(False)
             install_btn.setStyleSheet("QPushButton { background-color: #28a745; color: white; }")
         elif status == "\u53ef\u66f4\u65b0":
-            install_btn = QPushButton("\u66f4\u65b0")
+            install_btn = QPushButton("\u66f4\u65b0\uff08\u672a\u63a5\u5165\uff09")
+            install_btn.setEnabled(False)
             install_btn.setStyleSheet("QPushButton { background-color: #ffc107; color: black; }")
         else:
             install_btn = QPushButton("\u5df2\u5b89\u88c5")
@@ -1630,7 +1632,8 @@ class PluginManagerDialogUnified(BaseDialog):
 
         button_layout.addWidget(install_btn)
 
-        details_btn = QPushButton("\u8be6\u60c5")
+        details_btn = QPushButton("\u8be6\u60c5\uff08\u672a\u63a5\u5165\uff09")
+        details_btn.setEnabled(False)
         button_layout.addWidget(details_btn)
 
         layout.addLayout(button_layout)

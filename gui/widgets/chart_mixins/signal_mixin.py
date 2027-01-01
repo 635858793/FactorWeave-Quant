@@ -1451,9 +1451,12 @@ class SignalMixin:
     def _select_important_signals(self, signals, max_count):
         """选择重要信号，根据置信度和类型优先级"""
         # 按置信度排序，选择top signals
-        sorted_signals = sorted(signals, key=lambda s: s.get('confidence', 0),
-                                reverse=True)
-        return sorted_signals[:max_count]
+        def _conf(s):
+            _v=s.get('confidence') if isinstance(s,dict) else None
+            return _v if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else -1
+        sorted_signals = sorted(signals, key=_conf, reverse=True)
+        _mc=max_count if isinstance(max_count,int) and not isinstance(max_count,bool) and max_count>0 else 0
+        return sorted_signals[:_mc]
 
     def _plot_single_signal(self, signal):
         """绘制单个信号标记"""

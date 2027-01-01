@@ -30,15 +30,37 @@ class TakeProfitStrategy(ABC):
         """获取参数"""
         return getattr(self, f"_{key}", default)
     
+    _ALLOWED_PARAMS = frozenset({
+        'atr_period', 'atr_multiplier', 'atr_method', 'ma_period',
+        'volatility_period', 'trailing_stop', 'trailing_profit',
+        'profit_lock', 'volatility_factor', 'trend_factor', 'market_factor',
+        'min_stop_loss', 'max_stop_loss', 'min_take_profit', 'max_take_profit'})
+
     def set_param(self, key: str, value: Any) -> None:
+        # 白名单:内部属性(_indicator_service等)不得经set_param覆写
+        if key not in self._ALLOWED_PARAMS or not hasattr(self, f"_{key}"):
+            raise ValueError(f'未知参数拒绝假应用: {key}')
+        # bool/字符串不得绕过数值校验(止损价曾算出0.0);字符串键仅方法类白名单
+        if key.endswith('_method') or key in ('method','mode'):
+            if not isinstance(value,str) or value not in ('sma','wilder','ema'): raise ValueError(f'{key}须sma/wilder/ema')
+        elif isinstance(value,bool) or not isinstance(value,(int,float)):
+            raise ValueError(f'{key}须有限数值')
         if isinstance(value,(int,float)) and not isinstance(value,bool):
             import math
             if not math.isfinite(value): raise ValueError(f'{key}须有限')
-            if ('multiplier' in key or key.endswith('_period')) and float(value) <= 0:
-                raise ValueError(f'{key}须为正')
-            if any(s in key for s in ('pct','ratio','loss','profit','lock','trailing','factor')) and not (0 <= float(value) < 1):
-                raise ValueError(f'{key}比例须[0,1)')
+            if key.endswith('_period') and (not float(value).is_integer()
+                    or not (1 <= float(value) <= 5000)):
+                raise ValueError(f'{key}须1..5000整数')
+            if 'multiplier' in key and not (0 < float(value) <= 100):
+                raise ValueError(f'{key}须(0,100]')
+            if any(s in key for s in ('pct','ratio','loss','profit','lock','trailing','factor')) and not (0 < float(value) < 1):
+                raise ValueError(f'{key}比例须(0,1)')
+        _old = getattr(self, f"_{key}")
         setattr(self, f"_{key}", value)
+        _mn, _mx = getattr(self,'_min_take_profit',None), getattr(self,'_max_take_profit',None)
+        if _mn is not None and _mx is not None and _mn > _mx:
+            setattr(self, f"_{key}", _old)
+            raise ValueError('min_take_profit不得大于max_take_profit')
 
 class AdaptiveTakeProfit(TakeProfitStrategy):
     """
@@ -50,20 +72,21 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         super(AdaptiveTakeProfit, self).__init__("AdaptiveTakeProfit")
 
         # 设置默认参数
-        self.set_param("atr_period", 14)         # ATR周期
-        self.set_param("atr_multiplier", 2)      # ATR倍数
-        self.set_param("atr_method", "sma")      # ATR计算方法: 'sma'/'wilder'/'ema'
-        self.set_param("ma_period", 20)          # 均线周期
-        self.set_param("volatility_period", 20)  # 波动率计算周期
-        self.set_param("min_take_profit", 0.02)  # 最小止盈比例
-        self.set_param("max_take_profit", 0.2)   # 最大止盈比例
-        self.set_param("trailing_profit", 0.03)  # 跟踪止盈比例
-        self.set_param("profit_lock", 0.05)      # 盈利锁定比例
-        self.set_param("volatility_factor", 0.5)  # 波动率因子
-        self.set_param("trend_factor", 0.3)      # 趋势因子
-        self.set_param("market_factor", 0.2)     # 市场因子
+        self._atr_period = 14         # ATR周期
+        self._atr_multiplier = 2      # ATR倍数
+        self._atr_method = "sma"      # ATR计算方法: 'sma'/'wilder'/'ema'
+        self._ma_period = 20          # 均线周期
+        self._volatility_period = 20  # 波动率计算周期
+        self._min_take_profit = 0.02  # 最小止盈比例
+        self._max_take_profit = 0.2   # 最大止盈比例
+        self._trailing_profit = 0.03  # 跟踪止盈比例
+        self._profit_lock = 0.05      # 盈利锁定比例
+        self._volatility_factor = 0.5  # 波动率因子
+        self._trend_factor = 0.3      # 趋势因子
+        self._market_factor = 0.2     # 市场因子
 
         # R269-D3: 支持参数覆盖 (与 AdaptiveStopLoss/EnhancedMoneyManager 构造对齐)
+        if params is not None and not isinstance(params, dict): raise ValueError('params须dict或None')
         if params is not None and isinstance(params, dict):
             for key, value in params.items():
                 self.set_param(key, value)
@@ -76,10 +99,10 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         self.last_components = []
         self.last_degraded = 'calculation_failed'
         try:
-            if data is None or data.empty or not math.isfinite(current_price) or current_price <= 0:
+            if data is None or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
                 return None
-            if position_info is None:
-                position_info = {}
+            import copy as _cp
+            position_info = _cp.deepcopy(position_info) if isinstance(position_info, dict) else {}
 
             # 1. 计算技术指标
             atr = self._calculate_atr(data)
@@ -99,13 +122,20 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 'fixed': self._calculate_fixed_profit(current_price, trend)
             }
 
-            _valid=[k for k in ('atr','ma','trailing','volatility')
-                    if profits.get(k) is not None and math.isfinite(profits[k]) and profits[k]>0]
+            def _right_side(v):
+                return v is not None and math.isfinite(v) and v>0 and ((v>current_price) if trend>0 else (v<current_price))
+            _wrong=[k for k in ('atr','ma','trailing','volatility')
+                    if profits.get(k) is not None and math.isfinite(profits[k]) and profits[k]>0 and not _right_side(profits[k])]
+            _valid=[k for k in ('atr','ma','trailing','volatility') if _right_side(profits.get(k))]
+            for _k in _wrong: profits[_k]=None  # 错边组件剔除,不计有效融合
             _data_driven=[k for k in _valid if k!='trailing']
             _synthetic_trailing = not _had_real_extreme
             self.last_components=_valid
-            self.last_degraded=(None if _data_driven else
+            _deg=(None if _data_driven else
                 ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only'))
+            if _wrong:
+                _deg=((_deg+';') if _deg else '')+'wrong_side_components:'+','.join(_wrong)
+            self.last_degraded=_deg
             # 3. 选择最终的止盈价格
             profit_price = self._select_profit_price(
                 current_price, profits, position_info, trend)
@@ -277,6 +307,8 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         """选择最终的止盈价格; 失败组件剔除, 全失败返回 None,
         不再以 0 参与 min 后被钳成最宽止盈冒充自适应结果"""
         try:
+            if trend == 0:
+                return None  # 方向未评估不按多头出止盈价
             entry_price = position_info.get('entry_price', price)
             if not entry_price or not math.isfinite(entry_price) or entry_price <= 0:
                 entry_price = price
@@ -299,7 +331,7 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                     profit_ratio = (entry_price - price) / entry_price
                     if profit_ratio > self.get_param("profit_lock"):
                         lock_price = entry_price * (1 - self.get_param("profit_lock"))
-                        profit_price = max(profit_price, lock_price)
+                        profit_price = min(profit_price, lock_price)
             else:
                 if price > entry_price:
                     profit_ratio = (price - entry_price) / entry_price
@@ -307,6 +339,11 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                         lock_price = entry_price * (1 + self.get_param("profit_lock"))
                         profit_price = max(profit_price, lock_price)
 
+            # wrong-side:止盈位不得越过现价到错误侧(会立即假触发)
+            if trend < 0 and profit_price >= price:
+                profit_price = price * (1 - self.get_param("min_take_profit"))
+            elif trend > 0 and profit_price <= price:
+                profit_price = price * (1 + self.get_param("min_take_profit"))
             return profit_price
 
         except Exception as e:

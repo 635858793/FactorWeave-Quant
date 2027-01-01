@@ -445,7 +445,7 @@ class BaostockPlugin(IDataSourcePlugin):
             df = self._standardize_kline_df(df, is_minute)
 
             # 限制条数
-            if count and len(df) > count:
+            if isinstance(count,int) and not isinstance(count,bool) and 0 < count <= 200000 and len(df) > count:
                 df = df.tail(count)
 
             # 复权标记
@@ -714,7 +714,9 @@ class BaostockPlugin(IDataSourcePlugin):
             pass
         try:
             self.logger.info("[NET] Baostock query_all_stock 触发重新登录...")
-            lg = bs.login()
+            lg = self._login_with_timeout()
+            if lg is None:
+                self.logger.error('[NET] Baostock重新登录超时'); return None
         except Exception as e:
             self.logger.error(f"[NET] Baostock重新登录异常: {e}")
             return None
@@ -741,27 +743,10 @@ class BaostockPlugin(IDataSourcePlugin):
         if not symbol:
             return None
 
-        code = symbol
-        market = None
-
-        # 带市场后缀格式: 600000.SH / 000001.SZ
-        if '.' in symbol:
-            parts = symbol.split('.')
-            code = parts[0]
-            suffix = parts[-1].upper()
-            if suffix in ('SH', 'SZ'):
-                market = suffix
-
-        code = code.strip()
-
-        # 根据代码规则推断市场（Baostock仅支持沪深A股）
-        if market is None:
-            if code.startswith(('60', '68', '900')):  # R3: 920北交所不支持, 不冒充sh
-                market = 'SH'
-            elif code.startswith(('00', '30', '20')):
-                market = 'SZ'
-            else:
-                return None
+        from core.symbol_identity import a_share_market_code
+        market, code = a_share_market_code(symbol)
+        if market not in ('SH','SZ'):  # BJ不支持/冲突/未知拒绝
+            return None
 
         prefix = 'sh' if market == 'SH' else 'sz'
         return f"{prefix}.{code}"
@@ -771,6 +756,8 @@ class BaostockPlugin(IDataSourcePlugin):
         if not bs_code or '.' not in bs_code:
             return None
         prefix, code = bs_code.split('.', 1)
+        if prefix.lower() not in ('sh','sz') or not (len(code)==6 and code.isdigit()):
+            return None  # bj/未知前缀不冒充SZ
         market = 'SH' if prefix.lower() == 'sh' else 'SZ'
         return f"{code}.{market}"
 
@@ -785,9 +772,15 @@ class BaostockPlugin(IDataSourcePlugin):
         if isinstance(date_input, str):
             date_str = date_input.strip()
             # 匹配 YYYY-MM-DD 或 YYYYMMDD
-            match = re.search(r'(\d{4})[-/]?(\d{2})[-/]?(\d{2})', date_str)
+            match = re.fullmatch(r'(\d{4})[-/]?(\d{2})[-/]?(\d{2})', date_str)
             if match:
                 year, month, day = match.groups()
+                try:
+                    _d = datetime(int(year),int(month),int(day))
+                except ValueError:
+                    return None
+                if _d.date() > datetime.now().date():
+                    return None
                 return f'{year}-{month}-{day}'
         return None
 

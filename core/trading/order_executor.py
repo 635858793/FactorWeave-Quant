@@ -122,6 +122,10 @@ class MockTradingInterface(TradingInterface):
                 or (order.stop_price is not None and (isinstance(order.stop_price, bool) or not isinstance(order.stop_price, (int, float)) or not math.isfinite(order.stop_price) or order.stop_price <= 0))):
             return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
                                    message="订单价格/数量无效,拒绝模拟成交", error_code="INVALID_ORDER")
+        if not getattr(self,'_connected',False) or not getattr(self,'_logged_in',False):
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='模拟接口未连接/未登录,拒绝成交', error_code='NOT_CONNECTED')
+        if getattr(order,'is_completed',False):
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='订单已终态,拒绝模拟成交', error_code='ORDER_TERMINAL')
         if order.order_id in self._orders:
             return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='同order_id已登记拒绝覆写', error_code='DUPLICATE_ORDER_ID')
         try:
@@ -172,6 +176,10 @@ class MockTradingInterface(TradingInterface):
             self._fill_records.append(fill_record)
             order.filled_price = filled_price
             order.commission = commission
+            order.filled_quantity = order.order_quantity
+            from core.trading.order_models import OrderStatus as _OS2
+            order.order_status = _OS2.FILLED
+            order.execute_time = datetime.now()
 
             if self._trading_engine:
                 try:
@@ -343,22 +351,8 @@ class MockTradingInterface(TradingInterface):
                         update_time=datetime.now()
                     )
 
-            logger.warning("MockTradingInterface: AccountManager不可用，使用默认资金值(模拟)")
-            return FundInfo(
-                metadata={'is_simulated': True, 'source': 'mock_default'},
-                account_id=account_id,
-                total_balance=1000000.0,
-                available_balance=500000.0,
-                frozen_balance=0.0,
-                market_value=500000.0,
-                total_assets=1000000.0,
-                profit_loss=0.0,
-                profit_loss_ratio=0.0,
-                margin_used=0.0,
-                margin_available=500000.0,
-                maintenance_margin=0.0,
-                update_time=datetime.now()
-            )
+            logger.warning("MockTradingInterface: AccountManager不可用,资金未知不编造")
+            return None
         except Exception as e:
             logger.error(f"模拟查询资金信息失败: {e}")
             return None
@@ -412,6 +406,7 @@ class OrderExecutor:
         # R269-D2: 风控熔断暂停标志 (由 RiskEventSubscriber 在 stop_trading/紧急平仓
         # 事件时置位, 之后 _pre_trade_risk_check 拦截所有新订单)
         self._halted = False
+        self._halted_accounts = {}  # account_id -> until(None=无限期);单账户熔断不扩大全账户
 
         # 批次4 幂等: 已报单键 (order_id / account+client_order_id) 与
         # 已处理成交键 (fill_id), 防重复 submit / 重复 fill 双记账。
@@ -434,8 +429,9 @@ class OrderExecutor:
                 self.last_publish_error = f"{event_name}: no event bus"
                 return None
             receipt = _bus.publish(event_name, **kwargs)
-            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
-                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(receipt):
+                self.last_publish_error = f"{event_name}: receipt={receipt!r}"
             elif receipt is False:
                 self.last_publish_error = f"{event_name}: publish_rejected"
             else:
@@ -546,10 +542,11 @@ class OrderExecutor:
                 "failed_requests": 0
             }
             try:
-                if interface.connect():
+                from core.bool_parsing import receipt_ok as _rok_init
+                if _rok_init(interface.connect()):
                     logger.info(f"{asset_type.value} 交易接口连接成功")
                     health_info["connected"] = True
-                    if interface.login():
+                    if _rok_init(interface.login()):
                         logger.info(f"{asset_type.value} 交易接口登录成功")
                         health_info["logged_in"] = True
                     else:
@@ -609,6 +606,23 @@ class OrderExecutor:
                             logger.info(f"使用账户信息初始化XTP Pro接口: {account.account_id}, 机构: {account.institution_name}")
                     elif account.trading_interface_type == TradingInterfaceType.CTP:
                         if isinstance(trading_interface, CTPTradingInterface):
+                            # 身份先核实再灌凭据:未知时清旧凭据/重置use_simulation,
+                            # 不得带凭据进_initialize的connect/login标健康
+                            _sim = _ctp_simulation_identity(account)
+                            if _sim is None:
+                                logger.error(f"CTP模拟身份未知拒绝绑定共享接口: {account.account_id}")
+                                for _cf in ('broker_id','investor_id','password',
+                                            'trade_front','quote_front','app_id',
+                                            'auth_code','product_info'):
+                                    try: setattr(trading_interface, _cf, None)
+                                    except Exception: pass
+                                trading_interface.use_simulation = None
+                                trading_interface.bound_account_id = None
+                                _h = self._interface_health.get(asset_type) or {}
+                                _h.update({'connected': False, 'logged_in': False,
+                                           'last_error': 'CTP模拟身份未知拒绝连接'})
+                                self._interface_health[asset_type] = _h
+                                continue
                             trading_interface.broker_id = account.ctp_broker_id
                             trading_interface.investor_id = account.ctp_investor_id
                             trading_interface.password = account.ctp_password
@@ -617,11 +631,6 @@ class OrderExecutor:
                             trading_interface.app_id = account.ctp_app_id
                             trading_interface.auth_code = account.ctp_auth_code
                             trading_interface.product_info = account.ctp_product_info
-                            _sim = _ctp_simulation_identity(account)
-                            if _sim is None:
-                                logger.error(f"CTP模拟身份未知拒绝绑定共享接口: {account.account_id}")
-                                trading_interface.bound_account_id = None
-                                continue
                             trading_interface.use_simulation = _sim
                             # 灌凭据后旧会话身份失效,健康不得沿用已登录假象
                             _h = self._interface_health.get(asset_type) or {}
@@ -891,7 +900,7 @@ class OrderExecutor:
             # 优先级2：策略级别
             if order.strategy_id and order.strategy_id != "default":
                 strategy = strategy_manager.get_strategy(order.strategy_id, owner_id=getattr(order, 'user_id', None)) if strategy_manager else None
-                if strategy and getattr(strategy, 'enabled', False) and strategy.default_account_id:
+                if strategy and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(strategy, 'enabled', False)) and strategy.default_account_id:
                     account = account_manager.get_account(strategy.default_account_id)
                     if account:
                         logger.info(f"使用策略的默认账号: {account.account_id} (策略: {strategy.strategy_id})")
@@ -913,7 +922,7 @@ class OrderExecutor:
             logger.error(f"错误堆栈:\n{traceback.format_exc()}")
             return None
 
-    def halt_trading(self, reason: str = "", duration_minutes=None) -> None:
+    def halt_trading(self, reason: str = "", duration_minutes=None, account_id=None) -> None:
         """风控熔断: 暂停开仓受理; 平仓走豁免通道永不拦截 (批次7)。
 
         duration_minutes 给定时到期自动恢复; 不给时须人工 resume_trading。
@@ -924,12 +933,22 @@ class OrderExecutor:
         if duration_minutes is not None:
             try:
                 _dur = float(duration_minutes)
-                if isinstance(duration_minutes, bool) or not _m.isfinite(_dur) or _dur <= 0:
+                if isinstance(duration_minutes, bool) or not _m.isfinite(_dur) or _dur <= 0 or _dur > 43200:
                     raise ValueError
             except (TypeError, ValueError):
                 _dur = None  # 非法时长 fail-closed 无限期,不抛错中断风控链
                 logger.error(f"halt时长非法按无限期熔断: {duration_minutes!r}")
         _new_until = (datetime.now() + timedelta(minutes=_dur) if _dur else None)
+        if account_id is not None and str(account_id).strip():
+            _acct=str(account_id).strip()
+            _halts=getattr(self,'_halted_accounts',None)
+            if _halts is None: _halts=self._halted_accounts={}
+            _old=_halts.get(_acct, False)
+            if _acct in _halts and (_old is None or (_new_until is not None and _old >= _new_until)):
+                _new_until=_old
+            _halts[_acct]=_new_until
+            logger.critical(f"风控熔断已触发(账户{_acct}), 暂停该账户开仓 (平仓豁免): {reason}")
+            return
         if getattr(self, '_halted', False):
             _old_until = getattr(self, '_halt_until', None)
             # 只延长不缩短:无限期(None)优先,较长到期优先;缩短须显式resume
@@ -941,15 +960,30 @@ class OrderExecutor:
         logger.critical(f"风控熔断已触发, 暂停开仓 (平仓豁免): {reason}"
                         + (f", {_dur}分钟后自动恢复" if _dur else ", 待人工恢复"))
 
-    def resume_trading(self) -> None:
+    def resume_trading(self, account_id=None) -> None:
         """人工解除风控熔断, 恢复开仓受理。"""
+        if account_id is not None and str(account_id).strip():
+            getattr(self,'_halted_accounts',{}).pop(str(account_id).strip(),None)
+            logger.info(f"账户{account_id}风控熔断已人工解除")
+            return
         if getattr(self, '_halted', False):
             self._halted = False
             self._halt_until = None
             logger.info("风控熔断已人工解除, 恢复订单受理")
 
-    def is_halted(self) -> bool:
-        """查询熔断状态; 到期自动恢复 (批次7, 旧版熔断无恢复路径)。"""
+    def is_halted(self, account_id=None) -> bool:
+        """查询熔断状态; 到期自动恢复 (批次7, 旧版熔断无恢复路径)。
+        account_id 给定时:全局熔断或该账户熔断任一生效即 True;
+        不给时只查全局(单账户熔断不冒充全账户)。"""
+        if account_id is not None and str(account_id).strip():
+            _acct=str(account_id).strip()
+            _halts=getattr(self,'_halted_accounts',{}) or {}
+            if _acct in _halts:
+                _until=_halts[_acct]
+                if _until is not None and datetime.now() >= _until:
+                    _halts.pop(_acct,None)
+                else:
+                    return True
         if not getattr(self, '_halted', False):
             return False
         until = getattr(self, '_halt_until', None)
@@ -1183,7 +1217,7 @@ class OrderExecutor:
                         'reason': f'实盘平仓持仓核验失败, 拒绝报单: {_closing_err}',
                         'warnings': [], 'error_code': 'POSITION_UNVERIFIED'}
             # 熔断只拦开仓 (含超卖/开空), 即使风控开关关闭也不放行开仓
-            if self.is_halted():
+            if self.is_halted(getattr(order,'account_id',None)):
                 return {'passed': False, 'reason': '风控熔断中, 已暂停开仓受理(平仓豁免)', 'warnings': [], 'error_code': 'RISK_HALTED'}
 
             # R258-P0: 风控开关 (trading_service.set_mode 经 set_trading_mode 联动下发)。
@@ -1219,13 +1253,28 @@ class OrderExecutor:
                         _risk_result_holder = [None]
                         if _sync_ok or not _is_live:
                             _risk_result_holder[0] = risk_monitor.check_order_risk(order)
+                            # iter169: 检查通过即在同一把锁内登记在途敞口预留,
+                            # 防并发单在落SUBMITTED前窗口双双通过集中度(TOCTOU)
+                            _side_r = str(getattr(order.order_type, 'value', order.order_type)).lower()
+                            if (_side_r in ('buy', 'short', 'open_long', 'open_short')
+                                    and isinstance(_risk_result_holder[0], dict)
+                                    and __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(_risk_result_holder[0].get('passed'))):
+                                import time as _time_r
+                                _reg = self.__dict__.setdefault('_exposure_reservations', {})
+                                _v = float(order.order_price) * int(order.order_quantity)
+                                _reg[str(order.order_id)] = (str(order.account_id), order.stock_code,
+                                    -_v if _side_r == 'short' else _v, _time_r.time())
+                                if len(_reg) > 10000:
+                                    _now_r = _time_r.time()
+                                    for _k in [k for k, v in _reg.items() if _now_r - v[3] > 180]:
+                                        _reg.pop(_k, None)
                     finally:
                         _risk_lock.release()
                     if not _sync_ok and _is_live:
                         return {'passed': False, 'reason': '实盘持仓同步风控失败, 拒绝报单',
                                 'warnings': [], 'error_code': 'POSITION_SYNC_FAILED'}
                     risk_result = _risk_result_holder[0] if _risk_result_holder[0] is not None else risk_monitor.check_order_risk(order)
-                    _warns = risk_result.get('warnings') or []
+                    _warns = risk_result.get('warnings') if isinstance(risk_result.get('warnings'),list) else []
                     result['warnings'].extend(_warns)
                     if _is_live and any('stale_snapshot' in str(w) for w in _warns):
                         return {'passed': False, 'reason': '实盘持仓快照陈旧, 拒绝开仓',
@@ -1235,7 +1284,7 @@ class OrderExecutor:
                         return {'passed': False, 'reason': '实盘集中度分母未知, 拒绝开仓',
                                 'warnings': result['warnings'],
                                 'error_code': 'CONCENTRATION_UNKNOWN'}
-                    if not risk_result.get('passed', False):  # 缺字段拒绝,不默认放行
+                    if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(risk_result.get('passed')):
                         result['passed'] = False
                         result['reason'] = risk_result.get('reason', '风控检查未通过')
                         logger.warning(f"风控检查拒绝订单: {order.order_id}, 原因: {result['reason']}")
@@ -1344,7 +1393,7 @@ class OrderExecutor:
                         position=position,
                         entry_price=entry_price,
                         current_price=order.order_price,
-                        current_time=order.create_time
+                        current_time=order.create_time, account_id=order.account_id
                     )
                     if triggered:
                         result['passed'] = False
@@ -1358,7 +1407,7 @@ class OrderExecutor:
                         position=position,
                         entry_price=entry_price,
                         current_price=order.order_price,
-                        current_time=order.create_time
+                        current_time=order.create_time, account_id=order.account_id
                     )
                     if tp_triggered:
                         result['passed'] = False
@@ -1413,10 +1462,12 @@ class OrderExecutor:
                     monitor = None
                 if monitor is None:
                     monitor = PositionRiskMonitor(self.service_container)
+                # iter169: level 必须锚定 entry 派生, 不能用申报价派生再与申报价比较(恒不触发)
                 stop_price = monitor.get_dynamic_stop_price(
                     stock_code=order.stock_code,
-                    current_price=entry_price,
+                    current_price=float(entry_price),
                     position=position,
+                    position_info={'entry_price': entry_price},
                 )
                 if warnings is not None and getattr(monitor,'last_degraded',None):
                     warnings.append(f"动态止损降级({monitor.last_degraded}), 组件={getattr(monitor,'last_components',[])}")
@@ -1428,10 +1479,16 @@ class OrderExecutor:
                     asset=order.stock_code,
                     price=entry_price,
                     position=position,
-                    risk_metrics={}  # 缺指标走5%保守分支, 不编造vol/beta冒充保守,
+                    risk_metrics={}, account_id=order.account_id
                 )
             if stop_price and stop_price > 0:
-                risk_ctrl.stop_loss_levels[order.stock_code] = float(stop_price)
+                # 不得比固定比例兜底(5%)更松, 否则填充反而顶掉兜底
+                _fb = entry_price * (0.95 if position > 0 else 1.05)
+                stop_price = max(float(stop_price), _fb) if position > 0 else min(float(stop_price), _fb)
+                if not risk_ctrl.set_stop_loss_level(order.stock_code, position, entry_price, float(stop_price), account_id=order.account_id):
+                    logger.warning(f"止损水平设置被拒(将由固定比例兜底): {order.stock_code} level={stop_price} entry={entry_price}")
+                    if warnings is not None:
+                        warnings.append('动态止损水平被拒, 已降级固定比例兜底')
         except Exception as e:
             logger.warning(f"填充止损水平失败(将由 check_stop_loss_trigger 兜底): {e}")
 
@@ -1456,8 +1513,9 @@ class OrderExecutor:
                     monitor = PositionRiskMonitor(self.service_container)
                 tp_price = monitor.get_dynamic_take_profit(
                     stock_code=order.stock_code,
-                    current_price=entry_price,
+                    current_price=float(entry_price),
                     position=position,
+                    position_info={'entry_price': entry_price},
                 )
                 if warnings is not None and getattr(monitor,'last_degraded',None):
                     warnings.append(f"动态止盈降级({monitor.last_degraded}), 组件={getattr(monitor,'last_components',[])}")
@@ -1469,10 +1527,15 @@ class OrderExecutor:
                     asset=order.stock_code,
                     price=entry_price,
                     position=position,
-                    risk_metrics={}  # 缺指标走5%保守分支, 不编造vol/beta冒充保守,
+                    risk_metrics={}, account_id=order.account_id
                 )
             if tp_price and tp_price > 0:
-                risk_ctrl.take_profit_levels[order.stock_code] = float(tp_price)
+                _fb = entry_price * (1.05 if position > 0 else 0.95)
+                tp_price = min(float(tp_price), _fb) if position > 0 else max(float(tp_price), _fb)
+                if not risk_ctrl.set_take_profit_level(order.stock_code, position, entry_price, float(tp_price), account_id=order.account_id):
+                    logger.warning(f"止盈水平设置被拒(将由固定比例兜底): {order.stock_code} level={tp_price} entry={entry_price}")
+                    if warnings is not None:
+                        warnings.append('动态止盈水平被拒, 已降级固定比例兜底')
         except Exception as e:
             logger.warning(f"填充止盈水平失败(将由 check_take_profit_trigger 兜底): {e}")
 
@@ -1492,12 +1555,25 @@ class OrderExecutor:
                 remain = int(o.order_quantity or 0) - int(o.filled_quantity or 0)
                 if remain <= 0:
                     continue
-                if not o.order_price:
-                    # 在途余量价格未知=敞口未知, 跳过会低估集中度假放行
-                    raise ValueError(f"在途委托价格未知: {o.stock_code}")
+                import math as _math_pe
+                if (isinstance(o.order_price, bool)
+                        or not isinstance(o.order_price, (int, float))
+                        or not _math_pe.isfinite(float(o.order_price))
+                        or float(o.order_price) <= 0):
+                    # 在途余量价格未知/负价=敞口未知或负敞口抵扣集中度
+                    raise ValueError(f"在途委托价格未知或非正: {o.stock_code}")
                 v = remain * float(o.order_price)
                 out.append({'stock_code': o.stock_code,
                             'value': -v if side == 'short' else v})
+            # iter169: 合并风控通过未落SUBMITTED的在途预留(180s过期, 与已落单去重)
+            import time as _time_pe
+            _reg = self.__dict__.get('_exposure_reservations') or {}
+            _active_ids = {str(getattr(o, 'order_id', '')) for o in (self.repository.get_active_orders(account_id) or [])}
+            for _oid, (_acct, _code, _val, _ts) in list(_reg.items()):
+                if _time_pe.time() - _ts > 180:
+                    _reg.pop(_oid, None); continue
+                if _acct == str(account_id) and _oid not in _active_ids:
+                    out.append({'stock_code': _code, 'value': _val})
             return out
         except Exception as e:
             # 异常返回空=在途敞口清零, 集中度低估假放行; 上抛由同步层判失败
@@ -1577,13 +1653,20 @@ class OrderExecutor:
         _iface_ref = interface
         _gen_ref = getattr(interface, '_session_generation', None)
         def _still_bound():
-            # 迭代127: 旧接口/旧会话迟到回调不直达落账
-            if getattr(_iface_ref, '_session_generation', None) != _gen_ref:
+            nonlocal _gen_ref
+            _bound = (getattr(self, 'trading_interface', None) is _iface_ref or
+                      any(i is _iface_ref for i in
+                          getattr(self, '_account_interface_cache', {}).values()))
+            if not _bound:
                 return False
-            if getattr(self, 'trading_interface', None) is _iface_ref:
-                return True
-            return any(i is _iface_ref for i in
-                       getattr(self, '_account_interface_cache', {}).values())
+            if getattr(_iface_ref, '_session_generation', None) != _gen_ref:
+                # 重连后世代递增但接口仍是当前绑定且已连接:新会话回调合法,
+                # 更新世代;断开态迟到回调仍拒绝
+                if getattr(_iface_ref, '_connected', None) is False or \
+                        getattr(_iface_ref, '_logged_in', None) is False:
+                    return False
+                _gen_ref = getattr(_iface_ref, '_session_generation', None)
+            return True
         def _fill(order_id, price, qty, trade_id, exchange_id):
             if not _still_bound():
                 logger.warning(f"旧接口/旧会话成交回调拒绝落账待对账: {order_id}")
@@ -1852,11 +1935,12 @@ class OrderExecutor:
 
             # 初始化交易接口:连接/登录失败不返回不缓存,首单不拿未登录接口报单
             try:
-                if not interface.connect():
+                from core.bool_parsing import receipt_ok as _rok_acct
+                if not _rok_acct(interface.connect()):
                     logger.warning(f"账号 {account.account_id} 的交易接口连接失败")
                     return None
                 logger.info(f"账号 {account.account_id} 的交易接口连接成功")
-                if not interface.login():
+                if not _rok_acct(interface.login()):
                     logger.warning(f"账号 {account.account_id} 的交易接口登录失败")
                     return None
                 logger.info(f"账号 {account.account_id} 的交易接口登录成功")
@@ -1912,7 +1996,7 @@ class OrderExecutor:
                 message="接口无返回, 结果未知, 禁止重复报单",
                 error_code="NO_RESULT", details={"operation": "submit"})
         details = dict(getattr(result, 'details', None) or {})
-        details.setdefault('operation', 'submit')
+        details['operation'] = 'submit'  # 回执自带operation不得绕无单号降级闸
         _rid = getattr(result, 'order_id', None)
         if _rid and str(_rid) != str(order.order_id):
             # 回执串单:他单单号/状态不得应用到本单,按UNKNOWN待对账
@@ -1922,10 +2006,16 @@ class OrderExecutor:
                 order_id=order.order_id, status=ExecutionStatus.UNKNOWN,
                 message=f"报单回执order_id不匹配({_rid}!={order.order_id}),待对账",
                 error_code="RECEIPT_ORDER_ID_MISMATCH", details=details)
+        from core.bool_parsing import strict_bool as _sb170
         simulated = (identity == 'simulated'
-                     or getattr(result, 'simulated', False) is True
-                     or details.get('simulated') is True)
+                     or _sb170(getattr(result, 'simulated', False))
+                     or _sb170(details.get('simulated')))
         status = result.status
+        if not isinstance(status, ExecutionStatus):
+            try:
+                status = ExecutionStatus(str(status).strip().lower())
+            except Exception:
+                status = ExecutionStatus.UNKNOWN
         exchange_id = getattr(result, 'exchange_order_id', None)
         from core.trading.trading_types import is_valid_exchange_order_id
         if not is_valid_exchange_order_id(exchange_id):
@@ -2302,7 +2392,10 @@ class OrderExecutor:
             if success_orders:
                 self._publish_safe('batch_orders_submitted_success',
                     count=len(success_orders),
-                    order_ids=[r.order_id for r in success_orders]
+                    order_ids=[r.order_id for r in success_orders],
+                    simulated=any(getattr(r,'simulated',False) is True for r in success_orders),
+                    simulated_count=sum(1 for r in success_orders if getattr(r,'simulated',False) is True),
+                    partial_count=sum(1 for r in success_orders if str(getattr(getattr(r,'status',None),'value',getattr(r,'status',''))).lower() not in ('success','simulated'))
                 )
             if failed_orders:
                 self._publish_safe('batch_orders_submitted_failed',
@@ -2909,6 +3002,10 @@ class OrderExecutor:
             self._publish_safe('order.executed',
                 order_id=order_id, account_id=order.account_id,
                 stock_code=order.stock_code,
+                order_price=getattr(order,'order_price',None),
+                order_quantity=getattr(order,'order_quantity',None),
+                exchange_order_id=getattr(order,'exchange_order_id',None),
+                simulated=getattr(order,'metadata',{}).get('simulated') is True if isinstance(getattr(order,'metadata',None),dict) else False,
                 filled_price=fill_price, filled_quantity=fill_quantity,
                 funds_settlement_pending=not settled_ok,
                 degraded=not settled_ok,
@@ -2953,15 +3050,18 @@ class OrderExecutor:
                    'miniqmt_path','miniqmt_session_id','xtp_protocol','xtp_software_key',
                    'xtp_software_version','auth_code','product_info','protocol',
                    'software_key','session_path','userdata_path','ctp_use_simulation','miniqmt_account_type','miniqmt_userdata_path')
-        _parts = [str(getattr(getattr(account, 'trading_interface_type', None), 'value',
+        def _enc(_v):
+            _s = '' if _v is None else str(_v)
+            return f"{type(_v).__name__}:{len(_s)}:{_s}"
+        _parts = [_enc(getattr(getattr(account, 'trading_interface_type', None), 'value',
                               getattr(account, 'trading_interface_type', '')))]
-        _parts += [str(getattr(account, _f, '') or '') for _f in _fields]
+        _parts += [_enc(getattr(account, _f, '')) for _f in _fields]
         try:
             for _k in sorted(vars(account)):
                 if any(_w in _k.lower() for _w in ('auth','protocol','software','session','path','front','server','password')) and _k not in _fields:
-                    _parts.append(f"{_k}={getattr(account,_k,'') or ''}")
+                    _parts.append(f"{len(_k)}:{_k}={_enc(getattr(account,_k,''))}")
         except Exception: pass
-        return hashlib.sha256('|'.join(_parts).encode()).hexdigest()[:16]
+        return hashlib.sha256('|'.join(_parts).encode()).hexdigest()[:32]
 
     def set_trading_interface(self, trading_interface: TradingInterface,
                               account_id: Optional[str] = None):
@@ -3073,17 +3173,22 @@ class OrderExecutor:
     @staticmethod
     def _interface_disconnected(iface) -> bool:
         """真实券商接口连接态复查;无连接态字段的 paper/mock 不误杀"""
+        from core.bool_parsing import strict_bool as _sb
         for name in ('is_connected', 'is_logged_in'):
             fn = getattr(iface, name, None)
             if callable(fn):
                 try:
-                    if fn() is False:
-                        return True
+                    if _sb(fn(), default=False) is not True:
+                        return True  # "false"/0/None/未知不算健康
                 except Exception:
                     return True
-        for name in ('_connected', '_logged_in', 'is_connected', 'is_logged_in', 'connected'):
-            if hasattr(iface, name) and getattr(iface, name) is False:
-                return True
+        for name in ('_connected', '_logged_in', 'connected'):
+            if hasattr(iface, name):
+                _v = getattr(iface, name)
+                if callable(_v):
+                    continue
+                if _sb(_v, default=False) is not True:
+                    return True
         return False
 
     def _persist_order(self, order) -> bool:
@@ -3137,6 +3242,7 @@ class OrderExecutor:
                    + ([self.trading_interface] if getattr(
                        self, 'trading_interface', None) is not None else [])}
         for _iface in _ifaces.values():
+            self._wire_interface_callbacks(_iface)
             _retry = getattr(_iface, 'retry_pending_fill_bookings', None)
             if callable(_retry):
                 try:

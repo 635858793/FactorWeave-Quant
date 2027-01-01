@@ -62,12 +62,17 @@ def _valid_predictions(predictions):
         md = pred.metadata if isinstance(getattr(pred, 'metadata', None), dict) else {}
         score = getattr(pred, 'score', None)
         from core.bool_parsing import strict_bool as _sb
+        _ts = getattr(pred, 'timestamp', None)
+        from datetime import timezone as _tz
+        _now = datetime.now(_tz.utc)
+        _ts_utc = _ts.astimezone(_tz.utc) if isinstance(_ts,datetime) and _ts.tzinfo is not None else (_ts.astimezone(_tz.utc) if isinstance(_ts,datetime) else None)  # naive按本地时区,勿当UTC
+        _ts_ok = _ts_utc is not None and _ts_utc <= _now and (_now - _ts_utc).total_seconds() <= 7*86400
         ok = ((_sb(md.get('is_real'), default=True) if 'is_real' in md else True)
               and not _sb(md.get('using_fallback'))
               and isinstance(score, (int, float)) and not isinstance(score, bool)
               and math.isfinite(score) and score > 0
-              and isinstance(pred.prediction_value, (int, float))
-              and math.isfinite(pred.prediction_value))
+              and isinstance(pred.prediction_value, (int, float)) and not isinstance(pred.prediction_value, bool)
+              and math.isfinite(pred.prediction_value) and _ts_ok)
         (valid if ok else excluded).append(pred)
     return valid, excluded
 
@@ -182,6 +187,10 @@ class WeightedAverageFusion:
             )
         
         predictions, excluded = _valid_predictions(predictions)
+        _best={}
+        for _p in predictions:
+            if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
+        predictions=list(_best.values())
         if not predictions:
             return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value + "_fallback", predictions, excluded)
         _w = [float(p.score) for p in predictions]
@@ -209,6 +218,11 @@ class VotingFusion:
         """投票融合"""
         try:
             predictions, excluded = _valid_predictions(predictions)
+            _best={}
+            for _p in predictions:
+                if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
+            excluded = excluded + [p for p in predictions if _best[p.model_type] is not p]
+            predictions=list(_best.values())
             if not predictions:
                 return _no_signal_result(FusionMethod.VOTING.value, predictions, excluded)
             # 基于未校准评分进行加权投票
@@ -266,6 +280,10 @@ class VotingFusion:
             )
         
         predictions, excluded = _valid_predictions(predictions)
+        _best={}
+        for _p in predictions:
+            if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
+        predictions=list(_best.values())
         if not predictions:
             return _no_signal_result(FusionMethod.VOTING.value + "_fallback", predictions, excluded)
         # 使用多数预测值
@@ -304,7 +322,7 @@ class DynamicWeightCalculator:
             sources = set()
             for pred in predictions:
                 measured = self._get_model_performance(pred.model_type)
-                score = pred.score if isinstance(pred.score, (int, float)) and math.isfinite(pred.score) else 0.0
+                score = pred.score if not isinstance(pred.score, bool) and isinstance(pred.score, (int, float)) and math.isfinite(pred.score) else 0.0
                 if measured is not None:
                     weight = measured * max(0.0, score); sources.add('measured_performance_x_score')
                 else:
@@ -325,7 +343,7 @@ class DynamicWeightCalculator:
     
     def record_measured_performance(self, model_type: str, value: float, samples: int):
         """仅实测历史性能可入缓存;先验表不再冒充历史。"""
-        if samples and samples > 0 and isinstance(value, (int, float)) and math.isfinite(value):
+        if isinstance(samples,int) and not isinstance(samples,bool) and samples > 0 and isinstance(value, (int, float)) and not isinstance(value,bool) and math.isfinite(value) and 0 <= float(value) <= 1:
             self.historical_performance[model_type] = (max(0.0, min(1.0, float(value))), int(samples))
 
     def _get_model_performance(self, model_type: str):
@@ -359,17 +377,18 @@ class PredictionFusionEngine:
                     contributing_models=[],
                     fusion_method=method.value,
                     individual_predictions=[],
-                    timestamp=datetime.now()
+                    timestamp=datetime.now(),
+                    metadata={'no_signal': True, 'degraded': True, 'error': 'no_predictions'}
                 )
             
             if len(predictions) == 1:
                 _valid, _excluded = _valid_predictions(predictions)
                 if not _valid:
                     return _no_signal_result(method.value + "_single", predictions, _excluded)
-                pred = predictions[0]
+                pred = _valid[0]
                 return EnsemblePredictionResult(
                     final_prediction=pred.prediction_value,
-                    score=pred.score,
+                    score=max(0.0, min(1.0, float(pred.score))),
                     contributing_models=[pred.model_type],
                     fusion_method=method.value + "_single",
                     individual_predictions=predictions,
@@ -381,14 +400,13 @@ class PredictionFusionEngine:
                 strategy = self.fusion_strategies[method]
                 result = strategy.fuse_predictions(predictions)
             else:
-                logger.warning(f"未知的融合方法: {method}，使用默认方法")
-                result = self.fusion_strategies[FusionMethod.WEIGHTED_AVERAGE].fuse_predictions(predictions)
+                raise ValueError(f"不支持的融合方法: {method},拒绝静默降级加权平均")
             
             # 添加到历史记录
             self.fusion_history.append(result)
             
             # 限制历史记录大小
-            if len(self.fusion_history) > self.config.max_history_size:
+            while len(self.fusion_history) > self.config.max_history_size:
                 self.fusion_history.pop(0)
             
             logger.info(f"预测融合完成: 方法={method.value}, "

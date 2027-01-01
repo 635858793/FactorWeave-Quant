@@ -30,6 +30,16 @@ class OrderService:
     # R237-P1 修复: 类级默认 _disposed (R235-D 标杆模式, 防御 __new__ 绕过 __init__ 的场景)
     _disposed = False
 
+    @property
+    def last_query_error(self):
+        return getattr(getattr(self, '_tls', None), 'last_query_error', None)
+
+    @last_query_error.setter
+    def last_query_error(self, value):
+        if not hasattr(self, '_tls'):
+            self._tls = threading.local()
+        self._tls.last_query_error = value
+
     def __init__(self, service_container: ServiceContainer, event_bus: EventBus):
         # R237-P1 修复: _disposed 标志 (R78 铁律 #6 幂等短路 + R233 §13.4 dispose 链)
         self._disposed = False
@@ -43,7 +53,8 @@ class OrderService:
         self.last_check_error = None
         self.last_active_orders_error = None
         self.last_batch_create_error = None
-        self.last_query_error = None  # 查询簇失败标记: []/None/{} 不得冒充真空
+        self._tls = threading.local()
+        self.last_query_error = None  # 查询簇失败标记(线程隔离): []/None/{} 不得冒充真空
         self.analyzer: OrderAnalyzer = None
 
         # 并发控制：订单级别锁
@@ -68,8 +79,9 @@ class OrderService:
         """业务已提交后的通知发布:异常只记标记,不翻转成败防重试双写/双下单。"""
         try:
             receipt = self.event_bus.publish(event_name, **kwargs)
-            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
-                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(receipt):
+                self.last_publish_error = f"{event_name}: receipt={receipt!r}"
             elif receipt is False:
                 self.last_publish_error = f"{event_name}: publish_rejected"
             else:
@@ -153,7 +165,7 @@ class OrderService:
             logger.error("StrategyManager不可用, 幂等命中拒绝返回防绕过治理")
             return False
         _s = strategy_manager.get_strategy(sid, owner_id=getattr(request, 'user_id', None))
-        if _s is None or not getattr(_s, 'enabled', False):
+        if _s is None or not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(_s, 'enabled', False)):
             logger.error(f"策略不存在/已禁用, 幂等命中拒绝复活: {sid}")
             return False
         return True
@@ -232,7 +244,7 @@ class OrderService:
                 rescued = None
                 if request.strategy_id and request.strategy_id != "default":
                     strategy = strategy_manager.get_strategy(request.strategy_id, owner_id=request.user_id) if strategy_manager else None
-                    if strategy and getattr(strategy, 'enabled', False) and strategy.default_account_id:
+                    if strategy and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(strategy, 'enabled', False)) and strategy.default_account_id:
                         account = account_manager.get_account(strategy.default_account_id)
                         if account:
                             rescued = account.account_id
@@ -263,7 +275,22 @@ class OrderService:
                 if registry is None:
                     registry = self._client_order_registry = {}
                 key = f"{account_id}:{client_order_id}"
-                _fp = self._payload_fingerprint(request)
+                # iter169: 指纹须用解析后 account/strategy, 否则 default 救援后
+                # 相同重试与原单指纹恒不等被误判载荷冲突
+                import copy as _copy
+                _req_norm = _copy.copy(request)
+                _req_norm.account_id = account_id
+                if getattr(request, 'strategy_id', None) == 'default' and strategy_manager:
+                    try:
+                        from core.bool_parsing import strict_bool as _sb_fp
+                        _defs = [x for x in strategy_manager.get_all_strategies(owner_id=request.user_id).values()
+                                 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(x, 'enabled', False))
+                                 and _sb_fp((x.metadata or {}).get('is_default', False))]
+                        if len(_defs) == 1:
+                            _req_norm.strategy_id = _defs[0].strategy_id
+                    except Exception:
+                        pass
+                _fp = self._payload_fingerprint(_req_norm)
                 existing_id = registry.get(key)
                 if existing_id:
                     existing = self.repository.get_order(existing_id, raise_on_error=True)
@@ -316,7 +343,7 @@ class OrderService:
                         return None
                     from core.bool_parsing import strict_bool as _sb_def
                     _defaults = [s for s in _all_strats.values()
-                                 if getattr(s, 'enabled', False)
+                                 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(s, 'enabled', False))
                                  and _sb_def((s.metadata or {}).get('is_default', False))]
                     if len(_defaults) == 1:
                         strategy_id = _defaults[0].strategy_id
@@ -330,7 +357,7 @@ class OrderService:
                         logger.error(f"策略不存在/查询故障, 拒绝创建订单: {strategy_id} "
                                      f"last_error={getattr(strategy_manager, 'last_error', None)}")
                         return None
-                    if _strat is not None and not getattr(_strat, 'enabled', False):
+                    if _strat is not None and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(_strat, 'enabled', False)):
                         logger.error(f"策略已禁用, 拒绝创建订单: {strategy_id}")
                         return None
 
@@ -575,9 +602,15 @@ class OrderService:
         Returns:
             Dict[str, bool]: 取消结果字典，key为order_id，value为是否成功
         """
+        if getattr(self,'_disposed',False) or getattr(self,'_disposing',False):
+            self.last_batch_cancel_detail = {'success':0,'pending':0,'failed':0,'error':'disposed'}
+            return {}
+        if not isinstance(order_ids,(list,tuple)) or len(order_ids)>1000 or any(not isinstance(x,str) or not x.strip() for x in order_ids):
+            self.last_batch_cancel_detail = {'success':0,'pending':0,'failed':0,'error':'invalid_order_ids'}
+            return {}
+        order_ids = list(dict.fromkeys(order_ids))
         try:
             logger.info(f"开始批量取消订单: {len(order_ids)} 个订单")
-
             if not order_ids:
                 return {}
 
@@ -624,7 +657,7 @@ class OrderService:
 
         except Exception as e:
             logger.error(f"批量取消订单异常: {e}")
-            return {order_id: False for order_id in order_ids}
+            return {order_id: False for order_id in order_ids} if isinstance(order_ids,(list,tuple)) else {}
 
     def modify_order(self, order_id: str, new_price: Optional[float] = None,
                    new_quantity: Optional[int] = None) -> bool:
@@ -861,6 +894,7 @@ class OrderService:
             order = self.repository.get_order(order_id, raise_on_error=True)
             if not order:
                 logger.warning(f"订单不存在: {order_id}")
+                self.last_query_error = 'order_not_found'
                 return []
             
             fills = self.repository.get_order_fills(order_id, order.asset_type, raise_on_error=True)

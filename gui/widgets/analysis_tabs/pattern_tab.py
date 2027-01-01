@@ -16,14 +16,19 @@ from core.utils.user_error import show_user_error
 
 
 def _pattern_score(d):
-    """形态未校准评分: score优先,旧confidence数值次之,None/缺失按0不崩。"""
+    """形态未校准评分: score优先;bool/NaN/Inf/越界0..1按0未评估,不生成信号。"""
+    import math as _m
+    def _ok(v):
+        return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) and 0 <= v <= 1
     if not isinstance(d, dict):
         v = getattr(d, 'score', None)
-        return float(v) if isinstance(v, (int, float)) else 0.0
+        return float(v) if _ok(v) else 0.0
     for k in ('score', 'confidence'):
         v = d.get(k)
-        if isinstance(v, (int, float)):
+        if _ok(v):
             return float(v)
+        if v is not None:
+            return 0.0
     return 0.0
 
 class PatternAnalysisTab(PatternAnalysisTabPro):

@@ -63,8 +63,45 @@ def _clean_repeat_strings_series(series: pd.Series, context: str = "") -> pd.Ser
         return series
 
 def _sym_col_of(df):
-    return next((c for c in ('symbol','code','stock_code','ts_code')
-                 if c in df.columns and df[c].nunique(dropna=True)>1), None)
+    # 只要有身份列就按面板处理:单标的/含未知身份行不得当同一序列跨填
+    return next((c for c in ('symbol','code','stock_code','ts_code','ticker')
+                 if c in df.columns), None)
+
+def _identity_unknown_mask(df, sc):
+    """空/空白/NaN身份=未知;多身份列逐行互核,冲突行按未知不填充。"""
+    import numpy as _np
+    _unknown = df[sc].isna() | (df[sc].astype(str).str.strip() == '') \
+        | (df[sc].astype(str).str.strip().str.lower().isin(('nan', 'none', 'null')))
+    _id_cols = [c for c in ('symbol','code','stock_code','ts_code','ticker') if c in df.columns]
+    if len(_id_cols) > 1:
+        from core.symbol_identity import symbols_match
+        _conflict = []
+        for _i in range(len(df)):
+            _vals = [str(df[c].iloc[_i]).strip() for c in _id_cols
+                     if not pd.isna(df[c].iloc[_i]) and str(df[c].iloc[_i]).strip()]
+            _bad = any(not symbols_match(_vals[0], v) for v in _vals[1:]) if len(_vals) > 1 else False
+            _conflict.append(_bad)
+        _unknown = _unknown | pd.Series(_conflict, index=df.index)
+    return _unknown
+
+def _sort_panel(df):
+    _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
+    if not _dc:
+        if isinstance(df.index,pd.DatetimeIndex):
+            if df.index.isna().any(): raise ValueError('DatetimeIndex含NaT,拒绝填充/滤波')
+            _sc=_sym_col_of(df)
+            _tmp=df.assign(_sd=df.index)
+            _keys=([_sc] if _sc else [])+['_sd']
+            if _tmp.duplicated(subset=_keys).any(): raise ValueError('symbol-index重复,拒绝填充/滤波')
+            return _tmp.sort_values(_keys,kind='mergesort').drop(columns=['_sd'])
+        return df
+    _d=pd.to_datetime(df[_dc],errors='coerce')
+    if _d.isna().any(): raise ValueError('日期列含无效日期,拒绝填充/滤波')
+    _sc=_sym_col_of(df)
+    _keys=([_sc] if _sc else [])+['_sd']
+    _out=df.assign(_sd=_d)
+    if _out.duplicated(subset=_keys).any(): raise ValueError('symbol-date重复,拒绝填充/滤波')
+    return _out.sort_values(_keys,kind='mergesort').drop(columns=['_sd'])
 
 def _validate_label_params(period, threshold):
     if isinstance(period,bool) or not isinstance(period,int) or not 1<=period<=250:
@@ -83,7 +120,7 @@ def optimize_data_quality(df):
         DataFrame: 处理后的DataFrame
     """
     # 复制DataFrame以避免修改原始数据
-    df_clean = df.copy()
+    df_clean = _sort_panel(df.copy())
 
     # Causal fill only: forward-fill. Full-sample mean fill leaks the
     # future into every bar; 0-fill fabricates prices. Leading NaNs stay
@@ -91,15 +128,20 @@ def optimize_data_quality(df):
     # 价格列不填:停牌NaN close变陈旧价会冒充真实价格进回测。
     _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
                    if c in df_clean.columns]
-    _never_fill = set(_price_cols) | {'target','future_return','date','datetime','symbol','code','stock_code','ts_code','is_latest'}
+    _never_fill = set(_price_cols) | {'target','future_return','label','y','next_return','signal','date','datetime','trade_date','timestamp','symbol','code','stock_code','ts_code','ticker','is_latest'} | {c for c in df_clean.columns if isinstance(c,str) and c.startswith('future_')}
     _fill_cols = [c for c in df_clean.columns if c not in _never_fill]
     _nan_before = int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0
     _sc = _sym_col_of(df_clean)
+    _unknown = _identity_unknown_mask(df_clean, _sc) if _sc else None
+    _orig_fill = df_clean[_fill_cols].copy() if _fill_cols else None
     if _fill_cols:
         if _sc:
-            df_clean[_fill_cols] = df_clean.groupby(_sc,sort=False)[_fill_cols].ffill(limit=20)
+            _key = df_clean[_sc].where(~_unknown)
+            df_clean[_fill_cols] = df_clean.groupby(_key,sort=False,dropna=True)[_fill_cols].ffill(limit=20)
         else:
             df_clean[_fill_cols] = df_clean[_fill_cols].ffill(limit=20)
+    if _unknown is not None and _unknown.any() and _fill_cols:
+        df_clean.loc[_unknown, _fill_cols] = _orig_fill.loc[_unknown]  # 未知身份不填充也不销毁
     _filled = _nan_before - (int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0)
     df_clean.attrs = dict(getattr(df_clean, 'attrs', {}) or {})
     df_clean.attrs['filled_cells'] = _filled
@@ -109,14 +151,17 @@ def optimize_data_quality(df):
     # 处理异常值:因果滚动钳位(全样本均值±3σ含未来泄漏),计数披露
     _clipped = 0
     _never_clamp = {'open','high','low','close','volume','target','future_return',
-                    'label','y','next_return','signal','is_latest','code','stock_code','ts_code'}
+                    'label','y','next_return','signal','is_latest','code','stock_code','ts_code','ticker','symbol','timestamp','date','datetime','trade_date','time'}
     for col in df_clean.select_dtypes(include=[np.number]).columns:
         if col not in _never_clamp:
             _before = df_clean[col].copy()
             if _sc:
-                df_clean[col] = df_clean.groupby(_sc,sort=False)[col].transform(detect_and_handle_outliers)
+                _key = df_clean[_sc].where(~_unknown)
+                df_clean[col] = df_clean.groupby(_key,sort=False,dropna=True)[col].transform(detect_and_handle_outliers)
             else:
                 df_clean[col] = detect_and_handle_outliers(df_clean[col])
+            if _unknown is not None and _unknown.any():
+                df_clean.loc[_unknown, col] = _before.loc[_unknown]
             _clipped += int(((_before != df_clean[col]) & _before.notna() & df_clean[col].notna()).sum())
     df_clean.attrs['clipped_cells'] = _clipped
     if _clipped:
@@ -137,6 +182,8 @@ def detect_and_handle_outliers(series, n_sigmas=3.0):
     """
     if isinstance(n_sigmas,bool) or not isinstance(n_sigmas,(int,float)) or not np.isfinite(n_sigmas) or n_sigmas<=0:
         raise ValueError('n_sigmas须有限正数')
+    # 非有限先置NaN:inf污染expanding统计使前段永不钳制
+    series = series.replace([np.inf, -np.inf], np.nan)
     # 因果滚动统计:只用历史窗口,不让未来决定历史钳位值
     _win = min(60, len(series)) or 1
     _mean = series.expanding(min_periods=2).mean().shift(1)
@@ -144,8 +191,11 @@ def detect_and_handle_outliers(series, n_sigmas=3.0):
     lower_bound = _mean - n_sigmas * _std
     upper_bound = _mean + n_sigmas * _std
     series_clean = series.copy()
+    series = series.astype(float)
     _lo = lower_bound.notna() & (series < lower_bound)
     _hi = upper_bound.notna() & (series > upper_bound)
+    _flat = (_std==0) & _mean.notna() & (series!=_mean)  # 常数历史尖峰钳回均值
+    _lo = _lo | (_flat & (series<_mean)); _hi = _hi | (_flat & (series>_mean))
     series_clean.loc[_lo] = lower_bound[_lo]
     series_clean.loc[_hi] = upper_bound[_hi]
     return series_clean
@@ -171,32 +221,49 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
         columns = [col for col in df.select_dtypes(include=[np.number]).columns
                    if col not in ['open','high','low','close','volume','target',
                                   'future_return','label','y','next_return','signal',
-                                  'is_latest','code','stock_code','ts_code']]
+                                  'is_latest','symbol','code','stock_code','ts_code','ticker','date','datetime','trade_date','timestamp','time']]
 
     if method not in ('sma', 'ewm', 'kalman', 'savgol'):
         raise ValueError(f"未知滤波方法拒绝静默无操作: {method!r}")
     if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
         raise ValueError(f"window须正整数: {window!r}")
     columns = [c for c in columns if c not in ('target','future_return','label','y',
-               'next_return','signal','is_latest','code','stock_code','ts_code')]
-    # 应用相应的滤波方法
+               'next_return','signal','is_latest','symbol','code','stock_code','ts_code','ticker','open','high','low','close','volume','date','datetime','trade_date','timestamp','time')
+               and not _is_future_col(c)]
+    # 面板按标的分组滤波,禁止跨股串号;有日期列先排序
+    df_filtered = _sort_panel(df_filtered)
+    df = df_filtered
+    _sc = _sym_col_of(df_filtered)
+    _unknown = _identity_unknown_mask(df_filtered, _sc) if _sc else None
+    _orig_cols = df_filtered[columns].copy() if columns else None
     for col in columns:
-        if method == 'sma':  # 简单移动平均
-            df_filtered[col] = df[col].rolling(
-                window=window, center=False).mean()
-        elif method == 'ewm':  # 指数加权移动平均
-            df_filtered[col] = df[col].ewm(span=window, adjust=False).mean()
-        elif method == 'kalman':  # 简化的卡尔曼滤波
-            df_filtered[col] = simple_kalman_filter(df[col])
+        _src = df.groupby(_sc, sort=False, dropna=True)[col] if _sc else df[col]
+        if method == 'sma':
+            df_filtered[col] = _src.rolling(window=window, center=False).mean() if not _sc else _src.transform(lambda x: x.rolling(window=window, center=False).mean())
+        elif method == 'ewm':
+            df_filtered[col] = _src.ewm(span=window, adjust=False).mean() if not _sc else _src.transform(lambda x: x.ewm(span=window, adjust=False).mean())
+        elif method == 'kalman':
+            # window真生效:映射过程噪声q=1/window(窗口越大越平滑),不再静默忽略
+            _q = 1.0 / window
+            df_filtered[col] = _src.transform(lambda x: simple_kalman_filter(x, q=_q)) if _sc else simple_kalman_filter(df[col], q=_q)
         elif method == 'savgol':
             raise ValueError('savgol居中窗口含未来bar,回测特征禁用;改用ewm/sma因果滤波')
 
+    if _unknown is not None and _unknown.any() and columns:
+        df_filtered.loc[_unknown, columns] = _orig_cols.loc[_unknown]
     # 对滤波后产生的缺失值进行处理
     _price=[c for c in ('open','high','low','close','volume') if c in df_filtered.columns]
-    _fill=[c for c in df_filtered.columns if c not in set(_price)|{'target','future_return','date','datetime','symbol','code','stock_code','ts_code','is_latest'}]
+    _fill=[c for c in df_filtered.columns if c not in set(_price)|{'target','future_return','label','y','next_return','signal','date','datetime','trade_date','timestamp','symbol','code','stock_code','ts_code','ticker','is_latest'} and not _is_future_col(c)]
     _n = int(df_filtered[_fill].isna().sum().sum()) if _fill else 0
-    if _fill: df_filtered[_fill]=df_filtered[_fill].ffill()
+    if _fill:
+        _scf=_sym_col_of(df_filtered)
+        _orig_fill=df_filtered[_fill].copy()
+        df_filtered[_fill]=df_filtered.groupby(_scf,sort=False,dropna=True)[_fill].ffill(limit=20) if _scf else df_filtered[_fill].ffill(limit=20)
+        if _scf:
+            _u=_identity_unknown_mask(df_filtered,_scf)
+            if _u.any(): df_filtered.loc[_u,_fill]=_orig_fill.loc[_u]
     df_filtered.attrs = dict(getattr(df_filtered, 'attrs', {}) or {})
+    _n = _n - (int(df_filtered[_fill].isna().sum().sum()) if _fill else 0)
     df_filtered.attrs['filled_cells'] = _n
     if _n:
         df_filtered.attrs['degraded'] = True
@@ -217,25 +284,46 @@ def simple_kalman_filter(series, q=0.01, r=0.1):
     """
     if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not np.isfinite(v) or v<0 for v in (q,r)):
         raise ValueError('q/r须有限非负')
+    if q==0 and r==0:
+        raise ValueError('q=r=0滤波恒冻结首值,拒绝')
     n = len(series)
     if n==0:
         return pd.Series([],index=series.index,dtype=float)
-    filtered = np.zeros(n)
-    prediction = series.iloc[0]  # 初始预测值
-    error_estimate = 1.0  # 初始误差估计
-
-    # 卡尔曼滤波
+    filtered = np.full(n, np.nan)
+    _vals=pd.to_numeric(series,errors='coerce').to_numpy(dtype=float)
+    _finite=np.isfinite(_vals)
+    if not _finite.any(): return pd.Series(filtered,index=series.index)
+    prediction = _vals[np.argmax(_finite)]
+    error_estimate = 1.0
+    _nan_run=0
     for i in range(n):
-        # 预测更新
-        kalman_gain = error_estimate / (error_estimate + r)
-        # 状态更新
-        prediction = prediction + kalman_gain * (series.iloc[i] - prediction)
-        # 误差更新
+        if not np.isfinite(_vals[i]):
+            _nan_run+=1
+            filtered[i]=prediction if (i>=int(np.argmax(_finite)) and _nan_run<=20) else np.nan; continue
+        _nan_run=0
+        _den=error_estimate+r
+        kalman_gain = error_estimate/_den if _den>0 else 0.0
+        prediction = prediction + kalman_gain * (_vals[i] - prediction)
         error_estimate = (1 - kalman_gain) * error_estimate + q
-        # 保存结果
         filtered[i] = prediction
 
     return pd.Series(filtered, index=series.index)
+
+
+_FUTURE_PREFIXES = ('future_', 'next_', 'lead_', 'tomorrow_', 'target_', 'fwd_', 'forward_')
+_FUTURE_TOKENS = ('future', 'next', 'lead', 'tomorrow', 'target', 'fwd', 'forward',
+                  'label', 'y_true', 'lookahead')
+def _is_future_col(c):
+    # 前缀+后缀+分词子串:close_future_5/label_next 等后缀式未来列同样泄漏
+    if not isinstance(c, str):
+        return False
+    _lc = c.lower()
+    if _lc.startswith(_FUTURE_PREFIXES):
+        return True
+    if _lc in ('y', 'y_true', 'y_pred_true') or _lc.endswith('_y_true'):
+        return True
+    _parts = [p for p in _lc.replace('-', '_').split('_') if p]
+    return any(p in _FUTURE_TOKENS for p in _parts)
 
 def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     """
@@ -251,11 +339,27 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     """
     _validate_label_params(future_period, threshold)
     df = df.copy()
+    _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
+    _sc0=_sym_col_of(df)
+    if _dc:
+        _d=pd.to_datetime(df[_dc],errors='coerce')
+        if _d.isna().any(): raise ValueError('日期列含无效日期,拒绝标签生成')
+        df['_sort_date']=_d
+        _keys=([_sc0] if _sc0 else [])+['_sort_date']
+        if df.duplicated(subset=_keys).any(): raise ValueError('symbol-date重复,拒绝标签生成')
+        df=df.sort_values(_keys,kind='mergesort').drop(columns=['_sort_date'])
+    elif isinstance(df.index, pd.DatetimeIndex):
+        if _sc0:
+            if df.assign(_sd=df.index).duplicated(subset=[_sc0,'_sd']).any(): raise ValueError('symbol-index重复,拒绝标签生成')
+        elif df.index.has_duplicates: raise ValueError('DatetimeIndex重复,拒绝标签生成')
+        df=df.sort_index(kind='mergesort')
+    else:
+        raise ValueError('无日期列/DatetimeIndex拒绝按行序算标签')
     _cl=pd.to_numeric(df['close'],errors='coerce')
     df['close']=_cl.where(np.isfinite(_cl)&(_cl>0))
     _sc = _sym_col_of(df)
     if _sc:
-        df['future_return'] = df.groupby(_sc,sort=False)['close'].shift(-future_period) / df['close'] - 1
+        df['future_return'] = df.groupby(_sc,sort=False,dropna=True)['close'].shift(-future_period) / df['close'] - 1
     else:
         df['future_return'] = df['close'].shift(-future_period) / df['close'] - 1
 
@@ -276,7 +380,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # 创建一个副本保存未处理过的完整数据
     df_complete = df.copy()
 
-    latest_dates = df.index[-future_period:] if not _sc else df.groupby(_sc,sort=False).tail(future_period).index
+    latest_dates = df.index[-future_period:] if not _sc else df.groupby(_sc,sort=False,dropna=True).tail(future_period).index
 
     # Latest bars have no observable label yet: target stays NaN (marked
     # is_latest below for prediction). Fabricating 0=hold labels poisoned
@@ -286,23 +390,26 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     feature_fill = [c for c in df.columns
                     if c not in ('target', 'future_return', 'open', 'high',
                                  'low', 'close', 'volume', 'date', 'datetime',
-                                 'symbol', 'code', 'stock_code', 'ts_code')]
+                                 'trade_date', 'timestamp', 'label', 'y', 'next_return', 'signal',
+                                 'symbol', 'code', 'stock_code', 'ts_code','ticker')
+                    and not _is_future_col(c)]
     if feature_fill:
-        df[feature_fill] = df.groupby(_sc,sort=False)[feature_fill].ffill() if _sc else df[feature_fill].ffill()
+        df[feature_fill] = df.groupby(_sc,sort=False,dropna=True)[feature_fill].ffill(limit=20) if _sc else df[feature_fill].ffill(limit=20)
 
     # 选择特征列，排除标签和原始价格数据
     feature_columns = [col for col in df.columns if col not in [
         'target', 'future_return', 'label', 'y', 'next_return', 'signal', 'is_latest',
-        'date', 'datetime', 'symbol', 'code', 'stock_code', 'ts_code', 'name',
+        'date', 'datetime', 'trade_date', 'timestamp', 'symbol', 'code', 'stock_code', 'ts_code','ticker', 'name',
         'industry', 'sector', 'adj_close', 'adj_factor', 'volume_price',
-        'open', 'high', 'low', 'close', 'volume']]
+        'open', 'high', 'low', 'close', 'volume']
+        and not _is_future_col(col)]
 
     # is_latest按行位置标记(面板同日多股不用日期标签集合误标)
     import numpy as _np
     _mask_arr = _np.zeros(len(df), dtype=bool)
     if _sc:
         _tmp = df.reset_index(drop=True)
-        for _, _g in _tmp.groupby(_sc, sort=False):
+        for _, _g in _tmp.groupby(_sc, sort=False, dropna=True):
             _mask_arr[_g.index[-future_period:]] = True
     elif len(df):
         _mask_arr[max(0, len(df) - future_period):] = True
@@ -327,7 +434,9 @@ def preprocess_data(df):
     result = df.copy()
 
     # 确保列名小写
-    result.columns = [col.lower() for col in result.columns]
+    result.columns = [str(col).lower() for col in result.columns]
+    if result.columns.duplicated().any():
+        raise ValueError(f"列名小写化后重复拒绝: {sorted(set(result.columns[result.columns.duplicated()]))}")
 
     # 基本检查
     required_cols = ['open', 'high', 'low', 'close', 'volume']
@@ -346,17 +455,31 @@ def preprocess_data(df):
         else:
             try:
                 # 尝试将当前索引转换为日期类型
-                result.index = pd.to_datetime(result.index)
-            except Exception:
-                warnings.warn("无法将索引转换为日期类型")
+                _parsed = pd.to_datetime(result.index, errors='coerce')
+                if _parsed.isna().any():
+                    raise ValueError('索引不可解析为日期,拒绝按字典序编造收益率')
+                result.index = _parsed
+            except ValueError:
+                raise
+            except Exception as _e:
+                raise ValueError(f'索引不可解析为日期: {_e}') from _e
 
     # Q1: panel dedup key is (symbol, date); date-only dedup deleted
     # every other stock on the same date. Single-name keeps date-only
     # (双数据源重复落盘曾造成 52 行=26 根).
-    _sym_col = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code')
+    _dup_n = int(result.index.duplicated(keep=False).sum()) if isinstance(result.index, pd.DatetimeIndex) else 0
+    if _dup_n:
+        result.attrs['duplicate_rows'] = _dup_n
+        result.attrs['degraded'] = True  # 同日冲突行keep=last静默丢弃须披露
+    _sym_col = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code','ticker')
                      if c in result.columns
-                     and result[c].nunique(dropna=True) > 1), None)
-    if _sym_col is not None and isinstance(result.index, pd.DatetimeIndex):
+                     and (result[c].nunique(dropna=True) > 1 or result[c].isna().any())), None)
+    if _sym_col is not None and not isinstance(result.index, pd.DatetimeIndex):
+        result = result.reset_index().rename(columns={'index':'_orig_index'})
+        if '_orig_index' not in result.columns:
+            result = result.rename(columns={result.columns[0]:'_orig_index'})
+        result = result.drop_duplicates(subset=[_sym_col,'_orig_index'], keep='last').set_index('_orig_index')
+    elif _sym_col is not None and isinstance(result.index, pd.DatetimeIndex):
         result = result.reset_index().rename(
             columns={'index': 'datetime'})
         if 'datetime' not in result.columns:  # named index case
@@ -371,6 +494,14 @@ def preprocess_data(df):
         if result.index.has_duplicates:
             result = result[~result.index.duplicated(keep='last')]
 
+    if isinstance(result.index, pd.DatetimeIndex) and len(result):
+        _now = pd.Timestamp.now(tz=result.index.tz) if result.index.tz is not None else pd.Timestamp.now()
+        if result.index.max() > _now + pd.Timedelta(days=1):
+            raise ValueError('preprocess_data未来日期拒绝(容差1天)')
+    # bool价格列先拒:to_numeric(True)=1.0冒充价格且坏价loc赋值崩溃
+    for _bc in ('open','high','low','close','volume','adj_close'):
+        if _bc in result.columns and result[_bc].dtype == bool:
+            raise ValueError(f'preprocess_data {_bc} bool列拒绝冒充数值')
     # 确保数据类型 - 先清理重复字符串
     for col in ['open', 'high', 'low', 'close']:
         if col in result.columns:
@@ -385,8 +516,18 @@ def preprocess_data(df):
         # 再转换为数值类型
         result['volume'] = pd.to_numeric(result['volume'], errors='coerce')
         # Negative volume is corrupt data, not a sign to flip: mark NaN.
-        result.loc[result['volume'] < 0, 'volume'] = np.nan
+        result.loc[(result['volume'] < 0) | ~np.isfinite(result['volume']), 'volume'] = np.nan
 
+    # 零/负/非有限价格置NaN计数披露,adj_factor不产inf
+    _bad_price = 0
+    for _pc in ('open','high','low','close','adj_close'):
+        if _pc in result.columns:
+            result[_pc] = pd.to_numeric(result[_pc], errors='coerce')
+            _m = result[_pc].notna() & (~np.isfinite(result[_pc]) | (result[_pc] <= 0))
+            _bad_price += int(_m.sum()); result.loc[_m, _pc] = np.nan
+    if _bad_price:
+        result.attrs['bad_price_cells'] = _bad_price
+        result.attrs['degraded'] = True
     # 检查数据一致性 - 向量化
     if all(col in result.columns for col in ['open', 'high', 'low', 'close']):
         ohlc_cols = ['open', 'high', 'low', 'close']
@@ -475,6 +616,23 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         raise ValueError(f'未知target_type拒绝静默分类: {target_type}')
     if df.empty:
         return pd.DataFrame(), pd.Series()
+    _dc = next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns), None)
+    _sc0 = _sym_col_of(df)
+    if _dc:
+        df[_dc] = pd.to_datetime(df[_dc], errors='coerce')
+        if df[_dc].isna().any():
+            raise ValueError('日期列含不可解析值拒绝算标签')
+        _keys = ([_sc0] if _sc0 else []) + [_dc]
+        if df.duplicated(subset=_keys).any():
+            raise ValueError('同标的同日期重复行拒绝算标签')
+        df = df.sort_values(_keys, kind='mergesort')
+    elif isinstance(df.index, pd.DatetimeIndex):
+        if _sc0:
+            if df.assign(_sd=df.index).duplicated(subset=[_sc0,'_sd']).any(): raise ValueError('symbol-index重复,拒绝算标签')
+        elif df.index.has_duplicates: raise ValueError('DatetimeIndex重复,拒绝算标签')
+        df = df.sort_index(kind='mergesort')
+    else:
+        raise ValueError('无日期列/DatetimeIndex拒绝按行序算标签')
     features = df.copy()
 
     # 从features中排除不应该用作特征的列
@@ -482,12 +640,14 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     # label scale and does not generalise across symbols).
     cols_to_exclude = ['returns', 'log_returns', 'target', 'signal', 'label', 'y',
                        'next_return', 'position', 'open', 'high', 'low', 'close', 'volume',
-                       'date', 'datetime', 'symbol', 'code', 'stock_code', 'ts_code',
+                       'date', 'datetime', 'symbol', 'code', 'stock_code', 'ts_code','ticker',
                        'future_return', 'is_latest', 'adj_close', 'adj_factor',
                        'adj_open', 'adj_high', 'adj_low', 'range', 'volume_price',
                        'name', 'industry', 'sector']
+    cols_to_exclude += ['trade_date','timestamp']
     feature_cols = [
-        col for col in features.columns if col not in cols_to_exclude]
+        col for col in features.columns if col not in cols_to_exclude
+        and not _is_future_col(col)]
     features = features[feature_cols]
 
     # 创建目标变量
@@ -495,7 +655,7 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         # 未来收益率
         _sc = _sym_col_of(df)
         if _sc:
-            _g = df.groupby(_sc,sort=False)['close']
+            _g = df.groupby(_sc,sort=False,dropna=True)['close']
             future_returns = _g.pct_change(lookahead_periods).groupby(df[_sc],sort=False).shift(-lookahead_periods)
         else:
             future_returns = df['close'].pct_change(lookahead_periods).shift(-lookahead_periods)
@@ -538,7 +698,13 @@ def balance_samples(X, y):
         # 检查数据
         if len(X) != len(y):
             raise ValueError("特征和标签长度不匹配")
+        if hasattr(X,'index') and hasattr(y,'index'):
+            if not X.index.equals(y.index):
+                raise ValueError("X/y索引不一致,拒绝位置配对错标")
 
+        _yarr = np.asarray(y, dtype=object)
+        if any(v is None or (isinstance(v,float) and not np.isfinite(v)) or v is pd.NA for v in _yarr):
+            raise ValueError('标签含NaN/非有限,拒绝静默整类丢弃冒充已平衡')
         # 查看标签分布
         class_counts = Counter(y)
         logger.info("原始类别分布:")
@@ -565,65 +731,18 @@ def balance_samples(X, y):
             X_by_class[label] = X_array[mask]
             y_by_class[label] = y_array[mask]
 
-        # 使用时间序列友好的采样方法
-        # 将数据分成多个窗口进行采样，保持时间序列特性
-        window_size = min(100, min_samples)  # 窗口大小
-        n_windows = max(5, X_array.shape[0] // window_size)  # 窗口数量
-
-        # 用于存储重采样结果
-        X_resampled_parts = []
-        y_resampled_parts = []
-
-        # 在每个窗口内进行采样
-        for i in range(n_windows):
-            start_idx = i * window_size
-            end_idx = min((i + 1) * window_size, X_array.shape[0])
-
-            # 当前窗口的数据
-            X_window = X_array[start_idx:end_idx]
-            y_window = y_array[start_idx:end_idx]
-
-            # 统计当前窗口内的类别分布
-            window_counts = Counter(y_window)
-
-            # 为每个类别收集样本
-            X_samples = []
-            y_samples = []
-
-            # 对窗口内的每个类别进行均衡
-            window_min = min(window_counts.values()) if window_counts else 0
-            for label in class_counts.keys():
-                if label in window_counts and window_counts[label] > 0:
-                    # 获取当前窗口内该类别的索引
-                    indices = np.where(y_window == label)[0]
-
-                    # 如果样本数量少于需要的数量，则重复采样
-                    if len(indices) < window_min:
-                        indices = np.random.choice(
-                            indices, window_min, replace=True)
-                    # 如果样本数量多于需要的数量，则随机选择
-                    elif len(indices) > window_min:
-                        indices = np.random.choice(
-                            indices, window_min, replace=False)
-
-                    # 收集样本
-                    X_samples.append(X_window[indices])
-                    y_samples.append(np.full(len(indices), label))
-
-            # 合并当前窗口的均衡样本
-            if X_samples and y_samples:
-                X_clean = np.vstack(X_samples)
-                y_clean = np.concatenate(y_samples)
-            else:
-                # 如果窗口内没有样本，跳过
-                continue
-
-            X_resampled_parts.append(X_clean)
-            y_resampled_parts.append(y_clean)
-
-        # 合并所有窗口的结果
-        X_resampled = np.vstack(X_resampled_parts)
-        y_resampled = np.concatenate(y_resampled_parts)
+        # 全局欠采样到最小类别数(窗口法对时间有序数据实际不平衡,已弃):
+        # 每类随机选min_samples个,合并后按原始位置排序保时间序
+        _rng = np.random.default_rng(0)
+        _sel = []
+        for label in class_counts.keys():
+            _idx = np.where(y_array == label)[0]
+            if len(_idx) > min_samples:
+                _idx = _rng.choice(_idx, min_samples, replace=False)
+            _sel.append(_idx)
+        _sel = np.sort(np.concatenate(_sel)) if _sel else np.array([], dtype=int)
+        X_resampled = X_array[_sel]
+        y_resampled = y_array[_sel]
 
         # 不编造时间索引:重采样行无真实日期,保留整数索引明示
 
@@ -648,7 +767,10 @@ def balance_samples(X, y):
         logger.info("\n采样质量评估:")
         logger.info(f"原始分布熵: {original_entropy:.4f}")
         logger.info(f"重采样分布熵: {resampled_entropy:.4f}")
-        logger.info(f"分布改善: {((resampled_entropy - original_entropy) / original_entropy) * 100:.3f}%")
+        if original_entropy > 0:
+            logger.info(f"分布改善: {((resampled_entropy - original_entropy) / original_entropy) * 100:.3f}%")
+        else:
+            logger.info("分布改善: 未评估(单类别熵为0)")
 
         return X_resampled, y_resampled
 
