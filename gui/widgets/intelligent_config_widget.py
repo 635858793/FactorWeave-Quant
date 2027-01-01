@@ -455,11 +455,9 @@ class IntelligentConfigWidget(QWidget):
         if not task_text:
             return
 
-        # 从文本中提取任务ID
-        if "(" in task_text and ")" in task_text:
-            self.current_task_id = task_text.split("(")[1].split(")")[0]
-        else:
-            self.current_task_id = None
+        # iter169: 用 combo userData 取ID, 不从显示文本解析(名称含括号即串号)
+        _data = self.task_combo.currentData() if hasattr(self, 'task_combo') else None
+        self.current_task_id = _data if _data else None
 
     def execute_optimization(self):
         """执行智能优化"""
@@ -519,12 +517,14 @@ class IntelligentConfigWidget(QWidget):
 
                 if reply == QMessageBox.Yes:
                     # 应用优化配置
-                    self.config_manager.update_import_task(
+                    _ok = self.config_manager.update_import_task(
                         self.current_task_id,
                         batch_size=optimized_config.batch_size,
                         max_workers=optimized_config.max_workers
                     )
-
+                    if not _ok:
+                        self.show_error_message("失败", "优化配置应用失败(任务不存在或保存失败)")
+                        return
                     self.show_info_message("成功", "优化配置已应用")
                     self.config_optimized.emit(self.current_task_id, {
                         'batch_size': optimized_config.batch_size,

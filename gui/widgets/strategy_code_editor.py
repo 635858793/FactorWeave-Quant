@@ -447,10 +447,19 @@ class CompletionPopup(QWidget):
         return None
         
     def _on_item_clicked(self, item):
-        pass
-        
+        # 单击即确认补全(真槽):发出 completion_selected 并关闭;
+        # 双击的第二次事件因弹窗已关闭在下方被去重,不重复插入
+        if not self._is_visible:
+            return
+        text = item.data(Qt.UserRole) if item is not None else None
+        if text:
+            self.completion_selected.emit(text)
+        self.hide_popup()
+
     def _on_item_double_clicked(self, item):
-        text = item.data(Qt.UserRole)
+        if not self._is_visible:
+            return
+        text = item.data(Qt.UserRole) if item is not None else None
         if text:
             self.completion_selected.emit(text)
         self.hide_popup()

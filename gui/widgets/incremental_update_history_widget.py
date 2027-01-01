@@ -299,15 +299,15 @@ class UpdateHistoryWidget(QWidget):
         log_filter_layout = QHBoxLayout()
         log_filter_layout.addWidget(QLabel("日志级别:"))
 
-        self.debug_cb = QCheckBox("DEBUG")
+        self.debug_cb = QCheckBox("DEBUG（未接入）"); self.debug_cb.setEnabled(False)
         self.debug_cb.setChecked(True)
         log_filter_layout.addWidget(self.debug_cb)
 
-        self.info_cb = QCheckBox("INFO")
+        self.info_cb = QCheckBox("INFO（未接入）"); self.info_cb.setEnabled(False)
         self.info_cb.setChecked(True)
         log_filter_layout.addWidget(self.info_cb)
 
-        self.error_cb = QCheckBox("ERROR")
+        self.error_cb = QCheckBox("ERROR（未接入）"); self.error_cb.setEnabled(False)
         self.error_cb.setChecked(True)
         log_filter_layout.addWidget(self.error_cb)
 
@@ -357,8 +357,11 @@ class UpdateHistoryWidget(QWidget):
                 if task_name and task_name not in record['task_name'].lower():
                     continue
 
-                # 状态过滤
-                if status != "全部" and record['status'] != status:
+                # 状态过滤:下拉中文标签映射英文原始状态
+                _status_map = {"待开始": "pending", "进行中": "running",
+                               "已完成": "completed", "失败": "failed",
+                               "已停止": "stopped"}
+                if status != "全部" and record['status'] != _status_map.get(status, status):
                     continue
 
                 # 时间过滤
@@ -370,7 +373,7 @@ class UpdateHistoryWidget(QWidget):
 
         except Exception as e:
             logger.error(f"应用过滤器失败: {e}")
-            self.filtered_records = self.records
+            self.filtered_records = []  # 筛选失败不展示全部冒充筛选结果
 
         self.update_table()
 

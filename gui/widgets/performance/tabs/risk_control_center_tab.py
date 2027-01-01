@@ -1355,8 +1355,19 @@ class ModernRiskControlCenterTab(QWidget):
 
             distribution = risk_status['risk_distribution']
 
-            # 计算整体风险分数
-            _known={k:v for k,v in distribution.items() if k in ('very_low','low','medium','high','critical','extreme') and v}
+            # 域校验:非dict/负数/bool/字符串计数整轮未评估,不抵扣低风险
+            import math as _math_risk
+            _levels = ('very_low','low','medium','high','critical','extreme')
+            if not isinstance(distribution, dict) or any(
+                    k not in _levels or isinstance(v, bool)
+                    or not isinstance(v, (int, float)) or not _math_risk.isfinite(float(v))
+                    or float(v) < 0
+                    for k, v in distribution.items()):
+                self._update_risk_level(None)
+                self._last_risk_level_text = "当前风险等级: 未评估 (风险分布非法)"
+                self.risk_level_label.setText(self._last_risk_level_text)
+                return
+            _known={k:float(v) for k,v in distribution.items() if v}
             total_metrics = sum(_known.values())
             if total_metrics == 0:
                 self._update_risk_level(None)  # 全未知/空分布未评估, 不留陈旧标签
@@ -1419,6 +1430,13 @@ class ModernRiskControlCenterTab(QWidget):
 
         except Exception as e:
             logger.error(f"更新风险等级显示失败: {e}")
+            # 类型非法等异常:清旧标签/进度条显未评估,不残留陈旧等级
+            try:
+                self._update_risk_level(None)
+                self._last_risk_level_text = "当前风险等级: 未评估 (风险分布非法)"
+                self.risk_level_label.setText(self._last_risk_level_text)
+            except Exception:
+                pass
 
     def _update_alerts_from_enhanced_data(self, alerts):
         """从增强数据更新预警显示: None=未评估, 空=真无告警, 有=计数展示。"""

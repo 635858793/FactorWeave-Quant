@@ -2973,15 +2973,14 @@ class EnhancedDataImportWidget(QWidget):
                     # 获取资产列表（包含所有市场）
                     asset_df = data_manager.get_asset_list(asset_type=asset_type_value, market='all')
                     if asset_df is not None and not asset_df.empty:
-                        # 提取symbol或code列
-                        if 'code' in asset_df.columns:
-                            symbols = asset_df['code'].tolist()
-                        elif 'symbol' in asset_df.columns:
-                            symbols = asset_df['symbol'].tolist()
-                        else:
+                        # 优先带市场后缀symbol,裸code丢市场身份
+                        _col = 'symbol' if 'symbol' in asset_df.columns else ('code' if 'code' in asset_df.columns else None)
+                        if _col is None:
                             logger.warning(f"数据框中找不到code或symbol列: {asset_df.columns.tolist()}")
                             return []
-
+                        symbols = list(dict.fromkeys(
+                            str(x).strip() for x in asset_df[_col].tolist()
+                            if x is not None and str(x).strip() not in ('','nan','None','NaN')))
                         logger.info(f"成功获取 {len(symbols)} 个{asset_type}符号")
                         return symbols
                 except Exception as e:
@@ -3012,12 +3011,14 @@ class EnhancedDataImportWidget(QWidget):
                         query = f"""
                         SELECT DISTINCT symbol FROM asset_metadata
                         WHERE asset_type = '{asset_type_db_value}'
-                        ORDER BY symbol
+                        ORDER BY symbol LIMIT 10001
                         """
                         result = conn.execute(query).fetchall()
 
                         if result:
-                            symbols = [row[0] for row in result]
+                            _trunc = len(result) > 10000
+                            symbols = list(dict.fromkeys(str(row[0]).strip() for row in result[:10000] if row[0] and str(row[0]).strip() not in ('nan','None')))
+                            if _trunc: logger.warning("asset_metadata符号超10000截断partial,不冒充全量")
                             logger.info(f"从数据库成功获取 {len(symbols)} 个{asset_type}符号")
                             return symbols
                     except Exception as e:
@@ -3038,11 +3039,12 @@ class EnhancedDataImportWidget(QWidget):
 
                     try:
                         result = conn.execute(
-                            f"SELECT DISTINCT symbol FROM {table_name} ORDER BY symbol LIMIT 10000"
+                            f"SELECT DISTINCT symbol FROM {table_name} ORDER BY symbol LIMIT 10001"
                         ).fetchall()
 
                         if result:
-                            symbols = [row[0] for row in result]
+                            if len(result) > 10000: logger.warning(f"{table_name}符号超10000截断partial,不冒充全量")
+                            symbols = list(dict.fromkeys(str(row[0]).strip() for row in result[:10000] if row[0] and str(row[0]).strip() not in ('nan','None')))
                             logger.info(f"从 {table_name} 表成功获取 {len(symbols)} 个{asset_type}符号")
                             return symbols
                     except Exception as e:
@@ -4776,19 +4778,19 @@ class EnhancedDataImportWidget(QWidget):
                 memory_limit=task_config_dict.get('memory_limit', 2048),
                 timeout=task_config_dict.get('timeout', 60),  # 优化：默认超时从300秒减少到60秒
                 progress_interval=task_config_dict.get('progress_interval', 5),
-                validate_data=task_config_dict.get('validate_data', True),
-                enable_fundamental_download=task_config_dict.get('enable_fundamental_download', False),  # 添加基本面数据下载配置
+                validate_data=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('validate_data', True), default=True),
+                enable_fundamental_download=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('enable_fundamental_download', False), default=False),  # 添加基本面数据下载配置
                 download_mode=task_config_dict.get('download_mode', 'full'),
                 incremental_days=task_config_dict.get('incremental_days', 7),
                 completion_strategy=task_config_dict.get('completion_strategy', '全部补全'),
                 gap_threshold=task_config_dict.get('gap_threshold', 30),
-                check_completeness=task_config_dict.get('check_completeness', True),
-                skip_latest_data=task_config_dict.get('skip_latest_data', True),
-                ai_optimization=task_config_dict.get('ai_optimization', False),
-                auto_tuning=task_config_dict.get('auto_tuning', False),
-                distributed=task_config_dict.get('distributed', False),
-                caching=task_config_dict.get('caching', True),
-                quality_monitoring=task_config_dict.get('quality_monitoring', True),
+                check_completeness=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('check_completeness', True), default=True),
+                skip_latest_data=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('skip_latest_data', True), default=True),
+                ai_optimization=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('ai_optimization', False), default=False),
+                auto_tuning=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('auto_tuning', False), default=False),
+                distributed=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('distributed', False), default=False),
+                caching=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('caching', True), default=True),
+                quality_monitoring=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config_dict.get('quality_monitoring', True), default=True),
                 force_full_update=(task_config_dict.get('download_mode', 'full') == 'full'),
                 enable_incremental=(task_config_dict.get('download_mode', 'full') != 'full'),
             )
@@ -4909,7 +4911,7 @@ class EnhancedDataImportWidget(QWidget):
                     # 定时任务状态
                     schedule_status = ""
                     if hasattr(task, 'schedule_cron') and task.schedule_cron:
-                        enabled = getattr(task, 'enabled', True)
+                        enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=True)
                         schedule_status = "✓ 启用" if enabled else "○ 禁用"
 
                     # 基本面下载状态
@@ -5127,7 +5129,7 @@ class EnhancedDataImportWidget(QWidget):
             # 定时任务状态
             schedule_status = ""
             if hasattr(task, 'schedule_cron') and task.schedule_cron:
-                enabled = getattr(task, 'enabled', True)
+                enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=True)
                 schedule_status = "✓ 启用" if enabled else "○ 禁用"
 
             items = [
@@ -6520,7 +6522,9 @@ class EnhancedDataImportWidget(QWidget):
         """更新质量指标显示(陈旧告警+五维真消费,None显未知不压0)"""
         self._show_stale_status("质量指标", quality_model)
         def _fmt(v):
-            return "未知" if v is None else f"{float(v):.3f}"
+            return (f"{float(v):.3f}" if not isinstance(v, bool)
+                    and isinstance(v, (int, float)) and v == v
+                    and abs(v) != float('inf') else "未知")
         for attr, val in (('overall_quality_label', getattr(quality_model, 'overall_score', None)),
                           ('completeness_label', getattr(quality_model, 'completeness', None)),
                           ('accuracy_quality_label', getattr(quality_model, 'accuracy', None)),

@@ -591,7 +591,12 @@ class LogWidget(QWidget):
 
             level_combo.currentTextChanged.connect(on_level_changed)
             search_box.textChanged.connect(on_search_changed)
-            clear_btn.clicked.connect(self.clear_logs)
+            def _clear_popup_and_logs():
+                self.clear_logs()
+                if getattr(self,'_popup_log_text',None):
+                    self._popup_log_text.clear()
+                self.refresh_popup()
+            clear_btn.clicked.connect(_clear_popup_and_logs)  # iter178 弹窗清除同步
 
             def do_export():
                 file_path, _ = QFileDialog.getSaveFileName(
@@ -865,67 +870,67 @@ class LogWidget(QWidget):
         dialog.resize(900, 700)
         dialog.exec_()
 
-def _get_popup_filtered_logs_html(self, level_combo, search_box):
-    """获取弹窗中经过筛选的日志HTML内容"""
-    # 获取筛选条件
-    level_text = level_combo.currentText()
-    search_text = search_box.text().strip().lower()
+    def _get_popup_filtered_logs_html(self, level_combo, search_box):
+        """获取弹窗中经过筛选的日志HTML内容"""
+        # 获取筛选条件
+        level_text = level_combo.currentText()
+        search_text = search_box.text().strip().lower()
 
-    # 筛选日志
-    filtered_logs = []
-    for msg, lvl, ts in self._all_logs:
-        # 按级别筛选
-        if level_text != "全部":
-            if level_text == "信息" and lvl.upper() != "INFO":
+        # 筛选日志
+        filtered_logs = []
+        for msg, lvl, ts in self._all_logs:
+            # 按级别筛选
+            if level_text != "全部":
+                if level_text == "信息" and lvl.upper() != "INFO":
+                    continue
+                if level_text == "警告" and lvl.upper() != "WARNING":
+                    continue
+                if level_text == "错误" and lvl.upper() != "ERROR":
+                    continue
+                if level_text == "调试" and lvl.upper() != "DEBUG":
+                    continue
+
+            # 按关键词搜索
+            if search_text and search_text not in str(msg).lower():
                 continue
-            if level_text == "警告" and lvl.upper() != "WARNING":
-                continue
-            if level_text == "错误" and lvl.upper() != "ERROR":
-                continue
-            if level_text == "调试" and lvl.upper() != "DEBUG":
-                continue
 
-        # 按关键词搜索
-        if search_text and search_text not in str(msg).lower():
-            continue
+            # 格式化日志
+            color = self._get_level_color(lvl)
+            if isinstance(msg, dict):
+                formatted_msg = json.dumps(msg, ensure_ascii=False)
+            else:
+                formatted_msg = str(msg)
 
-        # 格式化日志
-        color = self._get_level_color(lvl)
-        if isinstance(msg, dict):
-            formatted_msg = json.dumps(msg, ensure_ascii=False)
-        else:
-            formatted_msg = str(msg)
+            html_log = f'<div style="color:{color};">[{ts}] [{lvl}] {_html.escape(formatted_msg)}</div>'
+            filtered_logs.append(html_log)
 
-        html_log = f'<div style="color:{color};">[{ts}] [{lvl}] {_html.escape(formatted_msg)}</div>'
-        filtered_logs.append(html_log)
+        # 返回HTML
+        if not filtered_logs:
+            return '<div style="color:#888;text-align:center;margin-top:40px;">暂无符合条件的日志</div>'
+        return "".join(filtered_logs)
 
-    # 返回HTML
-    if not filtered_logs:
-        return '<div style="color:#888;text-align:center;margin-top:40px;">暂无符合条件的日志</div>'
-    return "".join(filtered_logs)
+    def refresh_popup(self):
+        """刷新弹窗内容 - 线程安全版本"""
+        if not hasattr(self, 'popup_dialog') or not self.popup_dialog or not hasattr(self, '_popup_log_text') or not self._popup_log_text:
+            return
 
-def refresh_popup(self):
-    """刷新弹窗内容 - 线程安全版本"""
-    if not hasattr(self, 'popup_dialog') or not self.popup_dialog or not hasattr(self, '_popup_log_text') or not self._popup_log_text:
-        return
+        # 获取HTML内容
+        html_content = self.get_filtered_logs_html()
 
-    # 获取HTML内容
-    html_content = self.get_filtered_logs_html()
+        # 使用信号/槽机制确保在主线程中更新UI
+        QMetaObject.invokeMethod(
+            self._popup_log_text,
+            "setHtml",
+            Qt.QueuedConnection,
+            Q_ARG(str, html_content)
+        )
 
-    # 使用信号/槽机制确保在主线程中更新UI
-    QMetaObject.invokeMethod(
-        self._popup_log_text,
-        "setHtml",
-        Qt.QueuedConnection,
-        Q_ARG(str, html_content)
-    )
+        # 使用单次计时器在主线程中移动光标
+        QTimer.singleShot(0, lambda: self._move_cursor_to_end(self._popup_log_text))
 
-    # 使用单次计时器在主线程中移动光标
-    QTimer.singleShot(0, lambda: self._move_cursor_to_end(self._popup_log_text))
-
-def _move_cursor_to_end(self, text_edit):
-    """在主线程中安全地将光标移动到文本末尾"""
-    if text_edit:
-        cursor = text_edit.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        text_edit.setTextCursor(cursor)
+    def _move_cursor_to_end(self, text_edit):
+        """在主线程中安全地将光标移动到文本末尾"""
+        if text_edit:
+            cursor = text_edit.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            text_edit.setTextCursor(cursor)

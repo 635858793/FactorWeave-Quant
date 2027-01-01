@@ -187,9 +187,9 @@ class TaskNodeGraphicsItem(QGraphicsEllipseItem):
         """显示上下文菜单"""
         menu = QMenu()
 
-        # 编辑动作
-        edit_action = menu.addAction("编辑任务")
-        edit_action.triggered.connect(self.edit_task)
+        # 编辑动作(未接入:禁用标注,不假装可编辑)
+        edit_action = menu.addAction("编辑任务（未接入）")
+        edit_action.setEnabled(False)
 
         # 删除动作
         delete_action = menu.addAction("🗑️ 删除任务")
@@ -201,9 +201,9 @@ class TaskNodeGraphicsItem(QGraphicsEllipseItem):
         add_dep_action = menu.addAction("添加依赖")
         add_dep_action.triggered.connect(self.add_dependency)
 
-        # 查看详情动作
-        details_action = menu.addAction("ℹ️ 查看详情")
-        details_action.triggered.connect(self.show_details)
+        # 查看详情动作(未接入:禁用标注)
+        details_action = menu.addAction("ℹ️ 查看详情（未接入）")
+        details_action.setEnabled(False)
 
         menu.exec_(pos)
 
@@ -348,6 +348,7 @@ class DependencyGraphicsScene(QGraphicsScene):
 
     node_selected = pyqtSignal(str)  # 节点选中信号
     dependency_created = pyqtSignal(str, str)  # 依赖创建信号
+    nodes_changed = pyqtSignal()  # 节点增删(任务列表同步刷新)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -357,12 +358,19 @@ class DependencyGraphicsScene(QGraphicsScene):
         self.creating_dependency = False
         self.dependency_start_node = None
 
+        self.selectionChanged.connect(self._emit_node_selected)
         # 初始化依赖解析器
         if CORE_AVAILABLE:
             try:
                 self.dependency_resolver = DependencyResolver()
             except Exception as e:
                 logger.warning(f"依赖解析器初始化失败: {e}")
+
+    def _emit_node_selected(self):
+        for _item in self.selectedItems():
+            if isinstance(_item, TaskNodeGraphicsItem):
+                self.node_selected.emit(_item.node.id)
+                return
 
     def add_node(self, node: TaskNode) -> TaskNodeGraphicsItem:
         """添加节点"""
@@ -376,7 +384,7 @@ class DependencyGraphicsScene(QGraphicsScene):
         # 添加到场景
         self.addItem(graphics_item)
         self.nodes[node.id] = graphics_item
-
+        self.nodes_changed.emit()
         return graphics_item
 
     def remove_node(self, node_id: str):
@@ -397,6 +405,7 @@ class DependencyGraphicsScene(QGraphicsScene):
         node_item = self.nodes[node_id]
         self.removeItem(node_item)
         del self.nodes[node_id]
+        self.nodes_changed.emit()
 
     def add_edge(self, edge: DependencyEdge) -> DependencyEdgeGraphicsItem:
         """添加边"""
@@ -476,7 +485,7 @@ class DependencyGraphicsScene(QGraphicsScene):
         conflicts = []
 
         if not self.dependency_resolver:
-            return conflicts
+            return [("error", None, "依赖解析器未接入,冲突未评估")]
 
         try:
             # 构建依赖图
@@ -494,6 +503,7 @@ class DependencyGraphicsScene(QGraphicsScene):
 
         except Exception as e:
             logger.error(f"依赖冲突检测失败: {e}")
+            return [("error", None, f"冲突检测失败未评估: {e}")]
 
         return conflicts
 
@@ -700,6 +710,7 @@ class TaskDependencyVisualizer(QWidget):
         if self.graphics_scene:
             self.graphics_scene.node_selected.connect(self.on_node_selected)
             self.graphics_scene.dependency_created.connect(self.on_dependency_created)
+            self.graphics_scene.nodes_changed.connect(self.update_task_list)
 
         if self.task_list:
             self.task_list.itemSelectionChanged.connect(self.on_task_list_selection_changed)
@@ -712,8 +723,9 @@ class TaskDependencyVisualizer(QWidget):
         """添加新任务"""
         # 这里可以打开任务创建对话框
         # 暂时创建一个简单的任务
-        task_id = f"task_{len(self.graphics_scene.nodes) + 1}"
-        task_name = f"新任务 {len(self.graphics_scene.nodes) + 1}"
+        import uuid as _uuid
+        task_id = f"task_{_uuid.uuid4().hex[:8]}"
+        task_name = f"新任务 {task_id[5:]}" 
 
         new_task = TaskNode(
             task_id,
@@ -786,9 +798,9 @@ class TaskDependencyVisualizer(QWidget):
                 self.graphics_view.centerOn(node_item)
 
     def would_create_cycle(self, from_id: str, to_id: str) -> bool:
-        """检查是否会创建循环依赖"""
-        if not self.dependency_resolver:
-            return False
+        """检查是否会创建循环依赖;解析器缺失/异常fail-closed拒绝成环风险"""
+        if not getattr(self.graphics_scene, 'dependency_resolver', None):
+            return True
 
         try:
             # 构建当前依赖图
@@ -802,12 +814,12 @@ class TaskDependencyVisualizer(QWidget):
             dependencies[to_id].append(from_id)
 
             # 检测循环
-            cycles = self.dependency_resolver.detect_cycles(dependencies)
+            cycles = self.graphics_scene.dependency_resolver.detect_cycles(dependencies)
             return len(cycles) > 0
 
         except Exception as e:
             logger.error(f"循环依赖检测失败: {e}")
-            return False
+            return True
 
     def detect_conflicts(self):
         """检测冲突"""

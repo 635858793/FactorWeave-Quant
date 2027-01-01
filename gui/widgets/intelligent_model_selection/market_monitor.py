@@ -675,7 +675,9 @@ class MarketStateMonitor(QWidget):
         frequency_layout = QHBoxLayout()
         frequency_layout.addWidget(QLabel("更新频率:"))
         
-        self.frequency_combo = QPushButton("实时")
+        self.frequency_combo = QPushButton("2秒(固定)")
+        self.frequency_combo.setEnabled(False)
+        self.frequency_combo.setToolTip("更新频率固定2秒,不可调")
         self.frequency_combo.setStyleSheet("""
             QPushButton {
                 padding: 5px 10px;
@@ -775,8 +777,9 @@ class MarketStateMonitor(QWidget):
 
             self.market_state_changed.emit(market_data)
 
-            self.last_update_time = current_time
-            self.update_time_display()
+            if market_data.get('regime') != '市场数据不可用':
+                self.last_update_time = current_time
+                self.update_time_display()
 
         except Exception as e:
             logger.error(f"更新市场数据失败: {e}")
@@ -795,7 +798,9 @@ class MarketStateMonitor(QWidget):
                 try:
                     quote = provider.get_real_quote(symbol)
                     if quote:
-                        quotes.append(quote)
+                        quote = dict(quote)
+                        quote.setdefault('symbol', symbol)
+                        quotes.append((symbol, quote))
                 except Exception:
                     continue
 
@@ -805,10 +810,25 @@ class MarketStateMonitor(QWidget):
 
             import numpy as np
 
-            prices = [q.get('price', 0) for q in quotes if q.get('price', 0) > 0]
-            change_pcts = [q['change_pct'] for q in quotes
-                           if isinstance(q.get('change_pct'), (int, float))]
-            volumes = [q.get('volume', 0) for q in quotes if q.get('volume', 0) > 0]
+            import math as _m
+            _valid = []
+            for _sym, q in quotes:
+                _qs = str(q.get('symbol') or q.get('code') or '').strip()
+                from core.symbol_identity import symbols_match as _sm
+                if _qs and not _sm(_qs, _sym):
+                    continue
+                _cp = q.get('change_pct')
+                if isinstance(_cp, bool) or not isinstance(_cp, (int, float)) or not _m.isfinite(_cp):
+                    continue
+                _valid.append(q)
+            quotes = _valid
+            if len(quotes) < 3:
+                return self._get_no_data_market_state(timestamp)
+            prices = [q.get('price', 0) for q in quotes
+                      if isinstance(q.get('price'), (int, float)) and _m.isfinite(q['price']) and q['price'] > 0]
+            change_pcts = [q['change_pct'] for q in quotes]
+            volumes = [q.get('volume', 0) for q in quotes
+                       if isinstance(q.get('volume'), (int, float)) and _m.isfinite(q['volume']) and q['volume'] > 0]
 
             avg_price = sum(prices) / len(prices) if prices else 0
             total_volume = sum(volumes)
@@ -828,7 +848,7 @@ class MarketStateMonitor(QWidget):
 
             # 样本内min-max归一化恒约0.5不是市场流动性:未接入绝对口径=None
             liquidity = None
-            regime = self._determine_market_regime(volatility, trend_strength, liquidity or 0)
+            regime = self._determine_market_regime(volatility, trend_strength, liquidity)
             regime_sample_coverage = len(quotes) / len(default_stocks) if default_stocks else 0.0
 
             return {
@@ -872,7 +892,7 @@ class MarketStateMonitor(QWidget):
             return "强趋势低波动"
         elif volatility < 0.08 and trend_strength < 0.4:
             return "横盘整理"
-        elif liquidity < 0.4:
+        elif liquidity is not None and liquidity < 0.4:
             return "流动性不足"
         else:
             return "正常市场"
@@ -893,7 +913,7 @@ class MarketStateMonitor(QWidget):
         if trend_strength < self.alert_thresholds['trend_strength_low']:
             alerts.append("弱趋势告警")
         
-        if liquidity < self.alert_thresholds['liquidity_low']:
+        if liquidity is not None and liquidity < self.alert_thresholds['liquidity_low']:
             alerts.append("流动性不足告警")
         
         return alerts

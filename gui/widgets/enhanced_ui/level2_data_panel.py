@@ -32,6 +32,16 @@ from gui.widgets.enhanced_ui.order_book_widget import OrderBookWidget
 from core.utils.user_error import show_user_error
 
 
+
+def _remove_row_of_button(table, btn):
+    """iter169: 点击时按按钮现查行号, 删行后其余按钮不错位。"""
+    for r in range(table.rowCount()):
+        for c in range(table.columnCount()):
+            if table.cellWidget(r, c) is btn:
+                table.removeRow(r)
+                return
+
+
 class CustomIndicatorDialog(QDialog):
     """自定义指标对话框"""
 
@@ -83,7 +93,7 @@ class CustomIndicatorDialog(QDialog):
         self.indicator_table.setCellWidget(row, 1, formula_edit)
 
         del_btn = QPushButton("删除")
-        del_btn.clicked.connect(lambda: self.indicator_table.removeRow(row))
+        del_btn.clicked.connect(lambda _=False, b=del_btn: _remove_row_of_button(self.indicator_table, b))
         self.indicator_table.setCellWidget(row, 2, del_btn)
 
         test_btn = QPushButton("测试")
@@ -105,10 +115,12 @@ class CustomIndicatorDialog(QDialog):
             }
             import ast as _ast
             _tree = _ast.parse(formula, mode='eval')
-            if any(isinstance(n, _ast.Attribute) or (isinstance(n, _ast.Name) and n.id not in test_data) for n in _ast.walk(_tree)):
+            if any(isinstance(n, (_ast.Attribute,_ast.List,_ast.Tuple,_ast.Dict,_ast.Set,_ast.Call,_ast.Subscript)) or (isinstance(n, _ast.Name) and n.id not in test_data) or (isinstance(n, _ast.Constant) and (isinstance(n.value,bool) or not isinstance(n.value,(int,float)))) for n in _ast.walk(_tree)):
                 QMessageBox.warning(self, "无效公式", "公式含非法名称/属性")
                 return None
             result = eval(formula, {"__builtins__": None}, test_data)
+            if isinstance(result,bool) or not isinstance(result,(int,float)) or result!=result or abs(result)==float('inf'):
+                QMessageBox.warning(self, "无效公式", "结果须有限数值"); return None
             if self.isVisible():
                 QMessageBox.information(self, "测试成功", f"计算结果: {result}")
             return result
@@ -202,7 +214,7 @@ class PriceAlertDialog(QDialog):
             self.alert_table.setCellWidget(row, 2, enable_check)
 
             del_btn = QPushButton("删除")
-            del_btn.clicked.connect(lambda: self.alert_table.removeRow(row))
+            del_btn.clicked.connect(lambda _=False, b=del_btn: _remove_row_of_button(self.alert_table, b))
             self.alert_table.setCellWidget(row, 3, del_btn)
 
             self.alert_price_edit.clear()
@@ -1095,7 +1107,7 @@ class Level2DataPanel(QWidget):
                 ('bid_volume','bid_volume'), ('ask_volume','ask_volume'),
                 ('bid_price','bid_price'), ('ask_price','ask_price'),
                 ('total_volume','volume'))}
-            if any(not (isinstance(v,(int,float)) and v == v and abs(v) != float('inf'))
+            if any(isinstance(v,bool) or not (isinstance(v,(int,float)) and v == v and abs(v) != float('inf'))
                    for v in calc_data.values()):
                 for row, (name, _f) in enumerate(self.custom_indicators.items()):
                     self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
@@ -1112,9 +1124,11 @@ class Level2DataPanel(QWidget):
                         continue
                     import ast as _ast
                     _tree=_ast.parse(formula,mode='eval')
-                    if any(isinstance(n,_ast.Attribute) or (isinstance(n,_ast.Name) and n.id not in calc_data) for n in _ast.walk(_tree)):
+                    if any(isinstance(n,(_ast.Attribute,_ast.List,_ast.Tuple,_ast.Dict,_ast.Set,_ast.Call,_ast.Subscript)) or (isinstance(n,_ast.Name) and n.id not in calc_data) or (isinstance(n,_ast.Constant) and (isinstance(n.value,bool) or not isinstance(n.value,(int,float)))) for n in _ast.walk(_tree)):
                         raise ValueError('公式含非法名称/属性')
                     result = eval(formula, {"__builtins__": None}, calc_data)
+                    if isinstance(result,bool) or not isinstance(result,(int,float)) or result!=result or abs(result)==float('inf'):
+                        raise ValueError('公式结果须有限数值')
                     self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
                     self.custom_indicator_table.setItem(row, 1, QTableWidgetItem(f"{result:.2f}"))
                 except Exception as e:
@@ -1185,8 +1199,8 @@ class Level2DataPanel(QWidget):
                     time_str = timestamp.split('T')[1][:8] if 'T' in timestamp else timestamp
                     writer.writerow([
                         time_str,
-                        data.get('price', 0),
-                        data.get('volume', 0),
+                        data.get('price', ''),
+                        data.get('volume', ''),
                         data.get('type', ''),
                         data.get('type', '')
                     ])
@@ -1267,11 +1281,11 @@ class Level2DataPanel(QWidget):
                     dialog.indicator_table.setCellWidget(row, 1, formula_edit)
 
                     del_btn = QPushButton("删除")
-                    del_btn.clicked.connect(lambda: dialog.indicator_table.removeRow(row))
+                    del_btn.clicked.connect(lambda _=False, b=del_btn: _remove_row_of_button(dialog.indicator_table, b))
                     dialog.indicator_table.setCellWidget(row, 2, del_btn)
 
                     test_btn = QPushButton("测试")
-                    test_btn.clicked.connect(lambda: dialog._test_indicator(formula))
+                    test_btn.clicked.connect(lambda _=False, f=formula_edit: dialog._test_indicator(f.text()))
                     dialog.indicator_table.setCellWidget(row, 3, test_btn)
 
             if dialog.exec_() == QDialog.Accepted:
@@ -1286,10 +1300,13 @@ class Level2DataPanel(QWidget):
     def _show_price_alert_dialog(self):
         """显示价格预警对话框"""
         try:
-            current_price = 0
+            current_price = None
             if self.current_symbol:
                 data = self.level2_data_cache.get(self.current_symbol, {})
-                current_price = data.get('price', 0)
+                _p=data.get('price')
+                current_price = _p if isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p==_p and abs(_p)!=float('inf') and _p>0 else None
+            if current_price is None:
+                QMessageBox.warning(self, "未评估", "当前价未知,无法创建价格预警"); return
 
             dialog = PriceAlertDialog(self, current_price)
 
@@ -1300,14 +1317,14 @@ class Level2DataPanel(QWidget):
                     dialog.alert_table.insertRow(row)
 
                     dialog.alert_table.setItem(row, 0, QTableWidgetItem(alert.get('type', '')))
-                    dialog.alert_table.setItem(row, 1, QTableWidgetItem(f"{alert.get('price', 0):.2f}"))
+                    _ap=alert.get('price'); dialog.alert_table.setItem(row, 1, QTableWidgetItem(f"{_ap:.2f}" if isinstance(_ap,(int,float)) and not isinstance(_ap,bool) and _ap==_ap and abs(_ap)!=float('inf') else '--'))
 
                     enable_check = QCheckBox()
                     enable_check.setChecked((alert.get('enabled') is True or (isinstance(alert.get('enabled'),(int,float)) and not isinstance(alert.get('enabled'),bool) and alert.get('enabled')==1) or (isinstance(alert.get('enabled'),str) and alert.get('enabled').strip().lower() in ('true','1'))))
                     dialog.alert_table.setCellWidget(row, 2, enable_check)
 
                     del_btn = QPushButton("删除")
-                    del_btn.clicked.connect(lambda: dialog.alert_table.removeRow(row))
+                    del_btn.clicked.connect(lambda _=False, b=del_btn: _remove_row_of_button(dialog.alert_table, b))
                     dialog.alert_table.setCellWidget(row, 3, del_btn)
 
             if dialog.exec_() == QDialog.Accepted:

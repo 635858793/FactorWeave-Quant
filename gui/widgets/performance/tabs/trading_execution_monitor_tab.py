@@ -352,7 +352,8 @@ class ModernTradingExecutionMonitorTab(QWidget):
             # 更新执行指标卡片
             for name, value in execution_metrics.items():
                 if name in self.execution_cards:
-                    if value is None or value == 0:
+                    import math as _m
+                    if value is None or value == 0 or isinstance(value,bool) or not isinstance(value,(int,float)) or not _m.isfinite(float(value)):
                         self.execution_cards[name].update_value("--", "neutral")
                     else:
                         # 根据指标类型判断趋势

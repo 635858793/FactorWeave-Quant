@@ -883,8 +883,11 @@ class PredictionResultsPanel(QWidget):
                 _ts = self.historical_results[-1].get('timestamp')
                 if _ts is not None:
                     _age = (datetime.now() - _ts).total_seconds()
-                    self.last_update_label.setText(
-                        f"数据时间: {_ts.strftime('%H:%M:%S')}（{_age:.0f}秒前）")
+                    if _age < -60:
+                        self.last_update_label.setText(f"数据时间: {_ts.strftime('%H:%M:%S')}（未来时间戳异常）")
+                    else:
+                        self.last_update_label.setText(
+                            f"数据时间: {_ts.strftime('%H:%M:%S')}（{max(0,_age):.0f}秒前）")
                 else:
                     self.last_update_label.setText("数据时间: 未知")
             else:
@@ -1264,17 +1267,22 @@ class PredictionResultsPanel(QWidget):
                 self.current_result = result
                 self._update_prediction_overview()
                 
-                # 更新详情文本
+                # 更新详情文本(预先算好,0是合法值,非有限显暂无)
+                import math as _mf
+                def _fmt(v, suf=''):
+                    return f"{v:.4f}{suf}" if isinstance(v,(int,float)) and not isinstance(v,bool) and _mf.isfinite(v) else '暂无'
+                _acc=result.get('accuracy')
+                _acc_t=f"{_acc*100:.1f}%" if isinstance(_acc,(int,float)) and not isinstance(_acc,bool) and _mf.isfinite(_acc) else '暂无'
                 details_text = f"""预测ID: {result['id']}
 时间: {result['timestamp'].strftime('%Y-%m-%d %H:%M:%S')}
 类型: {result['type']}
-预测值: {result['predicted_value']:.4f}
-实际值: {result['actual_value']:.4f}" if result.get('actual_value') else "实际值: 暂无"
+预测值: {_fmt(result.get('predicted_value'))}
+实际值: {_fmt(result.get('actual_value'))}
 未校准评分(非概率): {('%.3f' % result['score']) if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else '未评估'}
 使用模型: {', '.join(result['models_used'])}
-模型权重: {', '.join([f"{k}:{v:.3f}" for k, v in result.get('model_weights', {}).items()])}
-误差: {result.get('error', 0):.4f}
-准确率: {result.get('accuracy', 0)*100:.1f}%" if result.get('accuracy') else "准确率: 暂无"
+模型权重: {', '.join([f"{k}:{v:.3f}" for k, v in result.get('model_weights', {}).items() if isinstance(v,(int,float)) and _mf.isfinite(v)])}
+误差: {_fmt(result.get('error'))}
+准确率: {_acc_t}
 状态: {result['status']}
 """
                 
@@ -1291,8 +1299,10 @@ class PredictionResultsPanel(QWidget):
         self.prediction_id_label.setText(f"ID: {result['id']}")
         self.prediction_time_label.setText(f"时间: {result['timestamp'].strftime('%H:%M:%S')}")
         self.prediction_type_label.setText(f"类型: {result['type']}")
-        self.predicted_value_label.setText(f"预测值: {result['predicted_value']:.4f}")
-        self.actual_value_label.setText(f"实际值: {result.get('actual_value', '暂无'):.4f}" if result.get('actual_value') else "实际值: 暂无")
+        _pv2=result.get('predicted_value')
+        self.predicted_value_label.setText(f"预测值: {_pv2:.4f}" if isinstance(_pv2,(int,float)) and not isinstance(_pv2,bool) and _pv2==_pv2 and abs(_pv2)!=float('inf') else "预测值: 暂无")
+        _av=result.get('actual_value')
+        self.actual_value_label.setText(f"实际值: {_av:.4f}" if isinstance(_av,(int,float)) and not isinstance(_av,bool) and _av==_av and abs(_av)!=float('inf') else "实际值: 暂无")
         self.confidence_label.setText(f"未校准评分(非概率): {('%.3f' % result['score']) if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else '未评估'}")
         self.models_used_label.setText(f"使用模型: {', '.join(result['models_used'])}")
         

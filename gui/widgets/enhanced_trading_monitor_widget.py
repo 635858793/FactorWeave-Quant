@@ -573,7 +573,9 @@ class RiskMonitorWidget(QWidget):
     def update_risk_metrics(self, portfolio: Portfolio, performance_stats: Dict[str, Any]):
         """风险指标:无净值序列不编造回撤/夏普/波动/VaR,只用真实统计或N/A。"""
         def _fmt(v, suffix=''):
-            return f"{float(v):.2f}{suffix}" if isinstance(v, (int, float)) else "N/A（未接入）"
+            return (f"{float(v):.2f}{suffix}" if not isinstance(v, bool)
+                    and isinstance(v, (int, float)) and v == v
+                    and abs(v) != float('inf') else "N/A（未评估）")
         self.max_drawdown_label.setText(_fmt(performance_stats.get('max_drawdown'), '%'))
         self.sharpe_ratio_label.setText(_fmt(performance_stats.get('sharpe_ratio')))
         self.volatility_label.setText(_fmt(performance_stats.get('volatility'), '%'))

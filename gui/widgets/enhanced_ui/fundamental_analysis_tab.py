@@ -117,10 +117,10 @@ class FinancialReportChart(FigureCanvas):
             self.ax3.tick_params(axis='x', rotation=45)
 
             # 计算并绘制财务比率
-            roe = [(np / ta * 100) if ta != 0 else 0 for np, ta in zip(net_profits, total_assets)]
-            debt_ratio = [(tl / ta * 100) if ta != 0 else 0 for tl, ta in zip(total_liabilities, total_assets)]
+            roa = [(np / ta * 100) if ta==ta and ta not in (0,) and np==np else float('nan') for np, ta in zip(net_profits, total_assets)]
+            debt_ratio = [(tl / ta * 100) if ta==ta and ta not in (0,) and tl==tl else float('nan') for tl, ta in zip(total_liabilities, total_assets)]
 
-            self.ax4.plot(periods, roe, 'g-o', label='ROE(%)', linewidth=2)
+            self.ax4.plot(periods, roa, 'g-o', label='ROA(%)', linewidth=2)
             self.ax4.plot(periods, debt_ratio, 'orange', marker='s', label='资产负债率(%)', linewidth=2)
             self.ax4.legend()
             self.ax4.tick_params(axis='x', rotation=45)
@@ -666,6 +666,25 @@ class FundamentalAnalysisTab(QWidget):
 
         return widget
 
+    def _clear_financial(self):
+        self.financial_table.setRowCount(0)
+        try: self.financial_chart.update_financial_data([])
+        except Exception: pass
+    def _clear_announcements(self):
+        self.announcement_table.setRowCount(0)
+        self.announcement_title.setText("选择公告查看详情"); self.announcement_content.clear()
+        for _l in self.key_info_labels.values(): _l.setText("--")
+    def _clear_ratings(self):
+        self.rating_table.setRowCount(0)
+        for _l in self.rating_stats_labels.values(): _l.setText("--")
+    def _schedule_fetch(self, coro):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            self.error_occurred.emit("基本面数据通道未接入事件循环,无法刷新(旧数据已清除)")
+            return False
+        asyncio.create_task(coro); return True
     def _on_symbol_changed(self, symbol: str):
         """股票代码变更处理"""
         if symbol and symbol != self.current_symbol:
@@ -675,10 +694,11 @@ class FundamentalAnalysisTab(QWidget):
             logger.info(f"基本面分析股票代码已切换到: {symbol}")
 
     def _on_report_type_changed(self, report_type: str):
-        self.financial_table.setRowCount(0)  # 迭代129: 切类型清旧表不冒充新类型
+        self._clear_financial()
         self._fetch_generation+=1
-        import asyncio
-        asyncio.create_task(self._fetch_financial_data(self._fetch_generation,self.current_symbol))
+        if not self.fundamental_manager:
+            self.error_occurred.emit("基本面数据服务未接入"); return
+        self._schedule_fetch(self._fetch_financial_data(self._fetch_generation,self.current_symbol))
         logger.debug(f"财务报表类型已切换到: {report_type}")
 
     def _refresh_all_data(self):
@@ -687,12 +707,16 @@ class FundamentalAnalysisTab(QWidget):
             self.error_occurred.emit("请先选择股票代码")
             return
 
+        if not self.fundamental_manager:
+            self._clear_financial(); self._clear_announcements(); self._clear_ratings()
+            self.error_occurred.emit("基本面数据服务未接入,无法刷新"); return
         try:
             self._fetch_generation += 1
             _gen, _sym = self._fetch_generation, self.current_symbol
-            asyncio.create_task(self._fetch_financial_data(_gen, _sym))
-            asyncio.create_task(self._fetch_announcement_data(_gen, _sym))
-            asyncio.create_task(self._fetch_rating_data(_gen, _sym))
+            if not self._schedule_fetch(self._fetch_financial_data(_gen, _sym)):
+                self._clear_financial(); self._clear_announcements(); self._clear_ratings(); return
+            self._schedule_fetch(self._fetch_announcement_data(_gen, _sym))
+            self._schedule_fetch(self._fetch_rating_data(_gen, _sym))
 
             logger.info(f"开始刷新 {self.current_symbol} 的基本面数据")
 
@@ -719,7 +743,16 @@ class FundamentalAnalysisTab(QWidget):
 
             if _gen != self._fetch_generation or _sym != self.current_symbol:
                 return  # 切股/新刷新后旧结果丢弃,不串股
-            if income_data is not None:
+            _empty = income_data is None or (hasattr(income_data,'empty') and income_data.empty) or (isinstance(income_data,(list,dict)) and not income_data)
+            _idbad=False
+            try:
+                _recs=self._records_from(income_data) if not _empty else []
+                for _r in (_recs or []):
+                    if isinstance(_r,dict):
+                        _v=_r.get('symbol') or _r.get('code') or _r.get('stock_code') or _r.get('ts_code')
+                        if _v and not __import__('core.symbol_identity',fromlist=['symbols_match']).symbols_match(_v,_sym): _idbad=True
+            except Exception: _idbad=True
+            if not _empty and not _idbad:
                 self._fin_key=(_sym,_rt,periods)
                 self.financial_data_cache[self._fin_key] = income_data
                 while len(self.financial_data_cache) > 128:
@@ -729,9 +762,9 @@ class FundamentalAnalysisTab(QWidget):
 
                 logger.info(f"获取 {self.current_symbol} 财务数据成功")
             else:
-                self.financial_table.setRowCount(0); self.error_occurred.emit("财务数据获取失败/无数据")
+                self._clear_financial(); self.error_occurred.emit("财务数据获取失败/无数据")
         except Exception as e:
-            self.financial_table.setRowCount(0)
+            self._clear_financial(); self.error_occurred.emit(f"财务数据获取失败: {e}")
             logger.error(f"获取财务数据失败: {e}")
 
     async def _fetch_announcement_data(self, _gen=None, _sym=None):
@@ -756,16 +789,16 @@ class FundamentalAnalysisTab(QWidget):
             if announcements is not None:
                 self._ann_key=(_sym,str(start_date),str(end_date))
                 if announcements: self.announcement_cache[self._ann_key] = announcements
-                else: self.announcement_cache.pop(self._ann_key,None); self.announcement_table.setRowCount(0)
+                else: self.announcement_cache.pop(self._ann_key,None); self._clear_announcements()
                 while len(self.announcement_cache) > 128:
                     self.announcement_cache.pop(next(iter(self.announcement_cache)))
                 self._update_announcement_table()
 
                 logger.info(f"获取 {self.current_symbol} 公告数据成功，共 {len(announcements)} 条")
             else:
-                self.announcement_table.setRowCount(0)
+                self._clear_announcements()
         except Exception as e:
-            self.announcement_table.setRowCount(0)
+            self._clear_announcements()
             logger.error(f"获取公告数据失败: {e}")
 
     async def _fetch_rating_data(self, _gen=None, _sym=None):
@@ -796,9 +829,9 @@ class FundamentalAnalysisTab(QWidget):
 
                 logger.info(f"获取 {self.current_symbol} 评级数据成功")
             else:
-                self.rating_table.setRowCount(0)
+                self._clear_ratings()
         except Exception as e:
-            self.rating_table.setRowCount(0)
+            self._clear_ratings()
             logger.error(f"获取评级数据失败: {e}")
 
 
@@ -825,6 +858,15 @@ class FundamentalAnalysisTab(QWidget):
             return [r if isinstance(r, dict) else getattr(r, "__dict__", {}) for r in data]
         return []
 
+    def _filter_identity(self, records):
+        out=[]
+        for r in records[:500]:
+            if not isinstance(r,dict): continue
+            _sym=r.get('symbol') or r.get('code') or r.get('stock_code')
+            if _sym and self.current_symbol and not __import__('core.symbol_identity',fromlist=['symbols_match']).symbols_match(_sym,self.current_symbol):
+                continue
+            out.append(r)
+        return out
     @staticmethod
     def _pick(record, aliases):
         for a in aliases:
@@ -837,7 +879,7 @@ class FundamentalAnalysisTab(QWidget):
         columns = ["报告期", "营业收入", "营业成本", "毛利润", "净利润", "每股收益"]
         self.financial_table.setColumnCount(len(columns))
         self.financial_table.setHorizontalHeaderLabels(columns)
-        records = self._records_from(self.financial_data_cache.get(getattr(self,'_fin_key',None)))
+        records = self._filter_identity(self._records_from(self.financial_data_cache.get(getattr(self,'_fin_key',None))))
         aliases = [
             ("report_period", "period", "date", "报告期", "日期"),
             ("revenue", "operating_revenue", "营业收入", "营收"),
@@ -865,7 +907,7 @@ class FundamentalAnalysisTab(QWidget):
 
 
     def _update_financial_chart(self):
-        records = self._records_from(self.financial_data_cache.get(getattr(self,'_fin_key',None)))
+        records = self._filter_identity(self._records_from(self.financial_data_cache.get(getattr(self,'_fin_key',None))))
         chart = []
         for r in records:
             row = {
@@ -877,7 +919,7 @@ class FundamentalAnalysisTab(QWidget):
                 'operating_cash_flow': self._pick(r, ("operating_cash_flow", "经营现金流")),
             }
             if any(isinstance(row[k], (int, float)) for k in row if k != 'period'):
-                chart.append({k: (v if isinstance(v, (int, float)) else 0) for k, v in row.items()})
+                chart.append({k: (v if isinstance(v, (int, float)) and not isinstance(v,bool) else (v if k=='period' else float('nan'))) for k, v in row.items()})
         # 空列表让图表保持空状态，不喂模拟序列
         self.financial_chart.update_financial_data(chart)
 
@@ -886,48 +928,47 @@ class FundamentalAnalysisTab(QWidget):
         if getattr(self,'_ann_key',None) not in self.announcement_cache:
             return
 
-        announcements = self.announcement_cache[self._ann_key]
+        announcements = self._filter_identity(list(self.announcement_cache[self._ann_key]))
 
         self.announcement_table.setRowCount(len(announcements))
 
         for row, announcement in enumerate(announcements):
             # 日期
-            date_str = announcement.get('date', '')[:10]  # 只显示日期部分
+            date_str = str(announcement.get('date') or '')[:10]  # 只显示日期部分
             self.announcement_table.setItem(row, 0, QTableWidgetItem(date_str))
 
             # 标题
-            title = announcement.get('title', '')[:50] + "..." if len(announcement.get('title', '')) > 50 else announcement.get('title', '')
+            _t=str(announcement.get('title') or ''); title = _t[:50] + "..." if len(_t) > 50 else _t
             self.announcement_table.setItem(row, 1, QTableWidgetItem(title))
 
             # 类型
-            category = announcement.get('parsed_category', '其他')
+            category = str(announcement.get('parsed_category') or '其他')
             self.announcement_table.setItem(row, 2, QTableWidgetItem(category))
 
             # 重要性
-            importance = announcement.get('importance_rating', 5)
-            importance_text = "重大" if importance >= 8 else "重要" if importance >= 6 else "一般"
+            _imp=announcement.get('importance_rating')
+            importance=_imp if isinstance(_imp,(int,float)) and not isinstance(_imp,bool) and _imp==_imp else None
+            importance_text = "--" if importance is None else ("重大" if importance >= 8 else "重要" if importance >= 6 else "一般")
             importance_item = QTableWidgetItem(importance_text)
 
             # 根据重要性设置颜色
-            if importance >= 8:
+            if importance is not None and importance >= 8:
                 importance_item.setForeground(QColor("#E74C3C"))
-            elif importance >= 6:
+            elif importance is not None and importance >= 6:
                 importance_item.setForeground(QColor("#F39C12"))
             else:
                 importance_item.setForeground(QColor("#27AE60"))
 
             self.announcement_table.setItem(row, 3, importance_item)
 
-            impact = announcement.get('impact') or "待分析"
+            impact = str(announcement.get('impact') or "待分析")
             self.announcement_table.setItem(row, 4, QTableWidgetItem(impact))
 
         # 调整列宽
         self.announcement_table.resizeColumnsToContents()
 
     def _filter_announcements(self):
-        """过滤公告"""
-        # 实现公告过滤逻辑
-        logger.debug("公告过滤功能待实现")
+        self.error_occurred.emit("公告过滤未接入,当前显示全部公告")
 
     def _on_announcement_selected(self):
         """公告选择处理"""
@@ -955,14 +996,12 @@ class FundamentalAnalysisTab(QWidget):
                 self.announcement_content.setText(content)
 
     def _perform_announcement_analysis(self):
-        """执行公告智能分析"""
-        logger.info("执行公告智能分析")
-        # 实现智能分析逻辑
+        self.error_occurred.emit("公告智能分析未接入真实引擎,未生成结论")
 
 
     def _update_rating_table(self):
         """只渲染缓存中的真实评级；无数据空表。"""
-        records = self._records_from(self.rating_cache.get(getattr(self,'_rating_key',None)))
+        records = self._filter_identity(self._records_from(self.rating_cache.get(getattr(self,'_rating_key',None))))
         self.rating_table.setRowCount(len(records))
         for row, r in enumerate(records):
             vals = [
@@ -983,15 +1022,16 @@ class FundamentalAnalysisTab(QWidget):
 
 
     def _update_rating_stats(self):
-        records = self._records_from(self.rating_cache.get(getattr(self,'_rating_key',None)))
+        records = self._filter_identity(self._records_from(self.rating_cache.get(getattr(self,'_rating_key',None))))
         if not records:
             for label in self.rating_stats_labels.values():
                 label.setText("—")
             return
         ratings = [str(self._pick(r, ("rating", "评级")) or "") for r in records]
-        targets = [v for v in (self._pick(r, ("target_price", "目标价")) for r in records)
-                   if isinstance(v, (int, float))]
-        self.rating_stats_labels['buy_count'].setText(str(sum("买入" in x or "增持" in x for x in ratings)))
+        import math as _m
+        targets = [float(v) for v in (self._pick(r, ("target_price", "目标价")) for r in records)
+                   if isinstance(v, (int, float)) and not isinstance(v,bool) and _m.isfinite(float(v)) and float(v)>0]
+        self.rating_stats_labels['buy_count'].setText(str(sum(("买入" in x and "不买入" not in x) or "增持" in x for x in ratings)))
         self.rating_stats_labels['hold_count'].setText(str(sum("持有" in x or "中性" in x for x in ratings)))
         self.rating_stats_labels['sell_count'].setText(str(sum("卖出" in x or "减持" in x for x in ratings)))
         self.rating_stats_labels['avg_target_price'].setText(f"{sum(targets)/len(targets):.2f}" if targets else "—")
@@ -1046,6 +1086,7 @@ class FundamentalAnalysisTab(QWidget):
                     label.setText("—")
             self.health_score_progress.setValue(0); self.health_score_progress.setFormat('未评估')
             self.growth_score_progress.setValue(0); self.growth_score_progress.setFormat('未评估')
+            self.valuation_level_label.setText("--"); self.risk_level_label.setText("--")
             return
 
         # 根据评分设置颜色
@@ -1116,8 +1157,7 @@ class FundamentalAnalysisTab(QWidget):
                 self.risk_indicators[key].setText(str(value))
 
     def _export_financial_data(self):
-        """导出财务数据"""
-        logger.info("财务数据导出功能待实现")
+        self.error_occurred.emit("财务数据导出未接入,未生成文件")
 
     def _clear_all_data(self):
         """清空所有数据"""
@@ -1157,6 +1197,9 @@ class FundamentalAnalysisTab(QWidget):
         # 清空公告详情
         self.announcement_title.setText("选择公告查看详情")
         self.announcement_content.clear()
+        try: self.financial_chart.update_financial_data([])
+        except Exception: pass
+        self.valuation_level_label.setText("--"); self.risk_level_label.setText("--")
 
     def set_symbol(self, symbol: str):
         """设置当前股票代码"""
