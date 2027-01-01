@@ -76,40 +76,47 @@ class UnifiedThreadPoolManager(QObject):
                     cls._instance._initialized = False
         return cls._instance
 
-    def __init__(self, max_workers: int = 4):
+    def __init__(self, max_workers: int = None):
         """
-        初始化线程池管理器
-
-        Args:
-            max_workers: 最大工作线程数
+        初始化线程池管理器;max_workers=None 表示未指定(默认4)。
+        首次非法参数抛错不砖化单例(清实例可重试);已初始化后传不一致参数抛错不静默忽略。
         """
-        if self._initialized:
+        if getattr(self, '_initialized', False):
+            if max_workers is not None and max_workers != self._max_workers:
+                raise ValueError(
+                    f"UnifiedThreadPoolManager 已以 max_workers={self._max_workers} 初始化,"
+                    f"拒绝不一致参数 {max_workers!r}")
             return
-
-        super().__init__()
-
-        self._initialized = True
-        self._max_workers = max_workers
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="UnifiedThreadPool")
-        self._futures: Dict[str, Future] = {}
-        self._tasks: Dict[str, Task] = {}
-        self._task_counter = 0
-        self._lock = threading.Lock()
-
-        # 统计信息
-        self._stats = {
-            'total_tasks': 0,
-            'completed_tasks': 0,
-            'failed_tasks': 0,
-            'cancelled_tasks': 0,
-            'active_tasks': 0,
-            'total_execution_time': 0.0
-        }
-
-        # 事件总线引用（延迟加载）
-        self._event_bus = None
-
-        logger.info(f"统一线程池管理器已初始化，最大工作线程数: {max_workers}")
+        effective = 4 if max_workers is None else max_workers
+        if isinstance(effective, bool) or not isinstance(effective, int) or effective < 1:
+            # 失败清单例,下次可重试,不留半初始化砖
+            type(self)._instance = None
+            self._initialized = False
+            raise ValueError(f"max_workers 须为正整数: {max_workers!r}")
+        executor = None
+        try:
+            executor = ThreadPoolExecutor(max_workers=effective,
+                                          thread_name_prefix="UnifiedThreadPool")
+            super().__init__()
+            self._max_workers = effective
+            self._executor = executor
+            self._futures: Dict[str, Future] = {}
+            self._tasks: Dict[str, Task] = {}
+            self._task_counter = 0
+            self._lock = threading.Lock()
+            self._stats = {
+                'total_tasks': 0, 'completed_tasks': 0, 'failed_tasks': 0,
+                'cancelled_tasks': 0, 'active_tasks': 0, 'total_execution_time': 0.0
+            }
+            self._event_bus = None
+            self._initialized = True  # 全部成功后才置位
+        except Exception:
+            if executor is not None:
+                executor.shutdown(wait=False)
+            type(self)._instance = None
+            self._initialized = False
+            raise
+        logger.info(f"统一线程池管理器已初始化，最大工作线程数: {effective}")
 
     def _cleanup_completed_futures(self):
         """清理已完成的Future，防止内存泄漏"""
@@ -456,7 +463,9 @@ def get_thread_pool_manager() -> UnifiedThreadPoolManager:
 
 
 def initialize_thread_pool_manager(max_workers: int = 4, event_bus=None) -> UnifiedThreadPoolManager:
-    """初始化线程池管理器"""
-    manager = get_thread_pool_manager()
+    """初始化线程池管理器;max_workers 真生效,与已初始化值不一致抛错"""
+    global _thread_pool_manager_instance
+    manager = UnifiedThreadPoolManager(max_workers=max_workers)
+    _thread_pool_manager_instance = manager
     manager.set_event_bus(event_bus)
     return manager

@@ -148,7 +148,64 @@ class DataQualityMonitor:
         
         self.logger.info("数据质量监控器初始化完成")
     
-    def evaluate_data_quality(self, data: Any, data_type: str = "unknown", 
+    _KLINE_ALIASES = frozenset({
+        "kline", "kdata", "k_data", "ohlc", "ohlcv", "ohlcv_data",
+        "historical_kline", "kline_data", "candlestick", "candle", "candles",
+        "bar", "bars", "daily", "daily_kline", "day", "intraday",
+        "minute", "minute_kline", "stock_kline", "price_history",
+        "historical", "history"})
+    _QUOTE_ALIASES = frozenset({
+        "quote", "quotes", "real_time", "realtime", "real_time_data",
+        "tick", "snapshot", "last_price", "real_time_quote",
+        "trade_tick", "tick_data", "quote_data"})
+    _KNOWN_GENERIC = frozenset({
+        "fundamental", "fundamentals", "financial", "financials", "news",
+        "order", "orders", "trade", "trades", "position", "positions",
+        "account", "generic", "tabular", "market_depth", "order_book",
+        "level2_data", "announcement"})
+
+    @classmethod
+    def _normalize_data_type(cls, data_type) -> str:
+        """类型 strip+别名归一:'kline '/'ohlcv'/'daily' 不得掉进 unknown
+        通用口径让全零 OHLC 评 GOOD;未知类型保留原名供降级披露。"""
+        _v = getattr(data_type, 'value', data_type)
+        _s = str(_v if _v is not None else 'unknown').strip().lower()
+        _s = '_'.join(_s.replace('-', ' ').split())
+        if _s in cls._KLINE_ALIASES:
+            return 'kline'
+        if _s in cls._QUOTE_ALIASES:
+            return 'quote' if _s not in ('real_time', 'realtime', 'real_time_data') else 'real_time'
+        return _s or 'unknown'
+
+    @staticmethod
+    def _price_columns(df):
+        """大小写不敏感定位 OHLC/价格列,返回 {规范名: 实际列名}。"""
+        _out = {}
+        try:
+            for _c in df.columns:
+                _k = str(_c).strip().lower()
+                if _k in ('open', 'high', 'low', 'close', 'volume',
+                          'price', 'last_price') and _k not in _out:
+                    _out[_k] = _c
+        except Exception:
+            return {}
+        return _out
+
+    @classmethod
+    def _has_full_ohlc(cls, df) -> bool:
+        _cols = cls._price_columns(df)
+        return all(_k in _cols for _k in ('open', 'high', 'low', 'close'))
+
+    @classmethod
+    def _ohlc_view(cls, df):
+        """OHLC 列名规范化视图(大小写变体同口径),无完整 OHLC 返回 None。"""
+        _cols = cls._price_columns(df)
+        if not all(_k in _cols for _k in ('open', 'high', 'low', 'close')):
+            return None
+        _ren = {_cols[_k]: _k for _k in _cols}
+        return df.rename(columns=_ren)
+
+    def evaluate_data_quality(self, data: Any, data_type: str = "unknown",
                             context: Dict[str, Any] = None) -> QualityReport:
         """
         评估数据质量
@@ -165,9 +222,7 @@ class DataQualityMonitor:
             context = context or {}
             # 类型别名归一:插件枚举 historical_kline 等曾掉进 unknown 口径,
             # accuracy/validity 硬封顶不触发,全零K线评 0.93 good。
-            _alias = {"historical_kline": "kline", "kline_data": "kline",
-                      "real_time_data": "real_time", "realtime": "real_time"}
-            data_type = _alias.get(str(data_type).lower(), str(data_type).lower())
+            data_type = self._normalize_data_type(data_type)
 
             if isinstance(data, pd.DataFrame):
                 _rep = self._evaluate_dataframe_quality(data, data_type, context)
@@ -195,7 +250,17 @@ class DataQualityMonitor:
         metrics = {}
         issues = []
         recommendations = []
-        
+        data_type = self._normalize_data_type(data_type)
+        # 含完整 OHLC 列按 K 线口径(正价门),声明类型 unknown/拼写变体
+        # 不得绕过;声明 quote 时保留 quote 身份门,OHLC 门在 accuracy/
+        # validity 内取 min 叠加。无 OHLC 且类型未知=未评估降级封顶。
+        _inferred_kline = self._has_full_ohlc(df) and data_type not in (
+            'kline', 'quote', 'real_time')
+        _unknown_type = (not _inferred_kline and data_type not in (
+            'kline', 'quote', 'real_time') and data_type not in self._KNOWN_GENERIC)
+        if _inferred_kline:
+            data_type = 'kline'
+
         # 基本信息
         data_info = {
             "type": "DataFrame",
@@ -203,9 +268,20 @@ class DataQualityMonitor:
             "columns": list(df.columns),
             "dtypes": df.dtypes.to_dict(),
             "memory_usage": df.memory_usage(deep=True).sum(),
-            "data_type": data_type
+            "data_type": data_type,
+            "assessed": not _unknown_type,
         }
-        
+        if _inferred_kline:
+            data_info["inferred_data_type"] = "kline"
+            data_info["degraded"] = "data_type_inferred_from_ohlc_columns"
+        if _unknown_type:
+            data_info["degraded"] = "unknown_data_type_unassessed"
+            metrics["assessed"] = 0.0
+            issues.append(QualityIssue(
+                QualityMetric.VALIDITY, "critical",
+                f"未知数据类型未评估: {data_type}", 0.0, 0.5,
+                "声明正确 data_type 后重新评估"))
+
         if df.empty:
             return QualityReport(
                 overall_score=0.0,
@@ -294,6 +370,7 @@ class DataQualityMonitor:
         # accuracy=0,加权平均仍可达67-87分蒙混60分门,必须封顶。
         _caps = [accuracy_score, validity_score, uniqueness_score, completeness_score, consistency_score]
         if timeliness_score is not None: _caps.append(timeliness_score)
+        if _unknown_type: _caps.append(0.4)  # 未知类型未评估,不给通用满分/GOOD
         overall_score = min([self._calculate_overall_score(metrics)] + _caps)
         quality_level = self._determine_quality_level(overall_score)
         
@@ -324,27 +401,56 @@ class DataQualityMonitor:
         
         total_cells = df.shape[0] * df.shape[1]
         non_null_cells = df.count().sum()
+        for _c in df.columns:
+            non_null_cells -= int(df[_c].apply(lambda x: isinstance(x,str) and not x.strip()).sum())
         
         return non_null_cells / total_cells if total_cells > 0 else 0.0
     
+    def _price_gate_score(self, df):
+        """价格列正价门:完整 OHLC 按 K 线口径,部分价格列逐列有限正数。
+        无价格列返回 None(不叠加);坏行比例扣分,全零价=0。"""
+        _view = self._ohlc_view(df)
+        if _view is not None:
+            return self._assess_kline_accuracy(_view)
+        _cols = self._price_columns(df)
+        _price = [_cols[_k] for _k in ('open', 'high', 'low', 'close',
+                                       'price', 'last_price') if _k in _cols]
+        if not _price or len(df) == 0:
+            return None
+        _bad = pd.Series(False, index=df.index)
+        for _c in _price:
+            _pv = pd.to_numeric(df[_c], errors='coerce')
+            _bad = _bad | ~np.isfinite(_pv.astype(float)) | (_pv <= 0) \
+                | df[_c].map(lambda x: isinstance(x, (bool, np.bool_)))
+            if str(df[_c].dtype) == 'bool':
+                _bad = _bad | df[_c].notna()
+        return max(0.0, 1.0 - int(_bad.sum()) / len(df))
+
     def _assess_accuracy(self, df: pd.DataFrame, data_type: str) -> float:
         """评估数据准确性"""
         accuracy_score = 1.0
-        
+
         try:
+            data_type = self._normalize_data_type(data_type)
             # 根据数据类型进行特定的准确性检查
-            if data_type.lower() in ["kline", "ohlc", "kdata"]:
-                accuracy_score = self._assess_kline_accuracy(df)
-            elif data_type.lower() in ["quote", "real_time"]:
+            if data_type == "kline":
+                _view = self._ohlc_view(df)
+                accuracy_score = self._assess_kline_accuracy(
+                    _view if _view is not None else df)
+            elif data_type in ("quote", "real_time"):
                 accuracy_score = self._assess_quote_accuracy(df)
             else:
                 # 通用准确性检查
                 accuracy_score = self._assess_generic_accuracy(df)
-                
+            # 含价格列一律叠加正价门:声明类型不得绕过全零价
+            _gate = self._price_gate_score(df)
+            if _gate is not None:
+                accuracy_score = min(accuracy_score, _gate)
+
         except Exception as e:
             self.logger.warning(f"准确性评估失败: {e}")
             accuracy_score = 0.0  # 评估异常未实测,不给默认分
-        
+
         return accuracy_score
     
     def _assess_kline_accuracy(self, df: pd.DataFrame) -> float:
@@ -363,6 +469,9 @@ class DataQualityMonitor:
         import numpy as _np
         _vals = df[available_fields].apply(pd.to_numeric, errors='coerce')
         _bad = (~_np.isfinite(_vals.astype(float))).any(axis=1) | (_vals <= 0).any(axis=1)
+        for _c in available_fields:
+            if str(df[_c].dtype)=='bool': _bad = _bad | df[_c].notna()
+            else: _bad = _bad | df[_c].map(lambda x: isinstance(x,(bool,_np.bool_)))
         valid_mask = ~_bad
         if valid_mask.any():
             max_oc = _vals.loc[valid_mask, ['open', 'close']].max(axis=1)
@@ -381,6 +490,10 @@ class DataQualityMonitor:
             import numpy as _np
             _pv = pd.to_numeric(df['price'], errors='coerce')
             price_issue = (~_np.isfinite(_pv.astype(float))) | (_pv <= 0)
+            if str(df['price'].dtype)=='bool':
+                price_issue = price_issue | df['price'].notna()
+            else:
+                price_issue = price_issue | df['price'].map(lambda x: isinstance(x,(bool,_np.bool_)))
         else:
             price_issue = pd.Series(True, index=df.index)
         accuracy_issues += price_issue.sum()
@@ -391,6 +504,7 @@ class DataQualityMonitor:
             import numpy as _np
             _cv = pd.to_numeric(change_pct, errors='coerce')
             change_issue = (~_np.isfinite(_cv.astype(float))) | (_cv.abs() > 20)
+            change_issue = change_issue | change_pct.map(lambda x: isinstance(x,(bool,_np.bool_)))
             accuracy_issues += int(change_issue.sum())
 
         return max(0.0, min(1.0, 1.0 - (accuracy_issues / total_checks))) if total_checks > 0 else 0.0
@@ -413,9 +527,9 @@ class DataQualityMonitor:
             
             # 检查负数（对于应该为正数的字段）
             if col.lower() in ['volume', 'amount', 'quantity']:
-                negative_count = (df[col] < 0).sum()
+                negative_count = int((df[col] < 0).sum())
                 if negative_count > 0:
-                    accuracy_score *= 0.9
+                    accuracy_score *= max(0.0, 1.0 - negative_count / max(len(df),1))
         
         return accuracy_score
     
@@ -473,8 +587,9 @@ class DataQualityMonitor:
             time_col = next((c for c in ('timestamp', 'datetime', 'date', 'time')
                              if c in df.columns), None)
             if time_col is not None:
-                keys = [c for c in ('symbol', time_col, 'frequency',
-                                    'adj_type', 'data_source') if c in df.columns]
+                keys = [c for c in ('symbol', 'stock_code', 'code', 'ts_code', time_col,
+                                    'frequency', 'adj_type', 'data_source')
+                        if c in df.columns]
                 dup = int(df.duplicated(subset=keys).sum())
             elif isinstance(df.index, pd.DatetimeIndex) or df.index.name in (
                     'timestamp', 'datetime', 'date', 'time'):
@@ -482,8 +597,8 @@ class DataQualityMonitor:
                 # 整行全判重复,唯一性封顶把好数据误拒在质量门外。
                 _work = df.reset_index().rename(
                     columns={df.index.name or 'index': '_time_key'})
-                keys = [c for c in ('symbol', '_time_key', 'frequency',
-                                    'adj_type', 'data_source')
+                keys = [c for c in ('symbol', 'stock_code', 'code', 'ts_code', '_time_key',
+                                    'frequency', 'adj_type', 'data_source')
                         if c in _work.columns]
                 dup = int(_work.duplicated(subset=keys).sum())
             else:
@@ -496,9 +611,17 @@ class DataQualityMonitor:
     def _assess_timeliness(self, df: pd.DataFrame, context: Dict[str, Any]) -> float:
         """评估数据时效性(多标的拼批按标的分组取最差,一只新鲜不掩盖其余陈旧)"""
         try:
-            _sym = next((c for c in ('symbol','stock_code','code') if c in df.columns), None)
-            _keys=[c for c in (_sym,'frequency','period','data_source','source','adj_type') if c and c in df.columns]
-            if _keys and not context.get('_timeliness_grouped') and (len(_keys)>1 or df[_sym].nunique(dropna=False)>1):
+            _id_cols = [c for c in ('symbol','stock_code','code','ts_code') if c in df.columns]
+            if len(_id_cols) > 1:
+                from core.symbol_identity import identity_conflict as _ic_dq
+                for _, _row in df[_id_cols].iterrows():
+                    _vals = [v for v in _row.tolist()
+                             if v is not None and str(v).strip() not in ('', 'nan', 'None')]
+                    if len(_vals) != len(_id_cols) or _ic_dq(_vals):
+                        return 0.0
+            _keys = _id_cols + [c for c in ('frequency','period','data_source','source','adj_type') if c in df.columns]
+            if _keys and not context.get('_timeliness_grouped') and (
+                    len(_keys) > 1 or (_id_cols and df[_id_cols[0]].nunique(dropna=False) > 1)):
                 _ctx = dict(context); _ctx['_timeliness_grouped'] = True
                 _scores = [self._assess_timeliness(g, _ctx)
                            for _, g in df.groupby(_keys, dropna=False)]
@@ -513,28 +636,31 @@ class DataQualityMonitor:
             _series = [df[col] for col in time_columns if col in df.columns]
             if isinstance(df.index, pd.DatetimeIndex) or df.index.name in time_columns:
                 _series.append(pd.Series(df.index))
+            _scores=[]; _unassessed=False
             for _s in _series:
-                if True:
-                    latest_time = _s.max()
-                    if pd.notna(latest_time):
-                        time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
-                        if time_diff < 0:
-                            return 0.0  # 未来时间不给时效分
-                        # 历史回填:最新日早于当天是补齐正常状态,不能按
-                        # 分钟阈值降分;但恒给0.8是编造。给了期望截止日
-                        # 按实际差距评分,没给返回None未评估(不进综合分)。
-                        from core.bool_parsing import strict_bool as _sb
-                        if _sb(context.get('backfill'), default=False):
-                            expected = (context.get('expected_end')
-                                        or context.get('end_date'))
-                            if expected is None:
-                                return None
-                            _gap = (pd.to_datetime(expected) - pd.to_datetime(latest_time)).days
-                            if _gap < 0:
-                                return 0.0  # 超出期望截止(未来)不给分
-                            return max(0.0, 1.0 - _gap / 30.0)
-                        return max(0.0, min(1.0,
-                            1.0 - min(max(time_diff, 0.0) / self.thresholds.timeliness_critical, 1.0)))
+                latest_time = _s.max()
+                if pd.isna(latest_time):
+                    continue
+                time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
+                if time_diff < -300:
+                    _scores.append(0.0); continue
+                from core.bool_parsing import strict_bool as _sb
+                if _sb(context.get('backfill'), default=False):
+                    expected = (context.get('expected_end') or context.get('end_date'))
+                    if expected is None:
+                        _unassessed=True; continue  # 回填无期望截止日=未评估,不编0分封顶
+                    _gap = (pd.to_datetime(expected) - pd.to_datetime(latest_time)).days
+                    _scores.append(0.0 if _gap < 0 else max(0.0, 1.0 - _gap / 30.0))
+                    continue
+                _tc = self.thresholds.timeliness_critical
+                import math as _m
+                if isinstance(_tc,bool) or not isinstance(_tc,(int,float)) or not _m.isfinite(_tc) or _tc<=0:
+                    _scores.append(0.0); continue
+                _scores.append(max(0.0, min(1.0, 1.0 - min(max(time_diff, 0.0) / _tc, 1.0))))
+            if _scores:
+                return min(_scores)  # 多时间列冲突取最差,新鲜列不掩盖陈旧列
+            if _unassessed:
+                return None  # 未评估不进综合分/封顶
             # 无时间字段未评估记0,不冒充高时效
             return 0.0
             
@@ -549,37 +675,51 @@ class DataQualityMonitor:
         total_checks = 0
         
         try:
+            data_type = self._normalize_data_type(data_type)
+            _view = self._ohlc_view(df)
+            if _view is not None and data_type == "kline":
+                df = _view
             # 根据数据类型进行特定的有效性检查
-            if data_type.lower() in ["kline", "ohlc", "kdata"]:
+            if data_type == "kline":
                 total_checks = len(df)
 
                 price_cols = [col for col in ['open', 'high', 'low', 'close'] if col in df.columns]
+                if len(price_cols) < 4:
+                    return 0.0  # 缺OHLC必需列validity不冒充满分
                 if price_cols:
                     price_issue = pd.Series(False, index=df.index)
                     for col in price_cols:
-                        col_issue = df[col].notna() & ((df[col] <= 0) | (df[col] > 10000))
+                        if str(df[col].dtype)=='bool':
+                            price_issue = price_issue | df[col].notna(); continue
+                        _pv=pd.to_numeric(df[col],errors='coerce')
+                        import numpy as _np3
+                        col_issue = df[col].notna() & ((~_np3.isfinite(_pv) | (_pv <= 0))
+                            | df[col].map(lambda x: isinstance(x,(bool,_np3.bool_))))  # 无价格硬上限,指数/加密高价合法
                         price_issue = price_issue | col_issue
                     validity_issues += price_issue.sum()
 
                 if 'volume' in df.columns:
                     import numpy as _np2
                     _v = pd.to_numeric(df['volume'], errors='coerce')
-                    volume_issue = df['volume'].notna() & (~_np2.isfinite(_v) | (_v < 0))
+                    volume_issue = df['volume'].notna() & ((~_np2.isfinite(_v) | (_v < 0))
+                        | df['volume'].map(lambda x: isinstance(x,(bool,_np2.bool_))))
                     validity_issues += volume_issue.sum()
             
-            elif data_type.lower() in ["quote", "real_time"]:
+            elif data_type in ("quote", "real_time"):
+                if 'symbol' not in df.columns or not any(c in df.columns for c in ('price','close','last_price')):
+                    return 0.0  # quote缺身份/价格列validity不冒充满分
                 total_checks = len(df)
 
                 if 'symbol' in df.columns:
                     combined_pattern = r'^(\d{6}\.(SH|SZ|BJ)|\d{1,5}\.HK|[A-Z]{1,5}\.US)$'
-                    symbol_series = df['symbol'].astype(str)
-                    non_empty = symbol_series != ''
-                    if non_empty.any():
-                        invalid_symbol = non_empty & ~symbol_series.str.match(combined_pattern).fillna(False)
-                        validity_issues += invalid_symbol.sum()
+                    symbol_series = df['symbol'].astype(str).str.strip()
+                    invalid_symbol = ~symbol_series.str.match(combined_pattern).fillna(False)
+                    validity_issues += int(invalid_symbol.sum())
 
                 if 'price' in df.columns:
-                    price_issue = df['price'].notna() & ((df['price'] <= 0) | (df['price'] > 10000))
+                    import numpy as _np4
+                    _pp=pd.to_numeric(df['price'],errors='coerce')
+                    price_issue = df['price'].notna() & ((str(df['price'].dtype)=='bool') | ~_np4.isfinite(_pp) | (_pp <= 0) | df['price'].map(lambda x: isinstance(x,(bool,_np4.bool_))))
                     validity_issues += price_issue.sum()
             
             else:
@@ -590,8 +730,11 @@ class DataQualityMonitor:
                 if total_checks:
                     validity_issues = int((~_np.isfinite(
                         _num.to_numpy(dtype=float, na_value=_np.nan))).sum())
-            validity_score = (1.0 - (validity_issues / total_checks)
+            validity_score = (max(0.0, min(1.0, 1.0 - (validity_issues / total_checks)))
                               if total_checks else 0.0)
+            _gate = self._price_gate_score(df)
+            if _gate is not None:
+                validity_score = min(validity_score, _gate)
             
         except Exception as e:
             self.logger.warning(f"有效性评估失败: {e}")
@@ -609,7 +752,14 @@ class DataQualityMonitor:
                 return 1.0  # 空表未评估按最高异常率,不冒充无异常
             
             # 检测数值列的异常值
-            numeric_columns = df.select_dtypes(include=[np.number]).columns
+            data_type = self._normalize_data_type(data_type)
+            if self._has_full_ohlc(df):
+                data_type = "kline"
+                _v = self._ohlc_view(df)
+                if _v is not None:
+                    df = _v
+            _req=[c for c in ('open','high','low','close','volume') if c in df.columns]
+            numeric_columns = df[_req].columns if data_type == "kline" and _req else df.select_dtypes(include=[np.number]).columns
             
             for col in numeric_columns:
                 series = df[col].dropna()
@@ -629,7 +779,7 @@ class DataQualityMonitor:
                     total_anomalies += len(outliers)
             
             # 特定于K线数据的异常检测
-            if data_type.lower() in ["kline", "ohlc", "kdata"]:
+            if data_type == "kline":
                 total_anomalies += self._detect_kline_anomalies(df)
             
             return total_anomalies / (total_data_points * len(numeric_columns)) if numeric_columns.any() else 1.0  # 无数值列未评估
@@ -694,20 +844,25 @@ class DataQualityMonitor:
             'validity': 0.10
         }
         
+        import math as _m
         total_score = 0.0
         total_weight = 0.0
-        
         for metric, weight in weights.items():
             if metric in metrics:
-                total_score += metrics[metric] * weight
+                _v = metrics[metric]
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v):
+                    return 0.0  # NaN/Inf指标不进报告历史冒充评分
+                total_score += float(_v) * weight
                 total_weight += weight
-        
-        # 异常值惩罚
         if 'anomaly_score' in metrics:
-            anomaly_penalty = metrics['anomaly_score'] * 0.1
-            total_score = max(0.0, total_score - anomaly_penalty)
-        
-        return total_score / total_weight if total_weight > 0 else 0.0
+            _av = metrics['anomaly_score']
+            if isinstance(_av, bool) or not isinstance(_av, (int, float)) or not _m.isfinite(_av):
+                return 0.0
+            total_score = max(0.0, total_score - float(_av) * 0.1)
+        if total_weight <= 0:
+            return 0.0
+        _score = total_score / total_weight
+        return _score if _m.isfinite(_score) else 0.0
     
     def _determine_quality_level(self, score: float) -> QualityLevel:
         """确定质量等级"""
@@ -741,7 +896,7 @@ class DataQualityMonitor:
             recommendations.append("标准化数据格式和字段映射")
         
         # 基于数据类型的建议
-        if data_type.lower() in ["kline", "ohlc"]:
+        if self._normalize_data_type(data_type) == "kline":
             if metrics.get('accuracy', 1.0) < 0.9:
                 recommendations.append("检查K线数据的OHLC逻辑关系")
         
@@ -775,9 +930,13 @@ class DataQualityMonitor:
             if data_type not in self.quality_history:
                 self.quality_history[data_type] = deque(maxlen=self.max_history_size)
         
+        import math as _m
+        _sc = report.overall_score
+        if isinstance(_sc, bool) or not isinstance(_sc, (int, float)) or not _m.isfinite(_sc):
+            _sc = 0.0
         self.quality_history[data_type].append({
             "timestamp": report.timestamp,
-            "score": report.overall_score,
+            "score": float(_sc),
             "level": report.quality_level.value,
             "metrics": __import__('copy').deepcopy(report.metrics)
         })
@@ -932,22 +1091,29 @@ class DataQualityMonitor:
     
     def get_quality_trends(self, data_type: str = None, days: int = 7) -> Dict[str, Any]:
         """获取质量趋势分析"""
+        if isinstance(days,bool) or not isinstance(days,int) or days<=0 or days>3650:
+            return {"error":"days须1-3650正整数","degraded":True}
         trends = {}
-        cutoff_time = datetime.now() - timedelta(days=days)
+        from datetime import timezone as _tz
+        _now_aware=datetime.now(_tz.utc)
+        cutoff_time = _now_aware - timedelta(days=days)
+        def _in_window(_rec):
+            _ts=_rec.get("timestamp")
+            if not isinstance(_ts,datetime):
+                return False
+            _ts=_ts if _ts.tzinfo else _ts.replace(tzinfo=_tz.utc)
+            return cutoff_time <= _ts <= _now_aware
         
         if data_type:
+            data_type = self._normalize_data_type(data_type)
+            if data_type not in self.quality_history:
+                return {"error":f"未知data_type: {data_type}","degraded":True,"known_types":sorted(self.quality_history)}
             if data_type in self.quality_history:
-                recent_records = [
-                    record for record in self.quality_history[data_type]
-                    if record["timestamp"] >= cutoff_time
-                ]
+                recent_records = [r for r in self.quality_history[data_type] if _in_window(r)]
                 trends[data_type] = self._analyze_trend(recent_records)
         else:
             for dt, history in self.quality_history.items():
-                recent_records = [
-                    record for record in history
-                    if record["timestamp"] >= cutoff_time
-                ]
+                recent_records = [r for r in history if _in_window(r)]
                 trends[dt] = self._analyze_trend(recent_records)
         
         return trends
@@ -957,7 +1123,10 @@ class DataQualityMonitor:
         if not records:
             return {"trend": "no_data", "message": "没有足够的历史数据"}
         
-        scores = [record["score"] for record in records]
+        import math as _m
+        scores = [record["score"] for record in records if isinstance(record.get("score"),(int,float)) and not isinstance(record.get("score"),bool) and _m.isfinite(record["score"])]
+        if not scores:
+            return {"trend":"unevaluated","current_score":None,"average_score":None,"data_points":0}
         
         if len(scores) < 2:
             return {"trend": "insufficient_data", "current_score": scores[0]}

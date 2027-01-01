@@ -53,7 +53,7 @@ class RiskExporter:
             str: 导出文件路径
         """
         try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             filename = f"risk_report_{timestamp}"
 
             if format.lower() == "excel":
@@ -79,8 +79,11 @@ class RiskExporter:
                ('市场风险','market_risk',60.0,'%','high'),('流动性风险','liquidity_risk',40.0,'%','high')]
         rows=[]
         for name,key,thr,unit,kind in specs:
-            try: v=float(risk_report.get(key))
+            _raw=risk_report.get(key)
+            try: v=float(_raw) if not isinstance(_raw,(bool,str)) else None
             except Exception: v=None
+            if v is not None and kind=='high' and v<0: v=None
+            if v is not None and unit=='%' and v>100: v=None
             if v is None or not math.isfinite(v):
                 rows.append([name,'无数据','未知',f'{thr}{unit}','无数据']); continue
             if kind=='high': level,status=('低','正常') if v<=thr*0.7 else ('中等','关注') if v<=thr else ('高','超阈值')
@@ -99,6 +102,11 @@ class RiskExporter:
             output_path = os.path.join(self.output_dir, f"{filename}.xlsx")
             os.makedirs(self.output_dir, exist_ok=True)
 
+            def _xl(v):
+                # 公式注入转义:= + - @ 前缀加单引号,不得成活公式
+                if isinstance(v, str) and v[:1] in ('=', '+', '-', '@', '\t', '\r'):
+                    return "'" + v
+                return v
             wb = openpyxl.Workbook()
             wb.remove(wb.active)  # 删除默认工作表
 
@@ -116,7 +124,7 @@ class RiskExporter:
             # 添加数据到工作表
             for i, row in enumerate(risk_data, start=4):
                 for j, value in enumerate(row, start=1):
-                    cell = ws_overview.cell(row=i, column=j, value=value)
+                    cell = ws_overview.cell(row=i, column=j, value=_xl(value))
                     if i == 4:  # 表头
                         cell.font = Font(bold=True, color="FFFFFF")
                         cell.fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
@@ -132,17 +140,21 @@ class RiskExporter:
             # 创建历史数据工作表（如果有历史数据）
             if 'historical_data' in risk_report:
                 ws_history = wb.create_sheet("历史趋势")
-                history_df = pd.DataFrame(risk_report['historical_data'])
+                _hist = list(risk_report['historical_data'] or [])
+                if len(_hist) > 10000:
+                    logger.warning(f"历史数据{len(_hist)}行超上限,截断10000行导出")
+                    _hist = _hist[:10000]
+                history_df = pd.DataFrame(_hist)
 
                 # 添加表头
                 for c_idx, column in enumerate(history_df.columns, 1):
-                    cell = ws_history.cell(row=1, column=c_idx, value=column)
+                    cell = ws_history.cell(row=1, column=c_idx, value=_xl(column))
                     cell.font = Font(bold=True)
 
                 # 添加数据
                 for r_idx, row in enumerate(history_df.values, 2):
                     for c_idx, value in enumerate(row, 1):
-                        ws_history.cell(row=r_idx, column=c_idx, value=value)
+                        ws_history.cell(row=r_idx, column=c_idx, value=_xl(value))
 
             # 创建告警记录工作表（如果有告警数据）
             if 'alerts' in risk_report:
@@ -151,7 +163,11 @@ class RiskExporter:
                     ["时间", "规则名称", "风险类型", "告警级别", "消息"],
                 ]
 
-                for alert in risk_report['alerts']:
+                _alerts = list(risk_report['alerts'] or [])
+                if len(_alerts) > 10000:
+                    logger.warning(f"告警{len(_alerts)}行超上限,截断10000行导出")
+                    _alerts = _alerts[:10000]
+                for alert in _alerts:
                     alerts_data.append([
                         alert.get('created_at', ''),
                         alert.get('rule_name', ''),
@@ -162,7 +178,7 @@ class RiskExporter:
 
                 for i, row in enumerate(alerts_data, start=1):
                     for j, value in enumerate(row, start=1):
-                        cell = ws_alerts.cell(row=i, column=j, value=value)
+                        cell = ws_alerts.cell(row=i, column=j, value=_xl(value))
                         if i == 1:  # 表头
                             cell.font = Font(bold=True)
 
@@ -316,7 +332,11 @@ class RiskExporter:
                 <div class="alert-section">
                     <h3>风险告警</h3>
                 """
-                for alert in risk_report['alerts']:
+                _alerts = list(risk_report['alerts'] or [])
+                if len(_alerts) > 10000:
+                    logger.warning(f"告警{len(_alerts)}行超上限,截断10000行导出")
+                    _alerts = _alerts[:10000]
+                for alert in _alerts:
                     import html as _html; html_content += f'<div class="alert-item">• {_html.escape(str(alert.get("message", "")))}</div>'
                 html_content += "</div>"
 
@@ -379,7 +399,10 @@ class RiskExporter:
             # 添加风险指标柱状图
             _pairs = [('VaR(95%)','var_95'), ('最大回撤','max_drawdown'), ('波动率','volatility'),
                       ('夏普比率','sharpe_ratio'), ('Beta系数','beta')]
-            _present = [(n, risk_report[k]) for n, k in _pairs if risk_report.get(k) is not None]
+            import math as _m
+            _present = [(n, float(risk_report[k])) for n, k in _pairs
+                        if isinstance(risk_report.get(k),(int,float)) and not isinstance(risk_report.get(k),bool)
+                        and _m.isfinite(risk_report[k]) and not (k in ('var_95','max_drawdown','volatility') and not (0<=risk_report[k]<=100))]
             indicators = [n for n, _ in _present]  # 缺失不画0风险
             values = [v for _, v in _present]
 

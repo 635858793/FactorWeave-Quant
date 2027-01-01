@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Type, Union
 from .types import BaseEvent, EventPriority, EventFilter, RealtimeDataEvent, TickDataEvent, OrderBookEvent
+from core.bool_parsing import strict_bool
 
 Event = BaseEvent
 
@@ -72,6 +73,15 @@ class EventBus:
         self._lock = Lock()
         self._stats_lock = Lock()  # R238-P1-2: 统计专用锁 (R100-F "锁独立" 铁律), 禁止与其他锁嵌套
 
+        async_execution = strict_bool(async_execution)
+        enable_history = strict_bool(enable_history)
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or not (1 <= max_workers <= 256):
+            raise ValueError(f"max_workers 非法: {max_workers!r}")
+        if isinstance(deduplication_window, bool) or not isinstance(deduplication_window, (int, float)) or not (0 <= deduplication_window <= 3600):
+            raise ValueError(f"deduplication_window 非法: {deduplication_window!r}")
+        if isinstance(max_history_size, bool) or not isinstance(max_history_size, int) or not (0 <= max_history_size <= 100000):
+            raise ValueError(f"max_history_size 非法: {max_history_size!r}")
+        self._disposed = False
         self._async_execution = async_execution
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers) if async_execution else None
@@ -121,13 +131,15 @@ class EventBus:
             key_parts = [event_name]
             for k, v in sorted(kwargs.items()):
                 if isinstance(v, (str, int, float, bool, type(None))):
-                    key_parts.append(f"{k}={v}")
+                    # 类型标签:1/'1'/None/'None' 不得同键误吞不同事件
+                    key_parts.append(f"{k}={type(v).__name__}:{v!r}")
                 elif hasattr(v, 'shape'):
                     try:
                         import hashlib as _h
-                        _cols=tuple(getattr(v,'columns',[])); _idx=(str(v.index[0]),str(v.index[-1])) if len(v) else ()
-                        _fp=_h.sha256(repr((_cols,_idx)).encode()).hexdigest()[:12]
-                    except Exception: _fp='?'
+                        import pandas as _pd
+                        _fp=_h.sha256(_pd.util.hash_pandas_object(v, index=True).values.tobytes()).hexdigest()[:16]
+                    except Exception:
+                        import uuid as _u; _fp='uniq-'+_u.uuid4().hex[:12]  # 算不出指纹不去重,不碰撞
                     key_parts.append(f"{k}=DataFrame({v.shape},{_fp})")
                 else:
                     try:
@@ -249,13 +261,16 @@ class EventBus:
         return event_filter.matches(event)
 
     def _handle_async_task_exception(self, future):
-        """处理异步任务的异常回调"""
+        """处理异步任务的完成回调:成功才计 handled,失败计 errors。"""
         try:
+            if future.cancelled():
+                self._increment_stat('errors')
+                return
             if future.exception():
                 exc = future.exception()
                 logger.error(f"Async event handler failed: {exc}")
-                self._stats['errors'] += 1
-                
+                self._increment_stat('errors')
+
                 if self._error_recursion_depth < self._max_error_recursion:
                     try:
                         self._error_recursion_depth += 1
@@ -269,13 +284,17 @@ class EventBus:
                         logger.error(f"Failed to publish error event: {inner_e}")
                     finally:
                         self._error_recursion_depth = max(0, self._error_recursion_depth - 1)
+            else:
+                self._increment_stat('events_handled')
         except Exception as e:
             logger.error(f"Error in async task exception handler: {e}")
 
     def _handle_threadpool_exception(self, future):
-        """处理线程池任务的异常回调"""
+        """处理线程池任务的完成回调:成功才计 handled,失败计 errors。"""
         try:
             exc = future.exception()
+            if not exc:
+                self._increment_stat('events_handled')
             if exc:
                 logger.error(f"Threadpool event handler failed: {exc}")
                 self._increment_stat('errors')
@@ -340,24 +359,21 @@ class EventBus:
         return removed
 
     def _execute_handler(self, handler: Callable, event: BaseEvent) -> None:
-        """在线程池中执行事件处理器"""
+        """在线程池中执行事件处理器。
+
+        签名判定与调用分离:handler 内部 TypeError 不得被误判签名不兼容
+        而重跑(副作用双执行);异常上抛由 future 回调计 errors。
+        """
         try:
-            sig = inspect.signature(handler)
-            params = list(sig.parameters.values())
-            
-            if not params:
-                handler()
-            elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-                handler(**getattr(event, '__dict__', {}))
-            else:
-                handler(event)
-        except (ValueError, TypeError) as e:
-            try:
-                handler(event)
-            except Exception as fallback_error:
-                logger.error(f"Error executing event handler: {fallback_error}")
-        except Exception as e:
-            logger.error(f"Error executing event handler: {e}")
+            params = list(inspect.signature(handler).parameters.values())
+        except (ValueError, TypeError):
+            params = None
+        if params is not None and not params:
+            handler()
+        elif params is not None and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            handler(**getattr(event, '__dict__', {}))
+        else:
+            handler(event)
 
     def _increment_stat(self, key: str) -> None:
         """线程安全递增统计计数 (R238-P1-2: 全部统计写点统一归 _stats_lock 域).
@@ -414,6 +430,8 @@ class EventBus:
             priority: 处理器优先级（数值越小优先级越高）
             event_filter: 事件过滤器
         """
+        if getattr(self, '_disposed', False):
+            raise RuntimeError("EventBus 已 dispose,拒绝订阅复活")
         with self._lock:
             if isinstance(event_type, str):
                 event_name = event_type
@@ -448,6 +466,8 @@ class EventBus:
             handler: 事件处理器
             priority: 优先级
         """
+        if getattr(self, '_disposed', False):
+            raise RuntimeError("EventBus 已 dispose,拒绝订阅复活")
         with self._lock:
             handler_wrapper = SimpleEventHandler(
                 handler, getattr(handler, '__name__', str(handler)), priority)
@@ -473,18 +493,18 @@ class EventBus:
                 event_name = event_type.__name__
 
             if event_name in self._handlers:
-                original_count = len(self._handlers[event_name])
-                self._handlers[event_name] = [
-                    h for h in self._handlers[event_name]
-                    if h.handler != handler
-                ]
-
+                # 只删一份订阅:同函数被多组件订阅时一次退订不串删全部
+                for _i, _h in enumerate(self._handlers[event_name]):
+                    if _h.handler == handler:
+                        del self._handlers[event_name][_i]
+                        break
+                else:
+                    return False
                 if not self._handlers[event_name]:
                     del self._handlers[event_name]
-
                 handler_name = getattr(handler, '__name__', str(handler))
                 logger.debug(f"Unsubscribed {handler_name} from {event_name}")
-                return len(self._handlers.get(event_name, [])) < original_count
+                return True
 
             return False
 
@@ -499,12 +519,12 @@ class EventBus:
             是否成功取消订阅
         """
         with self._lock:
-            original_count = len(self._global_handlers)
-            self._global_handlers = [
-                h for h in self._global_handlers
-                if h.handler != handler
-            ]
-            removed = len(self._global_handlers) < original_count
+            removed = False
+            for _i, _h in enumerate(self._global_handlers):
+                if _h.handler == handler:
+                    del self._global_handlers[_i]
+                    removed = True
+                    break
             if removed:
                 handler_name = getattr(handler, '__name__', str(handler))
                 logger.debug(f"Unsubscribed {handler_name} from all events")
@@ -518,6 +538,9 @@ class EventBus:
             event: 事件实例或事件名称字符串
             **kwargs: 事件参数（当event为字符串时使用）
         """
+        if getattr(self, '_disposed', False):
+            return {'published': False, 'deduplicated': False, 'handlers': 0,
+                    'handled': 0, 'errors': 1, 'async_pending': 0, 'disposed': True}
         event_key = self._get_event_key(event, **kwargs)
         if self._should_deduplicate(event_key):
             # _should_deduplicate 命中时内部已自增 events_deduplicated，
@@ -577,12 +600,14 @@ class EventBus:
         _handled = 0
         _errors = 0
         _async_pending = 0
+        _attempted = 0
         for handler_wrapper in handlers_to_execute:
             if not handler_wrapper.alive:
                 continue
             if event_filter and not self._filter_event(event_obj, event_filter):
                 continue
-
+            _attempted += 1
+            _inline_done = False
             try:
                 if asyncio.iscoroutinefunction(handler_wrapper.handler):
                     try:
@@ -598,6 +623,7 @@ class EventBus:
                             fut.add_done_callback(self._handle_threadpool_exception)
                         else:
                             asyncio.run(handler_wrapper.handler(event_obj))
+                            _inline_done = True  # 内联真执行完,非 pending
                 elif self._async_execution and self._executor:
                     future = self._executor.submit(self._execute_handler, handler_wrapper.handler, event_obj)
                     future.add_done_callback(self._handle_threadpool_exception)
@@ -624,11 +650,10 @@ class EventBus:
                     else:
                         handler_wrapper.handler(event_obj)
 
-                # R238-P1-2: 统计写点归 _stats_lock 域
-                self._increment_stat('events_handled')
-                if asyncio.iscoroutinefunction(handler_wrapper.handler) or (self._async_execution and self._executor):
-                    _async_pending += 1  # 已投递未完成,不冒充已处理
+                if not _inline_done and (asyncio.iscoroutinefunction(handler_wrapper.handler) or (self._async_execution and self._executor)):
+                    _async_pending += 1  # 已投递未完成,handled 由完成回调计
                 else:
+                    self._increment_stat('events_handled')
                     _handled += 1
 
             except Exception as e:
@@ -660,7 +685,7 @@ class EventBus:
             self.cleanup_orphan_handlers()
             self._cleanup_completed_futures()
         return {'published': True, 'deduplicated': False,
-                'handlers': len(handlers_to_execute), 'handled': _handled,
+                'handlers': _attempted, 'handled': _handled,
                 'errors': _errors, 'async_pending': _async_pending}
 
     def publish_with_filter(self, event: BaseEvent, event_filter: EventFilter) -> None:
@@ -771,7 +796,8 @@ class EventBus:
             }
 
     def dispose(self) -> None:
-        """释放资源"""
+        """释放资源(终态:dispose 后订阅抛错、publish 报 disposed)"""
+        self._disposed = True
         try:
             if self._async_execution:
                 self.wait_for_completion(timeout=5.0)
@@ -812,38 +838,33 @@ class EventBus:
         return f"EventBus(handlers={len(self)}, async={self._async_execution}, history={self._enable_history})"
 
 _global_event_bus: Optional[EventBus] = None
+_named_event_buses: Dict[str, EventBus] = {}
 _bus_lock = threading.Lock()
 
 def get_event_bus(name: str = "default", async_execution: bool = False, max_workers: int = 4) -> EventBus:
-    """
-    获取事件总线实例
-
-    Args:
-        name: 事件总线名称
-        async_execution: 是否启用异步执行（默认False，同步模式保证UI更新顺序）
-        max_workers: 异步执行时的最大工作线程数
-
-    Returns:
-        事件总线实例
-    """
+    """获取命名事件总线:不同 name 不同 bus;已 dispose 的重建;
+    同名配置不一致抛错,不静默忽略 async/max_workers。"""
     global _global_event_bus
-
+    async_execution = strict_bool(async_execution)
     with _bus_lock:
-        if _global_event_bus is None:
-            _global_event_bus = EventBus(
-                async_execution=async_execution,
-                max_workers=max_workers
-            )
-        return _global_event_bus
+        bus = _named_event_buses.get(name)
+        if bus is not None and getattr(bus, '_disposed', False):
+            bus = None
+            _named_event_buses.pop(name, None)
+        if bus is None:
+            bus = EventBus(async_execution=async_execution, max_workers=max_workers)
+            _named_event_buses[name] = bus
+        elif bus._async_execution != async_execution:
+            raise ValueError(
+                f"EventBus {name!r} 已以 async={bus._async_execution} 创建,"
+                f"与请求 async={async_execution} 不一致")
+        if name == "default":
+            _global_event_bus = bus
+        return bus
 
 def set_event_bus(event_bus: EventBus) -> None:
-    """
-    设置全局事件总线
-
-    Args:
-        event_bus: 事件总线实例
-    """
+    """设置默认全局事件总线。"""
     global _global_event_bus
-
     with _bus_lock:
         _global_event_bus = event_bus
+        _named_event_buses["default"] = event_bus

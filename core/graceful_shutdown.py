@@ -40,7 +40,10 @@ class GracefulShutdownManager:
         """
         if name is None:
             name = getattr(handler, '__name__', str(handler))
-
+        if self._is_shutting_down:
+            logger.warning(f"已关闭后注册清理处理器,立即执行: {name}")
+            handler()
+            return
         self._cleanup_handlers.append((name, handler))
         logger.debug(f"注册清理处理器: {name}")
 

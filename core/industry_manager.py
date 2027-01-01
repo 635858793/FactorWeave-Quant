@@ -818,7 +818,7 @@ class IndustryManager(QObject):
         Returns:
             支持的数据源列表
         """
-        return ["eastmoney", "sina", "tencent", "sse", "szse", "bse"]
+        return ["eastmoney"]  # 真实现仅东财+交易所fallback,不宣称未接源
 
     def export_industry_data(self, file_path: str) -> bool:
         """导出行业数据

@@ -16,6 +16,7 @@
 """
 
 import asyncio
+import math
 import json
 import os
 import threading
@@ -162,9 +163,11 @@ class TaskScheduler:
         self.dependency_graph: Dict[str, Set[str]] = defaultdict(set)
         self.reverse_dependency_graph: Dict[str, Set[str]] = defaultdict(set)
         self.completed_tasks: Set[str] = set()
+        self._tasks: Dict[str, AsyncTask] = {}
 
     def add_task(self, task: AsyncTask):
         """添加任务到调度队列"""
+        self._tasks[task.metadata.task_id] = task
         # 检查依赖关系
         if task.metadata.dependencies:
             for dep_id in task.metadata.dependencies:
@@ -193,9 +196,12 @@ class TaskScheduler:
         # 检查依赖此任务的其他任务
         dependent_tasks = self.reverse_dependency_graph.get(task_id, set())
         for dependent_id in dependent_tasks:
-            # 这里需要从任务存储中获取任务实例
-            # 简化实现，实际需要维护任务ID到任务实例的映射
-            pass
+            dep_task = self._tasks.get(dependent_id)
+            if dep_task is None or dep_task.status != TaskStatus.PENDING:
+                continue
+            if self._can_schedule(dep_task):
+                self.priority_queues[dep_task.metadata.priority].append(dep_task)
+                dep_task.status = TaskStatus.QUEUED
 
     def _can_schedule(self, task: AsyncTask) -> bool:
         """检查任务是否可以调度"""
@@ -224,10 +230,22 @@ class ResourceManager:
         }
 
         self.resource_allocations: Dict[str, ResourceRequirement] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+
+    @staticmethod
+    def _requirements_valid(requirements) -> bool:
+        try:
+            vals = [requirements.cpu_cores, requirements.memory_mb, requirements.disk_mb,
+                    requirements.network_mbps, requirements.gpu_memory_mb]
+        except AttributeError:
+            return False
+        return all(not isinstance(v, bool) and isinstance(v, (int, float))
+                   and math.isfinite(v) and v >= 0 for v in vals)
 
     def can_allocate(self, requirements: ResourceRequirement) -> bool:
         """检查是否可以分配资源"""
+        if not self._requirements_valid(requirements):
+            return False
         with self.lock:
             return (
                 self.allocated_resources[ResourceType.CPU] + requirements.cpu_cores <= self.available_resources[ResourceType.CPU] and
@@ -446,15 +464,16 @@ class EnhancedAsyncManager:
             enable_monitoring: 是否启用监控
             db_path: 数据库路径
         """
+        from core.bool_parsing import strict_bool
         self.max_workers = max_workers
-        self.enable_persistence = enable_persistence
-        self.enable_monitoring = enable_monitoring
+        self.enable_persistence = strict_bool(enable_persistence)
+        self.enable_monitoring = strict_bool(enable_monitoring)
 
         # 核心组件
         self.scheduler = TaskScheduler()
         self.resource_manager = ResourceManager()
-        self.persistence = TaskPersistence(db_path) if enable_persistence else None
-        self.event_bus = get_event_bus() if enable_monitoring else None
+        self.persistence = TaskPersistence(db_path) if self.enable_persistence else None
+        self.event_bus = get_event_bus() if self.enable_monitoring else None
 
         # 执行器
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -768,6 +787,8 @@ class EnhancedAsyncManager:
                     tags: Dict[str, Any] = None,
                     **kwargs) -> str:
         """提交任务"""
+        if self.shutdown_event.is_set() or not self.running:
+            raise RuntimeError("异步任务管理器已关停,拒绝提交任务")
 
         # 创建任务元数据
         metadata = TaskMetadata(

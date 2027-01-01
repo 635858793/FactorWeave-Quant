@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
+from ._common import validated_copy
 
 # 尝试导入TA-Lib
 try:
@@ -30,9 +31,9 @@ def calculate_ma(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
     返回:
         DataFrame: 添加了MA列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['close'])
     try:
-        close = df['close']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             result['MA'] = pd.Series(
@@ -44,7 +45,7 @@ def calculate_ma(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['MA'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['MA'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -61,9 +62,9 @@ def calculate_bbands(df: pd.DataFrame, timeperiod: int = 20, nbdevup: float = 2.
     返回:
         DataFrame: 添加了BBUpper、BBMiddle、BBLower列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['close'])
     try:
-        close = df['close']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             upper, middle, lower = talib.BBANDS(
@@ -89,7 +90,7 @@ def calculate_bbands(df: pd.DataFrame, timeperiod: int = 20, nbdevup: float = 2.
     except Exception as e:
         # 返回全NaN
         for col in ['BBUpper', 'BBMiddle', 'BBLower']:
-            result[col] = pd.Series([float('nan')] * len(df), index=df.index)
+            result[col] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -104,12 +105,12 @@ def calculate_adx(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了ADX列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close'])
     try:
         EPSILON = 1e-10
-        high = df['high']
-        low = df['low']
-        close = df['close']
+        high = result['high']
+        low = result['low']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             # 使用TA-Lib计算ADX
@@ -138,21 +139,23 @@ def calculate_adx(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
             minus_dm = pd.Series(minus_dm, index=close.index)
 
             plus_dm_smooth = plus_dm.ewm(alpha=1.0/timeperiod, adjust=False).mean()
-            plus_di = 100 * (plus_dm_smooth / atr.replace(0, np.nan)).fillna(0)
+            plus_di = 100 * (plus_dm_smooth / atr.replace(0, np.nan))
             minus_dm_smooth = minus_dm.ewm(alpha=1.0/timeperiod, adjust=False).mean()
-            minus_di = 100 * (minus_dm_smooth / atr.replace(0, np.nan)).fillna(0)
+            minus_di = 100 * (minus_dm_smooth / atr.replace(0, np.nan))
 
             denom = plus_di + minus_di
             denom_safe = denom.replace(0, np.nan)
-            dx = 100 * abs(plus_di - minus_di) / denom_safe
-            dx = dx.fillna(0)
+            dx = 100 * abs(plus_di - minus_di) / denom_safe  # 平盘 denom=0 -> NaN 未评估,不假零
 
             _adx = dx.ewm(alpha=1.0/timeperiod, adjust=False).mean()
             _adx.iloc[:2*timeperiod-1] = float('nan')  # warmup parity with TA-Lib
             result['ADX'] = _adx
-
+        _flat = (result['high'] == result['low']) & (result['close'] == result['high'])
+        if len(result) and bool(_flat.all()):
+            result['ADX'] = pd.Series([float('nan')] * len(result), index=result.index)
+            result.attrs['indicator_status'] = {'ADX': 'not_evaluated_flat'}
     except Exception as e:
         # 返回全NaN
-        result['ADX'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['ADX'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result

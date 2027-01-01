@@ -47,11 +47,19 @@ class DataAccess:
 
         # 连接状态
         self._connected = False
+        self._explicitly_disconnected = False
         
         # 初始化logger
         self.logger = logger.bind(module=self.__class__.__name__)
+    def _ensure_connected(self):
+        if getattr(self,'_explicitly_disconnected',False):
+            raise RuntimeError('data_access_disconnected')
+        if not self.is_connected():
+            if not self.connect():
+                raise RuntimeError('data_access_connect_failed')
     def connect(self) -> bool:
         """连接所有数据源"""
+        self._explicitly_disconnected = False
         try:
             stock_connected = self.stock_repo.connect()
             kline_connected = self.kline_repo.connect()
@@ -78,14 +86,20 @@ class DataAccess:
                 _r=_repo.disconnect()
                 if _r is False or (isinstance(_r,(int,float)) and _r<0): raise RuntimeError(f'disconnect {_r}')
             except Exception as e: _errors.append(f"{_name}:{e}")
+        self._explicitly_disconnected = True
+        self._connected = False
         if _errors:
             self.logger.error(f"Data access disconnect未完成: {_errors}"); return False
-        self._connected = False
         self.logger.info("Data access layer disconnected"); return True
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self._connected
+        if getattr(self,'_explicitly_disconnected',False):
+            return False
+        _flags=[]
+        for _r in (self.stock_repo,self.kline_repo,self.market_repo):
+            _v=getattr(_r,'_connected',None)
+            if isinstance(_v,bool): _flags.append(_v)
+        return bool(self._connected and (all(_flags) if _flags else True))
 
     # 股票相关方法
     def get_stock_info(self, stock_code: str) -> Optional[StockInfo]:
@@ -98,8 +112,7 @@ class DataAccess:
         Returns:
             股票信息对象或None
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         return self.stock_repo.get_stock_info(stock_code)
 
@@ -113,8 +126,7 @@ class DataAccess:
         Returns:
             股票信息列表
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         _r = self.stock_repo.get_stock_list(market)
         self.last_stock_list_error = getattr(self.stock_repo,'last_stock_list_error',None)
@@ -131,8 +143,7 @@ class DataAccess:
         Returns:
             匹配的股票信息列表
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         _r = self.stock_repo.search_stocks(keyword)
         self.last_search_error = getattr(self.stock_repo,'last_search_error',None)
@@ -158,8 +169,7 @@ class DataAccess:
         Returns:
             K线数据对象或None
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         from .models import QueryParams as QP
         if isinstance(stock_code, QP):
@@ -186,8 +196,7 @@ class DataAccess:
         Returns:
             最新价格或None
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         return self.kline_repo.get_latest_price(stock_code)
 
@@ -212,6 +221,7 @@ class DataAccess:
             asset_type=asset_type
         )
         try:
+            self._ensure_connected()
             kline_data = self.kline_repo.get_kline_data(params)
         except Exception as e:
             _df=pd.DataFrame(); _df.attrs['error']=str(e); return _df
@@ -231,8 +241,7 @@ class DataAccess:
         Returns:
             市场数据对象或None
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         return self.market_repo.get_market_data(index_code, date)
 
@@ -243,8 +252,7 @@ class DataAccess:
         Returns:
             指数代码列表
         """
-        if not self._connected:
-            self.connect()
+        self._ensure_connected()
 
         return self.market_repo.get_market_indices()
 
@@ -266,8 +274,7 @@ class DataAccess:
                 - list_date: 上市日期（YYYYMMDD格式）
         """
         try:
-            if not self._connected:
-                self.connect()
+            self._ensure_connected()
 
             # 优先使用UniPluginDataManager获取基本面数据
             if self.uni_plugin_manager:

@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
+from ._common import validated_copy
 
 # 尝试导入TA-Lib
 try:
@@ -22,10 +23,10 @@ except ImportError:
 def calculate_macd(df: pd.DataFrame, fastperiod: int = 12, slowperiod: int = 26, signalperiod: int = 9) -> pd.DataFrame:
     """MACD via the single source (core.indicators.indicators_algorithm):
     recursive EMA, histogram = 2*(DIF-DEA) with or without TA-Lib."""
-    result = df.copy()
+    result = validated_copy(df, ['close'])
     try:
         from core.indicators.indicators_algorithm import calc_macd
-        dif, dea, hist = calc_macd(df['close'].astype('float64'),
+        dif, dea, hist = calc_macd(result['close'].astype('float64'),
                                    fast=fastperiod, slow=slowperiod,
                                    signal=signalperiod)
         result['MACD'] = dif.values
@@ -33,20 +34,20 @@ def calculate_macd(df: pd.DataFrame, fastperiod: int = 12, slowperiod: int = 26,
         result['MACDHist'] = hist.values
     except Exception:
         for col in ['MACD', 'MACDSignal', 'MACDHist']:
-            result[col] = pd.Series([float('nan')] * len(df), index=df.index)
+            result[col] = pd.Series([float('nan')] * len(result), index=result.index)
     return result
 
 def calculate_rsi(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     """RSI via the single Wilder source: warmup NaN, flat -> 50,
     all-gain -> 100 (the old fallback returned NaN for all-gain/flat
     because avg_loss 0 was replaced with NaN)."""
-    result = df.copy()
+    result = validated_copy(df, ['close'])
     try:
         from core.indicators.indicators_algorithm import calc_rsi
-        result['RSI'] = calc_rsi(df['close'].astype('float64'),
+        result['RSI'] = calc_rsi(result['close'].astype('float64'),
                                  n=timeperiod).values
     except Exception:
-        result['RSI'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['RSI'] = pd.Series([float('nan')] * len(result), index=result.index)
     return result
 
 def calculate_kdj(df: pd.DataFrame, fastk_period: int = 9, slowk_period: int = 3, slowd_period: int = 3) -> pd.DataFrame:
@@ -63,7 +64,8 @@ def calculate_kdj(df: pd.DataFrame, fastk_period: int = 9, slowk_period: int = 3
         DataFrame: 添加了K、D、J列的DataFrame
     """
     from core.indicators.indicators_algorithm import calc_kdj_dataframe
-    return calc_kdj_dataframe(df, n=fastk_period, m1=slowk_period, m2=slowd_period)
+    return calc_kdj_dataframe(validated_copy(df, ['high', 'low', 'close']),
+                              n=fastk_period, m1=slowk_period, m2=slowd_period)
 
 def calculate_cci(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     """
@@ -76,11 +78,11 @@ def calculate_cci(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了CCI列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
+        high = result['high']
+        low = result['low']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             cci = talib.CCI(high.values, low.values,
@@ -101,7 +103,7 @@ def calculate_cci(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
 
     except Exception as e:
         # 返回全NaN
-        result['CCI'] = pd.Series([float('nan')] * len(df), index=df.index)
+        result['CCI'] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result
 
@@ -121,11 +123,11 @@ def calculate_stoch(df: pd.DataFrame, fastk_period: int = 5, slowk_period: int =
     返回:
         DataFrame: 添加了SlowK、SlowD列的DataFrame
     """
-    result = df.copy()
+    result = validated_copy(df, ['high','low','close'])
     try:
-        high = df['high']
-        low = df['low']
-        close = df['close']
+        high = result['high']
+        low = result['low']
+        close = result['close']
 
         if TALIB_AVAILABLE:
             slowk, slowd = talib.STOCH(
@@ -171,6 +173,6 @@ def calculate_stoch(df: pd.DataFrame, fastk_period: int = 5, slowk_period: int =
     except Exception as e:
         # 返回全NaN
         for col in ['SlowK', 'SlowD']:
-            result[col] = pd.Series([float('nan')] * len(df), index=df.index)
+            result[col] = pd.Series([float('nan')] * len(result), index=result.index)
 
     return result

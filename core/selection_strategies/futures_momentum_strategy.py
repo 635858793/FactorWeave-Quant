@@ -103,6 +103,9 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
                     "total_assets": len(fundamental_data_list),
                     "filtered_assets": len(filtered_scores),
                     "selected_assets": len(selected_assets),
+                    "failed_assets": len(getattr(self,'last_failed_scores',[])),
+                    "failed_symbols": list(getattr(self,'last_failed_scores',[])),
+                    "degraded": bool(getattr(self,'last_failed_scores',[])),
                     "liquidity_weight": self._liquidity_weight,
                     "supply_demand_weight": self._supply_demand_weight,
                     "sentiment_weight": self._sentiment_weight
@@ -129,8 +132,8 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否有效
         """
-        if criteria.asset_type != AssetType.FUTURES:
-            logger.error(f"资产类型不匹配: 期望{AssetType.FUTURES.value}, 实际{criteria.asset_type.value}")
+        if criteria is None or getattr(criteria,'asset_type',None) != AssetType.FUTURES:
+            logger.error(f"资产类型不匹配: 期望{AssetType.FUTURES.value}, 实际{getattr(getattr(criteria,'asset_type',None),'value',None)}")
             return False
 
         if criteria.strategy_type != StrategyType.MOMENTUM:
@@ -145,6 +148,10 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
+        if not SelectionStrategyBase.validate_criteria(self, criteria):
+            return False
+        if criteria.custom_params and not self._validate_custom_criteria(criteria.custom_params, {'min_volume','min_open_interest','min_basis','max_basis','max_inventory','min_supply_demand_ratio','max_supply_demand_ratio'}):
+            return False
         return True
 
     def get_description(self) -> str:
@@ -218,6 +225,8 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
         Returns:
             bool: 是否符合标准
         """
+        if not self._validate_custom_criteria(custom_criteria, {'min_volume','min_open_interest','min_basis','max_basis','max_inventory','min_supply_demand_ratio','max_supply_demand_ratio'}):
+            return False
         indicators = fundamental_data.get_key_indicators()
 
         if 'min_open_interest' in custom_criteria:

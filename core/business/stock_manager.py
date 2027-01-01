@@ -9,6 +9,7 @@ from loguru import logger
 - 自选股管理
 """
 
+import copy
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 
@@ -27,6 +28,22 @@ class StockManager:
         self.last_favorites_error = None
         self.last_industries_error = None
         self.logger = logger.bind(module=self.__class__.__name__)
+
+    def _verified_copy(self, stock_info, expected_code=None):
+        """身份互核+深拷贝:is_favorite 只写副本,不污染共享对象;串号返 None"""
+        if stock_info is None:
+            return None
+        code = getattr(stock_info, 'code', None)
+        if not isinstance(code, str) or not code.strip():
+            self.logger.error(f"股票信息缺身份 code: {stock_info!r}")
+            return None
+        if expected_code is not None and code.strip() != str(expected_code).strip():
+            self.logger.error(f"股票身份串号: 请求 {expected_code!r} 返回 {code!r},拒绝")
+            return None
+        cp = copy.deepcopy(stock_info)
+        cp.is_favorite = code.strip() in self._favorites
+        return cp
+
     def get_stock_info(self, stock_code: str) -> Optional[StockInfo]:
         """
         获取股票基本信息
@@ -38,11 +55,10 @@ class StockManager:
             股票信息对象，如果不存在返回None
         """
         try:
-            stock_info = self.data_access.get_stock_info(stock_code)
-            if stock_info:
-                # 添加自选股标记
-                stock_info.is_favorite = stock_code in self._favorites
-            return stock_info
+            if not isinstance(stock_code, str) or not stock_code.strip():
+                return None
+            stock_info = self.data_access.get_stock_info(stock_code.strip())
+            return self._verified_copy(stock_info, stock_code.strip())
         except Exception as e:
             self.logger.error(
                 f"Failed to get stock info for {stock_code}: {e}")
@@ -65,15 +81,9 @@ class StockManager:
             self.last_stock_list_error = getattr(self.data_access,'last_stock_list_error',None)
             self.last_stock_list_partial = getattr(self.data_access,'last_stock_list_partial',False)
 
-            # 行业筛选
             if industry:
-                stock_list = [s for s in stock_list if s.industry == industry]
-
-            # 添加自选股标记
-            for stock in stock_list:
-                stock.is_favorite = stock.code in self._favorites
-
-            return stock_list
+                stock_list = [s for s in stock_list if getattr(s, 'industry', None) == industry]
+            return [cp for cp in (self._verified_copy(s) for s in stock_list) if cp is not None]
         except Exception as e:
             self.logger.error(f"Failed to get stock list: {e}")
             self.last_stock_list_error = str(e)
@@ -97,11 +107,7 @@ class StockManager:
             # 限制返回数量
             stock_list = stock_list[:limit] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else []
 
-            # 添加自选股标记
-            for stock in stock_list:
-                stock.is_favorite = stock.code in self._favorites
-
-            return stock_list
+            return [cp for cp in (self._verified_copy(s) for s in stock_list) if cp is not None]
         except Exception as e:
             self.logger.error(
                 f"Failed to search stocks with keyword '{keyword}': {e}")
@@ -119,13 +125,14 @@ class StockManager:
             是否添加成功
         """
         try:
-            # 验证股票是否存在
-            stock_info = self.data_access.get_stock_info(stock_code)
-            if not stock_info:
-                self.logger.warning(
-                    f"Stock {stock_code} not found, cannot add to favorites")
+            if not isinstance(stock_code, str) or not stock_code.strip():
                 return False
-
+            stock_code = stock_code.strip()
+            stock_info = self.data_access.get_stock_info(stock_code)
+            if self._verified_copy(stock_info, stock_code) is None:
+                self.logger.warning(
+                    f"Stock {stock_code} not found or identity mismatch, cannot add to favorites")
+                return False
             self._favorites.add(stock_code)
             self.logger.info(f"Added {stock_code} to favorites")
             return True
@@ -174,9 +181,10 @@ class StockManager:
                     _errors.append(stock_code); _missing.append(stock_code)
                     self.last_favorites_error = str(e)
                     continue
-                if stock_info:
-                    stock_info.is_favorite = True
-                    favorites_list.append(stock_info)
+                _cp = self._verified_copy(stock_info, stock_code)
+                if _cp is not None:
+                    _cp.is_favorite = True
+                    favorites_list.append(_cp)
                 else:
                     _missing.append(stock_code)
             self.last_favorites_missing = _missing
@@ -254,8 +262,10 @@ class StockManager:
             是否有效
         """
         try:
-            stock_info = self.data_access.get_stock_info(stock_code)
-            return stock_info is not None
+            if not isinstance(stock_code, str) or not stock_code.strip():
+                return False
+            stock_info = self.data_access.get_stock_info(stock_code.strip())
+            return self._verified_copy(stock_info, stock_code.strip()) is not None
         except Exception as e:
             self.logger.error(
                 f"Failed to validate stock code {stock_code}: {e}")

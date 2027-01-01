@@ -486,6 +486,7 @@ def calculate_sma_with_cache(prices: 'np.ndarray', period: int = 20, use_cache: 
     Returns:
         移动平均数组
     """
+    from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
     if use_cache:
         cache_key = _get_cache_key(prices, 'sma', {'period': period})
         cached_result = _get_from_cache(cache_key)
@@ -510,6 +511,7 @@ def calculate_rsi_with_cache(prices: 'np.ndarray', period: int = 14, use_cache: 
     Returns:
         RSI数组
     """
+    from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
     if use_cache:
         cache_key = _get_cache_key(prices, 'rsi', {'period': period})
         cached_result = _get_from_cache(cache_key)
@@ -536,6 +538,7 @@ def calculate_macd_with_cache(prices: 'np.ndarray', fast_period: int = 12, slow_
     Returns:
         (MACD, Signal, Histogram)
     """
+    from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
     if use_cache:
         cache_key = _get_cache_key(prices, 'macd', {'fast': fast_period, 'slow': slow_period, 'signal': signal_period})
         cached_result = _get_from_cache(cache_key)

@@ -18,6 +18,81 @@ import pandas as pd
 import json
 
 # 导入统一的数据质量模型
+
+import math as _math
+import copy as _copy
+from datetime import timedelta as _timedelta
+
+def _num_ok(value):
+    """有限非bool数值(Decimal/int/float/numpy)返回float,否则None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    if isinstance(value, (int, float)):
+        return float(value) if _math.isfinite(value) else None
+    if type(value).__module__.startswith('numpy') and type(value).__name__ not in ('bool_', 'bool'):
+        try:
+            _f = float(value)
+            return _f if _math.isfinite(_f) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+def _req_num(obj, name, *, min_value=None, positive=False, max_value=None):
+    _v = getattr(obj, name)
+    _f = _num_ok(_v)
+    if _f is None:
+        raise ValueError(f"{name}须有限非bool数值: {_v!r}")
+    if positive and _f <= 0:
+        raise ValueError(f"{name}须为正数: {_v!r}")
+    if min_value is not None and _f < min_value:
+        raise ValueError(f"{name}不得小于{min_value}: {_v!r}")
+    if max_value is not None and _f > max_value:
+        raise ValueError(f"{name}不得大于{max_value}: {_v!r}")
+    return _f
+
+def _opt_num(obj, name, *, min_value=None, positive=False, max_value=None):
+    if getattr(obj, name) is None:
+        return None
+    return _req_num(obj, name, min_value=min_value, positive=positive, max_value=max_value)
+
+def _req_str(obj, name):
+    _v = getattr(obj, name)
+    if not isinstance(_v, str) or not _v.strip():
+        raise ValueError(f"{name}须非空字符串: {_v!r}")
+    setattr(obj, name, _v.strip())
+
+def _opt_int(obj, name, *, min_value=0):
+    _v = getattr(obj, name)
+    if _v is None:
+        return None
+    if isinstance(_v, bool) or not isinstance(_v, int) or _v < min_value:
+        raise ValueError(f"{name}须非负整数: {_v!r}")
+    return _v
+
+def _not_future(value, name, *, required=False):
+    if value is None:
+        if required:
+            raise ValueError(f"{name}不得为空")
+        return
+    if isinstance(value, datetime):
+        _v = value.replace(tzinfo=None) if value.tzinfo else value
+        if _v > datetime.now() + _timedelta(days=1):
+            raise ValueError(f"{name}不得为未来日期: {value!r}")
+    elif isinstance(value, date):
+        if value > date.today() + _timedelta(days=1):
+            raise ValueError(f"{name}不得为未来日期: {value!r}")
+    else:
+        raise ValueError(f"{name}须datetime/date: {value!r}")
+
+def _strict_field(obj, name):
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    _v = getattr(obj, name)
+    if not _ivb(_v):
+        raise ValueError(f"{name}须布尔: {_v!r}")
+    setattr(obj, name, _sb(_v))
+
 from .unified_quality_models import (
     DataQuality, QualityDimension, QualityCheckStatus, QualityIssueLevel,
     UnifiedDataQualityMetrics, QualityProfile, get_default_quality_profiles
@@ -103,6 +178,45 @@ class EnhancedStockInfo:
     updated_at: datetime = field(default_factory=datetime.now)
     data_quality_score: Optional[Decimal] = None  # 数据质量评分
 
+    def __post_init__(self):
+        _req_str(self, 'symbol')
+        for _f in ('name', 'market'):
+            _v = getattr(self, _f)
+            if _v is None or (isinstance(_v, str) and not _v.strip()):
+                setattr(self, _f, 'unknown')
+            elif not isinstance(_v, str):
+                raise ValueError(f"{_f}须字符串: {_v!r}")
+            else:
+                setattr(self, _f, _v.strip())
+        _not_future(self.list_date, 'list_date')
+        if self.list_date is not None and self.delist_date is not None:
+            _ld = self.list_date.date() if isinstance(self.list_date, datetime) else self.list_date
+            _dd = self.delist_date.date() if isinstance(self.delist_date, datetime) else self.delist_date
+            if isinstance(_ld, date) and isinstance(_dd, date) and _dd < _ld:
+                raise ValueError("delist_date早于list_date")
+        _opt_int(self, 'total_shares'); _opt_int(self, 'float_shares')
+        if (self.total_shares is not None and self.float_shares is not None
+                and self.float_shares > self.total_shares):
+            raise ValueError("float_shares不得大于total_shares")
+        for _f in ('market_cap', 'float_market_cap', 'volatility_30d', 'volatility_252d',
+                   'ma5', 'ma10', 'ma20', 'ma60'):
+            _opt_num(self, _f, min_value=0)
+        for _f in ('pe_ratio', 'pb_ratio', 'ps_ratio', 'pcf_ratio', 'ev_ebitda',
+                   'roe', 'roa', 'gross_margin', 'net_margin', 'beta'):
+            _opt_num(self, _f)
+        _opt_num(self, 'data_quality_score', min_value=0, max_value=1)
+        if not isinstance(self.concept_plates, list) or not all(
+                isinstance(_x, str) for _x in self.concept_plates):
+            raise ValueError("concept_plates须list[str]")
+        self.concept_plates = list(self.concept_plates)
+        if not isinstance(self.plugin_specific_data, dict):
+            raise ValueError("plugin_specific_data须dict")
+        self.plugin_specific_data = _copy.deepcopy(self.plugin_specific_data)
+        if not isinstance(self.data_source, str):
+            raise ValueError("data_source须字符串")
+
+    data_quality_score: Optional[Decimal] = None  # 数据质量评分
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         result = {}
@@ -112,9 +226,9 @@ class EnhancedStockInfo:
             elif isinstance(value, Decimal):
                 result[key] = float(value)
             elif isinstance(value, list):
-                result[key] = value
+                result[key] = __import__('copy').deepcopy(value)
             elif isinstance(value, dict):
-                result[key] = value
+                result[key] = __import__('copy').deepcopy(value)
             else:
                 result[key] = value
         return result
@@ -122,6 +236,7 @@ class EnhancedStockInfo:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'EnhancedStockInfo':
         """从字典创建实例"""
+        data = __import__('copy').deepcopy(data)
         # 处理日期字段
         if 'list_date' in data and data['list_date']:
             data['list_date'] = datetime.fromisoformat(data['list_date']).date()
@@ -141,7 +256,10 @@ class EnhancedStockInfo:
         ]
         for field_name in decimal_fields:
             if field_name in data and data[field_name] is not None:
-                data[field_name] = Decimal(str(data[field_name]))
+                if isinstance(data[field_name], bool): raise ValueError(f'Decimal字段bool拒绝: {field_name}')
+                _d=Decimal(str(data[field_name]));
+                if not _d.is_finite(): raise ValueError(f'Decimal非有限拒绝: {field_name}')
+                data[field_name]=_d
 
         return cls(**data)
 
@@ -210,6 +328,44 @@ class EnhancedKlineData:
     created_at: datetime = field(default_factory=datetime.now)
     data_quality_score: Optional[Decimal] = None
 
+    def __post_init__(self):
+        _req_str(self, 'symbol')
+        _not_future(self.datetime, 'datetime', required=True)
+        _o = _req_num(self, 'open', min_value=0); _h = _req_num(self, 'high', min_value=0)
+        _l = _req_num(self, 'low', min_value=0); _c = _req_num(self, 'close', min_value=0)
+        if _h < max(_o, _c) or _l > min(_o, _c) or _h < _l:
+            raise ValueError(f"OHLC关系非法: open={_o} high={_h} low={_l} close={_c}")
+        if isinstance(self.volume, bool) or not isinstance(self.volume, int) or self.volume < 0:
+            raise ValueError(f"volume须非负整数: {self.volume!r}")
+        _opt_num(self, 'amount', min_value=0)
+        for _f in ('adj_close', 'adj_open', 'adj_high', 'adj_low', 'vwap', 'twap',
+                   'bid_price', 'ask_price', 'spread', 'turnover_rate', 'amplitude'):
+            _opt_num(self, _f, min_value=0)
+        _opt_num(self, 'adj_factor', positive=True)
+        _adj = [_opt_num(self, _f, min_value=0) for _f in ('adj_open', 'adj_high', 'adj_low', 'adj_close')]
+        if all(_v is not None for _v in _adj):
+            if _adj[1] < max(_adj[0], _adj[3]) or _adj[2] > min(_adj[0], _adj[3]) or _adj[1] < _adj[2]:
+                raise ValueError("复权OHLC关系非法")
+        _bid = _opt_num(self, 'bid_price', min_value=0); _ask = _opt_num(self, 'ask_price', min_value=0)
+        if _bid is not None and _ask is not None and _bid > _ask:
+            raise ValueError("bid_price不得大于ask_price")
+        _opt_int(self, 'bid_volume'); _opt_int(self, 'ask_volume')
+        _opt_num(self, 'rsi_14', min_value=0, max_value=100)
+        for _f in ('macd_dif', 'macd_dea', 'macd_histogram', 'kdj_k', 'kdj_d', 'kdj_j',
+                   'change_pct', 'change_amount', 'net_inflow_large', 'net_inflow_medium',
+                   'net_inflow_small', 'net_inflow_main'):
+            _opt_num(self, _f)
+        _opt_num(self, 'data_quality_score', min_value=0, max_value=1)
+        if not isinstance(self.plugin_specific_data, dict):
+            raise ValueError("plugin_specific_data须dict")
+        self.plugin_specific_data = _copy.deepcopy(self.plugin_specific_data)
+        if not isinstance(self.data_source, str):
+            raise ValueError("data_source须字符串")
+
+    data_source: str = ""                   # 数据源标识
+    created_at: datetime = field(default_factory=datetime.now)
+    data_quality_score: Optional[Decimal] = None
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         result = {}
@@ -219,7 +375,7 @@ class EnhancedKlineData:
             elif isinstance(value, Decimal):
                 result[key] = float(value)
             elif isinstance(value, dict):
-                result[key] = value
+                result[key] = __import__('copy').deepcopy(value)
             else:
                 result[key] = value
         return result
@@ -227,6 +383,7 @@ class EnhancedKlineData:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'EnhancedKlineData':
         """从字典创建实例"""
+        data = __import__('copy').deepcopy(data)
         # 处理日期时间字段
         if 'datetime' in data and isinstance(data['datetime'], str):
             data['datetime'] = datetime.fromisoformat(data['datetime'])
@@ -244,7 +401,10 @@ class EnhancedKlineData:
         ]
         for field_name in decimal_fields:
             if field_name in data and data[field_name] is not None:
-                data[field_name] = Decimal(str(data[field_name]))
+                if isinstance(data[field_name], bool): raise ValueError(f'Decimal字段bool拒绝: {field_name}')
+                _d=Decimal(str(data[field_name]));
+                if not _d.is_finite(): raise ValueError(f'Decimal非有限拒绝: {field_name}')
+                data[field_name]=_d
 
         return cls(**data)
 
@@ -289,6 +449,34 @@ class DataSourcePlugin:
     error_requests: int = 0                 # 错误请求数
     avg_response_time: Optional[Decimal] = None  # 平均响应时间
 
+    def __post_init__(self):
+        for _f in ('plugin_name', 'display_name', 'plugin_type', 'version', 'status'):
+            _req_str(self, _f)
+        if isinstance(self.priority, bool) or not isinstance(self.priority, int):
+            raise ValueError(f"priority须整数: {self.priority!r}")
+        _strict_field(self, 'is_enabled')
+        for _f in ('total_requests', 'success_requests', 'error_requests'):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                raise ValueError(f"{_f}须非负整数: {_v!r}")
+        if self.success_requests > self.total_requests or self.error_requests > self.total_requests:
+            raise ValueError("success/error_requests不得大于total_requests")
+        _opt_num(self, 'avg_response_time', min_value=0)
+        for _f in ('supported_assets', 'supported_data_types', 'supported_markets'):
+            _v = getattr(self, _f)
+            if not isinstance(_v, list) or not all(isinstance(_x, str) for _x in _v):
+                raise ValueError(f"{_f}须list[str]")
+            setattr(self, _f, list(_v))
+        for _f in ('config_schema', 'default_config', 'api_endpoints', 'rate_limits',
+                   'field_mappings', 'custom_fields'):
+            if not isinstance(getattr(self, _f), dict):
+                raise ValueError(f"{_f}须dict")
+            setattr(self, _f, _copy.deepcopy(getattr(self, _f)))
+    total_requests: int = 0                 # 总请求数
+    success_requests: int = 0               # 成功请求数
+    error_requests: int = 0                 # 错误请求数
+    avg_response_time: Optional[Decimal] = None  # 平均响应时间
+
 @dataclass
 class FieldMapping:
     """
@@ -303,6 +491,18 @@ class FieldMapping:
     validation_rule: Dict[str, Any] = field(default_factory=dict)  # 验证规则
     is_required: bool = False               # 是否必需
     default_value: Optional[str] = None     # 默认值
+
+    created_at: datetime = field(default_factory=datetime.now)
+    updated_at: datetime = field(default_factory=datetime.now)
+
+    def __post_init__(self):
+        for _f in ('plugin_name', 'data_type', 'source_field', 'target_field', 'field_type'):
+            _req_str(self, _f)
+        _strict_field(self, 'is_required')
+        for _f in ('transform_rule', 'validation_rule'):
+            if not isinstance(getattr(self, _f), dict):
+                raise ValueError(f"{_f}须dict")
+            setattr(self, _f, _copy.deepcopy(getattr(self, _f)))
 
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
@@ -323,6 +523,10 @@ def generate_table_name(plugin_name: str, data_type: str, period: str = None) ->
     Returns:
         标准化表名
     """
+    import re as _re
+    for _v in (plugin_name,data_type,period):
+        if _v is not None and (not isinstance(_v,str) or not _re.fullmatch(r'[A-Za-z0-9_]{1,64}',_v)):
+            raise ValueError(f"表名成分非法拒绝: {_v!r}")
     base_name = f"{data_type}_{plugin_name}"
     if period:
         return f"{base_name}_{period}"
@@ -353,7 +557,7 @@ def validate_symbol(symbol: str, market: str) -> bool:
         # 美股代码验证
         return len(symbol) <= 5 and symbol.isalpha()
 
-    return True  # 其他市场暂时通过
+    return False  # 未知市场fail-closed
 
 def calculate_change_pct(current: Decimal, previous: Decimal) -> Optional[Decimal]:
     """
@@ -501,6 +705,36 @@ class FinancialStatement:
     updated_at: datetime = field(default_factory=datetime.now)
     data_quality_score: Optional[Decimal] = None       # 数据质量评分
 
+    def __post_init__(self):
+        _req_str(self, 'symbol')
+        _not_future(self.report_date, 'report_date', required=True)
+        if isinstance(self.report_date, datetime):
+            self.report_date = self.report_date.date()
+        if isinstance(self.report_type, str):
+            self.report_type = ReportType(self.report_type)
+        if not isinstance(self.report_type, ReportType):
+            raise ValueError(f"report_type须ReportType: {self.report_type!r}")
+        if self.fiscal_year is not None:
+            if (isinstance(self.fiscal_year, bool) or not isinstance(self.fiscal_year, int)
+                    or not (1900 <= self.fiscal_year <= date.today().year + 1)):
+                raise ValueError(f"fiscal_year非法: {self.fiscal_year!r}")
+        # 全部数值字段有限非bool(财务值可为负,不限符号)
+        from dataclasses import fields as _dcf
+        for _fld in _dcf(self):
+            if _fld.name in ('symbol', 'report_date', 'report_type', 'report_period',
+                             'fiscal_year', 'plugin_specific_data', 'data_source',
+                             'created_at', 'updated_at'):
+                continue
+            _opt_num(self, _fld.name)
+        _opt_num(self, 'data_quality_score', min_value=0, max_value=1)
+        if not isinstance(self.plugin_specific_data, dict):
+            raise ValueError("plugin_specific_data须dict")
+        self.plugin_specific_data = _copy.deepcopy(self.plugin_specific_data)
+        if not isinstance(self.data_source, str):
+            raise ValueError("data_source须字符串")
+
+    data_quality_score: Optional[Decimal] = None       # 数据质量评分
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         result = {}
@@ -511,6 +745,8 @@ class FinancialStatement:
                 result[key] = str(value)
             elif isinstance(value, ReportType):
                 result[key] = value.value
+            elif isinstance(value, (dict, list)):
+                result[key] = _copy.deepcopy(value)
             else:
                 result[key] = value
         return result
@@ -518,6 +754,7 @@ class FinancialStatement:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'FinancialStatement':
         """从字典创建实例"""
+        data = __import__('copy').deepcopy(data)
         # 处理日期字段
         if 'report_date' in data and isinstance(data['report_date'], str):
             data['report_date'] = datetime.fromisoformat(data['report_date']).date()
@@ -564,7 +801,10 @@ class FinancialStatement:
 
         for field in decimal_fields:
             if field in data and data[field] is not None:
-                data[field] = Decimal(str(data[field]))
+                if isinstance(data[field], bool): raise ValueError(f'Decimal字段bool拒绝: {field}')
+                _d=Decimal(str(data[field]));
+                if not _d.is_finite(): raise ValueError(f'Decimal非有限拒绝: {field}')
+                data[field]=_d
 
         return cls(**data)
 
@@ -630,6 +870,33 @@ class MacroEconomicData:
     updated_at: datetime = field(default_factory=datetime.now)
     data_quality_score: Optional[Decimal] = None  # 数据质量评分
 
+    def __post_init__(self):
+        for _f in ('indicator_code', 'indicator_name', 'frequency', 'unit', 'category', 'country'):
+            _req_str(self, _f)
+        _not_future(self.data_date, 'data_date', required=True)
+        if isinstance(self.data_date, datetime):
+            self.data_date = self.data_date.date()
+        _req_num(self, 'value')
+        for _f in ('previous_value', 'forecast_value', 'historical_high', 'historical_low',
+                   'historical_average', 'mom_change', 'yoy_change', 'qoq_change'):
+            _opt_num(self, _f)
+        _hi = _opt_num(self, 'historical_high'); _lo = _opt_num(self, 'historical_low')
+        if _hi is not None and _lo is not None and _hi < _lo:
+            raise ValueError("historical_high不得小于historical_low")
+        for _f in ('seasonally_adjusted', 'is_preliminary', 'is_revised'):
+            _strict_field(self, _f)
+        if (isinstance(self.revision_count, bool) or not isinstance(self.revision_count, int)
+                or self.revision_count < 0):
+            raise ValueError(f"revision_count须非负整数: {self.revision_count!r}")
+        _opt_num(self, 'data_quality_score', min_value=0, max_value=1)
+        if not isinstance(self.plugin_specific_data, dict):
+            raise ValueError("plugin_specific_data须dict")
+        self.plugin_specific_data = _copy.deepcopy(self.plugin_specific_data)
+        if not isinstance(self.data_source, str):
+            raise ValueError("data_source须字符串")
+
+    data_quality_score: Optional[Decimal] = None  # 数据质量评分
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         result = {}
@@ -639,12 +906,13 @@ class MacroEconomicData:
             elif isinstance(value, Decimal):
                 result[key] = str(value)
             else:
-                result[key] = value
+                result[key] = __import__('copy').deepcopy(value)
         return result
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'MacroEconomicData':
         """从字典创建实例"""
+        data = __import__('copy').deepcopy(data)
         # 处理日期字段
         date_fields = ['data_date', 'release_date', 'next_release_date']
         for field in date_fields:
@@ -665,7 +933,10 @@ class MacroEconomicData:
 
         for field in decimal_fields:
             if field in data and data[field] is not None:
-                data[field] = Decimal(str(data[field]))
+                if isinstance(data[field], bool): raise ValueError(f'Decimal字段bool拒绝: {field}')
+                _d=Decimal(str(data[field]));
+                if not _d.is_finite(): raise ValueError(f'Decimal非有限拒绝: {field}')
+                data[field]=_d
 
         return cls(**data)
 
@@ -697,28 +968,30 @@ def calculate_financial_ratios(financial_data: FinancialStatement) -> FinancialS
     Returns:
         计算完比率的财务报表数据
     """
+    financial_data = __import__('copy').deepcopy(financial_data)
+    financial_data = __import__('copy').deepcopy(financial_data)
     # 盈利能力比率
-    if financial_data.net_profit and financial_data.shareholders_equity and financial_data.shareholders_equity != 0:
+    if financial_data.net_profit is not None and financial_data.shareholders_equity is not None and financial_data.shareholders_equity > 0:
         financial_data.roe = financial_data.net_profit / financial_data.shareholders_equity
 
-    if financial_data.net_profit and financial_data.total_assets and financial_data.total_assets != 0:
+    if financial_data.net_profit is not None and financial_data.total_assets is not None and financial_data.total_assets > 0:
         financial_data.roa = financial_data.net_profit / financial_data.total_assets
 
-    if financial_data.gross_profit and financial_data.operating_revenue and financial_data.operating_revenue != 0:
+    if financial_data.gross_profit is not None and financial_data.operating_revenue is not None and financial_data.operating_revenue > 0:
         financial_data.gross_profit_margin = financial_data.gross_profit / financial_data.operating_revenue
 
-    if financial_data.net_profit and financial_data.operating_revenue and financial_data.operating_revenue != 0:
+    if financial_data.net_profit is not None and financial_data.operating_revenue is not None and financial_data.operating_revenue > 0:
         financial_data.net_profit_margin = financial_data.net_profit / financial_data.operating_revenue
 
     # 偿债能力比率
-    if financial_data.current_assets and financial_data.current_liabilities and financial_data.current_liabilities != 0:
+    if financial_data.current_assets is not None and financial_data.current_liabilities is not None and financial_data.current_liabilities > 0:
         financial_data.current_ratio = financial_data.current_assets / financial_data.current_liabilities
 
-    if financial_data.total_liabilities and financial_data.total_assets and financial_data.total_assets != 0:
+    if financial_data.total_liabilities is not None and financial_data.total_assets is not None and financial_data.total_assets > 0:
         financial_data.debt_to_assets = financial_data.total_liabilities / financial_data.total_assets
         financial_data.asset_liability_ratio = financial_data.total_liabilities / financial_data.total_assets
 
-    if financial_data.total_liabilities and financial_data.shareholders_equity and financial_data.shareholders_equity != 0:
+    if financial_data.total_liabilities is not None and financial_data.shareholders_equity is not None and financial_data.shareholders_equity > 0:
         financial_data.debt_to_equity = financial_data.total_liabilities / financial_data.shareholders_equity
 
     return financial_data
@@ -734,8 +1007,10 @@ def normalize_financial_data(data: pd.DataFrame, method: str = 'zscore') -> pd.D
     Returns:
         标准化后的数据
     """
+    if method not in ('zscore','minmax','robust'): raise ValueError(f'未知标准化方法拒绝: {method!r}')
     numeric_columns = data.select_dtypes(include=[float, int]).columns
     result = data.copy()
+    result[numeric_columns]=result[numeric_columns].replace([float('inf'),float('-inf')], float('nan'))
 
     if method == 'zscore':
         std_vals = result[numeric_columns].std()

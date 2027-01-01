@@ -66,6 +66,17 @@ class SelectionResult:
     scores: Dict[str, float]
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        for _sym in self.selected_assets:
+            if not isinstance(_sym, str) or not _sym.strip():
+                raise ValueError(f"selected_assets 含空 symbol: {_sym!r}")
+        for _sym, _score in self.scores.items():
+            if not isinstance(_sym, str) or not _sym.strip():
+                raise ValueError(f"scores 含空 symbol: {_sym!r}")
+            if (isinstance(_score, bool) or not isinstance(_score, (int, float))
+                    or not _math.isfinite(_score) or not (0 <= _score <= 100)):
+                raise ValueError(f"score 域外[0,100]: {_sym}={_score!r}")
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -126,18 +137,51 @@ class SelectionStrategyBase(ABC):
         Returns:
             bool: 是否有效
         """
-        pass
+        if criteria is None: return False
+        if isinstance(criteria.max_assets,bool) or not isinstance(criteria.max_assets,int) or criteria.max_assets<=0:
+            return False
+        if isinstance(criteria.min_score,bool) or not isinstance(criteria.min_score,(int,float)) or not _math.isfinite(criteria.min_score) or not (0<=criteria.min_score<=100):
+            return False
+        if not isinstance(criteria.custom_params, dict): return False
+        _d=getattr(criteria,'selection_date',None)
+        if not isinstance(_d,(datetime,date)): return False
+        _dd=_d.date() if isinstance(_d,datetime) else _d
+        from datetime import timedelta as _td
+        if _dd>date.today()+_td(days=1): return False
+        return True
+
+    @staticmethod
+    def _validate_custom_criteria(custom_criteria, allowed) -> bool:
+        """未知键/非有限/bool阈值/min>max 一律 False,拼写错误不假装已筛选。"""
+        if not isinstance(custom_criteria, dict): return False
+        if set(custom_criteria) - set(allowed): return False
+        for _k,_v in custom_criteria.items():
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _math.isfinite(_v):
+                return False
+        for _k in list(custom_criteria):
+            if _k.startswith('min_'):
+                _mx='max_'+_k[4:]
+                if _mx in custom_criteria and custom_criteria[_k] > custom_criteria[_mx]:
+                    return False
+        return True
+
+    @staticmethod
+    def _cache_key(asset_type, symbol: str):
+        _at = getattr(asset_type, 'value', asset_type)
+        return (str(_at), symbol.strip() if isinstance(symbol, str) else symbol)
 
     def cache_fundamental_data(self, fundamental_data: FundamentalData):
-        """缓存基本面数据
+        """缓存基本面数据;键含资产类型,同 symbol 不同资产不串号;空 symbol 拒绝"""
+        _sym = getattr(fundamental_data, 'symbol', None)
+        if not isinstance(_sym, str) or not _sym.strip():
+            raise ValueError(f"基本面数据 symbol 为空,拒绝缓存: {_sym!r}")
+        _key = self._cache_key(getattr(fundamental_data, 'asset_type', self.asset_type), _sym)
+        if len(self._fundamental_data_cache) >= 1000 and _key not in self._fundamental_data_cache:
+            self._fundamental_data_cache.pop(next(iter(self._fundamental_data_cache)))
+        self._fundamental_data_cache[_key] = (_copy.deepcopy(fundamental_data), _time.time())
+        logger.debug(f"缓存基本面数据: {_key}")
 
-        Args:
-            fundamental_data: 基本面数据
-        """
-        self._fundamental_data_cache[fundamental_data.symbol] = (_copy.deepcopy(fundamental_data), _time.time())
-        logger.debug(f"缓存基本面数据: {fundamental_data.symbol}")
-
-    def get_cached_fundamental_data(self, symbol: str) -> Optional[FundamentalData]:
+    def get_cached_fundamental_data(self, symbol: str, asset_type=None) -> Optional[FundamentalData]:
         """获取缓存的基本面数据
 
         Args:
@@ -146,12 +190,15 @@ class SelectionStrategyBase(ABC):
         Returns:
             Optional[FundamentalData]: 基本面数据，如果不存在则返回None
         """
-        _entry = self._fundamental_data_cache.get(symbol)
+        if not isinstance(symbol, str) or not symbol.strip():
+            return None
+        _key = self._cache_key(asset_type if asset_type is not None else self.asset_type, symbol)
+        _entry = self._fundamental_data_cache.get(_key)
         if not _entry:
             return None
         _data, _ts = _entry if isinstance(_entry, tuple) else (_entry, 0)
         if not is_fresh_ts(_ts, self._fundamental_cache_ttl):
-            del self._fundamental_data_cache[symbol]
+            del self._fundamental_data_cache[_key]
             return None  # 陈旧/未来时间戳基本面不冒充新鲜
         return _copy.deepcopy(_data)
 
@@ -176,20 +223,26 @@ class SelectionStrategyBase(ABC):
         self.last_failed_scores = []
         for fundamental_data in fundamental_data_list:
             try:
+                _sym0 = getattr(fundamental_data, 'symbol', None)
+                if not isinstance(_sym0, str) or not _sym0.strip():
+                    self.last_failed_scores.append(repr(_sym0))
+                    logger.warning(f"空 symbol 评分拒绝: {_sym0!r}")
+                    continue
                 if fundamental_data.symbol in scores:
                     self.last_failed_scores.append(fundamental_data.symbol)
                     logger.warning(f"重复symbol评分跳过: {fundamental_data.symbol}")
                     continue
                 score = self.calculate_score(fundamental_data)
-                if score is None or isinstance(score, bool) or not isinstance(score, (int, float)) or not _math.isfinite(score):
+                if (score is None or isinstance(score, bool) or not isinstance(score, (int, float))
+                        or not _math.isfinite(score) or not (0 <= score <= 100)):
                     self.last_failed_scores.append(fundamental_data.symbol)
                     continue
                 scores[fundamental_data.symbol] = score
                 logger.debug(f"计算评分: {fundamental_data.symbol} = {score:.2f}")
             except Exception as e:
-                # 评分失败排除并登记,不以0分冒充已评估被选中
-                logger.error(f"计算评分失败: {fundamental_data.symbol}, 错误: {e}")
-                self.last_failed_scores.append(fundamental_data.symbol)
+                _sym=getattr(fundamental_data,'symbol',None) or repr(fundamental_data)[:80]
+                logger.error(f"计算评分失败: {_sym}, 错误: {e}")
+                self.last_failed_scores.append(_sym)
 
         return scores
 
@@ -212,7 +265,8 @@ class SelectionStrategyBase(ABC):
         return {
             symbol: score
             for symbol, score in scores.items()
-            if isinstance(score, (int, float)) and not isinstance(score, bool)
+            if isinstance(symbol, str) and symbol.strip()
+            and isinstance(score, (int, float)) and not isinstance(score, bool)
             and _math.isfinite(score) and 0 <= score <= 100 and score >= min_score
         }
 
@@ -234,7 +288,8 @@ class SelectionStrategyBase(ABC):
             return []
         sorted_assets = sorted(
             ((k, v) for k, v in scores.items()
-             if isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(v)),
+             if isinstance(k, str) and k.strip()
+             and isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(v) and 0 <= v <= 100),
             key=lambda x: x[1],
             reverse=True
         )

@@ -115,6 +115,10 @@ class EnhancedServiceContainer(ServiceContainer):
             dependencies: 服务依赖列表
             **kwargs: 其他参数
         """
+        scope = ServiceRegistry._normalize_scope(scope)  # 先校验后落表
+        _existing_named = self._registry.get_service_info_by_name(name or service_type.__name__)
+        if _existing_named is not None and _existing_named.service_type is not service_type:
+            raise ValueError(f"服务名 {name or service_type.__name__!r} 已被占用,拒绝同名覆盖")
         with self._health_lock:
             # 检查是否已注册
             if self._registry.is_registered(service_type):

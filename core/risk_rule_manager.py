@@ -202,9 +202,34 @@ class RiskRuleManager:
         except Exception as e:
             logger.warning(f"数据库迁移失败: {e}")
 
+    def _normalize_rule(self, rule):
+        from core.bool_parsing import strict_bool as _sb
+        for _f in ('enabled','email_notification','sms_notification','desktop_notification',
+                   'sound_notification','webhook_notification','dingtalk_notification'):
+            setattr(rule, _f, _sb(getattr(rule,_f,False)))
+        if rule.message_template:
+            rule.message_template.format(rule_name='x',metric='x',value='1',threshold='1',time='t')
+        if isinstance(rule.duration,bool) or not isinstance(rule.duration,(int,float)) or rule.duration!=rule.duration or abs(rule.duration)==float('inf') or rule.duration<0:
+            raise ValueError('duration须有限非负秒')
+        import math as _m
+        if not isinstance(rule.metric_name,str) or not rule.metric_name.strip():
+            raise ValueError('metric_name须非空')
+        if rule.operator not in ('>','>=','<','<=','==','!='):
+            raise ValueError('operator不在白名单')
+        for _f,_lo in (('threshold_value',None),('check_interval',0),('silence_period',0)):
+            _v=getattr(rule,_f,None)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or (_lo is not None and _v<_lo):
+                raise ValueError(f'{_f}须有限数值')
+        if isinstance(rule.max_alerts,bool) or not isinstance(rule.max_alerts,int) or rule.max_alerts<0:
+            raise ValueError('max_alerts须非负整数')
+        if isinstance(rule.trigger_count,bool) or not isinstance(rule.trigger_count,int) or rule.trigger_count<0:
+            raise ValueError('trigger_count须非负整数')
+        return rule
+
     def add_rule(self, rule: RiskRule) -> bool:
         """添加风险规则"""
         try:
+            self._normalize_rule(rule)
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
@@ -244,6 +269,7 @@ class RiskRuleManager:
     def update_rule(self, rule: RiskRule) -> bool:
         """更新风险规则"""
         try:
+            self._normalize_rule(rule)
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
@@ -283,6 +309,8 @@ class RiskRuleManager:
 
     def delete_rule(self, rule_id: int) -> bool:
         """删除风险规则"""
+        if isinstance(rule_id, bool) or not isinstance(rule_id, int):
+            logger.error(f"rule_id须int拒绝bool/字符串: {rule_id!r}"); return False
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -307,6 +335,8 @@ class RiskRuleManager:
 
     def get_rule(self, rule_id: int) -> Optional[RiskRule]:
         """获取单个风险规则"""
+        if isinstance(rule_id, bool) or not isinstance(rule_id, int):
+            logger.error(f"rule_id须int拒绝bool/字符串: {rule_id!r}"); return None
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -331,7 +361,7 @@ class RiskRuleManager:
                 cursor = conn.cursor()
 
                 if enabled_only:
-                    cursor.execute('SELECT * FROM risk_rules WHERE enabled = 1 ORDER BY priority DESC, name')
+                    cursor.execute("SELECT * FROM risk_rules WHERE enabled IN (1, '1', 'true', 'True', 'TRUE') ORDER BY priority DESC, name")
                 else:
                     cursor.execute('SELECT * FROM risk_rules ORDER BY priority DESC, name')
 
@@ -364,26 +394,38 @@ class RiskRuleManager:
                 if _cond is None:
                     # unknown不更新成功检查时间,下轮立即重试,不进check_interval fail-open窗口
                     self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
+                    self.__dict__.setdefault('_condition_since',{}).pop(rule.id,None)
                     logger.warning(f"风险规则 {rule.id} 指标 {rule.metric_name} 缺失/异常,未评估")
                     continue
+                if not _cond:
+                    self.__dict__.setdefault('_condition_since',{}).pop(rule.id,None)
                 self._last_check_time[rule.id] = current_time
+                if _cond and getattr(rule,'duration',0):
+                    _since=self.__dict__.setdefault('_condition_since',{})
+                    _first=_since.setdefault(rule.id,current_time)
+                    if (current_time-_first).total_seconds() < float(rule.duration):
+                        self._last_check_time.pop(rule.id,None)
+                        continue
                 if _cond:
                     # 检查静默期
                     if self._is_in_silence_period(rule):
                         continue
 
                     # 检查最大告警次数( capped显式计数,不与真无告警混同)
-                    if rule.trigger_count >= rule.max_alerts:
+                    if rule.max_alerts is None or rule.trigger_count is None or rule.trigger_count >= rule.max_alerts:
                         self.last_capped_count = getattr(self, 'last_capped_count', 0) + 1
                         logger.warning(f"风险规则 {rule.id} 已达最大告警次数,本次触发被抑制(capped)")
                         continue
 
                     # 生成告警
                     alert = self._create_alert(rule, risk_metrics)
+                    if alert is None:
+                        self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
+                        self._last_check_time.pop(rule.id, None)
                     if alert:
                         alerts.append(alert)
-                        if self._save_alert(alert):
-                            self._update_rule_trigger_info(rule)
+                        if self._save_alert_and_trigger(alert, rule):
+                            pass
                         else:
                             # 迭代71: 落盘失败不消耗静默/次数,标降级待重试
                             alert.status = 'persist_failed'
@@ -447,6 +489,8 @@ class RiskRuleManager:
 
         try:
             last_triggered = datetime.fromisoformat(rule.last_triggered)
+            if last_triggered > datetime.now() + timedelta(minutes=5):
+                return False  # 未来last_triggered不延长静默
             silence_end = last_triggered + timedelta(seconds=rule.silence_period)
             is_in_silence = datetime.now() < silence_end
             if is_in_silence:
@@ -463,19 +507,28 @@ class RiskRuleManager:
     def _create_alert(self, rule: RiskRule, risk_metrics: Dict[str, float]) -> Optional[RiskAlert]:
         """创建告警记录"""
         try:
-            metric_value = risk_metrics.get(rule.metric_name, 0.0)
+            _raw = risk_metrics.get(rule.metric_name)
+            if isinstance(_raw, bool) or _raw is None:
+                return None
+            metric_value = float(_raw)
+            import math as _m
+            if not _m.isfinite(metric_value):
+                return None
 
             # 生成告警消息
             message = rule.message_template or f"风险指标 {rule.metric_name} 当前值 {metric_value:.2f}{rule.threshold_unit}，{rule.operator} 阈值 {rule.threshold_value:.2f}{rule.threshold_unit}"
 
             # 替换消息模板中的变量
-            message = message.format(
-                rule_name=rule.name,
-                metric=rule.metric_name,
-                value=f"{metric_value:.2f}{rule.threshold_unit}",
-                threshold=f"{rule.threshold_value:.2f}{rule.threshold_unit}",
-                time=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            )
+            try:
+                message = message.format(
+                    rule_name=rule.name,
+                    metric=rule.metric_name,
+                    value=f"{metric_value:.2f}{rule.threshold_unit}",
+                    threshold=f"{rule.threshold_value:.2f}{rule.threshold_unit}",
+                    time=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                )
+            except Exception:
+                message = f"风险指标 {rule.metric_name} 当前值 {metric_value:.2f}{rule.threshold_unit}，{rule.operator} 阈值 {rule.threshold_value:.2f}{rule.threshold_unit}" 
 
             alert = RiskAlert(
                 rule_id=rule.id,
@@ -533,22 +586,58 @@ class RiskRuleManager:
             logger.error(f"保存告警记录失败: {e}")
             return False
 
-    def _update_rule_trigger_info(self, rule: RiskRule):
-        """更新规则触发信息"""
+    def _save_alert_and_trigger(self, alert: RiskAlert, rule: RiskRule) -> bool:
+        """告警落库与触发计数单事务:更新失败回滚告警,防超max_alerts重复告警。"""
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
-
+                cursor.execute('''
+                    INSERT INTO risk_alerts (
+                        rule_id, rule_name, metric_name, metric_value, threshold_value,
+                        alert_level, message, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (alert.rule_id, alert.rule_name, alert.metric_name, alert.metric_value,
+                      alert.threshold_value, alert.alert_level, alert.message, alert.status,
+                      alert.created_at))
+                alert.id = cursor.lastrowid
                 cursor.execute('''
                     UPDATE risk_rules SET
                         last_triggered = ?,
                         trigger_count = trigger_count + 1
                     WHERE id = ?
                 ''', (datetime.now().isoformat(), rule.id))
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    self.last_trigger_update_error = f'rule_rowcount={cursor.rowcount}'
+                    return False
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"告警落库/触发计数事务失败: {e}")
+            self.last_trigger_update_error = str(e)
+            return False
 
+    def _update_rule_trigger_info(self, rule: RiskRule) -> bool:
+        """更新规则触发信息;失败返False并记录,不吞错。"""
+        try:
+            db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
+            with db.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    UPDATE risk_rules SET
+                        last_triggered = ?,
+                        trigger_count = trigger_count + 1
+                    WHERE id = ?
+                ''', (datetime.now().isoformat(), rule.id))
+                if cursor.rowcount != 1:
+                    self.last_trigger_update_error = f'rule_rowcount={cursor.rowcount}'
+                    return False
+                return True
         except Exception as e:
             logger.error(f"更新规则触发信息失败: {e}")
+            self.last_trigger_update_error = str(e)
+            return False
 
     def get_alerts(self, status: str = None, limit: int = 100) -> List[RiskAlert]:
         """获取告警记录"""
@@ -579,6 +668,8 @@ class RiskRuleManager:
 
     def acknowledge_alert(self, alert_id: int) -> bool:
         """确认告警"""
+        if isinstance(alert_id, bool) or not isinstance(alert_id, int):
+            return False
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -588,7 +679,7 @@ class RiskRuleManager:
                     UPDATE risk_alerts SET
                         status = 'acknowledged',
                         acknowledged_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'active'
                 ''', (datetime.now().isoformat(), alert_id))
 
                 return cursor.rowcount > 0
@@ -599,6 +690,8 @@ class RiskRuleManager:
 
     def resolve_alert(self, alert_id: int) -> bool:
         """解决告警"""
+        if isinstance(alert_id, bool) or not isinstance(alert_id, int):
+            return False
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -608,7 +701,7 @@ class RiskRuleManager:
                     UPDATE risk_alerts SET
                         status = 'resolved',
                         resolved_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status IN ('active', 'acknowledged')
                 ''', (datetime.now().isoformat(), alert_id))
 
                 return cursor.rowcount > 0
@@ -635,7 +728,8 @@ class RiskRuleManager:
             dingtalk_webhook_url=_g(24, '') or '',
             created_at=_g(25, '') or '', updated_at=_g(26, '') or '',
             last_triggered=_g(27, '') or '',
-            trigger_count=int(_g(28, 0) or 0) if str(_g(28, 0)).lstrip('-').isdigit() else 0
+            trigger_count=(int(_g(28)) if isinstance(_g(28), int) and not isinstance(_g(28), bool) and _g(28) >= 0
+                           else (0 if _g(28) is None else None))  # 坏计数=None未知,capped抑制不冒充0
         )
 
     def _row_to_alert(self, row) -> RiskAlert:

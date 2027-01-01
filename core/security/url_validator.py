@@ -414,5 +414,32 @@ def safe_urlopen(req, timeout=10, mode="lan_ok", _resolver=None, _connector=None
     return wrapped
 
 
-__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url", "safe_urlopen",
+
+
+def safe_http_request(url, method="GET", headers=None, json_body=None,
+                      timeout=10, mode="lan_ok", max_bytes=8 * 1024 * 1024):
+    """钉 IP 发请求并限读响应体,返回 (status, body_bytes)。
+
+    校验与连接同一次解析(safe_urlopen),杜绝 assert 后 requests/httpx/
+    aiohttp 二次解析的 DNS 重绑定 TOCTOU。3xx 不跟随,抛 HTTPError。
+    响应超 max_bytes 抛 ValueError。
+    """
+    import json as _json
+    import urllib.request as _ur
+    data = None
+    hdrs = dict(headers or {})
+    if json_body is not None:
+        data = _json.dumps(json_body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = _ur.Request(url, data=data, headers=hdrs, method=method)
+    resp = safe_urlopen(req, timeout=timeout, mode=mode)
+    try:
+        body = resp.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError(f"响应超上限 {max_bytes} 字节拒绝")
+        return resp.status, body
+    finally:
+        resp.close()
+
+__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url", "safe_urlopen", "safe_http_request",
            "parse_ip_literal", "validate_redirect", "strip_sensitive_headers"]

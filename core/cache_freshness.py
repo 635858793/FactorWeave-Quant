@@ -28,7 +28,10 @@ def _finite_number(value):
 def is_fresh_age(age_seconds, ttl_seconds, skew_seconds=SKEW_SECONDS) -> bool:
     """age 秒数是否在新鲜窗口内。ttl=None 无上限(未来戳仍拒)。"""
     age = _finite_number(age_seconds)
-    if age is None or age < -abs(skew_seconds):
+    skew = _finite_number(skew_seconds)
+    if skew is None or skew < 0:
+        return False
+    if age is None or age < -skew:
         return False
     if ttl_seconds is None:
         return True

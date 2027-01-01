@@ -281,8 +281,11 @@ class Period(Enum):
             '1h': cls.MIN60.value,
             'hourly': cls.MIN60.value,
             '60min': cls.MIN60.value,
+            '60m': cls.MIN60.value,
         }
-        return period_mapping.get(period, period)
+        if not isinstance(period, str) or period not in period_mapping:
+            raise ValueError(f"未知周期: {period!r},拒绝静默归类")
+        return period_mapping[period]
 
     @classmethod
     def to_frequency(cls, period: str) -> str:
@@ -306,7 +309,9 @@ class Period(Enum):
             cls.MIN30.value: '30min',
             cls.MIN60.value: '60min',
         }
-        return frequency_mapping.get(normalized, normalized)
+        if normalized not in frequency_mapping:
+            raise ValueError(f"未知周期: {period!r}")
+        return frequency_mapping[normalized]
 
     @classmethod
     def to_duckdb_frequency(cls, period: str) -> str:
@@ -330,7 +335,9 @@ class Period(Enum):
             cls.MIN30.value: '30min',
             cls.MIN60.value: '60min',
         }
-        return duckdb_mapping.get(normalized, '1d')
+        if normalized not in duckdb_mapping:
+            raise ValueError(f"未知周期: {period!r},拒绝默认日线")
+        return duckdb_mapping[normalized]
 
     @classmethod
     def get_display_name(cls, period: str) -> str:
@@ -608,7 +615,7 @@ def get_supported_asset_types(plugin_type: PluginType) -> List[AssetType]:
     """
     type_info = get_plugin_type_info(plugin_type)
     if type_info and type_info.supported_asset_types:
-        return type_info.supported_asset_types
+        return list(type_info.supported_asset_types)
     return []
 
 def validate_plugin_type_compatibility(plugin_type: PluginType,
@@ -623,6 +630,8 @@ def validate_plugin_type_compatibility(plugin_type: PluginType,
     Returns:
         bool: 是否兼容
     """
+    if not isinstance(plugin_type, PluginType):
+        return False  # 未知类型字符串fail-closed
     if not is_data_source_plugin(plugin_type):
         return True  # 非数据源插件不需要验证资产类型
 
