@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTextEdit, QGroupBox,
     QMessageBox, QProgressBar, QSplitter, QFrame, QScrollArea,
-    QHeaderView, QAbstractItemView, QMenu, QAction
+    QHeaderView, QAbstractItemView, QMenu, QAction, QDialog
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon, QPixmap, QPalette, QColor
@@ -103,6 +103,11 @@ class DuckDBConfigTestThread(QThread):
                 'profile_config': self.profile.to_dict()
             }
 
+            _summ=benchmark_result.get('summary') if isinstance(benchmark_result,dict) else None
+            import math as _m
+            def _fin(v): return not isinstance(v,bool) and isinstance(v,(int,float)) and _m.isfinite(v)
+            if not isinstance(_summ,dict) or not all(_fin(_summ.get(k)) for k in ('success_rate','average_time','total_time','total_queries','successful_queries')) or _summ['total_queries']<=0 or not (0<=_summ['successful_queries']<=_summ['total_queries']) or not (0<=_summ['success_rate']<=100):
+                optimizer.close(); self.test_failed.emit('基准测试summary残缺,结果未评估'); return
             if 'summary' in benchmark_result:
                 summary = benchmark_result['summary']
                 test_result.update({
@@ -118,8 +123,8 @@ class DuckDBConfigTestThread(QThread):
                 'system_memory_gb': system_info['memory_gb'],
                 'system_cpu_cores': system_info['cpu_cores'],
                 'cpu_usage_percent': system_info['cpu_percent'],
-                'memory_usage_mb': 0,  # 简化处理
-                'test_data_size': 50000
+                'memory_usage_mb': None,
+                'test_data_size': None
             })
 
             # 清理

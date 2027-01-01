@@ -267,17 +267,18 @@ class PredictionAccuracyDialog(BaseDialog):
                 # 时间周期
                 self.statistics_table.setItem(row, 2, QTableWidgetItem(stat.get('time_period', '')))
                 # 总预测数
-                self.statistics_table.setItem(row, 3, QTableWidgetItem(str(stat.get('total_predictions', 0))))
+                self.statistics_table.setItem(row, 3, QTableWidgetItem(str(stat.get('total_predictions')) if stat.get('total_predictions') is not None else '--'))
                 # 正确预测数
-                self.statistics_table.setItem(row, 4, QTableWidgetItem(str(stat.get('correct_predictions', 0))))
+                self.statistics_table.setItem(row, 4, QTableWidgetItem(str(stat.get('correct_predictions')) if stat.get('correct_predictions') is not None else '--'))
                 # 准确率
                 accuracy = stat.get('accuracy_rate')
-                accuracy_item = QTableWidgetItem(f"{accuracy:.2%}" if isinstance(accuracy, (int, float)) else "--")
-                if isinstance(accuracy, (int, float)) and accuracy >= 0.8:
+                _ok=isinstance(accuracy,(int,float)) and not isinstance(accuracy,bool) and accuracy==accuracy and abs(accuracy)!=float('inf') and 0<=accuracy<=1
+                accuracy_item = QTableWidgetItem(f"{accuracy:.2%}" if _ok else "--")
+                if _ok and accuracy >= 0.8:
                     accuracy_item.setForeground(QColor(0, 128, 0))
-                elif isinstance(accuracy, (int, float)) and accuracy >= 0.6:
+                elif _ok and accuracy >= 0.6:
                     accuracy_item.setForeground(QColor(255, 165, 0))
-                else:
+                elif _ok:
                     accuracy_item.setForeground(QColor(255, 0, 0))
                 self.statistics_table.setItem(row, 5, accuracy_item)
 

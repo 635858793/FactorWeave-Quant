@@ -1279,14 +1279,16 @@ class SettingsDialog(BaseDialog):
                 level="warning")
             return False
 
+        _apply_failures = []
         if self.theme_service and self.theme_combo.currentText():
             theme_name = self.theme_combo.currentText()
-            self.theme_service.set_theme(theme_name)
-            self.theme_changed.emit(theme_name)
-
-        self._apply_cache_config(settings.get('data', {}))
-
-        self._apply_runtime_configs(settings)
+            if self.theme_service.set_theme(theme_name) is False:
+                _apply_failures.append('主题应用失败')
+            else:
+                self.theme_changed.emit(theme_name)
+        if not self._apply_cache_config(settings.get('data', {})):
+            _apply_failures.append('缓存配置未应用(服务未接入或失败)')
+        _apply_failures.extend(self._apply_runtime_configs(settings))
 
         # 字体大小真应用到应用字体（此前只存不用）
         try:
@@ -1298,12 +1300,21 @@ class SettingsDialog(BaseDialog):
                 app.setFont(font)
         except Exception as e:
             logger.warning(f"应用字体大小失败: {e}")
+            _apply_failures.append('字体大小应用失败')
+        if _apply_failures:
+            from core.utils.user_error import show_user_error
+            show_user_error(
+                self, "设置部分未应用",
+                RuntimeError("配置已保存,但运行时应用未全部成功"),
+                context="未应用: " + ", ".join(_apply_failures),
+                level="warning")
+            return False
         self._original_theme = self.theme_combo.currentText() or self._original_theme
         self._previewed_theme = None
         self.settings_applied.emit(settings)
         return True
 
-    def _apply_cache_config(self, data_config: dict) -> None:
+    def _apply_cache_config(self, data_config: dict) -> bool:
         """应用缓存配置到CacheService"""
         try:
             from core.containers import get_service_container
@@ -1313,19 +1324,30 @@ class SettingsDialog(BaseDialog):
             if container and container.is_registered(CacheService):
                 cache_service = container.resolve(CacheService)
                 cache_size_mb = data_config.get('cache_size', 1000)
-                cache_size = int(cache_size_mb * 1024 * 1024 / 1024)
-                cache_service.update_config({'max_size': cache_size})
-                logger.info(f"缓存配置已应用: {cache_size} 条目")
+                # max_size语义为条目数:MB按约1KB/条估算并明示,不冒充字节上限
+                cache_size = int(cache_size_mb * 1024)
+                _r = cache_service.update_config({'max_size': cache_size})
+                if _r is False:
+                    return False
+                logger.info(f"缓存配置已应用: 约{cache_size} 条目(按{cache_size_mb}MB估算)")
+                return True
+            return False
         except Exception as e:
             logger.warning(f"应用缓存配置失败: {e}")
+            return False
 
-    def _apply_runtime_configs(self, settings: dict) -> None:
-        """应用运行时配置（DuckDB和GPU）"""
-        self._apply_duckdb_runtime_config(settings.get('duckdb', {}))
-        self._apply_gpu_runtime_config(settings.get('gpu', {}))
-        logger.info("运行时配置已应用")
+    def _apply_runtime_configs(self, settings: dict) -> list:
+        """应用运行时配置（DuckDB和GPU）,返回失败清单不假成功"""
+        _fails = []
+        if not self._apply_duckdb_runtime_config(settings.get('duckdb', {})):
+            _fails.append('DuckDB运行时配置未应用')
+        if not self._apply_gpu_runtime_config(settings.get('gpu', {})):
+            _fails.append('GPU运行时配置未应用(服务未接入或失败)')
+        if not _fails:
+            logger.info("运行时配置已应用")
+        return _fails
 
-    def _apply_duckdb_runtime_config(self, duckdb_config: dict) -> None:
+    def _apply_duckdb_runtime_config(self, duckdb_config: dict) -> bool:
         """应用DuckDB运行时配置"""
         try:
             mode = duckdb_config.get('performance_mode', '自动优化 (推荐)')
@@ -1337,13 +1359,14 @@ class SettingsDialog(BaseDialog):
 
             if success:
                 logger.info(f"DuckDB运行时配置已应用: 内存={memory_gb}GB, 线程={threads}, 模式={mode}")
-            else:
-                logger.warning(f"DuckDB运行时配置应用失败")
-
+                return True
+            logger.warning(f"DuckDB运行时配置应用失败")
+            return False
         except Exception as e:
             logger.warning(f"应用DuckDB运行时配置失败: {e}")
+            return False
 
-    def _apply_gpu_runtime_config(self, gpu_config: dict) -> None:
+    def _apply_gpu_runtime_config(self, gpu_config: dict) -> bool:
         """应用GPU运行时配置"""
         try:
             from core.services.ai_prediction_service import AIPredictionService
@@ -1367,10 +1390,12 @@ class SettingsDialog(BaseDialog):
 
                 ai_service._gpu_manager.configure_tensorflow_gpu()
                 logger.info(f"GPU运行时配置已应用: 模式={mode}")
+                return True
+            logger.warning("GPU服务未接入,配置已保存未运行时应用")
+            return False
         except Exception as e:
             logger.warning(f"应用GPU运行时配置失败: {e}")
-
-        logger.info("Settings applied successfully")
+            return False
 
 
 def show_settings_dialog(parent: Optional[QWidget] = None,

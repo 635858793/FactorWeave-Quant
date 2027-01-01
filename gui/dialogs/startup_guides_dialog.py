@@ -279,23 +279,27 @@ class StartupGuidesDialog(BaseDialog):
         settings_layout = QVBoxLayout(settings_group)
 
         # 启动时显示向导
-        self.show_on_startup_cb = QCheckBox("启动时显示此向导")
-        self.show_on_startup_cb.setChecked(True)
+        self.show_on_startup_cb = QCheckBox("启动时显示此向导（未接入）")
+        self.show_on_startup_cb.setChecked(self._load_setting("show_on_startup", True))
+        self.show_on_startup_cb.setEnabled(False)
         settings_layout.addWidget(self.show_on_startup_cb)
 
         # 自动检查更新
-        self.auto_update_cb = QCheckBox("自动检查软件更新")
-        self.auto_update_cb.setChecked(True)
+        self.auto_update_cb = QCheckBox("自动检查软件更新（未接入）")
+        self.auto_update_cb.setChecked(self._load_setting("auto_update", True))
+        self.auto_update_cb.setEnabled(False)
         settings_layout.addWidget(self.auto_update_cb)
 
         # 启用数据缓存
-        self.enable_cache_cb = QCheckBox("启用数据缓存（提高性能）")
-        self.enable_cache_cb.setChecked(True)
+        self.enable_cache_cb = QCheckBox("启用数据缓存（提高性能）（未接入）")
+        self.enable_cache_cb.setChecked(self._load_setting("enable_cache", True))
+        self.enable_cache_cb.setEnabled(False)
         settings_layout.addWidget(self.enable_cache_cb)
 
         # 启用情绪分析
-        self.enable_sentiment_cb = QCheckBox("启用情绪分析功能")
-        self.enable_sentiment_cb.setChecked(True)
+        self.enable_sentiment_cb = QCheckBox("启用情绪分析功能（未接入）")
+        self.enable_sentiment_cb.setChecked(self._load_setting("enable_sentiment", True))
+        self.enable_sentiment_cb.setEnabled(False)
         settings_layout.addWidget(self.enable_sentiment_cb)
 
         layout.addWidget(settings_group)
@@ -408,7 +412,20 @@ class StartupGuidesDialog(BaseDialog):
         self.guide_completed.emit("startup_guide")
         self.accept()
 
+    @staticmethod
+    def _load_setting(key, default=True):
+        try:
+            from PyQt5.QtCore import QSettings
+            v=QSettings("FactorWeave","StartupGuide").value(key, default)
+            if isinstance(v,str): return v.strip().lower() in ('true','1','yes')
+            return bool(v)
+        except Exception:
+            return default
+
     def _save_settings(self) -> bool:
+        # 四项设置均无消费者(未接入),控件已禁用;保存不覆盖既有值冒充生效
+        return True
+    def _save_settings_dead(self) -> bool:
         try:
             from PyQt5.QtCore import QSettings
             st = QSettings("FactorWeave", "StartupGuide")

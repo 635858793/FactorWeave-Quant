@@ -11,6 +11,7 @@ from loguru import logger
 from datetime import datetime
 from typing import List, Dict, Any
 from core.utils.user_error import show_user_error
+from gui.dialogs.base_dialog import BaseDialog
 
 
 class NodeStatsWorker(QThread):
@@ -215,7 +216,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
             total = len(nodes)
             active = sum(1 for n in nodes if n.get('status') == 'active')
             busy = sum(1 for n in nodes if n.get('status') == 'busy')
-            offline = sum(1 for n in nodes if n.get('status') == 'offline')
+            offline = sum(1 for n in nodes if n.get('status') in ('offline','inactive','unavailable','disabled','unknown'))
 
             self.stats_label.setText(
                 f"总节点: {total} | 活跃: {active} | 忙碌: {busy} | 离线: {offline}"
@@ -239,7 +240,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
                     status_item.setBackground(QColor(144, 238, 144))  # 绿色
                 elif status == 'busy':
                     status_item.setBackground(QColor(255, 255, 0))  # 黄色
-                elif status == 'offline':
+                elif status in ('offline','inactive','unavailable','disabled','unknown'):
                     status_item.setBackground(QColor(255, 182, 193))  # 红色
                 self.nodes_table.setItem(row, 2, status_item)
 
@@ -372,7 +373,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
             # 测试节点连接
             result = self.distributed_service.test_node_connection(node_id)
 
-            if result and result.get('success'):
+            if result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 response_time = result.get('response_time', 'N/A')
                 capabilities = result.get('capabilities', [])
                 capabilities_str = ', '.join(capabilities) if capabilities else '未知'

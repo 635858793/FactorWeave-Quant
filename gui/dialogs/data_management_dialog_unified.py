@@ -1420,7 +1420,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 try:
                     file_size = db_path.stat().st_size
                     size_mb = file_size / (1024 * 1024)
-                    relative_path = db_path.relative_to(Path.cwd())
+                    relative_path = db_path.resolve().relative_to(Path.cwd().resolve()) if db_path.resolve().is_relative_to(Path.cwd().resolve()) else db_path
                     self.db_list_widget.addItem(
                         f"📁 {relative_path} ({size_mb:.1f} MB)"
                     )
@@ -1498,7 +1498,10 @@ class UnifiedDataManagementDialog(BaseDialog):
             from core.importdata.task_status_manager import get_task_status_manager
             manager = get_task_status_manager()
             removed_count = manager.cleanup_finished_tasks(older_than_hours=24)
-            QMessageBox.information(self, "清理数据库", f"清理完成，共清理 {removed_count} 个历史任务")
+            if not isinstance(removed_count,int) or isinstance(removed_count,bool) or removed_count < 0:
+                QMessageBox.warning(self, "清理数据库", "清理失败或持久化降级，未报完成")
+            else:
+                QMessageBox.information(self, "清理数据库", f"清理完成，共清理 {removed_count} 个历史任务")
         except Exception as e:
             logger.error(f"清理数据库失败: {e}")
             show_user_error(self, "清理数据库", e, context='清理数据库失败:', level='warning')

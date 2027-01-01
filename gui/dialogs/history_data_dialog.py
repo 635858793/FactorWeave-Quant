@@ -461,7 +461,13 @@ class HistoryDataDialog(BaseDialog):
                 _period = 'D'
             try:
                 raw = getter(self.current_stock, period=_period, count=10000)
-            except TypeError:
+            except TypeError as _te:
+                if str(_period).upper() not in ('D','DAILY','1D'):
+                    raise ValueError(f"服务不支持周期{_period}拒绝日线冒充: {_te}")
+                import inspect as _ins
+                _params=_ins.signature(getter).parameters
+                if 'period' in _params or 'count' in _params:
+                    raise  # 签名支持却TypeError=内部bug,不回退掩盖
                 raw = getter(self.current_stock)
             if hasattr(raw, 'to_dict'):
                 records = raw.to_dict('records')
@@ -469,8 +475,13 @@ class HistoryDataDialog(BaseDialog):
                 records = [r for r in raw if isinstance(r, dict)]
             else:
                 records = []
-            data = []
+            data = []; _skipped_id=0
             for r in records:
+                _ids=[r.get(k) for k in ('symbol','code','stock_code','ts_code') if r.get(k) not in (None,'')]
+                if _ids:
+                    from core.symbol_identity import symbols_match as _sm
+                    if not all(_sm(str(x),str(self.current_stock)) for x in _ids):
+                        _skipped_id+=1; continue
                 d = str(r.get('date') or r.get('trade_date') or r.get('datetime') or '')[:10]
                 if d and not (start_date <= d <= end_date):
                     continue
@@ -478,10 +489,12 @@ class HistoryDataDialog(BaseDialog):
                     'date': d or '—',
                     'open': r.get('open', '—'), 'high': r.get('high', '—'),
                     'low': r.get('low', '—'), 'close': r.get('close', '—'),
-                    'volume': r.get('volume', 0) or 0, 'amount': r.get('amount', 0) or 0,
+                    'volume': r.get('volume') if r.get('volume') is not None else '—', 'amount': r.get('amount') if r.get('amount') is not None else '—',
                 })
             self._display_data(data)
-            if data:
+            if _skipped_id:
+                self.stats_label.setText(f"数据统计: 错票记录已剔除{_skipped_id}条,共{len(data)}条")
+            elif data:
                 self.stats_label.setText(
                     f"数据统计: 共 {len(data)} 条记录，实际日期 {data[0]['date']} 至 {data[-1]['date']}")
             else:
@@ -563,6 +576,9 @@ class HistoryDataDialog(BaseDialog):
             elif file_path.endswith(('.xlsx', '.xls')):
                 df = pd.read_excel(file_path, nrows=10)
             elif file_path.endswith('.json'):
+                if os.path.getsize(file_path) > 20 * 1024 * 1024:
+                    QMessageBox.warning(self, "警告", "JSON文件超过20MB,预览拒绝全量物化")
+                    return
                 with open(file_path, 'r', encoding=self.encoding_combo.currentText()) as f:
                     data = json.load(f)
                 df = pd.DataFrame(data[:10])

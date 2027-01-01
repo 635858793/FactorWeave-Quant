@@ -480,9 +480,9 @@ class AdvancedSearchDialog(BaseDialog):
                 'min_price': search_params.get('price_min') or 0,
                 'max_price': search_params.get('price_max') or 10000,
                 'min_cap': search_params.get('market_cap_min') or 0,
-                'max_cap': search_params.get('market_cap_max') or 1000000,
+                'max_cap': search_params.get('market_cap_max'),
                 'min_volume': search_params.get('volume_min') or 0,
-                'max_volume': search_params.get('volume_max') or 1000000,
+                'max_volume': search_params.get('volume_max'),
                 'min_turnover': search_params.get('turnover_min') or 0,
                 'max_turnover': search_params.get('turnover_max') or 100,
             }

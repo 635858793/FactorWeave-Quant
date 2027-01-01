@@ -163,7 +163,7 @@ class CommissionCalculator(QDialog):
         # 交易数量
         trade_layout.addWidget(QLabel("交易数量:"), 2, 0)
         self.quantity = QDoubleSpinBox()
-        self.quantity.setRange(100, 999999900)
+        self.quantity.setRange(1, 999999900)  # 卖出零股可算
         self.quantity.setDecimals(0)
         self.quantity.setSuffix("股")
         self.quantity.setSingleStep(100)
@@ -193,7 +193,7 @@ class CommissionCalculator(QDialog):
         # 最低佣金
         rate_layout.addWidget(QLabel("最低佣金:"), 1, 0)
         self.min_commission = QDoubleSpinBox()
-        self.min_commission.setRange(0.01, 100.0)
+        self.min_commission.setRange(0.0, 100.0)  # 免五可设0
         self.min_commission.setDecimals(2)
         self.min_commission.setSuffix("元")
         rate_layout.addWidget(self.min_commission, 1, 1)
@@ -374,11 +374,10 @@ class CommissionCalculator(QDialog):
 
     def _reset_values(self) -> None:
         """重置值"""
-        self._set_default_values()
-        # 清空结果
         for result_field in [self.commission_result, self.stamp_tax_result,
                              self.transfer_fee_result, self.total_fee_result]:
             result_field.clear()
+        self._set_default_values()  # 默认值重算后结果与输入一致,不留空白
 
     def _set_broker_comparison(self) -> None:
         """设置券商费率对比信息"""

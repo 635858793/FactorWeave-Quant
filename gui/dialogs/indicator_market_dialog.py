@@ -3,7 +3,7 @@
 用于在线指标市场浏览、安装、上传和评价
 """
 
-from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QTabWidget,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTabWidget,
                              QTableWidget, QTableWidgetItem, QPushButton,
                              QLabel, QLineEdit, QTextEdit, QGroupBox,
                              QFormLayout, QSpinBox, QCheckBox, QComboBox,
@@ -414,7 +414,7 @@ class IndicatorMarketDialog(BaseDialog):
             ["MIT", "GPL v3", "Apache 2.0", "BSD", "商业许可"])
         publish_layout.addRow("许可证:", self.license_combo)
 
-        self.public_check = QCheckBox("公开发布")
+        self.public_check = QCheckBox("公开发布（未接入）"); self.public_check.setEnabled(False)
         self.public_check.setChecked(True)
         publish_layout.addRow(self.public_check)
 

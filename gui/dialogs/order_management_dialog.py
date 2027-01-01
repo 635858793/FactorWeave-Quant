@@ -862,7 +862,7 @@ class OrderManagementDialog(BaseDialog):
 
             # 执行分析: 失败/空清旧值显未评估, 不保留陈旧值报刷新完成; 缺键显--
             def _fmt(v, fmt):
-                return format(v, fmt) if isinstance(v, (int, float)) and v == v else "--"
+                return format(v, fmt) if not isinstance(v, bool) and isinstance(v, (int, float)) and v == v and abs(v) != float('inf') else "--"
             execution_analysis = self.order_service.analyze_orders(period="day")
             if execution_analysis and not execution_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(execution_analysis.get('assessed')):
                 self.avg_execution_time_label.setText(_fmt(execution_analysis.get('avg_execution_time'), '.2f') + "秒")
@@ -2043,9 +2043,8 @@ class CreateOrderDialog(QDialog):
                     params.append(asset_type.value)
                     
                     if search_text:
-                        query_conditions.append("(symbol LIKE ? OR name LIKE ?)")
-                        params.append(f"%{search_text}%")
-                        params.append(f"%{search_text}%")
+                        query_conditions.append("(symbol LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')")
+                        _esc=str(search_text).replace(chr(92),chr(92)*2).replace("%",chr(92)+"%").replace("_",chr(92)+"_"); params.append(f"%{_esc}%"); params.append(f"%{_esc}%")
                     
                     # 构建查询SQL
                     base_query = "SELECT symbol as code, name, market, industry, sector, asset_type, updated_at as update_time FROM asset_metadata"
@@ -2054,7 +2053,7 @@ class CreateOrderDialog(QDialog):
                     else:
                         query = base_query
                     
-                    query += " ORDER BY symbol"
+                    query += " ORDER BY symbol LIMIT 201"
                     
                     # 执行查询
                     with duckdb.connect(db_path) as conn:
@@ -2497,7 +2496,7 @@ class ModifyOrderDialog(QDialog):
                 'success': self.order_service.modify_order(
                     self.order.order_id, new_price=new_price,
                     new_quantity=new_quantity)}
-            if _r.get('success'):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_r.get('success')):
                 QMessageBox.information(self, '成功', f"订单修改成功,新单 {_r.get('new_order_id') or ''}")
                 self.accept()
             elif _r.get('partial'):

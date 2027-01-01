@@ -17,6 +17,90 @@ from distributed_node.api.routes import app
 from distributed_node.node_config import get_node_config, set_node_config, NodeConfig
 
 
+def _advertise_host(config) -> str:
+    """广告地址须与实际 bind 一致:绑回环不广告 LAN IP。"""
+    host = str(getattr(config, 'host', '127.0.0.1') or '127.0.0.1')
+    if host in ('0.0.0.0', '::', ''):
+        import socket
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return '127.0.0.1'
+    return host
+
+def _node_status(config) -> str:
+    """readiness:停机/调度器死=unavailable,端口未监听=starting,监听中=active。"""
+    try:
+        from distributed_node.api import routes as _routes
+        if getattr(_routes, '_node_stopping', False):
+            return 'unavailable'
+        _ex = getattr(_routes, '_task_executor', None)
+        if _ex is not None:
+            if getattr(_ex, '_stopping', False):
+                return 'unavailable'
+            _sched = getattr(_ex, '_scheduler_task', None)
+            if _sched is None or _sched.done():
+                return 'unavailable'
+    except Exception:
+        return 'unavailable'
+    # 端口有人听不证明是本节点:本进程executor未建=starting,不冒充active路由
+    try:
+        from distributed_node.api import routes as _r2
+        if getattr(_r2, '_task_executor', None) is None:
+            return 'starting'
+    except Exception:
+        return 'unavailable'
+    import socket
+    host = str(getattr(config, 'host', '127.0.0.1') or '127.0.0.1')
+    probe = '127.0.0.1' if host in ('0.0.0.0', '::', '') else host
+    try:
+        with socket.create_connection((probe, int(config.port)), timeout=1.0):
+            return 'active'
+    except Exception:
+        return 'starting'
+
+
+def _receipt_ok(body, node_id) -> bool:
+    """回执须明确成功标记:success is True或status在白名单;缺失/inactive/pending不报成功"""
+    if not isinstance(body, dict) or not body:
+        return False
+    node = body.get('node', body) if isinstance(body.get('node', body), dict) else {}
+    nid = node.get('node_id') or body.get('node_id')
+    if nid is None or str(nid) != str(node_id):
+        return False
+    _bad = ('failed','inactive','disabled','unavailable','error','rejected',
+            'starting','pending','stopping','degraded','unknown')
+    from core.bool_parsing import strict_bool as _sb
+    for _src in (body, node):
+        _v = str(_src.get('status') or '').strip().lower()
+        if _v in _bad:
+            return False  # 内外层任一非就绪状态一票否决,外层ok不遮内层failed
+        if _src.get('error') or _src.get('errors'):
+            return False  # error 一票否决,status=active 不遮错误
+        if 'success' in _src and not _sb(_src.get('success')):
+            return False  # success=False/"false" 否决
+        if _sb(_src.get('degraded')) or _sb(_src.get('partial')):
+            return False  # degraded=True/"true"/1 均否决,不只认字面 True
+    st = str(body.get('status') or node.get('status') or '').lower()
+    if body.get('success') is True or node.get('success') is True:
+        return True
+    return st in ('ok', 'active', 'registered', 'success', 'healthy')
+
+def _conflict_matches(node, config) -> bool:
+    """409旧注册须host/port/capabilities全一致才认,port严格整数"""
+    if not isinstance(node, dict) or node.get('node_id') != config.node_id:
+        return False
+    port = node.get('port')
+    if isinstance(port, bool) or not isinstance(port, int) or port != int(config.port):
+        return False
+    if str(node.get('host') or '') != str(_advertise_host(config)):
+        return False
+    caps = node.get('capabilities')
+    if not isinstance(caps, (list, tuple)) or set(map(str, caps)) != set(map(str, config.capabilities or [])):
+        return False
+    st = str(node.get('status') or '').lower()
+    return st in ('ok', 'active', 'registered', 'success', 'healthy')  # status缺失不认已注册
+
 def register_with_master(config: NodeConfig) -> bool:
     """
     向主控节点注册当前Worker节点
@@ -40,11 +124,11 @@ def register_with_master(config: NodeConfig) -> bool:
         node_info = {
             "node_id": config.node_id,
             "node_name": config.node_name,
-            "host": socket.gethostbyname(socket.gethostname()),
+            "host": _advertise_host(config),
             "port": config.port,
             "max_workers": config.max_workers,
             "capabilities": config.capabilities or [],
-            "status": "active"
+            "status": _node_status(config)
         }
 
         headers = {}
@@ -64,11 +148,8 @@ def register_with_master(config: NodeConfig) -> bool:
         if response.status_code in (200, 201):
             try: _body = response.json()
             except Exception: _body = {}
-            _node = _body.get('node', _body) if isinstance(_body, dict) else {}
-            _nid = _node.get('node_id') or _body.get('node_id') if isinstance(_body, dict) else None
-            _ok = _body.get('success', _body.get('status')) if isinstance(_body,dict) else None
-            if _nid is None or str(_nid) != str(config.node_id) or _ok is False or str(_ok).lower() in ('false','error','failed','rejected'):
-                logger.warning("注册回执无node_id/失败标记,拒绝报成功"); return False
+            if not _receipt_ok(_body, config.node_id):
+                logger.warning("注册回执无明确成功标记,拒绝报成功"); return False
             logger.info(f"向主控节点注册成功: {config.node_name} ({config.node_id})")
             return True
         elif response.status_code == 409:
@@ -76,7 +157,7 @@ def register_with_master(config: NodeConfig) -> bool:
             try: _body = response.json()
             except Exception: _body = {}
             _node = _body.get('node', _body) if isinstance(_body,dict) else {}
-            if _node.get('node_id')==config.node_id and int(_node.get('port',-1))==int(config.port):
+            if _conflict_matches(_node, config):
                 return True
             logger.warning(f"节点409冲突且身份未核对一致,拒绝报成功: {config.node_name}")
             return False
@@ -107,15 +188,31 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
     _hb_failures = 0
     while not stop_event.is_set():
         try:
+            _status = _node_status(config)
+            if _status == 'unavailable':
+                if registered:
+                    try:
+                        requests.post(f"{base}/api/v1/nodes/heartbeat",
+                            json={"node_id": config.node_id, "host": _advertise_host(config),
+                                  "port": config.port, "status": "unavailable",
+                                  "capabilities": config.capabilities or []},
+                            headers=headers, timeout=5)
+                    except Exception:
+                        pass
+                logger.warning("节点不可用/停机,停止心跳")
+                return
+            if not registered and _status != 'active':
+                stop_event.wait(1.0)
+                continue
             if not registered:
                 payload = {
                     "node_id": config.node_id,
                     "node_name": config.node_name,
-                    "host": socket.gethostbyname(socket.gethostname()),
+                    "host": _advertise_host(config),
                     "port": config.port,
                     "max_workers": config.max_workers,
                     "capabilities": config.capabilities or [],
-                    "status": "active",
+                    "status": _status,
                 }
                 resp = requests.post(
                     f"{base}/api/v1/nodes/register", json=payload,
@@ -124,13 +221,11 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                     try: _b = resp.json()
                     except Exception: _b = {}
                     _n = _b.get('node', _b) if isinstance(_b,dict) else {}
-                    registered = _n.get('node_id')==config.node_id and int(_n.get('port',-1))==int(config.port)
+                    registered = _conflict_matches(_n, config)
                 elif resp.status_code in (200, 201):
                     try: _b = resp.json()
                     except Exception: _b = {}
-                    _n = _b.get('node', _b) if isinstance(_b, dict) else {}
-                    _nid = _n.get('node_id') or (_b.get('node_id') if isinstance(_b, dict) else None)
-                    registered = _nid is not None and str(_nid) == str(config.node_id) and _b.get('success') is not False and str(_b.get('status','')).lower() not in ('false','error','failed','rejected')
+                    registered = _receipt_ok(_b, config.node_id)
                 else:
                     registered = False
                 if registered:
@@ -147,9 +242,8 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                 resp = requests.post(
                     f"{base}/api/v1/nodes/heartbeat",
                     json={"node_id": config.node_id,
-                          "host": socket.gethostbyname(
-                              socket.gethostname()),
-                          "port": config.port,
+                          "host": _advertise_host(config),
+                          "port": config.port, "status": _status,
                           "capabilities": config.capabilities or []},
                     headers=headers, timeout=10)
                 if resp.status_code == 404:
@@ -167,7 +261,7 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                 else:
                     try: _hb=_b2=resp.json()
                     except Exception: _hb={}
-                    if isinstance(_hb,dict) and (_hb.get('success') is False or str(_hb.get('status','')).lower() in ('false','error','failed','rejected')):
+                    if not _receipt_ok(_hb, config.node_id):
                         _hb_failures += 1
                         if _hb_failures >= 3:
                             registered=False; _hb_failures=0
@@ -234,8 +328,9 @@ def start_server(config: NodeConfig = None, debug: bool = False):
     # 加载配置
     if config is None:
         config = get_node_config()
-    else:
-        set_node_config(config)
+    if getattr(config,'config_load_error',None):
+        raise RuntimeError(f"节点配置加载失败拒绝启动: {config.config_load_error}")
+    set_node_config(config)
     
     # 设置日志
     setup_logging(config)
@@ -313,13 +408,13 @@ if __name__ == "__main__":
         config = get_node_config()
     
     # 命令行参数覆盖
-    if args.host:
+    if args.host is not None:
         config.host = args.host
-    if args.port:
+    if args.port is not None:
         config.port = args.port
-    if args.node_name:
+    if args.node_name is not None:
         config.node_name = args.node_name
-    if args.log_level:
+    if args.log_level is not None:
         config.log_level = args.log_level
     config.__post_init__()  # CLI覆盖后复跑校验
     

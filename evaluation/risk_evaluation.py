@@ -89,9 +89,14 @@ class RiskEvaluator:
             市场风险指标字典
         """
         metrics = {}
-
-        # VaR计算
+        _rv = pd.to_numeric(returns, errors='coerce') if returns is not None else pd.Series(dtype=float)
+        if len(_rv)==0 or not np.isfinite(_rv.values.astype(float)).all():
+            return metrics  # 含NaN/Inf未评估,不报assessed带NaN值
+        returns = _rv.astype(float)
         confidence_levels = confidence_levels or [0.95, 0.99]
+        for _c in confidence_levels:
+            if isinstance(_c,bool) or _c not in (0.95,0.99):
+                raise ValueError(f"不支持的置信水平(仅0.95/0.99): {_c!r}")
         for confidence in confidence_levels:
             var_value = np.percentile(returns, (1 - confidence) * 100)
             var_key = f'var_{int(confidence * 100)}'
@@ -113,7 +118,10 @@ class RiskEvaluator:
         for confidence in confidence_levels:
             var_percentile = (1 - confidence) * 100
             var_value = abs(np.percentile(returns, var_percentile))
-            cvar_value = returns[returns <= -var_value].mean()
+            _tail = returns[returns <= -var_value]
+            if len(_tail)==0:
+                continue  # 空尾部未评估,不以NaN冒充EXTREME
+            cvar_value = _tail.mean()
 
             cvar_key = f'cvar_{int(confidence * 100)}'
 
@@ -160,9 +168,19 @@ class RiskEvaluator:
             recommendation=self._get_drawdown_recommendation(level)
         )
 
-        # Beta系数（如果有基准）
-        if benchmark_returns is not None and len(benchmark_returns) == len(returns):
-            beta = self._calculate_beta(returns, benchmark_returns)
+        # Beta系数（如果有基准）:按日期内连接对齐,禁止位置错位假beta
+        if benchmark_returns is not None:
+            _b = pd.to_numeric(benchmark_returns, errors='coerce')
+            if isinstance(returns.index, pd.DatetimeIndex) and isinstance(_b.index, pd.DatetimeIndex):
+                _j = pd.concat([returns.rename('r'), _b.rename('b')], axis=1, join='inner').dropna()
+                if len(_j) < 10:
+                    return metrics
+                returns_b, bench_b = _j['r'], _j['b']
+            elif len(_b) == len(returns) and np.isfinite(_b.values.astype(float)).all():
+                returns_b, bench_b = returns, _b.astype(float)
+            else:
+                return metrics
+            beta = self._calculate_beta(returns_b, bench_b)
             level = self._determine_beta_risk_level(beta)
 
             metrics['beta'] = RiskMetric(
@@ -192,8 +210,14 @@ class RiskEvaluator:
 
         if not portfolio_weights:
             return metrics
-
-        weights = np.array(list(portfolio_weights.values()))
+        _vals=list(portfolio_weights.values())
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not np.isfinite(v) or v<0 for v in _vals):
+            return metrics  # 权重非法未评估,不落LOW
+        _sum=float(sum(_vals))
+        if _sum<=0:
+            return metrics  # 零仓位未评估,effective不得inf报LOW
+        weights = np.array(_vals,dtype=float)/_sum  # 归一;现金占比=1-sum另行披露
+        _cash_note=f"权重和={_sum:.4f},现金/未投占比={max(0.0,1-_sum):.2%}" 
 
         # 赫芬达尔指数
         hhi = np.sum(weights ** 2)
@@ -205,7 +229,7 @@ class RiskEvaluator:
             value=hhi,
             level=level,
             type=RiskType.CONCENTRATION,
-            description="投资组合集中度指标",
+            description=f"投资组合集中度指标(归一后;{_cash_note})",
             threshold=self.risk_thresholds['concentration']['high'],
             recommendation=self._get_concentration_recommendation(level)
         )
@@ -279,8 +303,9 @@ class RiskEvaluator:
             if volume_volatility != volume_volatility:
                 return metrics
         liquidity_ratio = 1 / (1 + volume_volatility)
-        level = self._determine_risk_level(
-            1 - liquidity_ratio, self.risk_thresholds['liquidity_ratio'])
+        # ratio越高越好,方向与正向阈值相反,单独分级防跳变
+        level = (RiskLevel.LOW if liquidity_ratio>=0.5 else RiskLevel.MEDIUM if liquidity_ratio>=0.25
+                 else RiskLevel.HIGH if liquidity_ratio>=0.1 else RiskLevel.EXTREME)
 
         metrics['liquidity_ratio'] = RiskMetric(
             name="流动性比率",
@@ -322,7 +347,7 @@ class RiskEvaluator:
 
         if system_metrics:
             # 系统稳定性风险
-            if 'uptime' in system_metrics:
+            if 'uptime' in system_metrics and isinstance(system_metrics['uptime'],(int,float)) and not isinstance(system_metrics['uptime'],bool) and np.isfinite(system_metrics['uptime']) and 0<=system_metrics['uptime']<=1:
                 uptime = system_metrics['uptime']
                 level = RiskLevel.LOW if uptime > 0.99 else RiskLevel.MEDIUM if uptime > 0.95 else RiskLevel.HIGH
 
@@ -336,7 +361,7 @@ class RiskEvaluator:
                 )
 
             # 数据质量风险
-            if 'data_quality' in system_metrics:
+            if 'data_quality' in system_metrics and isinstance(system_metrics['data_quality'],(int,float)) and not isinstance(system_metrics['data_quality'],bool) and np.isfinite(system_metrics['data_quality']) and 0<=system_metrics['data_quality']<=1:
                 data_quality = system_metrics['data_quality']
                 level = RiskLevel.LOW if data_quality > 0.98 else RiskLevel.MEDIUM if data_quality > 0.95 else RiskLevel.HIGH
 
@@ -453,7 +478,9 @@ class RiskEvaluator:
         return covariance / benchmark_variance
 
     def _determine_risk_level(self, value: float, thresholds: Dict[str, float]) -> RiskLevel:
-        """确定风险等级"""
+        """确定风险等级;非有限按最高风险不落LOW"""
+        if value is None or isinstance(value,bool) or not np.isfinite(value):
+            return RiskLevel.EXTREME
         if value <= thresholds['low']:
             return RiskLevel.LOW
         elif value <= thresholds['medium']:
@@ -500,7 +527,7 @@ class RiskEvaluator:
         """将风险指标转换为字典"""
         return {
             'name': metric.name,
-            'value': metric.value,
+            'value': metric.value if isinstance(metric.value,(int,float)) and np.isfinite(metric.value) else None,
             'level': metric.level.value,
             'type': metric.type.value,
             'description': metric.description,
@@ -561,15 +588,11 @@ class RiskEvaluator:
         total_score = sum(risk_scores[metric.level]
                           for metric in metrics.values())
         avg_score = total_score / len(metrics)
-
-        if avg_score <= 1.5:
-            return RiskLevel.LOW.value
-        elif avg_score <= 2.5:
-            return RiskLevel.MEDIUM.value
-        elif avg_score <= 3.5:
-            return RiskLevel.HIGH.value
-        else:
-            return RiskLevel.EXTREME.value
+        _band = (1 if avg_score <= 1.5 else 2 if avg_score <= 2.5
+                 else 3 if avg_score <= 3.5 else 4)
+        _worst = max(risk_scores[m.level] for m in metrics.values())
+        _band = max(_band, _worst-1)  # 极端风险不得被平均稀释成low
+        return {1:RiskLevel.LOW,2:RiskLevel.MEDIUM,3:RiskLevel.HIGH,4:RiskLevel.EXTREME}[_band].value
 
     # 建议生成方法
     def _get_var_recommendation(self, level: RiskLevel) -> str:

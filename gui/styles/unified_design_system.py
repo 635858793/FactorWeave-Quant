@@ -757,35 +757,104 @@ class UnifiedDesignSystem:
         except Exception as e:
             logger.error(f"导出设计令牌失败: {e}")
     
-    def import_tokens(self, file_path: str):
-        """从JSON文件导入设计令牌"""
+    def import_tokens(self, file_path: str) -> Dict[str, Any]:
+        """从JSON导入设计令牌:六节全导入,未知键/类型错误整批拒绝。
+
+        先在新 DesignTokens 上全量校验+生成样式表,成功才整体替换,
+        不落半成品;返回成功/失败回执。"""
+        import copy as _copy
+        import math as _math
+        from dataclasses import fields as _dc_fields, is_dataclass as _is_dc
+        _sections = ('colors', 'typography', 'spacing', 'border_radius',
+                     'shadows', 'components')
         try:
             if not os.path.exists(file_path):
                 logger.warning(f"设计令牌文件不存在: {file_path}")
-                return
-            
+                return {'success': False, 'error': f'文件不存在: {file_path}'}
             with open(file_path, 'r', encoding='utf-8') as f:
                 tokens_dict = json.load(f)
-            
-            # 更新设计令牌
-            if 'colors' in tokens_dict:
-                for key, value in tokens_dict['colors'].items():
-                    if hasattr(self.design_tokens.colors, key):
-                        setattr(self.design_tokens.colors, key, value)
-            
-            if 'typography' in tokens_dict:
-                for key, value in tokens_dict['typography'].items():
-                    if hasattr(self.design_tokens.typography, key):
-                        setattr(self.design_tokens.typography, key, value)
-            
-            # 重新生成样式表
-            self._generate_stylesheet()
-            
-            logger.info(f"设计令牌已从文件导入: {file_path}")
-            
+            if not isinstance(tokens_dict, dict) or not tokens_dict:
+                return {'success': False, 'error': '令牌文件须非空JSON对象'}
+            _unknown = set(tokens_dict) - set(_sections) - {'color_scheme'}
+            if _unknown:
+                return {'success': False, 'error': f'未知顶层键拒绝: {sorted(_unknown)}'}
+            _scheme = self.design_tokens.color_scheme
+            if 'color_scheme' in tokens_dict:
+                try:
+                    _scheme = ColorScheme(tokens_dict['color_scheme'])
+                except Exception:
+                    return {'success': False,
+                            'error': f"color_scheme非法: {tokens_dict['color_scheme']!r}"}
+            _new_tokens = DesignTokens(_scheme)
+            # 未导入的节保留现值(仅换 scheme 时 colors 用新方案默认)
+            if 'color_scheme' not in tokens_dict:
+                _new_tokens = _copy.deepcopy(self.design_tokens)
+            _imported, _field_count = [], 0
+            for _sec in _sections:
+                if _sec not in tokens_dict:
+                    continue
+                _data = tokens_dict[_sec]
+                if not isinstance(_data, dict):
+                    return {'success': False, 'error': f'{_sec}须JSON对象'}
+                _target = getattr(_new_tokens, _sec)
+                if not _is_dc(_target):
+                    return {'success': False, 'error': f'{_sec}目标非dataclass'}
+                _allowed = {f.name for f in _dc_fields(_target)}
+                _bad = set(_data) - _allowed
+                if _bad:
+                    return {'success': False,
+                            'error': f'{_sec}未知键拒绝: {sorted(_bad)}'}
+                for _key, _value in _data.items():
+                    _default = getattr(_target, _key)
+                    if isinstance(_default, bool):
+                        if not isinstance(_value, bool):
+                            return {'success': False, 'error': f'{_sec}.{_key}须bool'}
+                    elif isinstance(_default, int):
+                        if isinstance(_value, bool) or not isinstance(_value, int):
+                            return {'success': False, 'error': f'{_sec}.{_key}须整数'}
+                        if _value < 0 or (_value == 0 and any(
+                                _t in _key for _t in ('size', 'height', 'weight', 'unit'))):
+                            return {'success': False, 'error': f'{_sec}.{_key}范围非法: {_value}'}
+                    elif isinstance(_default, float):
+                        if isinstance(_value, bool) or not isinstance(_value, (int, float)) \
+                                or not _math.isfinite(float(_value)) or float(_value) <= 0:
+                            return {'success': False, 'error': f'{_sec}.{_key}须有限正数'}
+                        _value = float(_value)
+                    elif isinstance(_default, str):
+                        if not isinstance(_value, str) or not _value.strip() or len(_value) > 512:
+                            return {'success': False, 'error': f'{_sec}.{_key}须非空字符串'}
+                    else:
+                        return {'success': False, 'error': f'{_sec}.{_key}类型不支持'}
+                    setattr(_target, _key, _value)
+                    _field_count += 1
+                _imported.append(_sec)
+            if not _imported and 'color_scheme' not in tokens_dict:
+                return {'success': False, 'error': '无可导入令牌节'}
+            # size_mappings 随 spacing/typography 同步重建
+            _new_tokens.size_mappings = DesignTokens(_scheme).size_mappings
+            for _size, _cfg in _new_tokens.size_mappings.items():
+                _cfg['padding'] = getattr(_new_tokens.spacing,
+                    {ComponentSize.EXTRA_SMALL: 'xs', ComponentSize.SMALL: 'sm',
+                     ComponentSize.MEDIUM: 'md', ComponentSize.LARGE: 'lg',
+                     ComponentSize.EXTRA_LARGE: 'xl'}[_size])
+                _cfg['font_size'] = getattr(_new_tokens.typography,
+                    {ComponentSize.EXTRA_SMALL: 'font_size_xs',
+                     ComponentSize.SMALL: 'font_size_sm',
+                     ComponentSize.MEDIUM: 'font_size_md',
+                     ComponentSize.LARGE: 'font_size_lg',
+                     ComponentSize.EXTRA_LARGE: 'font_size_xl'}[_size])
+            _stylesheet = StyleSheetGenerator(_new_tokens).generate_complete_stylesheet()
+            # 全校验通过才整体替换
+            self.design_tokens = _new_tokens
+            self.stylesheet_generator = StyleSheetGenerator(_new_tokens)
+            self.current_stylesheet = _stylesheet
+            logger.info(f"设计令牌已从文件导入: {file_path} 节={_imported}")
+            return {'success': True, 'imported_sections': _imported,
+                    'fields': _field_count, 'color_scheme': _scheme.value}
         except Exception as e:
             logger.error(f"导入设计令牌失败: {e}")
-    
+            return {'success': False, 'error': str(e)}
+
     def get_system_status(self) -> Dict[str, Any]:
         """获取设计系统状态"""
         return {

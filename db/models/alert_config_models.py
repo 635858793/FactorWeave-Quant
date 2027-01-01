@@ -14,6 +14,15 @@ from pathlib import Path
 
 logger = logger
 
+
+def _normalize_bool_fields(obj):
+    """bool 注解字段统一 strict_bool:字符串"false"/0 不得按真值复活。"""
+    from core.bool_parsing import strict_bool
+    for _f in obj.__dataclass_fields__.values():
+        if _f.type is bool or _f.type == 'bool':
+            _d = _f.default if isinstance(_f.default, bool) else False
+            setattr(obj, _f.name, strict_bool(getattr(obj, _f.name), default=_d))
+
 @dataclass
 class NotificationConfig:
     """通知配置数据类"""
@@ -60,6 +69,9 @@ class NotificationConfig:
     created_at: str = ""
     updated_at: str = ""
 
+    def __post_init__(self):
+        _normalize_bool_fields(self)
+
 @dataclass
 class AlertRule:
     """告警规则数据类"""
@@ -100,6 +112,9 @@ class AlertRule:
     created_at: str = ""
     updated_at: str = ""
 
+
+    def __post_init__(self):
+        _normalize_bool_fields(self)
 @dataclass
 class AlertHistory:
     """告警历史数据类"""

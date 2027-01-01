@@ -89,8 +89,14 @@ class HelpViewerDialog(BaseDialog):
                 self.doc_text.setPlainText(f"文档不存在: {self.md_path}")
                 return
 
+            if not md_file.is_file():
+                self.doc_text.setPlainText(f"文档路径非文件: {self.md_path}")
+                return
+            if md_file.stat().st_size > 5 * 1024 * 1024:
+                self.doc_text.setPlainText("帮助文档过大(>5MB),拒绝整文件载入")
+                return
             with open(md_file, 'r', encoding='utf-8') as f:
-                text = f.read()
+                text = f.read(5 * 1024 * 1024 + 1)
 
             try:
                 import markdown

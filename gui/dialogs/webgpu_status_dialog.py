@@ -165,11 +165,16 @@ class WebGPUStatusDialog(BaseDialog):
                 self.gpu_features_label.setText("无")
                 self.render_time_label.setText("N/A")
                 self.fps_label.setText("N/A")
-                self.fallback_count_label.setText("0")
+                self.fallback_count_label.setText("--/未评估")
                 self.compatibility_text.setText("WebGPU未初始化")
 
         except Exception as e:
             logger.error(f"加载WebGPU状态失败: {e}")
+            for _lbl in (self.webgpu_enabled_label, self.backend_label, self.renderer_label,
+                         self.gpu_name_label, self.gpu_memory_label, self.gpu_features_label,
+                         self.render_time_label, self.fps_label, self.fallback_count_label):
+                _lbl.setText("--/加载失败")
+            self.compatibility_text.setText("加载失败,旧状态已清")
             show_user_error(self, "错误", e, context='加载WebGPU状态失败:', level='critical')
 
     def _test_rendering(self):

@@ -246,9 +246,11 @@ class LLMConfigDialog(BaseDialog):
         test_layout = QFormLayout(test_group)
 
         self.test_provider_combo = QComboBox()
+        self.test_provider_combo.addItem("未接入(请用下方测试全部)")
+        self.test_provider_combo.setEnabled(False)
         test_layout.addRow("选择提供商:", self.test_provider_combo)
 
-        self.test_model_label = QLabel("未选择模型")
+        self.test_model_label = QLabel("未接入")
         test_layout.addRow("模型:", self.test_model_label)
 
         self.test_result_edit = QTextEdit()
@@ -290,7 +292,7 @@ class LLMConfigDialog(BaseDialog):
         self.temperature_spin.setValue(getattr(config, 'temperature', 0.7))
         self.max_tokens_spin.setValue(getattr(config, 'max_tokens', 2000))
         self.timeout_spin.setValue(getattr(config, 'timeout', 30))
-        self.enabled_check.setChecked(getattr(config, 'enabled', True))
+        self.enabled_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(config, 'enabled', True), default=True))
         model = getattr(config, 'model', '') or ""
         if model:
             if self.model_combo.findText(model) < 0:
@@ -388,7 +390,7 @@ class LLMConfigDialog(BaseDialog):
             if self.llm_config_service.set_config(config) is False:
                 raise RuntimeError('LLM配置保存返回失败')
 
-            if config.enabled:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(config, 'enabled', False)):
                 if self.llm_config_service.set_current_provider(self.current_provider) is False:
                     raise RuntimeError('切换当前提供商返回失败')
                 QMessageBox.information(self, "成功", "LLM配置保存成功")
@@ -448,7 +450,7 @@ class LLMConfigDialog(BaseDialog):
 
             # 显示结果
             self.test_result_edit.clear()
-            if result.get('success'):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 self.test_result_edit.appendPlainText(f"连接成功\n")
                 self.test_result_edit.appendPlainText(f"模型: {result.get('model', 'N/A')}\n")
                 self.test_result_edit.appendPlainText(f"响应: {result.get('response', 'N/A')[:100]}...")
@@ -478,7 +480,7 @@ class LLMConfigDialog(BaseDialog):
         success_count = 0
         for provider in providers:
             result = self.llm_config_service.test_connection(provider)
-            if result.get('success'):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 self.test_result_edit.appendPlainText(f"{provider.value}: 成功\n")
                 success_count += 1
             else:

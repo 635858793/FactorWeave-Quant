@@ -435,8 +435,13 @@ class SystemOptimizerPanel(QWidget):
         self.optimization_completed.emit(result)
 
     def _on_optimization_failed(self, error: str):
-        """维护失败"""
+        """维护失败:清旧结果不冒充本次"""
+        self.current_result = None
+        self.files_cleaned_label.setText("清理文件: --")
+        self.space_freed_label.setText("释放空间: --")
+        self.time_elapsed_label.setText("耗时: --")
         self._update_ui_state(False)
+        self.status_label.setText("维护失败")
         self._log_message(f"维护失败: {error}", "error")
 
         # 发送信号

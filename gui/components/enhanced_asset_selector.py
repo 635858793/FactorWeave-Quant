@@ -146,8 +146,8 @@ class AssetSearchWorker(QObject):
                     query_conditions = ["asset_type = ?"]
                     _params = [asset_type.value]
                     if search_text:
-                        query_conditions.append("(symbol LIKE ? OR name LIKE ?)")
-                        _like = f"%{search_text}%"; _params += [_like, _like]
+                        query_conditions.append("(symbol LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')")
+                        _esc=str(search_text).replace(chr(92),chr(92)*2).replace("%",chr(92)+"%").replace("_",chr(92)+"_"); _like=f"%{_esc}%"; _params += [_like, _like]
                     
                     # 构建查询SQL
                     base_query = "SELECT symbol as code, name, market, industry, sector, asset_type, updated_at as update_time FROM asset_metadata"
@@ -156,7 +156,7 @@ class AssetSearchWorker(QObject):
                     else:
                         query = base_query
                     
-                    query += " ORDER BY symbol"
+                    query += " ORDER BY symbol LIMIT 201"
                     
                     # 执行查询
                     with duckdb.connect(db_path) as conn:
@@ -308,6 +308,14 @@ class AssetSearchWorker(QObject):
             return []
     
     
+
+
+class EnhancedAssetSelector(QWidget):
+    """增强型资产选择器 widget(此前与 AssetSearchWorker 合并进同一类,
+    __init__/_perform_search 互相覆盖,构造即无限递归)。"""
+
+    asset_selected = pyqtSignal(object)
+
     def __init__(self, 
                  data_manager: Optional[UnifiedDataManager] = None,
                  asset_service: Optional[AssetService] = None,

@@ -360,7 +360,12 @@ class WebGPUEnvironment:
     def _detect_native_gpu_capabilities(self):
         """检测原生GPU能力"""
         try:
-
+            try:
+                from OpenGL import GL as gl
+            except Exception:
+                self._gpu_capabilities.adapter_name = "原生GPU未评估(PyOpenGL不可用)"
+                logger.warning("原生GPU能力未评估: PyOpenGL不可用")
+                return
             # 获取GPU信息
             self._gpu_capabilities.adapter_name = gl.glGetString(gl.GL_RENDERER).decode()
             self._gpu_capabilities.vendor = gl.glGetString(gl.GL_VENDOR).decode()
@@ -369,8 +374,8 @@ class WebGPUEnvironment:
             max_texture_size = gl.glGetIntegerv(gl.GL_MAX_TEXTURE_SIZE)
             self._gpu_capabilities.max_texture_size = max_texture_size
 
-            # 估算显存（需要其他库支持）
-            self._gpu_capabilities.memory_mb = 1024  # 默认值
+            # 显存无可靠来源不编造
+            self._gpu_capabilities.memory_mb = 0
 
         except Exception as e:
             logger.warning(f"原生GPU能力检测失败: {e}")

@@ -25,9 +25,17 @@ def is_strong_api_key(key) -> bool:
     lowered = key.lower()
     if lowered in _WEAK_KEYS:
         return False
-    return not any(s in lowered for s in
-                   ("your-", "your_", "change-me", "changeme",
-                    "example", "placeholder"))
+    if any(s in lowered for s in ("your-", "your_", "change-me", "changeme",
+                    "example", "placeholder", "password", "123456", "qwerty", "letmein")):
+        return False
+    if len(set(key)) < 8:
+        return False  # 重复字符/低熵
+    if key.isdigit() or key.isalpha() and len(set(lowered)) < 10:
+        return False
+    _seq='0123456789abcdefghijklmnopqrstuvwxyz'
+    if lowered in _seq or lowered in _seq[::-1]:
+        return False
+    return True
 
 
 @dataclass
@@ -79,7 +87,7 @@ class NodeConfig:
         # 数值范围校验(迭代109:max_workers=0任务永不执行,负数Semaphore抛错)
         import math as _m
         for _k,_lo,_hi in (('port',1,65535),('master_port',1,65535),
-                           ('max_workers',1,256),('task_timeout',1,86400),
+                           ('max_workers',1,64),('task_timeout',1,86400),
                            ('heartbeat_interval',1,3600),
                            ('max_memory_mb',64,1048576)):
             _v=getattr(self,_k)
@@ -90,9 +98,26 @@ class NodeConfig:
                 not _m.isfinite(float(self.max_cpu_percent)) or \
                 not (0<float(self.max_cpu_percent)<=100):
             raise ValueError(f'max_cpu_percent须(0,100]: {self.max_cpu_percent!r}')
-        self._explicit_node_id = bool(self.node_id) or bool(os.getenv('NODE_ID'))
+        import re as _re
+        for _f,_max in (('node_name',128),('host',255),('master_host',255),('data_dir',1024),('cache_dir',1024),('log_file',1024)):
+            _v=getattr(self,_f)
+            if not isinstance(_v,str) or not _v.strip() or len(_v)>_max:
+                raise ValueError(f'{_f}须非空字符串<={_max}')
+        if self.node_id and (not isinstance(self.node_id,str) or not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',self.node_id) or '..' in self.node_id):
+            raise ValueError('node_id身份非法')
+        if not hasattr(self,'_explicit_node_id'):
+            self._explicit_node_id = bool(self.node_id) or bool(os.getenv('NODE_ID'))
+        # 复跑__post_init__不得把自动生成ID升级为显式覆盖已持久化身份
+        if not isinstance(self.log_level,str) or self.log_level.strip().upper() not in ('DEBUG','INFO','WARNING','ERROR','CRITICAL'):
+            raise ValueError(f'log_level非法: {self.log_level!r}')
+        self.log_level=self.log_level.strip().upper()
+        if not self.api_key:
+            self.api_key=os.getenv('NODE_API_KEY') or None
         if os.getenv('NODE_ID'):
-            self.node_id = os.getenv('NODE_ID')
+            _env_id = os.getenv('NODE_ID')
+            if not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', _env_id) or '..' in _env_id:
+                raise ValueError('NODE_ID环境变量身份非法,拒绝覆盖')
+            self.node_id = _env_id
         self.node_id_persisted = False
         if not self.node_id:
             import uuid
@@ -105,10 +130,12 @@ class NodeConfig:
         else:
             if isinstance(self.capabilities, (str, bytes)) or not isinstance(self.capabilities, (list, tuple)):
                 raise ValueError(f"capabilities须为列表: {self.capabilities!r}")
-            _claimed = [str(c) for c in self.capabilities]
+            if len(self.capabilities)>64 or any(not isinstance(c,str) or len(c)>64 for c in self.capabilities):
+                raise ValueError('capabilities数量/单项长度超限')
+            _claimed = list(dict.fromkeys(str(c) for c in self.capabilities))
             _dropped = [c for c in _claimed if c not in _detected]
             if _dropped:
-                logger.warning(f"配置声明未实现能力已剔除不广告: {_dropped}")
+                logger.warning(f"配置声明未实现能力已剔除不广告: {_dropped[:20]} 共{len(_dropped)}项")
             self.capabilities = [c for c in _claimed if c in _detected]
 
     def _detect_capabilities(self) -> list:
@@ -132,7 +159,8 @@ class NodeConfig:
         try:
             if not getattr(self, '_explicit_node_id', False) and id_file.exists():
                 saved = id_file.read_text(encoding='utf-8').strip()
-                if saved:
+                import re as _re2
+                if saved and _re2.fullmatch(r'[A-Za-z0-9_.-]{1,128}',saved) and '..' not in saved:
                     self.node_id = saved
                     self.node_id_persisted = True
                     return saved
@@ -157,6 +185,8 @@ class NodeConfig:
         config_path = Path(config_file)
         if config_path.exists():
             try:
+                if config_path.stat().st_size > 1_000_000:
+                    raise ValueError('配置文件超1MB拒绝物化')
                 with open(config_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 if not isinstance(data, dict):
@@ -165,9 +195,7 @@ class NodeConfig:
                 _known = {f.name for f in _dc.fields(cls)}
                 _unknown = sorted(set(data) - _known)
                 if _unknown:
-                    # 未知字段告警并保留已知字段,不得整份丢弃
-                    # 致 auto_register:false 复活为默认True
-                    logger.warning(f"配置含未知字段已忽略: {_unknown}")
+                    raise ValueError(f"配置含未知字段拒绝假应用: {_unknown}")
                 logger.info(f"从文件加载配置: {config_file}")
                 _cfg = cls(**{k: v for k, v in data.items() if k in _known})
                 if _unknown:
@@ -244,7 +272,11 @@ def get_node_config() -> NodeConfig:
         # 优先从文件加载，其次环境变量
         config_file = os.getenv('NODE_CONFIG_FILE', 'distributed_node/node_config.json')
         if Path(config_file).exists():
-            _global_config = NodeConfig.load_from_file(config_file)
+            _cfg = NodeConfig.load_from_file(config_file)
+            if getattr(_cfg, 'config_load_error', None):
+                _global_config = None
+                raise RuntimeError(f"节点配置加载失败拒绝默认身份运行: {_cfg.config_load_error}")
+            _global_config = _cfg
         else:
             _global_config = NodeConfig.load_from_env()
     return _global_config

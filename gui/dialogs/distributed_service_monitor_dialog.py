@@ -2,7 +2,7 @@
 分布式服务综合监控对话框
 增强版：包含节点监控和任务监控功能
 """
-from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
                              QTableWidget, QTableWidgetItem, QLabel, QGroupBox,
                              QHeaderView, QMessageBox, QLineEdit, QSpinBox,
                              QFormLayout, QDialogButtonBox, QTabWidget, QWidget,
@@ -411,7 +411,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
             total = len(nodes)
             active = sum(1 for n in nodes if n.get('status') == 'active')
             busy = sum(1 for n in nodes if n.get('status') == 'busy')
-            offline = sum(1 for n in nodes if n.get('status') == 'offline')
+            offline = sum(1 for n in nodes if n.get('status') in ('offline','inactive','unavailable','disabled','unknown'))
 
             self.nodes_stats_label.setText(
                 f"总节点: {total} | 活跃: {active} | 忙碌: {busy} | 离线: {offline}"
@@ -431,7 +431,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
                     status_item.setBackground(QColor(144, 238, 144))
                 elif status == 'busy':
                     status_item.setBackground(QColor(255, 255, 0))
-                elif status == 'offline':
+                elif status in ('offline','inactive','unavailable','disabled','unknown'):
                     status_item.setBackground(QColor(255, 182, 193))
                 self.nodes_table.setItem(row, 2, status_item)
 
@@ -673,7 +673,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
         try:
             result = self.distributed_service.test_node_connection(node_id)
 
-            if result and result.get('success'):
+            if result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
                 response_time = result.get('response_time', 'N/A')
                 capabilities = result.get('capabilities', [])
                 capabilities_str = ', '.join(capabilities) if capabilities else '未知'

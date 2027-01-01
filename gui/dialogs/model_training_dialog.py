@@ -926,7 +926,7 @@ class CreateTrainingTaskDialog(QDialog):
         
         confirm_btn = QPushButton("创建任务")
         confirm_btn.setDefault(True)
-        confirm_btn.clicked.connect(self.accept)
+        confirm_btn.clicked.connect(self.validate_and_accept)
         button_layout.addWidget(confirm_btn)
         
         layout.addLayout(button_layout)
@@ -1125,21 +1125,6 @@ class CreateTrainingTaskDialog(QDialog):
                 }
             }
         }
-        form.addRow(config_group)
-
-        layout.addLayout(form)
-
-        # 按钮
-        button_layout = QHBoxLayout()
-        button_layout.addStretch()
-        ok_btn = QPushButton("确定")
-        ok_btn.clicked.connect(self.validate_and_accept)
-        cancel_btn = QPushButton("取消")
-        cancel_btn.clicked.connect(self.reject)
-        button_layout.addWidget(ok_btn)
-        button_layout.addWidget(cancel_btn)
-        layout.addLayout(button_layout)
-
     def validate_and_accept(self):
         """验证输入并接受"""
         # 验证任务名称
