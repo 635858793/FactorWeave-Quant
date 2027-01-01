@@ -13,8 +13,14 @@ _ALIASES = {
     "sina": "data_sources.stock.sina_plugin",
     "新浪": "data_sources.stock.sina_plugin",
     "baostock": "data_sources.stock.baostock_plugin",
-    "yahoo": "data_sources.stock.yahoo_plugin",
-    "Yahoo Finance": "data_sources.stock.yahoo_plugin",
+    "yahoo": "examples.yahoo_finance_datasource",
+    "Yahoo Finance": "examples.yahoo_finance_datasource",
+    "yahoo_finance": "examples.yahoo_finance_datasource",
+    "yahoo_finance_plugin": "examples.yahoo_finance_datasource",
+    "yahoo_finance_datasource": "examples.yahoo_finance_datasource",
+    "datasource.yahoo_finance": "examples.yahoo_finance_datasource",
+    "examples.yahoo_finance_datasource": "examples.yahoo_finance_datasource",
+    "data_sources.stock.yahoo_plugin": "examples.yahoo_finance_datasource",
     "level2": "data_sources.stock.level2_realtime_plugin",
     "tencent": "data_sources.stock.tencent_plugin",
     "腾讯": "data_sources.stock.tencent_plugin",
@@ -30,6 +36,16 @@ _ALIASES = {
     "新浪股票数据源": "data_sources.stock.sina_plugin",
     "通达信股票数据源插件": "data_sources.stock.tongdaxin_plugin",
     "腾讯股票数据源": "data_sources.stock.tencent_plugin",
+    # 真实 plugin_id/id 别名对齐既有 canonical(不改存量主键值)
+    "data_sources.tongdaxin_plugin": "data_sources.stock.tongdaxin_plugin",
+    "tongdaxin_stock_plugin": "data_sources.stock.tongdaxin_plugin",
+    "data_sources.eastmoney_plugin": "data_sources.stock.eastmoney_plugin",
+    "eastmoney_stock": "data_sources.stock.eastmoney_plugin",
+    "data_sources.sina_plugin": "data_sources.stock.sina_plugin",
+    "data_sources.tencent_plugin": "data_sources.stock.tencent_plugin",
+    "tencent_stock_plugin": "data_sources.stock.tencent_plugin",
+    "miniqmt_data_source": "data_sources.stock.miniqmt_plugin",
+    "level2_realtime_plugin": "data_sources.stock.level2_realtime_plugin",
 }
 
 

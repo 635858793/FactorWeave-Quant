@@ -471,48 +471,52 @@ class FactorWeaveAnalyticsDB:
             logger.error(f"插入性能指标失败: {e}")
             return False
 
+    def _execute_query_strict(self, sql: str, params: List) -> pd.DataFrame:
+        """严格查询:错误向上抛,与真空结果(空DataFrame)区分,
+        不走连接池吞错成假空的 execute_query。"""
+        if not self._check_connection():
+            raise RuntimeError("分析数据库连接不可用,查询未执行(非空结果)")
+        with self.pool.get_connection() as conn:
+            return conn.execute(sql, params).fetchdf()
+
     def get_strategy_results(self, strategy_name: Optional[str] = None,
                              symbol: Optional[str] = None,
                              limit: int = 100) -> pd.DataFrame:
-        """查询策略执行结果"""
-        try:
-            sql = "SELECT * FROM strategy_execution_results WHERE 1=1"
-            params = []
+        """查询策略执行结果;limit非法/查询错误抛错,不假报空。"""
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)
+        sql = "SELECT * FROM strategy_execution_results WHERE 1=1"
+        params = []
 
-            if strategy_name:
-                sql += " AND strategy_name = ?"
-                params.append(strategy_name)
+        if strategy_name:
+            sql += " AND strategy_name = ?"
+            params.append(strategy_name)
 
-            if symbol:
-                sql += " AND symbol = ?"
-                params.append(symbol)
+        if symbol:
+            sql += " AND symbol = ?"
+            params.append(symbol)
 
-                sql += " ORDER BY execution_time DESC LIMIT ?"
-            params.append(limit)
+        sql += " ORDER BY execution_time DESC LIMIT ?"
+        params.append(limit)
 
-            return self.execute_query(sql, params)
-        except Exception as e:
-            logger.error(f"查询策略结果失败: {e}")
-            return pd.DataFrame()
+        return self._execute_query_strict(sql, params)
 
     def get_performance_metrics(self, metric_type: Optional[str] = None,
                                 limit: int = 100) -> pd.DataFrame:
-        """查询性能指标"""
-        try:
-            sql = "SELECT * FROM performance_metrics WHERE 1=1"
-            params = []
+        """查询性能指标;limit非法/查询错误抛错,不假报空。"""
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)
+        sql = "SELECT * FROM performance_metrics WHERE 1=1"
+        params = []
 
-            if metric_type:
-                sql += " AND metric_type = ?"
-                params.append(metric_type)
+        if metric_type:
+            sql += " AND metric_type = ?"
+            params.append(metric_type)
 
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
+        sql += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
 
-            return self.execute_query(sql, params)
-        except Exception as e:
-            logger.error(f"查询性能指标失败: {e}")
-            return pd.DataFrame()
+        return self._execute_query_strict(sql, params)
 
     def get_pool_status(self) -> Dict[str, Any]:
         """

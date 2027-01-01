@@ -650,15 +650,74 @@ def convert_standard_result_to_dataframe(result: StandardIndicatorResult) -> pd.
     """将标准指标结果转换为DataFrame"""
     return result.data
 
+def _series_values_equal(a: pd.Series, b: pd.Series) -> bool:
+    """两列逐值互核:数值列容差比对(NaN 对 NaN),其余逐元素等值。"""
+    if pd.api.types.is_numeric_dtype(a) and pd.api.types.is_numeric_dtype(b) \
+            and not pd.api.types.is_bool_dtype(a) \
+            and not pd.api.types.is_bool_dtype(b):
+        av = a.to_numpy(dtype=float)
+        bv = b.to_numpy(dtype=float)
+        return bool(np.allclose(av, bv, rtol=1e-9, atol=1e-12, equal_nan=True))
+    for x, y in zip(a.tolist(), b.tolist()):
+        x_na = x is None or (isinstance(x, float) and np.isnan(x))
+        y_na = y is None or (isinstance(y, float) and np.isnan(y))
+        if x_na or y_na:
+            if not (x_na and y_na):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
 def merge_indicator_results(results: List[StandardIndicatorResult]) -> pd.DataFrame:
-    """合并多个指标结果"""
+    """合并多个指标结果。
+
+    索引须全等(外连接拼 NaN 会把错位指标冒充同 bar 数据);
+    重复列须逐值互核一致才去重,不一致拒绝(此前静默取首值);
+    metadata 带 symbol 时须同标的。
+    """
     if not results:
         return pd.DataFrame()
 
-    merged_df = results[0].data.copy()
-    for result in results[1:]:
-        merged_df = pd.concat([merged_df, result.data], axis=1)
+    frames = []
+    base_index = None
+    base_symbol = None
+    for result in results:
+        data = getattr(result, 'data', None)
+        if not isinstance(data, pd.DataFrame):
+            raise ValueError('指标结果 data 须为 DataFrame')
+        if data.index.has_duplicates:
+            raise ValueError('指标结果索引重复,拒绝合并')
+        if base_index is None:
+            base_index = data.index
+        elif not data.index.equals(base_index):
+            raise ValueError('指标结果索引不一致,拒绝外连接拼 NaN 合并')
+        meta = getattr(result, 'metadata', None) or {}
+        symbol = meta.get('symbol') if isinstance(meta, dict) else None
+        if symbol:
+            if base_symbol is None:
+                base_symbol = symbol
+            else:
+                from core.symbol_identity import symbols_match
+                if not symbols_match(base_symbol, symbol):
+                    raise ValueError(
+                        f'指标结果标的不一致: {base_symbol!r} vs {symbol!r}')
+        # 单帧内重复列同样互核
+        if data.columns.has_duplicates:
+            for col in data.columns[data.columns.duplicated()].unique():
+                dup = data.loc[:, data.columns == col]
+                for i in range(1, dup.shape[1]):
+                    if not _series_values_equal(dup.iloc[:, 0], dup.iloc[:, i]):
+                        raise ValueError(f'指标重复列 {col!r} 数值不一致,拒绝取首值')
+            data = data.loc[:, ~data.columns.duplicated()]
+        frames.append(data)
 
-    # 去重列名
-    merged_df = merged_df.loc[:, ~merged_df.columns.duplicated()]
+    merged_df = frames[0].copy()
+    for data in frames[1:]:
+        overlap = [c for c in data.columns if c in merged_df.columns]
+        for col in overlap:
+            if not _series_values_equal(merged_df[col], data[col]):
+                raise ValueError(f'指标重复列 {col!r} 数值不一致,拒绝取首值')
+        merged_df = pd.concat(
+            [merged_df, data.drop(columns=overlap)], axis=1)
     return merged_df

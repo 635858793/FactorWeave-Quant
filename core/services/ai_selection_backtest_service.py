@@ -113,9 +113,43 @@ class AISelectionBacktestConfig:
                 raise ValueError(f'{_n}须(0,1]')
         if max_holding_periods is not None and (isinstance(max_holding_periods,bool) or not isinstance(max_holding_periods,int) or max_holding_periods <= 0):
             raise ValueError('max_holding_periods须正整数')
-        if isinstance(monte_carlo_simulations,bool) or not isinstance(monte_carlo_simulations,int) or monte_carlo_simulations <= 0:
-            raise ValueError('monte_carlo_simulations须正整数')
+        if isinstance(monte_carlo_simulations,bool) or not isinstance(monte_carlo_simulations,int) or not (1 <= monte_carlo_simulations <= 10000):
+            raise ValueError('monte_carlo_simulations须1..10000正整数(硬上限防无界计算)')
+        from core.bool_parsing import is_valid_bool_value as _ibv_cfg
+        for _n,_v in [('enable_compound',enable_compound),
+                      ('enable_monte_carlo',enable_monte_carlo),
+                      ('enable_stress_test',enable_stress_test)]:
+            if not _ibv_cfg(_v):
+                raise ValueError(f'{_n}须bool: {_v!r}')
         enable_compound=_sb(enable_compound); enable_monte_carlo=_sb(enable_monte_carlo); enable_stress_test=_sb(enable_stress_test)
+        if not isinstance(backtest_level, BacktestLevel):
+            raise ValueError(f'backtest_level须BacktestLevel: {backtest_level!r}')
+        if not isinstance(report_type, BacktestReportType):
+            raise ValueError(f'report_type须BacktestReportType: {report_type!r}')
+        if not isinstance(benchmark_symbol, str) or not benchmark_symbol.strip():
+            raise ValueError('benchmark_symbol须非空字符串')
+        benchmark_symbol = benchmark_symbol.strip()
+        if commission_pct > 0.1 or slippage_pct > 0.1 or not (-0.1 <= risk_free_rate <= 1):
+            raise ValueError('commission/slippage/risk_free_rate范围非法')
+        # 日期:须成对 datetime/date 且 start<=end,不一致构造期拒绝
+        if (start_date is None) != (end_date is None):
+            raise ValueError('start_date/end_date须成对提供')
+        if start_date is not None:
+            from datetime import date as _date_cfg
+            def _as_date(_v):
+                if isinstance(_v, datetime):
+                    return _v.date()
+                if isinstance(_v, _date_cfg):
+                    return _v
+                if isinstance(_v, str):
+                    return datetime.fromisoformat(_v.strip()).date()
+                raise ValueError('start_date/end_date须date/datetime/ISO字符串')
+            try:
+                _sd, _ed = _as_date(start_date), _as_date(end_date)
+            except ValueError:
+                raise ValueError('start_date/end_date须date/datetime/ISO字符串')
+            if _sd > _ed:
+                raise ValueError('start_date>end_date')
         self.backtest_level = backtest_level
         self.initial_capital = initial_capital
         self.position_size = position_size
@@ -548,13 +582,27 @@ class AISelectionBacktestService:
             start_time = datetime.now()
             logger.info(f"开始AI选股回测 - 用户: {user_id}, 策略: {selection_strategy.value}")
             
-            # 1. 准备回测配置
-            if backtest_config is None:
-                backtest_config = AISelectionBacktestConfig()
-            if getattr(backtest_config, 'start_date', None) is None:
-                backtest_config.start_date = start_date
-            if getattr(backtest_config, 'end_date', None) is None:
-                backtest_config.end_date = end_date
+            if not isinstance(user_id, str) or not user_id.strip():
+                raise ValueError('user_id须非空字符串')
+            if not isinstance(start_date, datetime) or not isinstance(end_date, datetime) \
+                    or start_date > end_date:
+                raise ValueError('start_date/end_date须datetime且start<=end')
+            # 1. 准备回测配置:深拷贝不改调用方对象(活引用),日期不一致拒绝
+            import copy as _copy_cfg
+            backtest_config = _copy_cfg.deepcopy(
+                backtest_config if backtest_config is not None
+                else AISelectionBacktestConfig())
+            for _attr, _param in (('start_date', start_date), ('end_date', end_date)):
+                _cfg_v = getattr(backtest_config, _attr, None)
+                if _cfg_v is None:
+                    setattr(backtest_config, _attr, _param)
+                else:
+                    _cfg_d = (_cfg_v.date() if isinstance(_cfg_v, datetime)
+                              else datetime.fromisoformat(str(_cfg_v).strip()).date()
+                              if isinstance(_cfg_v, str) else _cfg_v)
+                    if _cfg_d != _param.date():
+                        raise ValueError(
+                            f'backtest_config.{_attr}与参数不一致: {_cfg_v!r} vs {_param!r}')
             
             # 2. 获取个性化选股标准（如果启用个性化）
             _personalized_degraded = bool(personalized and not self.personalization_engine)
@@ -600,12 +648,16 @@ class AISelectionBacktestService:
                 if len(sub)<2:
                     _dropped.append({'symbol': sym, 'reason': 'insufficient_bars'})
                     continue
-                r = self.unified_engine.run_backtest(data=sub, signal_col='ai_signal', price_col='close',
+                try:
+                    r = self.unified_engine.run_backtest(data=sub, signal_col='ai_signal', price_col='close',
                     initial_capital=backtest_config.initial_capital, position_size=backtest_config.position_size,
                     commission_pct=backtest_config.commission_pct, slippage_pct=backtest_config.slippage_pct,
                     min_commission=backtest_config.min_commission, stop_loss_pct=backtest_config.stop_loss_pct,
                     take_profit_pct=backtest_config.take_profit_pct, max_holding_periods=backtest_config.max_holding_periods,
-                    enable_compound=backtest_config.enable_compound, benchmark_data=bench)
+                        enable_compound=backtest_config.enable_compound, benchmark_data=bench)
+                except Exception as _se:
+                    _dropped.append({'symbol': sym, 'reason': f'engine_error:{_se}'})
+                    continue
                 eq = r.get('equity_curve') if isinstance(r,dict) else None
                 if eq is not None and len(eq):
                     equities.append(eq.rename(sym)); sleeve_results.append(r)
@@ -642,6 +694,10 @@ class AISelectionBacktestService:
                 if backtest_result_data.get('sleeve_fill_degraded'):
                     _reasons.append('sleeve_equity_forward_fill')
                     ai_selection_metrics['degraded'] = True
+                if _dropped:
+                    # 袖套丢弃即降级:99/100 丢弃不得 degraded=False
+                    _reasons.append(f'sleeves_dropped:{len(_dropped)}/{len(symbols)}')
+                    ai_selection_metrics['degraded'] = True
                 ai_selection_metrics['degraded_reason'] = ';'.join(_reasons) or None
                 ai_selection_metrics['sleeve_fill_stats'] = backtest_result_data.get('sleeve_fill_stats')
                 ai_selection_metrics['trade_records'] = backtest_result_data.get('trades') or []
@@ -666,6 +722,9 @@ class AISelectionBacktestService:
                 monte_carlo_results = self._run_monte_carlo_simulation(
                     ai_signals, backtest_config, historical_data
                 )
+                if not monte_carlo_results:
+                    monte_carlo_results = {'available': False, 'simulations_count': 0,
+                                           'reason': 'empty_monte_carlo_result'}
             
             # 9. 压力测试（如果启用）
             stress_test_results = None
@@ -708,6 +767,12 @@ class AISelectionBacktestService:
                 logger.warning("AI选股回测结果未落库(degraded,结果仅内存返回)")
                 if isinstance(result.ai_selection_metrics, dict):
                     result.ai_selection_metrics['persisted'] = False
+                    result.ai_selection_metrics['degraded'] = True
+                    _pr = result.ai_selection_metrics.get('degraded_reason')
+                    result.ai_selection_metrics['degraded_reason'] = \
+                        ((_pr + ';') if _pr else '') + 'persist_failed'
+            elif isinstance(result.ai_selection_metrics, dict):
+                result.ai_selection_metrics['persisted'] = True
             
             logger.info(f"AI选股回测完成 - 执行时间: {execution_time:.2f}秒")
             return result
@@ -877,7 +942,43 @@ class AISelectionBacktestService:
 
             from core.quant_rules import parse_date as _pd_date
             _as_of = _pd_date(score_as_of) if score_as_of is not None else None
-            _raw = data_filtered['symbol'].map(stock_scores)
+            # 评分域/身份/重叠/as_of/valid_days 校验:Inf/越域/零重叠/
+            # 未来 as_of 不得买入且须 degraded
+            _score_issues = []
+            if not isinstance(stock_scores, dict):
+                stock_scores = {}; _score_issues.append('stock_scores_not_dict')
+            _valid_days_ok = (isinstance(score_valid_days, int)
+                              and not isinstance(score_valid_days, bool)
+                              and 0 <= score_valid_days <= 365)
+            if not _valid_days_ok:
+                _score_issues.append('invalid_score_valid_days')
+            _end_d = end_date.date() if hasattr(end_date, 'date') else end_date
+            _start_d = start_date.date() if hasattr(start_date, 'date') else start_date
+            if _as_of is not None and (_as_of > _end_d or _as_of > __import__('datetime').date.today()):
+                _score_issues.append('score_as_of_future')
+            from core.symbol_identity import canonical_key as _ck_ai
+            _norm_scores = {}
+            for _k, _v in list(stock_scores.items()):
+                _ck = _ck_ai(_k)
+                if _ck is None or isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not __import__('math').isfinite(float(_v)) \
+                        or not (0 <= float(_v) <= 100):
+                    _score_issues.append(f'invalid_score:{_k}')
+                    continue
+                if _ck in _norm_scores and _norm_scores[_ck] != float(_v):
+                    _score_issues.append(f'score_identity_conflict:{_k}')
+                    _norm_scores.pop(_ck, None)
+                    continue
+                _norm_scores[_ck] = float(_v)
+            stock_scores = _norm_scores
+            _data_keys = data_filtered['symbol'].map(lambda _x: _ck_ai(_x))
+            _overlap = set(_data_keys.dropna().unique()) & set(stock_scores)
+            if stock_scores and not _overlap:
+                _score_issues.append('score_zero_overlap')
+            if _score_issues:
+                _ai_degraded = ';'.join([_ai_degraded] if _ai_degraded else []) + \
+                    (';' if _ai_degraded else '') + ';'.join(sorted(set(_score_issues)))
+            _raw = _data_keys.map(stock_scores)
             # R8: 选股评分量纲 0-100, 阈值按 0-1; 归一化防恒买入永不卖出
             if _raw.notna().any() and float(_raw.max()) > 1.0:
                 _raw = _raw / 100.0
@@ -886,6 +987,10 @@ class AISelectionBacktestService:
                     logger.warning("AI选股评分无score_as_of: 当前评分不得回填历史, 历史信号置0 (point-in-time)")
                 data_filtered['score'] = 0.0
                 data_filtered['pit_flag'] = 'score_as_of_missing_zeroed'
+                _valid = pd.Series(False, index=data_filtered.index)
+            elif not _valid_days_ok or 'score_as_of_future' in (_ai_degraded or ''):
+                data_filtered['score'] = 0.0
+                data_filtered['pit_flag'] = 'score_invalid_zeroed'
                 _valid = pd.Series(False, index=data_filtered.index)
             else:
                 _dates = pd.to_datetime(data_filtered['date']).dt.date
@@ -914,6 +1019,8 @@ class AISelectionBacktestService:
             signal_df.attrs['degraded'] = bool(_ai_degraded) or not stock_scores
             signal_df.attrs['degraded_reason'] = _ai_degraded or ('no_stock_scores' if not stock_scores else None)
             signal_df.attrs['pit_flags'] = sorted(set(data_filtered['pit_flag'].astype(str)))
+            signal_df.attrs['score_overlap_count'] = len(_overlap)
+            signal_df.attrs['score_as_of'] = str(_as_of) if _as_of else None
             logger.info(f"生成AI选股信号完成 - {len(signal_df)}条记录")
             return signal_df
 
@@ -952,50 +1059,85 @@ class AISelectionBacktestService:
             self.last_signal_error = str(e)
             return 0
     
+    @staticmethod
+    def _signal_domain_stats(ai_signals, cols=('ai_signal','confidence','signal_strength')):
+        """信号域校验:ai_signal∈{-1,0,1},confidence/signal_strength
+        ∈[0,1]有限。返回 (valid_mask, invalid_counts)。"""
+        import math as _m
+        n = len(ai_signals)
+        invalid = {}
+        valid = pd.Series(True, index=ai_signals.index)
+        _domains = {'ai_signal': (-1, 1), 'confidence': (0, 1),
+                    'signal_strength': (0, 1)}
+        for col in cols:
+            lo, hi = _domains[col]
+            if col not in ai_signals.columns:
+                invalid[col] = n
+                valid &= False
+                continue
+            vals = pd.to_numeric(ai_signals[col], errors='coerce')
+            ok = vals.notna() & np.isfinite(vals.astype(float)) \
+                & (vals >= lo) & (vals <= hi)
+            if col == 'ai_signal':
+                ok &= vals.isin([-1, 0, 1])
+            if ai_signals[col].dtype == bool:
+                ok &= False
+            invalid[col] = int((~ok).sum())
+            valid &= ok
+        return valid, invalid
+
     def _calculate_ai_selection_metrics(self,
                                       backtest_result: pd.DataFrame,
                                       ai_signals: pd.DataFrame,
                                       historical_data: pd.DataFrame) -> Dict[str, Any]:
-        """计算AI选股特有指标"""
+        """AI选股指标:坏点计数披露,只在有效信号上算比率(∈[0,1])。"""
         try:
-            metrics = {}
-            
-            # 信号质量指标
-            signal_counts = ai_signals['ai_signal'].value_counts()
-            metrics['signal_distribution'] = signal_counts.to_dict()
-            metrics['signal_density'] = len(ai_signals[ai_signals['ai_signal'] != 0]) / len(ai_signals)
-            
-            # 置信度统计
-            metrics['avg_confidence'] = ai_signals['confidence'].mean()
-            metrics['confidence_std'] = ai_signals['confidence'].std()
-            metrics['high_confidence_signals'] = len(ai_signals[ai_signals['confidence'] > 0.8])
-            
-            # 信号强度统计
-            metrics['avg_signal_strength'] = ai_signals['signal_strength'].mean()
-            metrics['signal_strength_std'] = ai_signals['signal_strength'].std()
-            
-            # 选股多样性
-            unique_symbols = ai_signals['symbol'].nunique()
-            total_periods = ai_signals['date'].nunique()
-            metrics['selection_diversity'] = unique_symbols / total_periods
-            
-            if 'industry' in ai_signals.columns:
-                active_signals = ai_signals[ai_signals['ai_signal'] != 0]
-                if len(active_signals) > 0:
-                    industry_weights = active_signals['industry'].value_counts(normalize=True)
-                    metrics['industry_concentration'] = float(np.sum(industry_weights ** 2))
+            if ai_signals is None or len(ai_signals) == 0:
+                return {'available': False, 'degraded': True,
+                        'reason': 'no_signals'}
+            valid, invalid = self._signal_domain_stats(
+                ai_signals, cols=('ai_signal', 'confidence'))
+            _svalid, _sinvalid = self._signal_domain_stats(
+                ai_signals, cols=('signal_strength',))
+            invalid.update(_sinvalid)
+            sig = ai_signals[valid]
+            _ssig = ai_signals[_svalid]
+            metrics = {'available': bool(len(sig)),
+                       'degraded': bool(any(invalid.values())),
+                       'invalid_counts': invalid,
+                       'valid_signals': int(len(sig)),
+                       'total_signals': int(len(ai_signals))}
+            if not len(sig):
+                metrics['reason'] = 'all_signals_invalid'
+                return metrics
+            metrics['signal_distribution'] = {
+                int(k): int(v) for k, v in sig['ai_signal'].value_counts().items()}
+            metrics['signal_density'] = float((sig['ai_signal'] != 0).mean())
+            metrics['avg_confidence'] = float(sig['confidence'].mean())
+            metrics['confidence_std'] = float(sig['confidence'].std()) if len(sig) > 1 else 0.0
+            metrics['high_confidence_signals'] = int((sig['confidence'] > 0.8).sum())
+            metrics['avg_signal_strength'] = float(_ssig['signal_strength'].mean()) if len(_ssig) else None
+            metrics['signal_strength_std'] = float(_ssig['signal_strength'].std()) if len(_ssig) > 1 else (0.0 if len(_ssig) else None)
+            if 'symbol' in sig.columns and 'date' in sig.columns:
+                _periods = sig['date'].nunique()
+                metrics['selection_diversity'] = (
+                    float(sig['symbol'].nunique() / _periods) if _periods else None)
+            else:
+                metrics['selection_diversity'] = None
+            if 'industry' in sig.columns:
+                active = sig[sig['ai_signal'] != 0]
+                if len(active):
+                    w = active['industry'].value_counts(normalize=True)
+                    metrics['industry_concentration'] = float(np.sum(w ** 2))
                 else:
                     metrics['industry_concentration'] = None
             else:
                 metrics['industry_concentration'] = None
-            
-            logger.info("AI选股指标计算完成")
             return metrics
-            
         except Exception as e:
             logger.error(f"计算AI选股指标失败: {e}")
-            return {}
-    
+            return {'available': False, 'degraded': True, 'reason': str(e)}
+
     def _calculate_personalization_impact(self,
                                         user_id: str,
                                         backtest_result: pd.DataFrame) -> Dict[str, Any]:
@@ -1072,19 +1214,37 @@ class AISelectionBacktestService:
         (旧实现整表 diff 跨股边界制造假变化), 期末强平补全成本,
         超越概率对基准收益计算(旧实现对固定 +10%)。"""
         try:
+            _sims = getattr(config, 'monte_carlo_simulations', None)
+            if isinstance(_sims, bool) or not isinstance(_sims, int) \
+                    or not (1 <= _sims <= 10000):
+                return {'available': False, 'simulations_count': 0,
+                        'error': f'monte_carlo_simulations须1..10000: {_sims!r}'}
+            _block_raw = getattr(config, 'mc_noise_block_bars', 5)
+            if isinstance(_block_raw, bool) or not isinstance(_block_raw, int) \
+                    or not (1 <= _block_raw <= 250):
+                return {'available': False, 'simulations_count': 0,
+                        'error': f'mc_noise_block_bars须1..250正整数: {_block_raw!r}'}
+            # 预算估算:次数×信号行数超预算拒绝,不跑到一半耗尽
+            _budget_cells = _sims * max(len(ai_signals), 1)
+            if _budget_cells > 50_000_000:
+                return {'available': False, 'simulations_count': 0,
+                        'error': f'蒙特卡洛预算超限: {_sims}次×{len(ai_signals)}行={_budget_cells}格>50000000',
+                        'budget_cells': _budget_cells}
             logger.info(f"开始蒙特卡洛模拟 - {config.monte_carlo_simulations}次")
             signals = ai_signals[
                 ai_signals['symbol'] != getattr(config, 'benchmark_symbol', '000300')].copy()
             if signals.empty:
                 logger.warning("剔除基准股后无信号, 无法蒙特卡洛模拟")
-                return {}
+                return {'available': False, 'simulations_count': 0,
+                        'reason': 'no_signals_after_benchmark_exclusion'}
             signals = signals.sort_values(['symbol', 'date'])
             # 跨股 diff 边界修复: groupby 内 diff, 每股首行 NaN 剔除
             signal_changes = signals.groupby('symbol')['ai_signal'] \
                 .diff().dropna().values
             if len(signal_changes) == 0:
                 logger.warning("信号变化数据不足，无法进行蒙特卡洛模拟")
-                return {}
+                return {'available': False, 'simulations_count': 0,
+                        'reason': 'insufficient_signal_changes'}
             simulation_results = []
             signal_changes_list = signal_changes.tolist()
             rng = random.Random(42)
@@ -1093,7 +1253,7 @@ class AISelectionBacktestService:
             # fabricate turnover and unrealistic paths). Noise is
             # drawn per symbol per BLOCK of bars and held constant
             # within the block, preserving run-length structure.
-            _block = int(getattr(config, 'mc_noise_block_bars', 5) or 5)
+            _block = _block_raw
             _sym = signals['symbol'].values
             _pos_in_sym = signals.groupby('symbol').cumcount().values
             _block_id = np.array(
@@ -1125,6 +1285,7 @@ class AISelectionBacktestService:
             benchmark_return = self._benchmark_return(
                 ai_signals, historical_data, config)
             monte_carlo_results = {
+                'available': True,
                 'simulations_count': len(simulation_results),
                 'failed_simulations': len(_failed_sims),
                 'benchmark_symbol': getattr(config, 'benchmark_symbol', '000300'),
@@ -1133,6 +1294,7 @@ class AISelectionBacktestService:
                 'costs_included': True,
                 'noise_model': 'block_constant_per_symbol',
                 'noise_block_bars': _block,
+                'budget_cells': _budget_cells,
                 'terminal_liquidation_costs_included': True,
                 'mean_terminal_liquidation_cost': float(np.mean([
                     r.get('terminal_liquidation_cost', 0.0)
@@ -1172,7 +1334,7 @@ class AISelectionBacktestService:
             return monte_carlo_results
         except Exception as e:
             logger.error(f"蒙特卡洛模拟失败: {e}")
-            return {'available': False, 'error': str(e)}
+            return {'available': False, 'simulations_count': 0, 'error': str(e)}
 
     def _run_simplified_backtest(self,
                                ai_signals: pd.DataFrame,
@@ -1443,9 +1605,15 @@ class AISelectionBacktestService:
                 return {'available': False,
                         'reason': 'no_benchmark_returns',
                         'note': '无基准收益序列, 不编造市场/特异归因'}
-            df = backtest_result[['returns', bench_col]].dropna()
+            _raw = backtest_result[['returns', bench_col]].apply(
+                pd.to_numeric, errors='coerce')
+            if not np.isfinite(_raw.dropna().values).all():
+                return {'available': False, 'reason': 'nonfinite_returns'}
+            df = _raw.dropna()
             if len(df) < 5:
                 return {'available': False, 'reason': 'too_few_points'}
+            if (df['returns'] < -1).any() or (df[bench_col] < -1).any():
+                return {'available': False, 'reason': 'return_below_minus_one'}
             r = df['returns'].astype(float).values
             m = df[bench_col].astype(float).values
             var_m = float(np.var(m, ddof=1))
@@ -1489,6 +1657,13 @@ class AISelectionBacktestService:
                     'ai_signal' not in ai_signals.columns:
                 return {**out, 'available': False, 'total_signals': 0}
             sig = ai_signals.copy()
+            _sig_vals = pd.to_numeric(sig['ai_signal'], errors='coerce')
+            _sig_ok = _sig_vals.isin([-1, 0, 1]) & (sig['ai_signal'].dtype != bool)
+            out['invalid_signal_count'] = int((~_sig_ok).sum())
+            if out['invalid_signal_count']:
+                out['degraded'] = True
+            sig = sig[_sig_ok].copy()
+            sig['ai_signal'] = _sig_vals[_sig_ok].astype(int)
             out['total_signals'] = int((sig['ai_signal'] != 0).sum())
             out['positive_signals'] = int((sig['ai_signal'] > 0).sum())
             out['negative_signals'] = int((sig['ai_signal'] < 0).sum())
@@ -1507,7 +1682,16 @@ class AISelectionBacktestService:
                 nxt, base = sig['close'].shift(-2), sig['close'].shift(-1)
             else:
                 nxt, base = sig['close'].shift(-2), sig['close'].shift(-1)
-            fwd = nxt / base.astype(float) - 1.0
+            _close = pd.to_numeric(sig['close'], errors='coerce')
+            _price_ok = _close.notna() & np.isfinite(_close.astype(float)) & (_close > 0)
+            out['invalid_price_count'] = int((~_price_ok).sum())
+            if out['invalid_price_count']:
+                out['degraded'] = True
+            _nxt = pd.to_numeric(nxt, errors='coerce')
+            _base = pd.to_numeric(base, errors='coerce')
+            _fwd_ok = (_nxt > 0) & (_base > 0) & np.isfinite(_nxt.astype(float)) \
+                & np.isfinite(_base.astype(float))
+            fwd = (_nxt / _base - 1.0).where(_fwd_ok)
             ev = sig[(sig['ai_signal'] != 0) & fwd.notna()]
             fwd_ev = fwd.loc[ev.index]
             out['n_evaluated'] = int(len(ev))
@@ -1543,37 +1727,54 @@ class AISelectionBacktestService:
             return {'available': False, 'reason': str(e)}
 
     def _calculate_recommendation_quality(self, ai_signals: pd.DataFrame) -> Dict[str, Any]:
-        """计算推荐质量"""
+        """推荐质量:高置信比率分子限活跃信号(比率∈[0,1]),坏点披露。"""
         try:
-            quality_metrics = {}
-            
-            # 推荐强度分析
-            high_confidence_signals = ai_signals[ai_signals['confidence'] > 0.8]
-            quality_metrics['high_confidence_ratio'] = len(high_confidence_signals) / len(ai_signals[ai_signals['ai_signal'] != 0])
-            
-            # 信号质量分布
-            signal_strengths = ai_signals['signal_strength']
-            quality_metrics['avg_signal_strength'] = signal_strengths.mean()
-            quality_metrics['signal_strength_variance'] = signal_strengths.var()
-            
-            # 推荐一致性
-            daily_signals = (ai_signals['ai_signal'] != 0).groupby(ai_signals['date']).sum()
-            quality_metrics['avg_daily_signals'] = daily_signals.mean()
-            quality_metrics['signal_consistency'] = 1 - (daily_signals.std() / daily_signals.mean()) if daily_signals.mean() > 0 else 0
-            
-            logger.info("推荐质量计算完成")
-            return quality_metrics
-            
+            if ai_signals is None or len(ai_signals) == 0:
+                return {'available': False, 'degraded': True, 'reason': 'no_signals'}
+            valid, invalid = self._signal_domain_stats(
+                ai_signals, cols=('ai_signal', 'confidence'))
+            _svalid, _sinvalid = self._signal_domain_stats(
+                ai_signals, cols=('signal_strength',))
+            invalid.update(_sinvalid)
+            sig = ai_signals[valid]
+            _ssig = ai_signals[_svalid]
+            out = {'available': bool(len(sig)),
+                   'degraded': bool(any(invalid.values())),
+                   'invalid_counts': invalid,
+                   'valid_signals': int(len(sig))}
+            if not len(sig):
+                out['reason'] = 'all_signals_invalid'
+                return out
+            active = sig[sig['ai_signal'] != 0]
+            out['active_signals'] = int(len(active))
+            out['high_confidence_ratio'] = (
+                float((active['confidence'] > 0.8).mean()) if len(active) else None)
+            out['avg_signal_strength'] = float(_ssig['signal_strength'].mean()) if len(_ssig) else None
+            out['signal_strength_variance'] = (
+                float(_ssig['signal_strength'].var()) if len(_ssig) > 1
+                else (0.0 if len(_ssig) else None))
+            if 'date' in sig.columns:
+                daily = (sig['ai_signal'] != 0).groupby(sig['date']).sum()
+                out['avg_daily_signals'] = float(daily.mean()) if len(daily) else None
+                out['signal_consistency'] = (
+                    float(1 - daily.std() / daily.mean())
+                    if len(daily) > 1 and daily.mean() > 0 else None)
+            else:
+                out['avg_daily_signals'] = None
+                out['signal_consistency'] = None
+            return out
         except Exception as e:
             logger.error(f"计算推荐质量失败: {e}")
-            return {}
-    
+            return {'available': False, 'degraded': True, 'reason': str(e)}
+
     @staticmethod
     def _monthly_returns(df):
         try:
             if df is None or 'returns' not in df or not len(df):
                 return []
-            _s = df['returns'].astype(float)
+            _s = pd.to_numeric(df['returns'], errors='coerce')
+            if not np.isfinite(_s.dropna().values).all() or (_s < -1).any():
+                return []
             _idx = pd.to_datetime(df.index, errors='coerce')
             if _idx.isna().all():
                 return []
@@ -1584,61 +1785,130 @@ class AISelectionBacktestService:
             logger.error(f"月收益计算失败(空结果非无数据): {e}")
             return []
 
-    def _save_backtest_result(self, user_id: str, result: AISelectionBacktestResult):
-        """保存回测结果到数据库"""
+    @staticmethod
+    def _json_safe(value, _depth=0):
+        """JSON 严格化:numpy/Decimal/Enum/日期归一,NaN/Inf/未知对象抛错
+        (不靠 default=str 把坏值洗成字符串落库)。"""
+        import math as _m
+        if _depth > 30:
+            raise ValueError('json nesting too deep')
+        if value is None or isinstance(value, (bool, str, int)):
+            return value
+        if isinstance(value, float):
+            if not _m.isfinite(value):
+                raise ValueError('nonfinite float in json payload')
+            return value
+        if isinstance(value, dict):
+            return {str(k): AISelectionBacktestService._json_safe(v, _depth + 1)
+                    for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [AISelectionBacktestService._json_safe(v, _depth + 1) for v in value]
+        if isinstance(value, (set, frozenset)):
+            return [AISelectionBacktestService._json_safe(v, _depth + 1)
+                    for v in sorted(value, key=str)]
+        if type(value).__module__.startswith('numpy'):
+            return AISelectionBacktestService._json_safe(value.item(), _depth + 1)
+        if isinstance(value, Enum):
+            return AISelectionBacktestService._json_safe(value.value, _depth + 1)
+        from decimal import Decimal as _Dec
+        if isinstance(value, _Dec):
+            if not value.is_finite():
+                raise ValueError('nonfinite Decimal')
+            return float(value)
+        from datetime import date as _date_js
+        if isinstance(value, _date_js):
+            return value.isoformat()
+        raise ValueError(f'not json serializable: {type(value).__name__}')
+
+    def _save_backtest_result(self, user_id: str, result: AISelectionBacktestResult) -> bool:
+        """保存回测结果:空 user/非有限指标/NaN JSON 整批拒绝不落库,
+        回执 strict("false"/{success:False} 不算成功,正 id 算成功)。"""
+        import math as _m
         try:
+            if not isinstance(user_id, str) or not user_id.strip():
+                logger.warning("user_id 为空拒绝落库")
+                return False
             if not self.database_service:
                 logger.warning("数据库服务不可用，跳过结果保存")
                 return False
-            
-            # 准备保存数据(config为普通类非dataclass,asdict恒抛TypeError致永不落库)
-            _cfg = {k: (v.value if hasattr(v, 'value') else v)
-                    for k, v in vars(result.backtest_config).items()}
+            _metrics = result.unified_risk_metrics
+            _num_fields = ('total_return', 'annualized_return', 'volatility',
+                           'sharpe_ratio', 'max_drawdown', 'win_rate',
+                           'profit_factor', 'calmar_ratio', 'sortino_ratio',
+                           'beta', 'alpha', 'information_ratio',
+                           'tracking_error', 'benchmark_return',
+                           'excess_return', 'turnover_rate')
+            _vals = {}
+            for _f in _num_fields:
+                _v = getattr(_metrics, _f, None)
+                if _v is not None and (isinstance(_v, bool)
+                                       or not isinstance(_v, (int, float))
+                                       or not _m.isfinite(float(_v))):
+                    logger.warning(f"指标 {_f} 非有限拒绝落库: {_v!r}")
+                    return False
+                _vals[_f] = None if _v is None else float(_v)
+            if isinstance(result.execution_time, bool) \
+                    or not isinstance(result.execution_time, (int, float)) \
+                    or not _m.isfinite(float(result.execution_time)) \
+                    or float(result.execution_time) < 0:
+                return False
+            if isinstance(result.total_simulations, bool) \
+                    or not isinstance(result.total_simulations, int) \
+                    or result.total_simulations < 0:
+                return False
+            if not isinstance(result.calculation_timestamp, datetime):
+                return False
+            _cfg = self._json_safe(
+                {k: v for k, v in vars(result.backtest_config).items()})
+            _returns = []
+            if result.backtest_result is not None \
+                    and 'returns' in getattr(result.backtest_result, 'columns', []):
+                _returns = result.backtest_result['returns'].tolist()
+            _returns = self._json_safe(_returns)  # NaN 在此抛错整批拒绝
+            def _dump(v):
+                return json.dumps(self._json_safe(v), ensure_ascii=False,
+                                  allow_nan=False)
             backtest_data = {
-                'user_id': user_id,
-                'backtest_config': json.dumps(_cfg, default=str),
-                'total_return': result.unified_risk_metrics.total_return,
-                'annualized_return': result.unified_risk_metrics.annualized_return,
-                'volatility': result.unified_risk_metrics.volatility,
-                'sharpe_ratio': result.unified_risk_metrics.sharpe_ratio,
-                'max_drawdown': result.unified_risk_metrics.max_drawdown,
-                'win_rate': result.unified_risk_metrics.win_rate,
-                'profit_factor': result.unified_risk_metrics.profit_factor,
-                'calmar_ratio': result.unified_risk_metrics.calmar_ratio,
-                'sortino_ratio': result.unified_risk_metrics.sortino_ratio,
-                'beta': result.unified_risk_metrics.beta,
-                'alpha': result.unified_risk_metrics.alpha,
-                'information_ratio': result.unified_risk_metrics.information_ratio,
-                'tracking_error': result.unified_risk_metrics.tracking_error,
-                'benchmark_return': getattr(result.unified_risk_metrics, 'benchmark_return', None),
-                'excess_return': getattr(result.unified_risk_metrics, 'excess_return', None),
-                'turnover_rate': getattr(result.unified_risk_metrics, 'turnover_rate', None),
-                'backtest_data': json.dumps({'config': _cfg, 'universe_metadata': getattr(result, 'universe_metadata', None)}, default=str),
-                'daily_returns': json.dumps(result.backtest_result['returns'].tolist() if 'returns' in result.backtest_result else []),
-                'monthly_returns': json.dumps(self._monthly_returns(result.backtest_result)),
-                'trade_records': json.dumps((result.ai_selection_metrics or {}).get('trade_records') or [], default=str),
-                'ai_selection_metrics': json.dumps(result.ai_selection_metrics or {}, default=str),
-                'personalization_impact': json.dumps(result.personalization_impact or {}),
-                'monte_carlo_results': json.dumps(result.monte_carlo_results or {}),
-                'stress_test_results': json.dumps(result.stress_test_results or {}),
-                'factor_attribution': json.dumps(result.factor_attribution or {}),
+                'user_id': user_id.strip(),
+                'backtest_config': _dump(_cfg),
+                **_vals,
+                'backtest_data': _dump({'config': _cfg, 'universe_metadata':
+                                        getattr(result, 'universe_metadata', None)}),
+                'daily_returns': _dump(_returns),
+                'monthly_returns': _dump(self._monthly_returns(result.backtest_result)),
+                'trade_records': _dump((result.ai_selection_metrics or {}).get('trade_records') or []),
+                'ai_selection_metrics': _dump(result.ai_selection_metrics or {}),
+                'personalization_impact': _dump(result.personalization_impact or {}),
+                'monte_carlo_results': _dump(result.monte_carlo_results or {}),
+                'stress_test_results': _dump(result.stress_test_results or {}),
+                'factor_attribution': _dump(result.factor_attribution or {}),
                 'calculation_timestamp': result.calculation_timestamp.isoformat(),
-                'execution_time': result.execution_time,
+                'execution_time': float(result.execution_time),
                 'total_simulations': result.total_simulations
             }
-            
-            # 保存到数据库
-            backtest_id = self.database_service.save_backtest_result(backtest_data)
-            
-            if backtest_id:
-                logger.info(f"回测结果保存成功，ID: {backtest_id}")
+            receipt = self.database_service.save_backtest_result(backtest_data)
+            from core.bool_parsing import receipt_ok as _receipt_ok
+            _ok = _receipt_ok(receipt)
+            if not _ok:
+                # 落库 id 形态:正整数/非失败字符串 id 亦为成功回执
+                if isinstance(receipt, int) and not isinstance(receipt, bool) and receipt > 0:
+                    _ok = True
+                elif isinstance(receipt, str) and receipt.strip() \
+                        and receipt.strip().lower() not in (
+                            'false', '0', 'error', 'failed', 'fail', 'none', 'null'):
+                    _ok = True
+                elif isinstance(receipt, dict) and receipt.get('id') is not None \
+                        and not receipt.get('error'):
+                    _ok = _receipt_ok({'success': True}) and str(receipt['id']).strip() not in ('', '0', 'false')
+            if _ok:
+                logger.info(f"回测结果保存成功，ID: {receipt}")
                 return True
-            logger.warning("回测结果保存失败")
+            logger.warning(f"回测结果保存回执非成功: {receipt!r}")
             return False
         except Exception as e:
             logger.error(f"保存回测结果失败: {e}")
             return False
-    
+
     def generate_backtest_report(self,
                                result: AISelectionBacktestResult,
                                report_type: BacktestReportType = BacktestReportType.PROFESSIONAL) -> str:
@@ -1717,10 +1987,10 @@ AI选股策略回测报告
             # 相对指标
             report += f"""
 相对指标
-   Beta系数: {f'{metrics.beta:.3f}' if metrics.beta is not None else 'N/A(无基准)'}
-   Alpha收益: {f'{metrics.alpha:+.2%}' if metrics.alpha is not None else 'N/A(无基准)'}
-   信息比率: {f'{metrics.information_ratio:.3f}' if metrics.information_ratio is not None else 'N/A(无基准)'}
-   跟踪误差: {f'{metrics.tracking_error:.2%}' if metrics.tracking_error is not None else 'N/A(无基准)'}
+   Beta系数: {_f(getattr(metrics,'beta',None),'.3f')}
+   Alpha收益: {_f(getattr(metrics,'alpha',None),'+.2%')}
+   信息比率: {_f(getattr(metrics,'information_ratio',None),'.3f')}
+   跟踪误差: {_f(getattr(metrics,'tracking_error',None),'.2%')}
    超额收益: {_f(getattr(metrics,'excess_return',None),'+.2%')}
 """
             
@@ -1729,11 +1999,11 @@ AI选股策略回测报告
                 ai_metrics = result.ai_selection_metrics
                 report += f"""
 🤖 AI选股指标
-   信号密度: {ai_metrics.get('signal_density', 0):.2%}
-   平均置信度: {ai_metrics.get('avg_confidence', 0):.3f}
-   高置信度信号: {ai_metrics.get('high_confidence_signals', 0)}个
-   平均信号强度: {ai_metrics.get('avg_signal_strength', 0):.3f}
-   选股多样性: {ai_metrics.get('selection_diversity', 0):.3f}
+   信号密度: {_f(ai_metrics.get('signal_density'),'.2%')}
+   平均置信度: {_f(ai_metrics.get('avg_confidence'),'.3f')}
+   高置信度信号: {ai_metrics.get('high_confidence_signals', '未评估')}个
+   平均信号强度: {_f(ai_metrics.get('avg_signal_strength'),'.3f')}
+   选股多样性: {_f(ai_metrics.get('selection_diversity'),'.3f')}
 """
             
             # 个性化影响
@@ -1766,10 +2036,10 @@ AI选股策略回测报告
                 quality = result.recommendation_quality
                 report += f"""
 ⭐ 推荐质量
-   高置信度比例: {quality.get('high_confidence_ratio', 0):.1%}
-   平均信号强度: {quality.get('avg_signal_strength', 0):.3f}
-   信号一致性: {quality.get('signal_consistency', 0):.3f}
-   日均信号数: {quality.get('avg_daily_signals', 0):.1f}
+   高置信度比例: {_f(quality.get('high_confidence_ratio'),'.1%')}
+   平均信号强度: {_f(quality.get('avg_signal_strength'),'.3f')}
+   信号一致性: {_f(quality.get('signal_consistency'),'.3f')}
+   日均信号数: {_f(quality.get('avg_daily_signals'),'.1f')}
 """
             
             # 蒙特卡洛结果
@@ -1797,16 +2067,21 @@ AI选股策略回测报告
             # 压力测试结果
             if result.stress_test_results:
                 stress_results = result.stress_test_results
-                report += f"""
-⚡ 压力测试结果
-"""
+                report += "\n⚡ 压力测试结果\n"
+                _unavail = stress_results.get('unavailable_scenarios') or [
+                    k for k, v in stress_results.items()
+                    if isinstance(v, dict) and v.get('available') is False]
+                for _sc in _unavail:
+                    _sd = stress_results.get(_sc) or {}
+                    report += (f"   {_sc}: 不可用/未评估"
+                               f"({ _sd.get('reason') or _sd.get('error') or 'unavailable'})\n")
+                if stress_results.get('available') is False and not _unavail:
+                    report += "   压力测试整体不可用/未评估\n"
                 for scenario_name, scenario_data in stress_results.items():
                     if isinstance(scenario_data, dict) and 'scenario_name' in scenario_data:
-                        report += f"""
-   {scenario_data['scenario_name']}:
-     收益影响: {scenario_data.get('impact_on_return', 0):+.2%}
-     调整后收益: {scenario_data.get('adjusted_return', 0):+.2%}
-"""
+                        report += (f"   {scenario_data['scenario_name']}:\n"
+                                   f"     收益影响: {_f(scenario_data.get('impact_on_return'),'+.2%')}\n"
+                                   f"     调整后收益: {_f(scenario_data.get('adjusted_return'),'+.2%')}\n")
             
             # 因子归因
             if result.factor_attribution and result.factor_attribution.get('available') is False:
@@ -1829,7 +2104,8 @@ AI选股策略回测报告
 """
             
             _am = result.ai_selection_metrics or {}
-            if _am.get('degraded') or _am.get('persisted') is False or _am.get('sleeves_dropped'):
+            from core.bool_parsing import strict_bool as _sb_rep
+            if _sb_rep(_am.get('degraded')) or _am.get('persisted') is False or _am.get('sleeves_dropped'):
                 report += f"\n⚠️ 降级/落库披露: degraded={_am.get('degraded')} reason={_am.get('degraded_reason')} persisted={_am.get('persisted')} sleeves_dropped={_am.get('sleeves_dropped')}\n"
             # 报告结尾
             report += f"""
@@ -1873,6 +2149,24 @@ AI选股策略回测报告
         """
         results = []
         _failures = []
+        # 入口校验:workers/组合上限,非法不进线程池假跑
+        _batch_err = None
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) \
+                or not (1 <= max_workers <= 16):
+            _batch_err = f'max_workers须1..16: {max_workers!r}'
+        elif not isinstance(criteria_list, (list, tuple)) \
+                or not isinstance(strategy_list, (list, tuple)):
+            _batch_err = 'criteria_list/strategy_list须list'
+        elif len(criteria_list) * len(strategy_list) > 100:
+            _batch_err = 'batch组合超100上限'
+        elif not isinstance(user_id, str) or not user_id.strip():
+            _batch_err = 'user_id须非空字符串'
+        if _batch_err:
+            self._last_batch_failures = [{'error': _batch_err}]
+            self.last_batch_failures = [{'error': _batch_err}]
+            self.last_batch_status = 'failed'
+            logger.error(f"批量回测入口拒绝: {_batch_err}")
+            return []
         self._last_batch_failures = _failures
         # 失败须可见: 公开属性+状态,partial 不得冒充 complete
         self.last_batch_failures = []
@@ -2087,6 +2381,8 @@ AI选股策略回测报告
             if not _valid:
                 logger.error("参数优化全部缺优化指标,不填0选最优")
                 return {'best_parameters': None, 'best_value': None,
+                        'status': 'failed', 'degraded': True,
+                        'successful_combinations': 0,
                         'all_results': optimization_results,
                         'optimization_metric': optimization_metric,
                         'total_combinations': _total,
@@ -2096,6 +2392,9 @@ AI选股策略回测报告
             best_result = _valid[0]
             
             optimization_summary = {
+                'status': 'partial' if _failed else 'completed',
+                'degraded': bool(_failed),
+                'successful_combinations': len(_valid),
                 'best_parameters': best_result['parameters'],
                 'best_value': best_result['optimization_value'],
                 'all_results': optimization_results,
@@ -2112,6 +2411,7 @@ AI选股策略回测报告
         except Exception as e:
             logger.error(f"参数优化失败: {e}")
             return {'best_parameters': None, 'best_value': None, 'error': str(e),
+                    'status': 'failed', 'degraded': True,
                     'optimization_metric': optimization_metric}
     
     def clear_cache(self):

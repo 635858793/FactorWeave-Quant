@@ -962,6 +962,9 @@ class IndustryManager(QObject):
         Returns:
             Dict: 行业表现数据
         """
+        # 东财 f3 只有当日涨跌幅,无多周期源:非1d明确拒绝,不盖假标签
+        if period != "1d":
+            raise ValueError(f"行业表现仅支持 period='1d'(当日),不支持 {period!r}:无多周期数据源")
         try:
             logger.info(f"开始获取行业表现数据 - 周期: {period}")
 
@@ -1030,50 +1033,22 @@ class IndustryManager(QObject):
         Returns:
             Dict: 行业趋势分析结果
         """
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise ValueError(f"days须为正整数: {days!r}")
         try:
             logger.info(f"开始分析行业趋势 - 分析天数: {days}")
-
-            # 获取多个时间周期的行业表现
-            periods = ['1d', '5d', '1m']
+            # 无多周期数据源:只有当日(1d)。days 无法应用,如实披露 degraded;
+            # momentum/consistency 无多周期不可算=None,不恒0冒充。
+            performance = self.get_industry_performance('1d')
             trend_analysis = {}
-
-            for period in periods:
-                performance = self.get_industry_performance(period)
-
-                # 计算趋势强度
-                for industry_code, data in performance.items():
-                    if industry_code not in trend_analysis:
-                        trend_analysis[industry_code] = {
-                            'name': data['name'],
-                            'trend_strength': 0,
-                            'consistency': 0,
-                            'momentum': 0,
-                            'periods': {}
-                        }
-
-                    trend_analysis[industry_code]['periods'][period] = data['change_percent']
-
-            # 计算综合趋势指标
-            for industry_code, analysis in trend_analysis.items():
-                periods_data = analysis['periods']
-
-                if len(periods_data) >= 2:
-                    # 趋势强度：各周期涨跌幅的平均值
-                    trend_strength = sum(
-                        periods_data.values()) / len(periods_data)
-
-                    # 一致性：各周期方向的一致性
-                    positive_periods = sum(
-                        1 for v in periods_data.values() if v > 0)
-                    consistency = positive_periods / len(periods_data)
-
-                    # 动量：短期相对长期的表现
-                    momentum = periods_data.get(
-                        '1d', 0) - periods_data.get('1m', 0)
-
-                    analysis['trend_strength'] = trend_strength
-                    analysis['consistency'] = consistency
-                    analysis['momentum'] = momentum
+            for industry_code, data in performance.items():
+                trend_analysis[industry_code] = {
+                    'name': data['name'],
+                    'trend_strength': data['change_percent'],  # 仅当日涨跌幅
+                    'consistency': None,
+                    'momentum': None,
+                    'periods': {'1d': data['change_percent']},
+                }
 
             # 排序并分类
             sorted_industries = sorted(trend_analysis.items(),
@@ -1081,6 +1056,12 @@ class IndustryManager(QObject):
 
             result = {
                 'analysis_date': datetime.now().isoformat(),
+                'degraded': True,
+                'errors': ['无多周期行业数据源:仅当日涨跌幅,days未应用,'
+                           'momentum/consistency不可算'],
+                'requested_days': days,
+                'days_applied': False,
+                'periods_available': ['1d'],
                 'total_industries': len(trend_analysis),
                 'top_performers': sorted_industries[:10],
                 'bottom_performers': sorted_industries[-10:],
@@ -1112,6 +1093,11 @@ class IndustryManager(QObject):
 
             if not trend_analysis:
                 return {}
+            if trend_analysis.get('degraded'):
+                # 数据不足(仅当日):不出 BUY/SELL 轮动信号
+                return {'rotation_date': datetime.now().isoformat(),
+                        'signals': [], 'degraded': True,
+                        'errors': trend_analysis.get('errors', [])}
 
             rotation_signals = {
                 'rotation_date': datetime.now().isoformat(),

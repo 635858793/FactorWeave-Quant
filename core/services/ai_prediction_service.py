@@ -884,6 +884,46 @@ class AIPredictionService(BaseService):
             }
             return False
 
+    @staticmethod
+    def _kdata_attrs_degraded(kdata) -> Dict[str, Any]:
+        """attrs 降级标记提取:degraded/stale/partial/error/complete=False。"""
+        _attrs = getattr(kdata, 'attrs', {}) or {}
+        from core.bool_parsing import strict_bool as _sb
+        _reasons = []
+        for _k in ('degraded', 'stale', 'partial'):
+            _v = _attrs.get(_k)
+            if _v is None:
+                continue
+            # 字符串原因(如'degraded=partial_data')也算降级,'false'/'0'不算
+            if _sb(_v) or (isinstance(_v, str) and _v.strip().lower()
+                           not in ('', 'false', '0', 'none')):
+                _reasons.append(_k)
+        if _attrs.get('error'):
+            _reasons.append('error')
+        if 'complete' in _attrs and _attrs.get('complete') is not None \
+                and not _sb(_attrs.get('complete')):
+            _reasons.append('incomplete')
+        return {'reasons': _reasons, 'as_of': _attrs.get('as_of'),
+                'stale': 'stale' in _reasons, 'partial': 'partial' in _reasons}
+
+    def _stamp_attrs_degraded(self, result, kdata):
+        """预测结果透传数据降级:陈旧/半成品数据不冒充新鲜满分特征。"""
+        if not isinstance(result, dict):
+            return result
+        _info = self._kdata_attrs_degraded(kdata)
+        if _info['reasons']:
+            result = dict(result)
+            result['degraded'] = True
+            _prev = list(result.get('degraded_reasons') or [])
+            result['degraded_reasons'] = _prev + [
+                f"data_{_r}" for _r in _info['reasons']
+                if f"data_{_r}" not in _prev]
+            result['data_stale'] = _info['stale']
+            result['data_partial'] = _info['partial']
+            if _info['as_of'] is not None:
+                result['data_as_of'] = _info['as_of']
+        return result
+
     def _validate_kdata(self, kdata: pd.DataFrame) -> bool:
         """
         验证K线数据格式和内容
@@ -913,8 +953,15 @@ class AIPredictionService(BaseService):
         if missing_columns:
             raise ValueError(f"K线数据缺少必需列: {missing_columns}")
 
-        # 检查数据类型
+        if kdata.columns.duplicated().any():
+            raise ValueError("K线数据列名重复拒绝")
+        # 检查数据类型(bool 是 numeric 子类须先拒,True不得冒充1.0价格)
         for col in required_columns:
+            if str(kdata[col].dtype) in ('bool', 'boolean') or (
+                    kdata[col].dtype == object and any(
+                        isinstance(_v, bool) or type(_v).__name__ == 'bool_'
+                        for _v in kdata[col])):
+                raise TypeError(f"列 {col} 含bool值拒绝冒充价格")
             if not pd.api.types.is_numeric_dtype(kdata[col]):
                 raise TypeError(f"列 {col} 必须是数值类型，当前类型: {kdata[col].dtype}")
 
@@ -938,6 +985,76 @@ class AIPredictionService(BaseService):
             if (kdata[col] <= 0).any():
                 raise ValueError(f"列 {col} 包含非正数值")
 
+        # OHLC包含关系:open/close须∈[low,high]
+        if ((kdata['open'] < kdata['low']) | (kdata['open'] > kdata['high'])
+                | (kdata['close'] < kdata['low'])
+                | (kdata['close'] > kdata['high'])).any():
+            raise ValueError("K线OHLC包含关系非法(open/close不在[low,high]内)")
+
+        # 身份全列互核+单标的(有身份列时;混票不得拼成一条序列算特征)
+        _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                    if c in kdata.columns]
+        _attrs = getattr(kdata, 'attrs', {}) or {}
+        _attr_ids = [_attrs[c] for c in _id_cols + ['symbol', 'code', 'stock_code', 'ts_code']
+                     if _attrs.get(c) is not None]
+        if _id_cols or _attr_ids:
+            from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code
+            _keys = set()
+            for _i in range(len(kdata)):
+                _vals = [kdata[c].iloc[_i] for c in _id_cols] + _attr_ids
+                if any(_v is None or (isinstance(_v, float) and _v != _v)
+                       or str(_v).strip().lower() in ('', 'nan', 'none', '<na>', 'nat')
+                       for _v in _vals) or identity_conflict(_vals):
+                    raise ValueError("K线身份列空/冲突整批拒绝")
+                _mkt = _code = None
+                for _v in _vals:
+                    _m, _c = parse_symbol(_v)
+                    if _c:
+                        _code = _c
+                    if _m and _m != 'CONFLICT':
+                        _mkt = _m
+                if not _code:
+                    raise ValueError("K线身份不可解析整批拒绝")
+                if _mkt is None and len(_code) == 6 and _code.isdigit():
+                    _mkt = a_share_market_code(_code)[0]
+                _keys.add(f"{_code}.{_mkt}" if _mkt else _code)
+            if len(_keys) != 1:
+                raise ValueError(f"K线混票拒绝(多标的{sorted(_keys)[:5]})")
+
+        # 日期:有日期列/DatetimeIndex时须可解析、严格递增、非未来(容差1天同全仓口径)
+        _date_cols = [c for c in ('date', 'datetime', 'trade_date', 'timestamp')
+                      if c in kdata.columns]
+        _parsed_dates = {}
+        for _dc in _date_cols:
+            if any(isinstance(_v, bool) for _v in kdata[_dc]):
+                raise ValueError(f"K线日期列{_dc}含bool拒绝")
+            _t = pd.to_datetime(kdata[_dc], errors='coerce')
+            if _t.isna().any():
+                raise ValueError(f"K线日期列{_dc}含不可解析日期拒绝")
+            _idx = pd.DatetimeIndex(_t)
+            if _idx.tz is not None:
+                _idx = _idx.tz_localize(None)
+            _parsed_dates[_dc] = _idx
+        _index_dates = None
+        if isinstance(kdata.index, pd.DatetimeIndex) and len(kdata):
+            if kdata.index.isna().any():
+                raise ValueError("K线DatetimeIndex含NaT拒绝")
+            _index_dates = (kdata.index.tz_localize(None)
+                            if kdata.index.tz is not None else kdata.index)
+        _all_date_series = list(_parsed_dates.values()) + (
+            [_index_dates] if _index_dates is not None else [])
+        for _idx in _all_date_series:
+            if not _idx.is_monotonic_increasing or _idx.has_duplicates:
+                raise ValueError("K线日期须严格递增(乱序/重复拒绝)")
+            if len(_idx) and _idx.max() > pd.Timestamp.now() + pd.Timedelta(days=1):
+                raise ValueError("K线含未来日期拒绝")
+        if len(_all_date_series) > 1:
+            _first = _all_date_series[0]
+            for _other in _all_date_series[1:]:
+                if not ((_other == _first)
+                        | (_other.normalize() == _first.normalize())).all():
+                    raise ValueError("K线多日期列/索引冲突拒绝")
+
         # 检查数据大小限制
         max_rows = 10000  # 限制最大行数
         if len(kdata) > max_rows:
@@ -945,60 +1062,103 @@ class AIPredictionService(BaseService):
 
         return True
 
-    def _generate_cache_key(self, kdata: pd.DataFrame, method: str, **kwargs) -> str:
-        """
-        生成安全的缓存键
+    @staticmethod
+    def _canonical_key_repr(value, _depth=0) -> str:
+        """参数规范序列化:类型标签+dict键排序+字符串引号,拼接碰撞不可能
+        (如 a='1_b_2' 与 a=1,b=2 旧拼接同键)。"""
+        if _depth > 8:
+            return f"<deep:{type(value).__name__}>"
+        if value is None:
+            return 'null'
+        if isinstance(value, bool):
+            return f"bool:{value}"
+        if isinstance(value, (int, float)):
+            return f"num:{value!r}"
+        if isinstance(value, str):
+            return f"str:{value!r}"
+        if isinstance(value, dict):
+            _items = sorted(value.items(), key=lambda kv: repr(kv[0]))
+            return 'dict:{' + ','.join(
+                f"{AIPredictionService._canonical_key_repr(k, _depth + 1)}="
+                f"{AIPredictionService._canonical_key_repr(v, _depth + 1)}"
+                for k, v in _items) + '}'
+        if isinstance(value, (list, tuple)):
+            _tag = 'list' if isinstance(value, list) else 'tuple'
+            return _tag + ':[' + ','.join(
+                AIPredictionService._canonical_key_repr(v, _depth + 1)
+                for v in value) + ']'
+        if isinstance(value, (set, frozenset)):
+            return 'set:{' + ','.join(sorted(
+                AIPredictionService._canonical_key_repr(v, _depth + 1)
+                for v in value)) + '}'
+        _val = getattr(value, 'value', None)
+        if _val is not None and type(value).__module__ != 'builtins':
+            return f"enum:{type(value).__module__}.{type(value).__qualname__}:{_val!r}"
+        return f"obj:{type(value).__module__}.{type(value).__qualname__}:{value!r}"
 
-        Args:
-            kdata: K线数据
-            method: 方法名称
-            **kwargs: 额外参数
-
-        Returns:
-            缓存键字符串
-        """
-        try:
-            # 基础信息
-            basic_info = f"{method}_{kdata.shape[0]}_{kdata.shape[1]}"
-
-            # 时间范围信息
-            if hasattr(kdata.index, 'min') and hasattr(kdata.index, 'max'):
-                try:
-                    time_info = f"_{kdata.index.min()}_{kdata.index.max()}"
-                except Exception:
-                    time_info = f"_{len(kdata)}"
+    def _model_identity_fingerprint(self) -> str:
+        """模型身份指纹:配置+各模型类型/版本/元数据+权重数组哈希(有界)。
+        重训/换模型不命中旧预测缓存。"""
+        _parts = [self._canonical_key_repr(getattr(self, 'model_config', {}) or {})]
+        _models = getattr(self, '_models', {}) or {}
+        _meta = getattr(self, '_model_metadata', {}) or {}
+        for _k in sorted(_models, key=lambda x: str(x)):
+            _m = _models[_k]
+            _desc = [str(_k)]
+            if isinstance(_m, str) or _m is None:
+                _desc.append(repr(_m))
             else:
-                time_info = f"_{len(kdata)}"
+                _desc.append(f"{type(_m).__module__}.{type(_m).__qualname__}")
+                for _attr in ('version', 'model_version', 'trained_at',
+                              'created_at', 'n_estimators', 'random_state'):
+                    if hasattr(_m, _attr):
+                        _desc.append(f"{_attr}={getattr(_m, _attr)!r}")
+                for _attr in ('coef_', 'feature_importances_', 'intercept_'):
+                    _arr = getattr(_m, _attr, None)
+                    if _arr is not None:
+                        try:
+                            _bytes = np.asarray(_arr, dtype=float).tobytes()
+                            if len(_bytes) <= 10 * 1024 * 1024:
+                                _desc.append(
+                                    f"{_attr}:" + hashlib.sha256(_bytes).hexdigest()[:16])
+                        except Exception:
+                            _desc.append(f"{_attr}:unhashable")
+            _desc.append(self._canonical_key_repr(_meta.get(_k, {})))
+            _parts.append('|'.join(_desc))
+        return hashlib.sha256('\n'.join(_parts).encode()).hexdigest()[:32]
 
-            # 数据内容摘要
+    def _generate_cache_key(self, kdata: pd.DataFrame, method: str, **kwargs) -> str:
+        """缓存键:数据全量哈希+列/类型+attrs降级标记+模型身份+规范参数。
+        陈旧/半成品与新鲜数据、不同模型、拼接碰撞参数互不命中。"""
+        try:
+            _attrs = getattr(kdata, 'attrs', {}) or {}
+            _attrs_part = {k: _attrs.get(k) for k in
+                           ('degraded', 'stale', 'partial', 'error', 'complete',
+                            'as_of', 'symbol', 'code', 'stock_code', 'ts_code',
+                            'source', 'actual_source')
+                           if k in _attrs}
             if len(kdata) > 0:
                 try:
-                    # 全量值哈希:中间行变化必须换键,防陈旧预测冒充新鲜
-                    content_info = "_" + hashlib.sha256(
+                    _content = hashlib.sha256(
                         pd.util.hash_pandas_object(kdata, index=True).values.tobytes()
-                    ).hexdigest()[:32]
+                    ).hexdigest()
                 except Exception:
-                    content_info = "_hashfailed"
+                    return f"{method}_hashfailed_" + hashlib.sha256(
+                        self._canonical_key_repr(
+                            [method, kwargs, _attrs_part]).encode()
+                    ).hexdigest()[:32]
             else:
-                content_info = "_empty"
-
-            # 额外参数
-            kwargs_str = "_".join(f"{k}_{v}" for k, v in sorted(kwargs.items()))
-            if kwargs_str:
-                kwargs_str = f"_{kwargs_str}"
-
-            # 生成最终的缓存键(含模型配置摘要,重训/改配置不命中旧预测)
-            import hashlib as _hl
-            _cfg = _hl.sha256(repr(sorted((getattr(self, 'model_config', {}) or {}).items(), key=lambda x: str(x[0]))).encode()).hexdigest()[:16]
-            cache_content = f"{basic_info}{time_info}{content_info}{kwargs_str}_{_cfg}"
-            cache_key = hashlib.md5(cache_content.encode('utf-8'), usedforsecurity=False).hexdigest()[:16]
-            if content_info == "_hashfailed":
-                return f"{method}_hashfailed_{cache_key}"
-            return f"{method}_{cache_key}"
-
+                _content = 'empty'
+            _payload = self._canonical_key_repr([
+                method, list(kdata.columns),
+                [str(d) for d in kdata.dtypes], list(kdata.shape),
+                _content, _attrs_part, kwargs,
+                self._model_identity_fingerprint()])
+            return f"{method}_" + hashlib.sha256(
+                _payload.encode('utf-8')).hexdigest()[:32]
         except Exception as e:
-            logger.warning(f"生成缓存键失败: {e}，使用默认键")
-            return f"{method}_default_{datetime.now().timestamp()}"
+            logger.warning(f"生成缓存键失败: {e},标记hashfailed不入缓存")
+            return f"{method}_hashfailed_{datetime.now().timestamp()}"
 
     def _check_cache_expiry_and_limit(self):
         """检查并清理过期缓存，强制执行缓存大小限制"""
@@ -1282,6 +1442,10 @@ class AIPredictionService(BaseService):
         return latest_row.to_numpy(dtype=np.float32)
 
     def predict_patterns(self, kdata: pd.DataFrame, patterns: List[Dict]) -> Dict[str, Any]:
+        return self._stamp_attrs_degraded(
+            self._predict_patterns_impl(kdata, patterns), kdata)
+
+    def _predict_patterns_impl(self, kdata: pd.DataFrame, patterns: List[Dict]) -> Dict[str, Any]:
         """
         预测形态信号
 
@@ -1361,6 +1525,10 @@ class AIPredictionService(BaseService):
             return self._get_fallback_pattern_prediction()
 
     def predict_trend(self, kdata: pd.DataFrame, timeframe: int = 5) -> Dict[str, Any]:
+        return self._stamp_attrs_degraded(
+            self._predict_trend_impl(kdata, timeframe), kdata)
+
+    def _predict_trend_impl(self, kdata: pd.DataFrame, timeframe: int = 5) -> Dict[str, Any]:
         """
         趋势预测
 
@@ -1417,6 +1585,10 @@ class AIPredictionService(BaseService):
             return self._get_fallback_trend_prediction()
 
     def predict_sentiment(self, kdata: pd.DataFrame, market_data: Dict = None) -> Dict[str, Any]:
+        return self._stamp_attrs_degraded(
+            self._predict_sentiment_impl(kdata, market_data), kdata)
+
+    def _predict_sentiment_impl(self, kdata: pd.DataFrame, market_data: Dict = None) -> Dict[str, Any]:
         """
         情绪预测
 
@@ -1457,6 +1629,10 @@ class AIPredictionService(BaseService):
             return self._get_fallback_sentiment_prediction()
 
     def predict_price(self, kdata: pd.DataFrame, horizon: int = 5) -> Dict[str, Any]:
+        return self._stamp_attrs_degraded(
+            self._predict_price_impl(kdata, horizon), kdata)
+
+    def _predict_price_impl(self, kdata: pd.DataFrame, horizon: int = 5) -> Dict[str, Any]:
         """
         价格预测
 
@@ -1945,10 +2121,16 @@ class AIPredictionService(BaseService):
                 direction = "震荡"
                 confidence = 0.60 + abs(price_zscore) * 0.05
 
+            # score 封顶 [0,1] 并披露(未校准口径不变)
+            _raw_score = float(confidence)
+            _capped = not (0.0 <= _raw_score <= 1.0)
+            confidence = min(1.0, max(0.0, _raw_score)) \
+                if np.isfinite(_raw_score) else None
             result = {
                 'direction': direction,
                 'confidence': None,
-                'score': float(confidence),
+                'score': confidence,
+                'score_capped': _capped,
                 'confidence_calibrated': False,
                 'real_model_used': False,
                 'model_type': 'statistical',
@@ -1960,7 +2142,7 @@ class AIPredictionService(BaseService):
                 'degraded_features': list(features.get('_degraded_features') or [])
             }
 
-            logger.info(f" 统计模型预测结果: {direction}, score: {confidence:.3f} (未校准)")
+            logger.info(f" 统计模型预测结果: {direction}, score: {confidence} (未校准)")
             return result
 
         except Exception as e:
@@ -3052,10 +3234,16 @@ class AIPredictionService(BaseService):
 
             z_score = (signal_ratio - 0.5) * 2
 
+        # score 封顶 [0,1] 并披露(未校准口径不变)
+        _raw_score = float(confidence)
+        _capped = not (0.0 <= _raw_score <= 1.0)
+        confidence = min(1.0, max(0.0, _raw_score)) \
+            if np.isfinite(_raw_score) else None
         result = {
             'direction': direction,
             'confidence': None,
-            'score': float(confidence),
+            'score': confidence,
+            'score_capped': _capped,
             'confidence_calibrated': False,
             'real_model_used': False,
             'model_type': 'statistical',
@@ -3065,7 +3253,7 @@ class AIPredictionService(BaseService):
             'confidence_std': pattern_confidence_std
         }
 
-        logger.info(f" 统计模型形态预测结果: {direction}, score: {confidence:.3f} (未校准)")
+        logger.info(f" 统计模型形态预测结果: {direction}, score: {confidence} (未校准)")
         return result
 
     def _predict_with_patterns_rule_based(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
@@ -3404,6 +3592,10 @@ class AIPredictionService(BaseService):
             }
 
     def predict_volatility(self, kdata: pd.DataFrame, horizon: int = 5) -> Dict[str, Any]:
+        return self._stamp_attrs_degraded(
+            self._predict_volatility_impl(kdata, horizon), kdata)
+
+    def _predict_volatility_impl(self, kdata: pd.DataFrame, horizon: int = 5) -> Dict[str, Any]:
         """
         预测波动率
 

@@ -107,12 +107,18 @@ class RiskAlertSystem:
         tail_alerts = _safe(self._check_tail_risk, risk_metrics.get('tail_risk', {}))
         alerts.extend(tail_alerts)
 
-        # 指标时间戳必填限新鲜:缺失/陈旧/未来只告警不发布处置
+        # 指标时间戳必填限新鲜:按告警所属分节判定,分节缺戳不得被
+        # 顶层新鲜掩盖;无关分节陈旧不连坐已新鲜分节的处置
         _stale = self._metrics_stale(risk_metrics)
         self.last_metrics_stale = _stale
         if _stale:
             self.last_unknown_count += 1
             self.last_check_error = 'risk_metrics_timestamp_missing_or_stale'
+        _section_stale = {k: self._section_stale(risk_metrics, k)
+                          for k in ('market_risk', 'sector_risk',
+                                    'liquidity_risk', 'correlation_risk',
+                                    'tail_risk')}
+        _top_stale = self._section_stale(risk_metrics, None)
         # 账户身份透传:无账户只告警不发布处置,标scope=unknown
         _acct_raw = risk_metrics.get('account_id')
         if isinstance(_acct_raw, str) and _acct_raw.strip():
@@ -121,15 +127,34 @@ class RiskAlertSystem:
             _acct = str(_acct_raw)
         else:
             _acct = None
+        # 身份互核:顶层/分节 account 与 symbol 身份冲突只告警不处置
+        _acct_vals = set()
+        _sym_vals = []
+        for _src in [risk_metrics] + [risk_metrics.get(_k) for _k in self._SECTIONS]:
+            if isinstance(_src, dict):
+                for _ak in ('account_id', 'owner_id', 'user_id'):
+                    _av = _src.get(_ak)
+                    if _av not in (None, '') and not isinstance(_av, bool):
+                        _acct_vals.add(str(_av).strip())
+                for _sk in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    if _src.get(_sk) not in (None, ''):
+                        _sym_vals.append(_src.get(_sk))
+        _identity_conflict = len(_acct_vals) > 1
+        if _sym_vals:
+            from core.symbol_identity import identity_conflict as _ic_ra
+            _identity_conflict = _identity_conflict or _ic_ra(_sym_vals)
+        self.last_identity_conflict = bool(_identity_conflict)
         for _a in alerts:
             _a['account_id'] = _acct
             _a['scope'] = _acct if _acct else 'unknown'
-            _a['metrics_stale'] = _stale
-            if _stale or not _acct:
+            _a_stale = _section_stale.get(_a.get('type'), _top_stale)
+            _a['metrics_stale'] = _a_stale
+            _a['identity_conflict'] = bool(_identity_conflict)
+            if _a_stale or not _acct or _identity_conflict:
                 _a['action_delivered'] = False
-        # 执行风险控制措施(陈旧指标整组不发布;无账户在_execute内拦处置级)
-        if not _stale:
-            self._execute_risk_controls(alerts)
+        # 执行风险控制措施(逐告警按所属分节新鲜度拦处置;
+        # 无账户在_execute内拦处置级)
+        self._execute_risk_controls(alerts)
 
         # 记录预警历史
         self._record_alerts(alerts)
@@ -141,7 +166,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查Beta
-        if self._fin(market_risk.get('beta')) and abs(market_risk['beta']) > 1.5:
+        if self._fin(market_risk.get('beta')) and 1.5 < abs(market_risk['beta']) <= 10:
             alerts.append({
                 'type': 'market_risk',
                 'metric': 'beta',
@@ -167,7 +192,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查行业集中度
-        if self._fin(sector_risk.get('herfindahl_index')) and sector_risk['herfindahl_index'] > 0.3:
+        if self._fin(sector_risk.get('herfindahl_index')) and 0.3 < sector_risk['herfindahl_index'] <= 1:
             alerts.append({
                 'type': 'sector_risk',
                 'metric': 'herfindahl_index',
@@ -181,7 +206,7 @@ class RiskAlertSystem:
         if not isinstance(_exp, dict):
             _exp = {}
         _over = [(sec, e) for sec, e in _exp.items()
-                 if self._fin(e) and abs(e) > 0.3]
+                 if self._fin(e) and 0.3 < abs(e) <= 1]
         _over.sort(key=lambda kv: -abs(kv[1]))
         for sector, exposure in _over[:50]:
             alerts.append({
@@ -206,7 +231,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查成交量波动率
-        if self._fin(liquidity_risk.get('volume_volatility')) and liquidity_risk['volume_volatility'] > 0.5:
+        if self._fin(liquidity_risk.get('volume_volatility')) and 0.5 < liquidity_risk['volume_volatility'] <= 10:
             alerts.append({
                 'type': 'liquidity_risk',
                 'metric': 'volume_volatility',
@@ -216,7 +241,7 @@ class RiskAlertSystem:
             })
 
         # 检查买卖价差
-        if self._fin(liquidity_risk.get('avg_spread')) and liquidity_risk['avg_spread'] > 0.01:
+        if self._fin(liquidity_risk.get('avg_spread')) and 0.01 < liquidity_risk['avg_spread'] <= 1:
             alerts.append({
                 'type': 'liquidity_risk',
                 'metric': 'avg_spread',
@@ -232,7 +257,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查VaR
-        if self._fin(var) and var > 0.05:  # 全仓口径:带符号损失正数=亏损
+        if self._fin(var) and 0.05 < var <= 1:  # 全仓口径:带符号损失正数=亏损,越域不处置
             alerts.append({
                 'type': 'var_es',
                 'metric': 'var',
@@ -242,7 +267,7 @@ class RiskAlertSystem:
             })
 
         # 检查ES
-        if self._fin(es) and es > 0.07:
+        if self._fin(es) and 0.07 < es <= 1:
             alerts.append({
                 'type': 'var_es',
                 'metric': 'es',
@@ -258,7 +283,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查平均相关性
-        if self._fin(correlation_risk.get('avg_correlation')) and abs(correlation_risk['avg_correlation']) > 0.7:
+        if self._fin(correlation_risk.get('avg_correlation')) and 0.7 < abs(correlation_risk['avg_correlation']) <= 1:
             alerts.append({
                 'type': 'correlation_risk',
                 'metric': 'avg_correlation',
@@ -274,7 +299,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查峰度
-        if self._fin(tail_risk.get('kurtosis')) and tail_risk['kurtosis'] > 3:
+        if self._fin(tail_risk.get('kurtosis')) and 3 < tail_risk['kurtosis'] <= 1000:
             alerts.append({
                 'type': 'tail_risk',
                 'metric': 'kurtosis',
@@ -284,7 +309,7 @@ class RiskAlertSystem:
             })
 
         # 检查极端损失概率
-        if self._fin(tail_risk.get('extreme_loss_prob')) and tail_risk['extreme_loss_prob'] > 0.1:
+        if self._fin(tail_risk.get('extreme_loss_prob')) and 0.1 < tail_risk['extreme_loss_prob'] <= 1:
             alerts.append({
                 'type': 'tail_risk',
                 'metric': 'extreme_loss_prob',
@@ -295,45 +320,77 @@ class RiskAlertSystem:
 
         return alerts
 
-    def _metrics_stale(self, risk_metrics: Dict) -> bool:
-        """顶层(及分节)timestamp/as_of/updated_at必填且新鲜;任一陈旧即陈旧。"""
-        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    _TIME_KEYS = ('timestamp', 'as_of', 'updated_at')
+    _SECTIONS = ('market_risk', 'sector_risk', 'liquidity_risk',
+                 'correlation_risk', 'tail_risk')
+
+    def _stamp_age(self, _ts):
+        """单戳年龄秒;不可解析/非有限返回 None。"""
+        from datetime import datetime as _dt, timezone as _tz
+        try:
+            if isinstance(_ts, bool):
+                return None
+            if isinstance(_ts, (int, float)):
+                if not _math.isfinite(_ts):
+                    return None
+                _v = float(_ts)
+                if _v > 1e12:  # 毫秒epoch
+                    _v /= 1000.0
+                _when = _dt.fromtimestamp(_v, tz=_tz.utc).replace(tzinfo=None)
+                _now = _dt.now(_tz.utc).replace(tzinfo=None)
+            elif isinstance(_ts, str):
+                _when = _dt.fromisoformat(_ts.strip().replace('Z', '+00:00'))
+                _now = _dt.now(_when.tzinfo) if _when.tzinfo else _dt.now()
+            elif isinstance(_ts, _dt):
+                _when = _ts
+                _now = _dt.now(_when.tzinfo) if _when.tzinfo else _dt.now()
+            else:
+                return None
+        except Exception:
+            return None
+        return (_now - _when).total_seconds()
+
+    def _source_stale(self, _src) -> bool:
+        """单源(顶层或分节):全部时间键逐一校验互核,任一缺失到
+        无戳/陈旧/未来/不可解析即 stale,不只看第一个时间键。"""
         _max_age = getattr(self, 'max_metric_age_seconds', 900)
-        if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) or not _math.isfinite(_max_age) or _max_age <= 0:
+        if isinstance(_max_age, bool) or not isinstance(_max_age, (int, float)) \
+                or not _math.isfinite(_max_age) or _max_age <= 0:
             return True
-        _stamps = []
-        for _src in [risk_metrics] + [risk_metrics.get(_k) for _k in
-                     ('market_risk','sector_risk','liquidity_risk','correlation_risk','tail_risk')]:
-            if isinstance(_src, dict):
-                for _tk in ('timestamp', 'as_of', 'updated_at'):
-                    if _src.get(_tk) is not None:
-                        _stamps.append(_src.get(_tk))
-                        break
-        if not _stamps:
+        if not isinstance(_src, dict):
             return True
-        for _ts in _stamps:
-            try:
-                if isinstance(_ts, (int, float)) and not isinstance(_ts, bool):
-                    if not _math.isfinite(_ts):
-                        return True
-                    _v = float(_ts)
-                    if _v > 1e12:  # 毫秒epoch
-                        _v /= 1000.0
-                    _when = _dt.fromtimestamp(_v, tz=_tz.utc).replace(tzinfo=None)
-                    _now = _dt.now(_tz.utc).replace(tzinfo=None)
-                elif isinstance(_ts, str):
-                    _when = _dt.fromisoformat(_ts.strip().replace('Z', '+00:00'))
-                    _now = _dt.now(_when.tzinfo) if _when.tzinfo else _dt.now()
-                elif isinstance(_ts, _dt):
-                    _when = _ts
-                    _now = _dt.now(_when.tzinfo) if _when.tzinfo else _dt.now()
-                else:
+        _ages = []
+        for _tk in self._TIME_KEYS:
+            if _tk in _src and _src.get(_tk) is not None:
+                _age = self._stamp_age(_src.get(_tk))
+                if _age is None or _age < -60 or _age > float(_max_age):
                     return True
-            except Exception:
-                return True
-            _age = (_now - _when).total_seconds()
-            if _age < -60 or _age > float(_max_age):
-                return True
+                _ages.append(_age)
+        return not _ages
+
+    def _section_stale(self, risk_metrics: Dict, section) -> bool:
+        """分节新鲜度:section=None 为顶层(var/es)。分节须自带
+        新鲜戳,顶层新鲜不得掩盖分节缺戳/陈旧。"""
+        if not isinstance(risk_metrics, dict):
+            return True
+        if section is None:
+            return self._source_stale(risk_metrics)
+        return self._source_stale(risk_metrics.get(section))
+
+    def _metrics_stale(self, risk_metrics: Dict) -> bool:
+        """整体披露:顶层或任一带数据分节缺戳/陈旧即 True。
+        空分节不参与处置,不连坐;处置拦截按 _section_stale 逐节。"""
+        if not isinstance(risk_metrics, dict):
+            return True
+        if self._source_stale(risk_metrics):
+            return True
+        for _k in self._SECTIONS:
+            _src = risk_metrics.get(_k)
+            if isinstance(_src, dict) and any(
+                    _kk not in self._TIME_KEYS and _vv is not None
+                    for _kk, _vv in _src.items()):
+                if self._source_stale(_src):
+                    return True
         return False
 
     def _execute_risk_controls(self, alerts: List[Dict]):
@@ -344,7 +401,8 @@ class RiskAlertSystem:
             level = alert['level']
             # 无账户/陈旧指标:只告警不发布处置(medium及以上),low监控可发
             if level in ('medium', 'high', 'critical') and (
-                    alert.get('metrics_stale') or not alert.get('account_id')):
+                    alert.get('metrics_stale') or not alert.get('account_id')
+                    or alert.get('identity_conflict')):
                 alert['scope'] = alert.get('scope') or 'unknown'
                 alert['action_delivered'] = False
                 alert['action_suppressed_unknown_scope'] = True

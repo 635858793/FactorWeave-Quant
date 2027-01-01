@@ -9,8 +9,11 @@ from loguru import logger
 4. 提供搜索和过滤功能
 """
 
+import copy
 import os
 import json
+
+from core.bool_parsing import strict_bool
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, asdict, field
 from threading import Lock
@@ -73,7 +76,11 @@ class IndicatorCombinationManager:
                     data = json.load(f)
                     for name, combo_data in data.items():
                         try:
-                            self._combinations[name] = IndicatorCombination.from_dict(combo_data)
+                            _combo = IndicatorCombination.from_dict(combo_data)
+                            if _combo.name != name:
+                                logger.error(f"组合键名不一致已跳过 {name}: {_combo.name!r}")
+                                continue
+                            self._combinations[name] = _combo
                         except Exception as e:
                             logger.error(f"指标组合记录损坏已跳过 {name}: {e}")
                 logger.info(f"已加载 {len(self._combinations)} 个指标组合")
@@ -115,18 +122,18 @@ class IndicatorCombinationManager:
                     existing = self._combinations[name]
                     combo = IndicatorCombination(
                         name=name,
-                        indicators=indicators,
+                        indicators=copy.deepcopy(indicators),
                         description=description or existing.description,
-                        tags=tags or existing.tags,
+                        tags=copy.deepcopy(tags) if tags else list(existing.tags),
                         created_at=existing.created_at,
                         updated_at=datetime.now().isoformat()
                     )
                 else:
                     combo = IndicatorCombination(
                         name=name,
-                        indicators=indicators,
+                        indicators=copy.deepcopy(indicators),
                         description=description or "",
-                        tags=tags or []
+                        tags=copy.deepcopy(tags) if tags else []
                     )
                 
                 prev = self._combinations.get(name)
@@ -152,7 +159,8 @@ class IndicatorCombinationManager:
         Returns:
             指标组合实例，如果不存在则返回None
         """
-        return self._combinations.get(name)
+        _c = self._combinations.get(name)
+        return copy.deepcopy(_c) if _c is not None else None  # 不外泄活引用
     
     def get_all_combinations(self) -> Dict[str, IndicatorCombination]:
         """获取所有指标组合
@@ -160,7 +168,7 @@ class IndicatorCombinationManager:
         Returns:
             所有指标组合的字典
         """
-        return self._combinations.copy()
+        return copy.deepcopy(self._combinations)
     
     def delete_combination(self, name: str) -> bool:
         """删除指标组合
@@ -211,8 +219,8 @@ class IndicatorCombinationManager:
                     matches = False
             
             if matches:
-                results[name] = combo
-        
+                results[name] = copy.deepcopy(combo)
+
         return results
     
     def get_combination_stats(self) -> Dict[str, Any]:
@@ -257,9 +265,15 @@ class IndicatorCombinationManager:
             if not isinstance(data, dict) or not data:
                 logger.error("导入指标组合失败:文件为空或格式错误")
                 return False
+            overwrite = strict_bool(overwrite)  # 'false'不得覆盖
             parsed = {}
             for name, combo_data in data.items():
-                parsed[name] = IndicatorCombination.from_dict(combo_data)
+                _combo = IndicatorCombination.from_dict(
+                    copy.deepcopy(combo_data))
+                if _combo.name != name:
+                    logger.error(f"导入键名与组合名不一致拒绝: {name!r} vs {_combo.name!r}")
+                    return False
+                parsed[name] = _combo
             with self._lock:
                 prev = dict(self._combinations)
                 imported = skipped = 0

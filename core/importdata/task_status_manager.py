@@ -382,6 +382,20 @@ class TaskStatusManager:
                     logger.error(f"非法状态转换: {task_id} {old_status.value} -> {new_status.value}")
                     return False
 
+                # progress 校验前置:失败不得已落终态卡死
+                _progress = None
+                if progress is not None:
+                    import math as _m
+                    try:
+                        _progress = float(progress)
+                    except (TypeError, ValueError):
+                        logger.error(f"progress非法: {progress!r}")
+                        return False
+                    if isinstance(progress, bool) or not _m.isfinite(_progress):
+                        logger.error(f"progress非有限/bool: {progress!r}")
+                        return False
+                    _progress = max(0.0, min(100.0, _progress))
+
                 # 更新状态信息
                 status_info.status = new_status
                 status_info.updated_time = datetime.now()
@@ -390,10 +404,8 @@ class TaskStatusManager:
                 if error_message:
                     status_info.error_message = error_message
 
-                if progress is not None:
-                    import math as _m
-                    if isinstance(progress,bool) or not _m.isfinite(float(progress)): return False
-                    status_info.progress = max(0.0, min(100.0, float(progress)))
+                if _progress is not None:
+                    status_info.progress = _progress
 
                 if new_status == TaskStatus.PENDING and old_status in (
                         TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.ERROR):
@@ -452,9 +464,9 @@ class TaskStatusManager:
             return __import__('copy').deepcopy([info for info in self._task_states.values() if info.is_finished])
 
     def get_all_tasks(self) -> List[TaskStatusInfo]:
-        """获取所有任务列表"""
+        """获取所有任务列表(副本,防活对象绕终态守卫)"""
         with self._state_lock:
-            return list(self._task_states.values())
+            return __import__('copy').deepcopy(list(self._task_states.values()))
 
     def remove_task(self, task_id: str) -> bool:
         """移除任务"""

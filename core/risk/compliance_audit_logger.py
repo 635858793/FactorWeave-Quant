@@ -12,7 +12,7 @@
 import json
 import sqlite3
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any, Optional, Union, Callable
 from dataclasses import dataclass, field, asdict
 from enum import Enum
@@ -24,6 +24,31 @@ from loguru import logger
 
 from core.database.unified_sqlite_access import UnifiedSQLiteAccess
 from core.events.event_bus import get_event_bus
+
+def _dt_to_utc(_dt):
+    """归一UTC(iter190):aware按其时区换算,naive按本地时区解释
+    (兼容存量naive本地时间),禁止lexical字符串比较假空。"""
+    if not isinstance(_dt, datetime):
+        raise ValueError(f'须datetime: {_dt!r}')
+    # naive.astimezone() 按本地时区解释;aware 按自身偏移换算
+    return _dt.astimezone(timezone.utc)
+
+
+def _utc_iso(_dt) -> str:
+    return _dt_to_utc(_dt).isoformat()
+
+
+def _parse_ts_utc(_raw):
+    """解析存量timestamp字符串->(utc_dt|None, was_naive)。
+    naive=存量本地时间按本地解释;不可解析返回(None, False)。"""
+    if isinstance(_raw, datetime):
+        return _dt_to_utc(_raw), _raw.tzinfo is None
+    try:
+        _dt = datetime.fromisoformat(str(_raw).strip().replace('Z', '+00:00'))
+    except Exception:
+        return None, False
+    return _dt_to_utc(_dt), _dt.tzinfo is None
+
 
 class EventType(Enum):
     """事件类型"""
@@ -135,8 +160,9 @@ class AuditRecord:
         self.checksum = None  # 外部自带校验和不接受,入账重算
         from core.bool_parsing import strict_bool as _sb
         if not isinstance(self.success, bool):
-            # 字符串banana等不得静默False;合法字符串归一,其余拒绝
-            if isinstance(self.success,str) and self.success.strip().lower() in ('true','false','1','0','yes','no'):
+            # 字符串banana等不得静默False;合法集与 strict_bool 一致
+            # (yes/no 不在内:'yes' 曾合法却被归一 False),其余拒绝
+            if isinstance(self.success,str) and self.success.strip().lower() in ('true','false','1','0'):
                 self.success=_sb(self.success)
             else:
                 raise ValueError('AuditRecord success须bool')
@@ -176,9 +202,12 @@ class AuditRecord:
         from core.bool_parsing import strict_bool as _sb
         try: self.success = _sb(self.success)
         except Exception: self.success = False
+        from core.bool_parsing import is_valid_bool_value as _ivb
         for _f in ('sensitive_data_accessed','requires_approval'):
-            try: setattr(self,_f,_sb(getattr(self,_f)))
-            except Exception: setattr(self,_f,True)  # 非法按需审批/敏感fail-closed
+            _v = getattr(self, _f)
+            # 非法值('banana'/2/None)不得被 strict_bool 静默归一 False:
+            # 按需审批/敏感 fail-closed 设 True,合法值才 strict 归一
+            setattr(self, _f, _sb(_v) if _ivb(_v) else True)
         if not self.checksum:
             self.checksum = self._calculate_checksum()
     
@@ -202,11 +231,11 @@ class AuditRecord:
         result = asdict(self)
         
         # 处理特殊字段
-        result['timestamp'] = self.timestamp.isoformat()
+        result['timestamp'] = _utc_iso(self.timestamp)
         result['event_type'] = self.event_type.value
         
         if self.approval_timestamp:
-            result['approval_timestamp'] = self.approval_timestamp.isoformat()
+            result['approval_timestamp'] = _utc_iso(self.approval_timestamp)
         
         # 处理合规标志
         result['compliance_flags'] = [flag.to_dict() for flag in self.compliance_flags]
@@ -274,19 +303,31 @@ class ComplianceRuleEngine:
         """检查合规性"""
         flags = []
         
-        for rule_name, rule_func in self.rules.items():
+        for rule_name, rule_func in list(self.rules.items()):
             try:
                 rule_result = rule_func(record)
-                if rule_result:
-                    if not isinstance(rule_result, list) or not all(
-                            isinstance(f, ComplianceFlag) for f in rule_result):
-                        flags.append(ComplianceFlag(
-                            regulation="INTERNAL",
-                            requirement=f"rule_result_invalid:{rule_name}",
-                            compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
-                            description=f"合规规则返回非list[ComplianceFlag],本记录未完整评估: {type(rule_result).__name__}"))
-                    else:
-                        flags.extend(rule_result)
+                # 只认 list[ComplianceFlag]:False/None/生成器/协程
+                # (未 await)零 flag 冒充合规一律记 invalid CRITICAL
+                import inspect as _ins_cr
+                if _ins_cr.isawaitable(rule_result) \
+                        or hasattr(rule_result, '__next__') \
+                        or hasattr(rule_result, '__anext__'):
+                    _close = getattr(rule_result, 'close', None)
+                    if callable(_close):
+                        try:
+                            _close()
+                        except Exception:
+                            pass
+                    rule_result = None
+                if not isinstance(rule_result, list) or not all(
+                        isinstance(f, ComplianceFlag) for f in rule_result):
+                    flags.append(ComplianceFlag(
+                        regulation="INTERNAL",
+                        requirement=f"rule_result_invalid:{rule_name}",
+                        compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
+                        description=f"合规规则返回非list[ComplianceFlag],本记录未完整评估: {type(rule_result).__name__}"))
+                else:
+                    flags.extend(rule_result)
             except Exception as e:
                 # 规则崩溃不得等于无标志=账面合规, 记CRITICAL未评估标志
                 logger.warning(f"合规规则检查失败 {rule_name}: {e}")
@@ -396,17 +437,32 @@ class ComplianceRuleEngine:
     _BUILTIN_RULES = frozenset({"data_access_logging", "sensitive_data_protection",
                                 "user_authentication", "data_retention", "access_control"})
 
-    def add_custom_rule(self, name: str, rule_func: Callable) -> None:
-        """添加自定义合规规则;内置规则名禁覆盖防账面合规。"""
+    def add_custom_rule(self, name: str, rule_func: Callable,
+                        replace: bool = False) -> None:
+        """添加自定义合规规则;内置规则名禁覆盖防账面合规。
+        async/生成器规则注册期拒绝(同步引擎不 await,零 flag 假合规);
+        同名重注册默认拒绝,显式 replace=True 才覆盖。"""
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"规则名无效: {name!r}")
-        if name.strip() in self._BUILTIN_RULES:
+        _name = name.strip()
+        if _name in self._BUILTIN_RULES:
             raise ValueError(f"内置合规规则禁覆盖: {name!r}")
         if not callable(rule_func):
             raise ValueError(f"规则须可调用: {rule_func!r}")
-        if name.strip() not in self.rules and len(self.rules) >= 256:
+        import inspect as _ins_cr
+        _fn = rule_func
+        while hasattr(_fn, 'func'):  # functools.partial 解包
+            _fn = _fn.func
+        if _ins_cr.iscoroutinefunction(_fn) \
+                or _ins_cr.isasyncgenfunction(_fn) \
+                or _ins_cr.isgeneratorfunction(_fn):
+            raise ValueError(f"合规规则须同步函数,async/生成器拒绝: {name!r}")
+        from core.bool_parsing import strict_bool as _sb_cr
+        if _name in self.rules and not _sb_cr(replace):
+            raise ValueError(f"合规规则同名已存在拒绝静默覆盖: {_name!r}(显式replace=True)")
+        if _name not in self.rules and len(self.rules) >= 256:
             raise ValueError("合规规则数超上限256")
-        self.rules[name.strip()] = rule_func
+        self.rules[_name] = rule_func
         logger.info(f"添加自定义合规规则: {name}")
 
 class ComplianceAuditLogger:
@@ -465,6 +521,12 @@ class ComplianceAuditLogger:
             self._subscribe_order_events()
             self.event_subscription_active = len(self._event_subscriptions) > 0
         except Exception as _se:
+            # 部分订阅失败事务回滚:已订阅 handler 不残留冒充覆盖
+            try:
+                self._unsubscribe_all()
+            except Exception:
+                pass
+            self.event_subscription_active = False
             self.event_subscription_error = str(_se)
             self.logger.error(f"审计事件订阅失败(仅手动记录,不得冒充全覆盖): {_se}")
         self.logger.info("合规性审计日志系统初始化完成")
@@ -542,9 +604,13 @@ class ComplianceAuditLogger:
         except Exception:
             for _evt, _handler in reversed(_done):
                 try:
-                    self._event_bus.unsubscribe(_evt, _handler)
-                except Exception:
-                    pass
+                    _ur = self._event_bus.unsubscribe(_evt, _handler)
+                    if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                            _ur, none_ok=True):
+                        raise RuntimeError(f'回滚退订回执失败: {_evt}={_ur!r}')
+                except Exception as _ue:
+                    self.last_unsubscribe_error = str(_ue)
+                    continue  # 退订未确认保留登记,不假装已回滚
                 if (_evt, _handler) in self._event_subscriptions:
                     self._event_subscriptions.remove((_evt, _handler))
             raise
@@ -637,15 +703,119 @@ class ComplianceAuditLogger:
         )
         self._log_record(record)
 
+    @staticmethod
+    def _order_event_outcome(event, allowed_statuses=(), require_fill=False,
+                             partial=False, batch=False):
+        """订单事件 success 由事件字段派生,不按事件名恒成功(与风险事件同口径)。
+
+        返回 (success, context_extra):status 冲突/error 非空/显式 success=False/
+        degraded/fill_quantity<=0或缺失/count 与 order_ids 不符/partial_count>0
+        均记 False(或 outcome=partial)并把冲突写进 context。
+        """
+        import math as _m
+        from core.bool_parsing import strict_bool as _sb
+        conflicts = []
+        def _get(name, default=None):
+            if isinstance(event, dict):
+                return event.get(name, default)
+            return getattr(event, name, default)
+        def _has(name):
+            return (name in event) if isinstance(event, dict) else hasattr(event, name)
+        # status 冲突
+        _status = None
+        for _n in ('status', 'order_status', 'state', 'execution_status'):
+            if _has(_n) and _get(_n) is not None:
+                _status = str(getattr(_get(_n), 'value', _get(_n))).strip().lower()
+                break
+        if _status:
+            _fail = {'failed', 'failure', 'error', 'rejected', 'cancelled',
+                     'canceled', 'expired', 'unknown', 'timeout'}
+            if allowed_statuses and _status not in allowed_statuses:
+                conflicts.append(f'status_conflict:{_status}')
+            elif not allowed_statuses and _status in _fail:
+                conflicts.append(f'status_conflict:{_status}')
+        # error 非空
+        _err = None
+        for _n in ('error', 'error_message', 'failure_reason', 'error_code'):
+            _v = _get(_n)
+            if _v is not None and str(_v).strip() not in ('', '0', 'None', 'False'):
+                _err = str(_v)
+                conflicts.append(f'error_present:{_n}')
+                break
+        # 显式 success=False / degraded / 结算待对账
+        if _has('success') and _get('success') is not None and not _sb(_get('success'), default=False):
+            conflicts.append('explicit_success_false')
+        for _n in ('degraded', 'funds_settlement_pending', 'reconciliation_required'):
+            if _has(_n) and _sb(_get(_n), default=False):
+                conflicts.append(f'{_n}_true')
+        # fill_quantity
+        _fill = None
+        for _n in ('fill_quantity', 'filled_quantity', 'trade_volume'):
+            if _has(_n) and _get(_n) is not None:
+                _fill = _get(_n)
+                break
+        if require_fill:
+            if isinstance(_fill, bool) or not isinstance(_fill, (int, float)) \
+                    or not _m.isfinite(_fill) or _fill <= 0:
+                conflicts.append(f'fill_quantity_invalid:{_fill!r}')
+        elif _fill is not None and (isinstance(_fill, bool)
+                or not isinstance(_fill, (int, float)) or not _m.isfinite(_fill) or _fill < 0):
+            conflicts.append(f'fill_quantity_invalid:{_fill!r}')
+        # batch count/order_ids/partial_count
+        _partial_count = _get('partial_count')
+        if batch:
+            _count = _get('count')
+            _ids = _get('order_ids')
+            if isinstance(_count, bool) or not isinstance(_count, int) or _count <= 0:
+                conflicts.append(f'count_invalid:{_count!r}')
+            if not isinstance(_ids, (list, tuple)):
+                conflicts.append('order_ids_missing_or_not_list')
+            else:
+                if isinstance(_count, int) and not isinstance(_count, bool) and len(_ids) != _count:
+                    conflicts.append(f'count_order_ids_mismatch:{_count}!={len(_ids)}')
+                if len(set(map(str, _ids))) != len(_ids):
+                    conflicts.append('order_ids_duplicate')
+                if any(not str(_i).strip() for _i in _ids):
+                    conflicts.append('order_ids_empty_entry')
+            if _partial_count is not None:
+                if isinstance(_partial_count, bool) or not isinstance(_partial_count, int) or _partial_count < 0:
+                    conflicts.append(f'partial_count_invalid:{_partial_count!r}')
+                elif _partial_count > 0:
+                    conflicts.append(f'partial_count_positive:{_partial_count}')
+        elif _partial_count is not None and isinstance(_partial_count, int) \
+                and not isinstance(_partial_count, bool) and _partial_count > 0:
+            conflicts.append(f'partial_count_positive:{_partial_count}')
+        extra = {}
+        if _status:
+            extra['event_status'] = _status
+        if conflicts:
+            extra['conflicts'] = conflicts
+            extra['outcome'] = 'partial' if (
+                partial or any(_c.startswith('partial_count_positive') for _c in conflicts)
+                or _status in ('partially_filled', 'partial')) else 'failed'
+            if _err:
+                extra['event_error'] = _err
+            return False, extra
+        if partial or _status in ('partially_filled', 'partial'):
+            extra['outcome'] = 'partial'
+            extra['partial'] = True
+        else:
+            extra['outcome'] = 'success'
+        return True, extra
+
     def _on_order_executed(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('filled', 'partially_filled', 'success',
+            'simulated', 'executed', 'submitted', 'accepted'), require_fill=True)
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_EXECUTED,
             resource_type="order",
             operation="execute",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'order_id': getattr(event, 'order_id', ''),
                 'stock_code': getattr(event, 'stock_code', ''),
                 'order_price': getattr(event, 'order_price', None),
@@ -661,14 +831,18 @@ class ComplianceAuditLogger:
         self._log_record(record)
 
     def _on_order_submitted_success(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('submitted', 'success', 'simulated',
+            'accepted', 'pending', 'filled', 'partially_filled'))
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_SUBMITTED,
             resource_type="order",
             operation="submit",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'order_id': getattr(event, 'order_id', ''),
                 'exchange_order_id': getattr(event, 'exchange_order_id', None),
                 'asset_type': getattr(event, 'asset_type', ''),
@@ -696,14 +870,18 @@ class ComplianceAuditLogger:
         self._log_record(record)
 
     def _on_order_filled(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('filled', 'success', 'simulated'),
+            require_fill=True)
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_FILLED,
             resource_type="order",
             operation="fill",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'order_id': getattr(event, 'order_id', ''),
                 'fill_price': getattr(event, 'fill_price', 0),
                 'fill_quantity': getattr(event, 'fill_quantity', 0),
@@ -713,14 +891,18 @@ class ComplianceAuditLogger:
         self._log_record(record)
 
     def _on_order_partially_filled(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('partially_filled', 'partial', 'filled',
+            'success', 'simulated'), require_fill=True, partial=True)
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_FILLED,
             resource_type="order",
             operation="partial_fill",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'order_id': getattr(event, 'order_id', ''),
                 'fill_price': getattr(event, 'fill_price', 0),
                 'fill_quantity': getattr(event, 'fill_quantity', 0),
@@ -730,14 +912,18 @@ class ComplianceAuditLogger:
         self._log_record(record)
 
     def _on_order_cancelled(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('cancelled', 'canceled', 'success',
+            'simulated', 'partially_cancelled'))
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_CANCELLED,
             resource_type="order",
             operation="cancel",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'order_id': getattr(event, 'order_id', ''),
                 'asset_type': getattr(event, 'asset_type', '')
             }
@@ -779,14 +965,18 @@ class ComplianceAuditLogger:
         self._log_record(record)
 
     def _on_batch_orders_success(self, event):
+        _ok, _extra = self._order_event_outcome(
+            event, allowed_statuses=('submitted', 'success', 'simulated',
+            'accepted', 'partial'), batch=True)
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.ORDER_SUBMITTED,
             resource_type="order",
             operation="batch_submit",
-            success=True,
-            context={
+            success=_ok,
+            error_message=_extra.get('event_error'),
+            context={**_extra,
                 'count': getattr(event, 'count', 0),
                 'order_ids': getattr(event, 'order_ids', []),
                 'simulated': getattr(event, 'simulated', None) is True,
@@ -1073,7 +1263,7 @@ class ComplianceAuditLogger:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 record.event_id,
-                record.timestamp.isoformat(),
+                _utc_iso(record.timestamp),  # 统一UTC存储(iter190)
                 record.event_type.value,
                 record.user_id,
                 record.session_id,
@@ -1096,7 +1286,7 @@ class ComplianceAuditLogger:
                 record.sensitive_data_accessed,
                 record.requires_approval,
                 record.approved_by,
-                record.approval_timestamp.isoformat() if record.approval_timestamp else None,
+                _utc_iso(record.approval_timestamp) if record.approval_timestamp else None,
                 json.dumps(record.context) if record.context else None,
                 json.dumps(record.request_details) if record.request_details else None,
                 record.checksum
@@ -1166,7 +1356,7 @@ class ComplianceAuditLogger:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             record.event_id,
-            record.timestamp.isoformat(),
+            _utc_iso(record.timestamp),  # 统一UTC存储(iter190)
             record.event_type.value,
             record.user_id,
             record.session_id,
@@ -1189,7 +1379,7 @@ class ComplianceAuditLogger:
             record.sensitive_data_accessed,
             record.requires_approval,
             record.approved_by,
-            record.approval_timestamp.isoformat() if record.approval_timestamp else None,
+            _utc_iso(record.approval_timestamp) if record.approval_timestamp else None,
             json.dumps(record.context) if record.context else None,
             json.dumps(record.request_details) if record.request_details else None,
             record.checksum
@@ -1244,69 +1434,148 @@ class ComplianceAuditLogger:
             # 落盘失败时查询结果不完整, 标记供调用方判读
             self.last_query_incomplete = bool(
                 getattr(self, 'last_flush_error', None) or self._record_cache)
+        # 时区归一(iter190):窗口naive按本地、aware按偏移统一换UTC;
+        # SQL仅用±2天扩窗lexical预筛(兼容存量naive/异偏移字符串),
+        # 精确过滤在Python按瞬间比较,禁止lexical假空
+        _start_utc = _dt_to_utc(start_time) if start_time is not None else None
+        _end_utc = _dt_to_utc(end_time) if end_time is not None else None
+        if _start_utc is not None and _end_utc is not None and _end_utc < _start_utc:
+            raise ValueError('end_time早于start_time(按UTC瞬间比较)')
         conditions = []
         params = []
-
-        if start_time:
+        if _start_utc is not None:
             conditions.append("timestamp >= ?")
-            params.append(start_time.isoformat())
-        
-        if end_time:
+            params.append((_start_utc - timedelta(days=2)).isoformat())
+        if _end_utc is not None:
             conditions.append("timestamp <= ?")
-            params.append(end_time.isoformat())
-        
+            params.append((_end_utc + timedelta(days=2)).isoformat())
         if user_id is not None:
             if not isinstance(user_id, str) or user_id == '':
                 raise ValueError('user_id空过滤拒绝放宽查询')
             conditions.append("user_id = ?")
             params.append(user_id)
-        
         if event_type:
             conditions.append("event_type = ?")
             params.append(event_type.value)
-        
         if plugin_id is not None:
             if not isinstance(plugin_id, str) or plugin_id == '':
                 raise ValueError('plugin_id空过滤拒绝放宽查询')
             conditions.append("plugin_id = ?")
             params.append(plugin_id)
-        
         where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-        
-        query = f"""
-            SELECT * FROM audit_records
-            {where_clause}
-            ORDER BY timestamp DESC
-            LIMIT ?
-        """
-        if not (isinstance(limit,int) and not isinstance(limit,bool) and limit>0):
-            raise ValueError(f'limit须为正整数: {limit!r}')  # 非法limit不静默返空冒充无记录
         self.last_query_truncated = limit > 1000
-        limit=min(limit,1000)
-        params.append(limit+1)  # 多取一行判截断
-        
+        limit = min(limit, 1000)
+        self.last_query_degraded = False
+        self.last_query_degraded_reasons = []
+
+        def _mark_degraded(reason):
+            self.last_query_degraded = True
+            if reason not in self.last_query_degraded_reasons:
+                self.last_query_degraded_reasons.append(reason)
+
+        # 有界分批+堆选 top-limit:存量 timestamp 含 naive(本地解释)与
+        # 异偏移 aware,lexical 排序 != 瞬间排序,不能把 ORDER BY/LIMIT
+        # 直接下推 SQL。改为流式扫描轻列(rowid,timestamp)fetchmany 分批,
+        # 按归一 UTC 瞬间在堆里只保留候选窗口;全行只按候选 rowid 分块取,
+        # JSON 只解析真正进入 limit 窗口的行——limit 外坏 JSON/naive 行
+        # 不得毒化结果或降级标记。窗口内坏 JSON 逐行跳过并标 degraded,
+        # 继续向更旧候选回填至 limit(候选耗尽再流式扫下一页)。
+        import heapq as _heapq
+        records = []
+        _examined = 0            # 已进入窗口审查的候选数(含坏 JSON 跳过)
+        _total_in_window = None  # 首轮扫描统计的窗口内可解析行数
+        _cursor_key = None       # (instant,rowid) 已审查下界,下一页严格更旧
+        _buffer = min(limit * 2, 2048)
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, params)
-            
-            columns = [description[0] for description in cursor.description]
-            records = []
-            
-            for row in cursor.fetchall():
-                record_dict = dict(zip(columns, row))
-                
-                # 解析JSON字段
-                if record_dict.get('symbols'):
-                    record_dict['symbols'] = json.loads(record_dict['symbols'])
-                if record_dict.get('context'):
-                    record_dict['context'] = json.loads(record_dict['context'])
-                if record_dict.get('request_details'):
-                    record_dict['request_details'] = json.loads(record_dict['request_details'])
-                
-                records.append(record_dict)
-            if len(records) > limit:
+            while len(records) < limit:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"SELECT rowid, timestamp FROM audit_records {where_clause}",
+                    params)
+                _heap = []  # (instant,rowid,was_naive) 最小堆保留 top-_buffer
+                _count = 0
+                while True:
+                    _batch = cursor.fetchmany(512)
+                    if not _batch:
+                        break
+                    for _rowid, _raw_ts in _batch:
+                        _instant, _was_naive = _parse_ts_utc(_raw_ts)
+                        if _instant is None:
+                            # 无法定位瞬间/窗口:不能证明在 limit 外,诚实降级
+                            if _total_in_window is None:
+                                _mark_degraded('unparseable_timestamp')
+                            continue
+                        if _start_utc is not None and _instant < _start_utc:
+                            continue
+                        if _end_utc is not None and _instant > _end_utc:
+                            continue
+                        _count += 1
+                        _key = (_instant, _rowid)
+                        if _cursor_key is not None and _key >= _cursor_key:
+                            continue  # 已审查页,不重复
+                        if len(_heap) < _buffer:
+                            _heapq.heappush(_heap, (_instant, _rowid, _was_naive))
+                        elif _heap and _key > (_heap[0][0], _heap[0][1]):
+                            _heapq.heapreplace(_heap, (_instant, _rowid, _was_naive))
+                cursor.close()
+                if _total_in_window is None:
+                    _total_in_window = _count
+                if not _heap:
+                    break
+                _candidates = sorted(_heap, key=lambda _t: (_t[0], _t[1]),
+                                     reverse=True)
+                # 按候选顺序分块取全行;块内超出 limit 的行不解析 JSON
+                for _off in range(0, len(_candidates), 128):
+                    if len(records) >= limit:
+                        break
+                    _chunk = _candidates[_off:_off + 128]
+                    _ids = [_c[1] for _c in _chunk]
+                    _ph = ",".join("?" * len(_ids))
+                    _cur2 = conn.cursor()
+                    _cur2.execute(
+                        f"SELECT rowid, * FROM audit_records "
+                        f"WHERE rowid IN ({_ph})", _ids)
+                    _cols = [d[0] for d in _cur2.description]
+                    _by_rowid = {}
+                    for _row in _cur2.fetchall():
+                        _d = dict(zip(_cols, _row))
+                        _by_rowid[_d.pop('rowid')] = _d
+                    _cur2.close()
+                    for _instant, _rowid, _was_naive in _chunk:
+                        if len(records) >= limit:
+                            break
+                        _examined += 1
+                        _cursor_key = (_instant, _rowid)
+                        record_dict = _by_rowid.get(_rowid)
+                        if record_dict is None:
+                            _mark_degraded('record_vanished_during_query')
+                            continue
+                        if _was_naive:
+                            # 存量naive按本地解释计入并披露degraded(iter190),
+                            # 仅限真正进入窗口的行
+                            _mark_degraded(
+                                'legacy_naive_timestamp_local_interpreted')
+                        _bad_json = False
+                        for _jf in ('symbols', 'context', 'request_details'):
+                            _jv = record_dict.get(_jf)
+                            if not _jv:
+                                continue
+                            if isinstance(_jv, (dict, list)):
+                                continue
+                            try:
+                                record_dict[_jf] = json.loads(_jv)
+                            except Exception:
+                                _bad_json = True
+                                break
+                        if _bad_json:
+                            _mark_degraded('invalid_json')
+                            continue
+                        records.append(record_dict)
+                if _examined >= (_total_in_window or 0):
+                    break
+                _buffer = min(_buffer * 2, 8192)
+            if _total_in_window is not None and _examined < _total_in_window:
                 self.last_query_truncated = True
-                records = records[:limit]
             return records
     
     def generate_compliance_report(self, start_time: datetime, end_time: datetime,
@@ -1323,88 +1592,95 @@ class ComplianceAuditLogger:
             Dict[str, Any]: 合规性报告
         """
         _degraded_reasons = []
-        if not isinstance(start_time, datetime) or not isinstance(end_time, datetime) or end_time < start_time:
+        if not isinstance(start_time, datetime) or not isinstance(end_time, datetime):
+            return {'degraded': True, 'degraded_reasons': ['invalid_time_window'],
+                    'total_events': None, 'pending_records': len(getattr(self,'_record_cache',[]) or []),
+                    'last_flush_error': getattr(self, 'last_flush_error', None)}
+        # 时区归一(iter190):naive按本地、aware按偏移换UTC后比瞬间;
+        # 混用naive/aware不再lexical/直接比较假空或抛TypeError
+        _start_utc, _end_utc = _dt_to_utc(start_time), _dt_to_utc(end_time)
+        if _end_utc < _start_utc:
             return {'degraded': True, 'degraded_reasons': ['invalid_time_window'],
                     'total_events': None, 'pending_records': len(getattr(self,'_record_cache',[]) or []),
                     'last_flush_error': getattr(self, 'last_flush_error', None)}
         with self._lock:
             self._flush_cache()
-        conditions = ["timestamp >= ?", "timestamp <= ?"]
-        params = [start_time.isoformat(), end_time.isoformat()]
-        
-        where_clause = " WHERE " + " AND ".join(conditions)
-        # regulation只在compliance_flags表,基础统计不得拼该列
-        _flag_conditions = ["ar.timestamp >= ?", "ar.timestamp <= ?"]
-        _flag_params = list(params)
-        if regulation:
-            _flag_conditions.append("cf.regulation = ?")
-            _flag_params.append(regulation)
-        _flag_where = " WHERE " + " AND ".join(_flag_conditions)
-        
+        _lo = (_start_utc - timedelta(days=2)).isoformat()
+        _hi = (_end_utc + timedelta(days=2)).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            
-            # 基础统计
-            cursor.execute(f"""
-                SELECT 
-                    COUNT(*) as total_events,
-                    COUNT(CASE WHEN success = 1 THEN 1 END) as successful_events,
-                    COUNT(CASE WHEN success = 0 THEN 1 END) as failed_events,
-                    COUNT(DISTINCT user_id) as unique_users,
-                    COUNT(DISTINCT plugin_id) as unique_plugins
-                FROM audit_records
-                {where_clause}
-            """, params)
-            
-            stats = dict(zip([desc[0] for desc in cursor.description], cursor.fetchone()))
-            
-            # 合规标志统计
-            cursor.execute(f"""
-                SELECT 
-                    cf.regulation,
-                    cf.compliance_level,
-                    COUNT(*) as count
-                FROM compliance_flags cf
-                JOIN audit_records ar ON cf.event_id = ar.event_id
-                {_flag_where}
-                GROUP BY cf.regulation, cf.compliance_level
-                ORDER BY cf.regulation, cf.compliance_level
-            """, _flag_params)
-            
+            cursor.execute(
+                "SELECT event_id, timestamp, event_type, user_id, plugin_id, success "
+                "FROM audit_records WHERE timestamp >= ? AND timestamp <= ?",
+                (_lo, _hi))
+            _rows = []
+            def _stream(_cur):
+                while True:
+                    _batch = _cur.fetchmany(1000)
+                    if not _batch:
+                        break
+                    yield from _batch
+            for _eid, _ts, _etype, _uid, _pid, _succ in _stream(cursor):
+                _instant, _was_naive = _parse_ts_utc(_ts)
+                if _instant is None:
+                    if 'unparseable_timestamp' not in _degraded_reasons:
+                        _degraded_reasons.append('unparseable_timestamp')
+                    continue
+                if not (_start_utc <= _instant <= _end_utc):
+                    continue
+                if _was_naive and 'legacy_naive_timestamp_local_interpreted' not in _degraded_reasons:
+                    _degraded_reasons.append('legacy_naive_timestamp_local_interpreted')
+                _rows.append((_eid, _etype, _uid, _pid, _succ))
+            def _succ_kind(_v):
+                if isinstance(_v, bool):
+                    return 'ok' if _v else 'fail'
+                if isinstance(_v, (int, float)) and _v in (0, 1):
+                    return 'ok' if _v == 1 else 'fail'
+                return 'unknown'  # 2/'true'/None 等非0/1 不静默归类
+            _unknown_succ = sum(1 for _r in _rows if _succ_kind(_r[4]) == 'unknown')
+            if _unknown_succ and 'unknown_success_value' not in _degraded_reasons:
+                _degraded_reasons.append('unknown_success_value')
+            def _uniq(_idx):
+                return len({_r[_idx] for _r in _rows
+                            if _r[_idx] is not None
+                            and str(_r[_idx]).strip() != ''})
+            stats = {
+                'total_events': len(_rows),
+                'successful_events': sum(1 for _r in _rows if _succ_kind(_r[4]) == 'ok'),
+                'failed_events': sum(1 for _r in _rows if _succ_kind(_r[4]) == 'fail'),
+                'unknown_success_events': _unknown_succ,
+                'unique_users': _uniq(2),
+                'unique_plugins': _uniq(3),
+            }
+            _in_ids = {_r[0] for _r in _rows}
+            _flag_sql = ("SELECT cf.event_id, cf.regulation, cf.compliance_level "
+                         "FROM compliance_flags cf "
+                         "JOIN audit_records ar ON cf.event_id = ar.event_id "
+                         "WHERE ar.timestamp >= ? AND ar.timestamp <= ?")
+            _flag_params = [_lo, _hi]
+            if regulation:
+                _flag_sql += " AND cf.regulation = ?"
+                _flag_params.append(regulation)
+            cursor.execute(_flag_sql, _flag_params)
             compliance_stats = {}
-            for row in cursor.fetchall():
-                regulation_name = row[0]
-                level = row[1]
-                count = row[2]
-                
-                if regulation_name not in compliance_stats:
-                    compliance_stats[regulation_name] = {}
-                compliance_stats[regulation_name][level] = count
-            
-            # 事件类型统计
-            cursor.execute(f"""
-                SELECT 
-                    event_type,
-                    COUNT(*) as count
-                FROM audit_records
-                {where_clause}
-                GROUP BY event_type
-                ORDER BY count DESC
-            """, params)
-            
-            event_type_stats = dict(cursor.fetchall())
-            
+            for _eid, _reg, _lvl in _stream(cursor):
+                if _eid not in _in_ids:
+                    continue
+                compliance_stats.setdefault(_reg, {})[_lvl] = \
+                    compliance_stats.setdefault(_reg, {}).get(_lvl, 0) + 1
+            event_type_stats = {}
+            for _r in _rows:
+                event_type_stats[_r[1]] = event_type_stats.get(_r[1], 0) + 1
             return {
                 "report_period": {
-                    "start_time": start_time.isoformat(),
-                    "end_time": end_time.isoformat()
+                    "start_time": _start_utc.isoformat(),
+                    "end_time": _end_utc.isoformat()
                 },
                 "basic_statistics": stats,
                 "compliance_statistics": compliance_stats,
                 "event_type_statistics": event_type_stats,
-                "generated_at": datetime.now().isoformat(),
+                "generated_at": datetime.now(timezone.utc).isoformat(),
                 "regulation_filter": regulation,
-                # 落盘失败的近期记录不在DB内, 报告须披露不完整
                 "degraded": bool(getattr(self, 'last_flush_error', None)
                                  or self._record_cache or _degraded_reasons
                                  or (regulation and not compliance_stats)),
@@ -1412,7 +1688,6 @@ class ComplianceAuditLogger:
                 "pending_records": len(self._record_cache),
                 "last_flush_error": getattr(self, 'last_flush_error', None)
             }
-    
     def cleanup_old_records(self, older_than_days: int = None) -> int:
         """
         清理旧记录
@@ -1430,36 +1705,52 @@ class ComplianceAuditLogger:
             raise ValueError('older_than_days须为非负数')
         if older_than_days < self.retention_days:
             raise ValueError(f'保留期下限{self.retention_days}天,普通清理不得提前删除审计')
+        if older_than_days > 36500:
+            raise ValueError('older_than_days超上限36500天拒绝')
         
-        cutoff_date = datetime.now() - timedelta(days=older_than_days)
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=older_than_days)  # UTC瞬间(iter190)
         with self._lock:
             _before = len(self._record_cache)
             self._flush_cache()
             if getattr(self, 'last_flush_error', None) and self._record_cache:
                 raise OSError(f'审计落盘失败,中止清理保留未落盘记录: {self.last_flush_error}')
-            self._record_cache = [r for r in self._record_cache if r.timestamp >= cutoff_date]
+            self._record_cache = [r for r in self._record_cache if _dt_to_utc(r.timestamp) >= cutoff_date]
         
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            
-            # 先删除合规标志
-            cursor.execute("""
-                DELETE FROM compliance_flags 
-                WHERE event_id IN (
-                    SELECT event_id FROM audit_records 
-                    WHERE timestamp < ?
-                )
-            """, (cutoff_date.isoformat(),))
-            
-            # 删除审计记录
-            cursor.execute("""
-                DELETE FROM audit_records 
-                WHERE timestamp < ?
-            """, (cutoff_date.isoformat(),))
-            
-            deleted_count = cursor.rowcount
+            # 按UTC瞬间判定(iter190):存量naive按本地解释,lexical删除会误删/漏删。
+            # lexical 上界(+2天容时区)圈定候选+fetchmany 流式,不全表 fetchall;
+            # 删除分批 executemany。
+            _hi = (cutoff_date + timedelta(days=2)).isoformat()
+            cursor.execute(
+                "SELECT event_id, timestamp FROM audit_records "
+                "WHERE timestamp < ?", (_hi,))
+            _del_ids = []
+            deleted_count = 0
+            _del_cursor = conn.cursor()  # 独立cursor,删除不打断流式select
+            def _flush_del():
+                nonlocal deleted_count
+                if _del_ids:
+                    _del_cursor.executemany(
+                        "DELETE FROM compliance_flags WHERE event_id = ?",
+                        _del_ids)
+                    _del_cursor.executemany(
+                        "DELETE FROM audit_records WHERE event_id = ?",
+                        _del_ids)
+                    deleted_count += len(_del_ids)
+                    _del_ids.clear()
+            while True:
+                _batch = cursor.fetchmany(1000)
+                if not _batch:
+                    break
+                for _eid, _ts in _batch:
+                    _instant, _ = _parse_ts_utc(_ts)
+                    if _instant is not None and _instant < cutoff_date:
+                        _del_ids.append((_eid,))
+                        if len(_del_ids) >= 500:
+                            _flush_del()
+            _flush_del()
             conn.commit()
-            
             self.logger.info(f"清理了 {deleted_count} 条旧审计记录")
             return deleted_count
     
@@ -1516,8 +1807,9 @@ class ComplianceAuditLogger:
         _failed = []
         for event_type, handler in list(self._event_subscriptions):
             try:
-                if self._event_bus.unsubscribe(event_type, handler) is False:
-                    raise RuntimeError('unsubscribe返False')
+                if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                        self._event_bus.unsubscribe(event_type, handler), none_ok=True):
+                    raise RuntimeError('unsubscribe回执未确认')
             except Exception as e:
                 _failed.append((event_type, handler))
                 self.logger.warning(f"取消订阅失败 {event_type}: {e}")

@@ -83,6 +83,19 @@ class ImportStatus(Enum):
     CANCELLED = "cancelled"     # 已取消
 
 
+def _reject_unknown_keys(cls, data: Dict[str, Any]) -> Dict[str, Any]:
+    """未知键拒绝(口径同 trading_mode):拼错 enabled 被静默丢弃后
+    默认启用,是假应用;调用方加载层已逐项捕获并跳过坏配置。"""
+    if not isinstance(data, dict):
+        raise ValueError(f'{cls.__name__}.from_dict 须 dict: {type(data).__name__}')
+    valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+    unknown = set(data) - valid_fields
+    if unknown:
+        raise ValueError(
+            f'{cls.__name__} 未知配置键拒绝假应用: {sorted(map(str, unknown))}')
+    return dict(data)
+
+
 @dataclass
 class DataSourceConfig:
     """数据源配置"""
@@ -110,11 +123,9 @@ class DataSourceConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'DataSourceConfig':
-        """从字典创建（容错处理）"""
+        """从字典创建;未知键拒绝。"""
         try:
-            valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-            filtered_data = {k: v for k, v in data.items() if k in valid_fields}
-            return cls(**filtered_data)
+            return cls(**_reject_unknown_keys(cls, data))
         except Exception as e:
             logger.error(f"从字典创建DataSourceConfig失败: {e}")
             raise
@@ -188,11 +199,9 @@ class ImportTaskConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ImportTaskConfig':
-        """从字典创建（容错处理）"""
+        """从字典创建;未知键拒绝。"""
         try:
-            # 获取dataclass的字段名，过滤掉不存在的参数
-            valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-            filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+            filtered_data = _reject_unknown_keys(cls, data)
 
             # 处理frequency字段（可能是字符串或枚举值）
             freq_value = filtered_data.get('frequency')
@@ -267,10 +276,9 @@ class ImportProgress:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ImportProgress':
-        """从字典创建（容错处理）"""
+        """从字典创建;未知键拒绝。"""
         try:
-            valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-            filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+            filtered_data = _reject_unknown_keys(cls, data)
 
             if 'status' in filtered_data:
                 if isinstance(filtered_data['status'], str):
@@ -734,7 +742,9 @@ class ImportConfigManager:
 
     def get_history(self, task_id: Optional[str] = None,
                     limit: int = 100) -> List[Dict[str, Any]]:
-        """获取导入历史"""
+        """获取导入历史;limit非法抛错(负limit=全表物化),不吞成空。"""
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:

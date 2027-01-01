@@ -461,14 +461,40 @@ def verify_origin_referer(
     Returns:
         True=同源, False=跨站
     """
-    allowed_set = {o.rstrip("/") for o in allowed_origins}
+    # scheme+host+有效端口全等比对:前缀匹配可被
+    # example.com.evil.com / example.com@evil.com(userinfo) 绕过。
+    def _origin_tuple(url):
+        if not isinstance(url, str):
+            return None
+        url = url.strip()
+        if not url or any(c.isspace() or ord(c) < 0x20 for c in url):
+            return None
+        from urllib.parse import urlparse
+        try:
+            parsed = urlparse(url)
+            host = parsed.hostname
+            port = parsed.port  # 非法端口在此抛 ValueError
+        except ValueError:
+            return None
+        if not parsed.scheme or not host:
+            return None
+        if parsed.username or parsed.password:
+            return None  # 合法 Origin/Referer 不带 userinfo
+        scheme = parsed.scheme.lower()
+        try:
+            host = host.lower().encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            return None
+        if port is None:
+            port = {"http": 80, "https": 443}.get(scheme)
+        return (scheme, host, port)
+
+    allowed_set = {t for t in (_origin_tuple(o) for o in allowed_origins)
+                   if t is not None}
     if request_origin:
-        return request_origin.rstrip("/") in allowed_set
+        return _origin_tuple(request_origin) in allowed_set
     if request_referer:
-        ref = request_referer.rstrip("/")
-        for allowed in allowed_set:
-            if ref.startswith(allowed):
-                return True
+        return _origin_tuple(request_referer) in allowed_set
     return False
 
 

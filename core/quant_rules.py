@@ -190,8 +190,24 @@ def _ipo_no_limit(code: str, listing_age_bars, list_date=None) -> bool:
     return age <= 5 and (ld is None or ld >= date(2023, 4, 10))
 
 
+def _valid_listing_age(listing_age_bars) -> bool:
+    """上市年龄须正整数(1=首日);1.5/0/负/bool/字符串非法。
+    整数值 float(2.0) 接受,与 _ipo_no_limit 既有口径一致。"""
+    if listing_age_bars is None:
+        return True
+    import numbers as _num
+    if isinstance(listing_age_bars, bool) \
+            or type(listing_age_bars).__name__ == 'bool_' \
+            or not isinstance(listing_age_bars, _num.Real):
+        return False
+    _f = float(listing_age_bars)
+    return _f == _f and abs(_f) != float('inf') and _f >= 1 and _f == int(_f)
+
+
 def limit_prices(prev_close: float, code: str, is_st: bool = False,
                  listing_age_bars=None, list_date=None) -> Tuple[Optional[float], Optional[float]]:
+    if not _valid_listing_age(listing_age_bars):
+        raise ValueError(f'listing_age_bars须正整数: {listing_age_bars!r}')
     if infer_market(code) is None:
         raise ValueError(f'未知代码涨跌停未知,拒绝与IPO无限制混同: {code!r}')
     if _ipo_no_limit(code, listing_age_bars, list_date):
@@ -226,20 +242,33 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False,
 
 
 def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:
+    """tradestatus 口径 1=交易/0=停牌;未知值(NaN/2/垃圾字符串/bool)
+    一律 fail-closed 按停牌,不当正常交易放行。volume 同理。"""
+    import math
+    import numbers as _num
     if tradestatus is not None:
-        if isinstance(tradestatus, bool):
+        if isinstance(tradestatus, bool) or type(tradestatus).__name__ == 'bool_':
             return True  # bool状态未知按停牌fail-closed,不当1=正常交易
-        if isinstance(tradestatus, (int, float)) and tradestatus == tradestatus:
-            if float(tradestatus) == 0:
+        if isinstance(tradestatus, _num.Real):
+            _ts = float(tradestatus)
+            if not math.isfinite(_ts) or _ts not in (0.0, 1.0):
+                return True  # NaN/inf/2等未知状态fail-closed
+            if _ts == 0.0:
                 return True
-        elif str(tradestatus).strip() in ("0", "0.0", "False", "false", "停牌"):
-            return True
+        elif isinstance(tradestatus, str):
+            _t = tradestatus.strip().lower()
+            if _t in ("0", "0.0", "false", "停牌", "suspended"):
+                return True
+            if _t not in ("1", "1.0", "true", "交易", "正常", "trading"):
+                return True  # 未知状态字符串fail-closed
+        else:
+            return True  # 未知类型状态fail-closed
     if volume is None:
         return False
-    if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+    if isinstance(volume, bool) or type(volume).__name__ == 'bool_' \
+            or not isinstance(volume, _num.Real):
         return True  # bool/字符串volume未知按停牌,不强转放行
     v = float(volume)
-    import math
     return not math.isfinite(v) or v <= 0  # NaN/inf volume = no trustworthy trade data
 
 
@@ -260,6 +289,8 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
     if price is None or isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(float(price)) or float(price) <= 0:
         # NaN price used to pass every comparison -> tradeable both ways.
         return Tradeability(False, False, "invalid_price")
+    if not _valid_listing_age(listing_age_bars):
+        return Tradeability(False, False, "invalid_listing_age")
     if is_suspended(volume, tradestatus):
         return Tradeability(False, False, "suspended")
     if infer_market(code) is None:
@@ -278,10 +309,15 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
             can_sell, reason = False, "limit_down"
     if sellable_qty is not None:
         import math as _m
-        if isinstance(sellable_qty, bool) or not _m.isfinite(float(sellable_qty)):
+        import numbers as _num
+        if isinstance(sellable_qty, bool) \
+                or type(sellable_qty).__name__ == 'bool_' \
+                or not isinstance(sellable_qty, _num.Real) \
+                or not _m.isfinite(float(sellable_qty)):
+            # 字符串可卖量干净拒绝,不强转也不抛TypeError崩调用方
             can_sell = False
             reason = reason or "invalid_sellable_qty"
-        elif sellable_qty <= 0:
+        elif float(sellable_qty) <= 0:
             can_sell = False
             reason = reason or "t_plus_1"
     return Tradeability(can_buy, can_sell, reason)
@@ -325,6 +361,14 @@ def action_multiplier(a: CorpAction) -> float:
     if a.cash_per_share < 0 or a.bonus_ratio < 0 or a.rights_ratio < 0 \
             or a.rights_price < 0:
         raise ValueError(f"negative corporate-action term: {a!r}")
+    if a.ref_close is not None:
+        import numbers as _num
+        if isinstance(a.ref_close, bool) \
+                or type(a.ref_close).__name__ == 'bool_' \
+                or not isinstance(a.ref_close, _num.Real) \
+                or not math.isfinite(float(a.ref_close)) \
+                or float(a.ref_close) <= 0:
+            raise ValueError(f"ref_close须有限正数: {a.ref_close!r}")
     share = 1.0 + a.bonus_ratio + a.rights_ratio
     if a.ref_close and a.ref_close > 0 and (a.cash_per_share or a.rights_ratio):
         ex = (a.ref_close - a.cash_per_share + a.rights_ratio * a.rights_price) / share
@@ -462,6 +506,7 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
     if len(_signs) > 1:
         return 0  # 数量多列符号冲突未评估
     _side_signs = set()
+    _flat = False
     for k in ("side", "position_side", "direction"):
         _raw = position_info.get(k)
         if _raw is None or str(_raw).strip() == "":
@@ -472,11 +517,13 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
         elif _side in ("long", "buy", "1", "多", "多头"):
             _side_signs.add(1)
         elif _side in ("flat", "empty", "0", "none"):
-            pass
+            _flat = True
         else:
             return 0  # 未知side未评估,不默认多头
     if len(_side_signs) > 1:
         return 0
+    if _flat and (_signs or _side_signs):
+        return 0  # side=flat与非零量/方向冲突未评估,不按量定方向
     if _signs and _side_signs and _signs != _side_signs:
         return 0  # 数量与side冲突未评估
     if _signs:
@@ -487,7 +534,8 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
 
 
 # ---------- risk: never block closing ----------
-CLOSING_SIDES = {"sell", "cover", "close", "close_long", "close_short", "reduce"}
+CLOSING_SIDES = {"sell", "cover", "close", "close_long", "close_short", "reduce",
+                 "sell_to_close", "buy_to_cover", "buy_to_close"}  # sell_to_open是开仓,不在此列
 
 
 def is_closing_order(side: Any) -> bool:
@@ -518,19 +566,39 @@ class IdempotencyRegistry:
     @staticmethod
     def derive_key(account: str, symbol: str, side: str, qty: float,
                    price: Optional[float], client_nonce: str) -> str:
+        # 结构化编码:每字段带类型标签,None哨兵与字面字符串
+        # (含'\x00None'/'None')永不碰撞;数值用repr全精度,
+        # 极小价1e-11与0不再被.10f截断成同键
         def _num(v):
-            if v is None: return '\x00None'
-            if isinstance(v,bool): raise ValueError('qty/price不得bool')
+            if v is None: return 'none:'
+            if isinstance(v, bool) or type(v).__name__ == 'bool_':
+                raise ValueError('qty/price不得bool')
             import math as _m
-            f=float(v)
+            import numbers as _n
+            if not isinstance(v, _n.Real):
+                raise ValueError(f'qty/price须数值: {v!r}')
+            f = float(v)
             if not _m.isfinite(f): raise ValueError('qty/price须有限')
-            return format(f, '.10f').rstrip('0').rstrip('.') if '.' in format(f,'.10f') else format(f,'.10f')
+            if f == 0:
+                f = 0.0  # -0.0与0.0同键
+            return 'num:' + repr(f)
+        def _str(v, lower=False, upper=False):
+            if v is None: return 'none:'
+            if not isinstance(v, str):
+                return f'{type(v).__name__}:{v!r}'
+            _t = v.strip()
+            if lower: _t = _t.lower()
+            if upper: _t = _t.upper()
+            return 'str:' + _t
         try:
             from core.symbol_identity import canonical_key as _ck
-            _sym = _ck(symbol) or str(symbol).strip().upper()
+            _sym = _ck(symbol) if symbol is not None else None
         except Exception:
-            _sym = str(symbol).strip().upper()
-        _parts = ['\x00None' if account is None else str(account), _sym, str(side).strip().lower(), _num(qty), _num(price), str(client_nonce)]
+            _sym = None
+        _parts = [_str(account),
+                  ('str:' + _sym) if _sym else _str(symbol, upper=True),
+                  _str(getattr(side, 'value', side), lower=True),
+                  _num(qty), _num(price), _str(client_nonce)]
         raw = '|'.join(f"{len(x)}:{x}" for x in _parts)  # 长度前缀防分隔符碰撞
         return hashlib.sha256(raw.encode()).hexdigest()[:32]
 

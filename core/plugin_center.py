@@ -21,6 +21,14 @@ from core.plugin_types import AssetType, DataType, PluginType
 from core.data_source_extensions import PluginInfo, HealthCheckResult
 from core.enums import PluginStatus
 from plugins.plugin_interface import IDataSourcePlugin
+from core.bool_parsing import strict_bool
+
+
+def _instance_enabled(plugin) -> bool:
+    """enabled 缺失默认启用;显式 'false'/0/None/垃圾值禁用。"""
+    if not hasattr(plugin, 'enabled'):
+        return True
+    return strict_bool(getattr(plugin, 'enabled'), default=False)
 
 logger = logger.bind(module=__name__)
 
@@ -143,7 +151,7 @@ class PluginCenter:
                         _enh = {}
                     _info = _enh.get(plugin_name)
                     _st = str(getattr(getattr(_info, 'status', ''), 'value', getattr(_info, 'status', ''))).lower() if _info else ''
-                    if _st == 'disabled' or getattr(plugin_instance, 'enabled', True) is False:
+                    if _st == 'disabled' or not _instance_enabled(plugin_instance):
                         if self.plugin_status.get(plugin_name) != PluginStatus.DISABLED:
                             self.plugin_status[plugin_name] = PluginStatus.DISABLED; count += 1
                     elif _st in ('enabled', 'loaded', 'active') and self.plugin_status.get(plugin_name) == PluginStatus.DISABLED:
@@ -250,7 +258,10 @@ class PluginCenter:
         return False
 
     def _register_data_source_plugin(self, plugin_id: str, plugin: Any) -> bool:
-        """注册数据源插件;期望状态禁用/错误不标ACTIVE,失败清残留可重试"""
+        """注册数据源插件;期望状态禁用/错误不标ACTIVE,失败回滚可重试"""
+        _dicts = (self.data_source_plugins, self.plugin_metrics, self.plugin_status,
+                  self.plugin_configs, self.plugin_capabilities)
+        _snap = [(plugin_id in _d, _d.get(plugin_id)) for _d in _dicts]
         try:
             config = self._extract_plugin_config(plugin)
             capability = self._analyze_plugin_capability(plugin_id, plugin, config)
@@ -265,7 +276,7 @@ class PluginCenter:
                     _expected = str(getattr(_st, 'value', _st)).lower()
             except Exception:
                 _expected = None
-            if _expected == 'disabled' or getattr(plugin, 'enabled', True) is False:
+            if _expected == 'disabled' or not _instance_enabled(plugin):
                 _status = PluginStatus.DISABLED
             elif _expected in ('error', 'failed'):
                 _status = PluginStatus.ERROR
@@ -279,9 +290,11 @@ class PluginCenter:
             logger.info(f"数据源插件注册成功: {plugin_id} status={_status}")
             return True
         except Exception as e:
-            for _d in (self.data_source_plugins, self.plugin_metrics, self.plugin_status,
-                       self.plugin_configs, self.plugin_capabilities):
-                _d.pop(plugin_id, None)
+            for _d, (_had, _old) in zip(_dicts, _snap):
+                if _had:
+                    _d[plugin_id] = _old
+                else:
+                    _d.pop(plugin_id, None)
             logger.error(f"注册数据源插件失败 {plugin_id}: {e}")
             return False
 
@@ -588,7 +601,7 @@ class PluginCenter:
         # 最后一道闸: 实例enabled/PM期望状态禁用即不可用,
         # Center自有状态未对账时不得复活选源
         _inst = self.data_source_plugins.get(plugin_id)
-        if _inst is not None and getattr(_inst, 'enabled', True) is False:
+        if _inst is not None and not _instance_enabled(_inst):
             self.plugin_status[plugin_id] = PluginStatus.DISABLED
             return False
         try:

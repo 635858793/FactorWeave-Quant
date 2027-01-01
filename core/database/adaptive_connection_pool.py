@@ -25,6 +25,7 @@ from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
 from loguru import logger
 
+from core.bool_parsing import receipt_ok
 from .duckdb_connection_pool import DuckDBConnectionPool
 from .connection_pool_config import ConnectionPoolConfig
 
@@ -305,7 +306,7 @@ class AdaptiveConnectionPoolManager:
     def stop(self) -> bool:
         """停止自适应管理;任一线程未真停返False。"""
         self._running = False
-        _ok = self.collector.stop() is not False
+        _ok = receipt_ok(self.collector.stop(), none_ok=True)  # "false"/error/0 不算停
         if self._thread:
             self._thread.join(timeout=5)
         if self._thread and self._thread.is_alive(): _ok=False
@@ -333,7 +334,7 @@ class AdaptiveConnectionPoolManager:
             if self._running:
                 logger.info("⏸️ 禁用自适应管理器...")
                 self._running = False
-                _ok = self.collector.stop() is not False
+                _ok = receipt_ok(self.collector.stop(), none_ok=True)  # "false"/error/0 不算停
                 if self._thread:
                     self._thread.join(timeout=5)
                 if (self._thread and self._thread.is_alive()) or not _ok:

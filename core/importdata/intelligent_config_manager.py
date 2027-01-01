@@ -1897,7 +1897,9 @@ class IntelligentConfigManager(ImportConfigManager):
         logger.info(f"设置自动优化间隔: {interval_seconds}秒")
 
     def get_auto_optimization_logs(self, config_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-        """获取自动优化日志"""
+        """获取自动优化日志;limit非法抛错(负limit=全表物化),不吞成空。"""
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:

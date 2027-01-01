@@ -71,6 +71,21 @@ class RiskExporter:
             raise
 
     @staticmethod
+    def _capped_rows(value, cap=10000):
+        """islice cap+1 探截断:生成器/大迭代器不得先 list 全量物化
+        再截断(cap10000 却消费20000)。返回 (rows, truncated)。"""
+        from itertools import islice as _islice
+        if value is None:
+            return [], False
+        if isinstance(value, (str, bytes, dict)):
+            raise ValueError('导出行数据须为行迭代器,拒绝字符串/dict逐字逐键物化')
+        if isinstance(value, pd.DataFrame):
+            _head = value.head(cap + 1)
+            return _head.head(cap).to_dict('records'), len(_head) > cap
+        rows = list(_islice(iter(value), cap + 1))
+        return rows[:cap], len(rows) > cap
+
+    @staticmethod
     def _risk_rows(risk_report):
         import math
         specs=[('VaR(95%)','var_95',5.0,'%','high'),('最大回撤','max_drawdown',15.0,'%','high'),
@@ -140,10 +155,9 @@ class RiskExporter:
             # 创建历史数据工作表（如果有历史数据）
             if 'historical_data' in risk_report:
                 ws_history = wb.create_sheet("历史趋势")
-                _hist = list(risk_report['historical_data'] or [])
-                if len(_hist) > 10000:
-                    logger.warning(f"历史数据{len(_hist)}行超上限,截断10000行导出")
-                    _hist = _hist[:10000]
+                _hist, _hist_trunc = self._capped_rows(risk_report['historical_data'])
+                if _hist_trunc:
+                    logger.warning("历史数据超上限,截断10000行导出")
                 history_df = pd.DataFrame(_hist)
 
                 # 添加表头
@@ -163,10 +177,9 @@ class RiskExporter:
                     ["时间", "规则名称", "风险类型", "告警级别", "消息"],
                 ]
 
-                _alerts = list(risk_report['alerts'] or [])
-                if len(_alerts) > 10000:
-                    logger.warning(f"告警{len(_alerts)}行超上限,截断10000行导出")
-                    _alerts = _alerts[:10000]
+                _alerts, _alerts_trunc = self._capped_rows(risk_report['alerts'])
+                if _alerts_trunc:
+                    logger.warning("告警超上限,截断10000行导出")
                 for alert in _alerts:
                     alerts_data.append([
                         alert.get('created_at', ''),
@@ -236,14 +249,16 @@ class RiskExporter:
             story.append(Spacer(1, 12))
 
             # 添加告警信息（如果有）
-            if 'alerts' in risk_report and risk_report['alerts']:
+            _pdf_alerts, _pdf_trunc = (self._capped_rows(risk_report['alerts'], 20)
+                                       if 'alerts' in risk_report else ([], False))
+            if _pdf_alerts:
                 alert_title = Paragraph("风险告警", styles['Heading2'])
                 story.append(alert_title)
                 story.append(Spacer(1, 6))
 
-                if len(risk_report['alerts']) > 20:
-                    story.append(Paragraph(f"告警共{len(risk_report['alerts'])}条,以下显示前20条(已截断)", styles['Normal']))
-                for alert in risk_report['alerts'][:20]:
+                if _pdf_trunc:
+                    story.append(Paragraph("告警超过20条,以下显示前20条(已截断)", styles['Normal']))
+                for alert in _pdf_alerts:
                     import html as _html; alert_text = f"• {_html.escape(str(alert.get('message', '')))}"
                     alert_para = Paragraph(alert_text, styles['Normal'])
                     story.append(alert_para)
@@ -327,15 +342,15 @@ class RiskExporter:
             """
 
             # 添加告警信息（如果有）
-            if 'alerts' in risk_report and risk_report['alerts']:
+            _alerts, _alerts_trunc = (self._capped_rows(risk_report['alerts'])
+                                      if 'alerts' in risk_report else ([], False))
+            if _alerts:
                 html_content += """
                 <div class="alert-section">
                     <h3>风险告警</h3>
                 """
-                _alerts = list(risk_report['alerts'] or [])
-                if len(_alerts) > 10000:
-                    logger.warning(f"告警{len(_alerts)}行超上限,截断10000行导出")
-                    _alerts = _alerts[:10000]
+                if _alerts_trunc:
+                    logger.warning("告警超上限,截断10000行导出")
                 for alert in _alerts:
                     import html as _html; html_content += f'<div class="alert-item">• {_html.escape(str(alert.get("message", "")))}</div>'
                 html_content += "</div>"

@@ -16,6 +16,8 @@ from typing import Optional, List, Dict, Any
 from loguru import logger
 import pandas as pd
 
+from core.bool_parsing import strict_bool
+
 
 class DuckDBConnectionPool:
     """
@@ -63,6 +65,13 @@ class DuckDBConnectionPool:
         """
         self.db_path = db_path
         self._lock = threading.RLock()
+        self._closed = False
+        self.last_query_error = None
+        self.last_command_error = None
+        self.last_error = None
+        self.last_command_rowcount = None
+        # pool_pre_ping 真实现:get_connection 借出前 SELECT 1 探活
+        self.pool_pre_ping = strict_bool(pool_pre_ping, default=False)
 
         # 创建连接池
         self.pool = QueuePool(
@@ -73,8 +82,10 @@ class DuckDBConnectionPool:
             recycle=pool_recycle,
             # pre_ping参数在旧版本中不支持，移除
             use_lifo=use_lifo,
-            echo=False,  # 生产环境设置为False
-            reset_on_return=None  # DuckDB autocommit模式，不需要rollback
+            echo=False,
+            # 归还时 get_connection 显式 rollback 未提交事务,防状态泄漏;
+            # QueuePool 的 reset_on_return='rollback' 对无事务连接会抛错,故手动
+            reset_on_return=None
         )
 
         logger.info(
@@ -117,10 +128,22 @@ class DuckDBConnectionPool:
         Yields:
             duckdb.DuckDBPyConnection: 数据库连接对象
         """
+        if getattr(self, '_closed', False):
+            raise RuntimeError("连接池已dispose,拒绝复活:须显式recreate()")
         conn = None
         try:
-            # 从连接池获取连接
             conn = self.pool.connect()
+            if getattr(self, 'pool_pre_ping', False):
+                try:
+                    conn.execute("SELECT 1").fetchone()
+                except Exception:
+                    # 探活失败:失效该连接并换一条再探,仍失败向上抛
+                    try:
+                        conn.invalidate()
+                    except Exception:
+                        pass
+                    conn = self.pool.connect()
+                    conn.execute("SELECT 1").fetchone()
             logger.debug("从连接池获取连接")
             yield conn
         except Exception as e:
@@ -129,7 +152,10 @@ class DuckDBConnectionPool:
         finally:
             if conn is not None:
                 try:
-                    # 返回连接到池中（不是真正关闭）
+                    conn.rollback()  # 未提交事务回滚,防状态泄漏给下一借用者
+                except Exception:
+                    pass  # 无活跃事务(autocommit)时 DuckDB 抛错,忽略
+                try:
                     conn.close()
                     logger.debug("连接已返回到连接池")
                 except Exception as e:
@@ -157,35 +183,46 @@ class DuckDBConnectionPool:
                     result = conn.execute(sql, params).fetchdf()
                 else:
                     result = conn.execute(sql).fetchdf()
+                self.last_query_error = None
+                self.last_error = None
                 return result
         except Exception as e:
+            # 失败与真空结果区分:last_query_error 标记 + attrs,不冒充空表
+            self.last_query_error = str(e)
+            self.last_error = str(e)
             logger.error(f"查询执行失败: {e}")
-            return pd.DataFrame()
+            _df = pd.DataFrame()
+            _df.attrs['error'] = str(e)
+            _df.attrs['degraded'] = True
+            return _df
 
-    def execute_command(self, sql: str, params: Optional[List] = None) -> bool:
+    def execute_command(self, sql: str, params: Optional[List] = None):
         """
         执行命令（INSERT, UPDATE, DELETE等）
 
-        这是执行非查询SQL语句的便捷方法。
-
-        Args:
-            sql: SQL命令
-            params: 命令参数（可选）
-
         Returns:
-            bool: 执行是否成功
-
-        使用示例:
-            >>> success = pool.execute_command("INSERT INTO table VALUES (?, ?)", [1, "test"])
+            int: 受影响行数(DML零行返回0披露,不冒充成功;DDL无行数返回1);
+            失败返回 False 并置 last_command_error。
         """
         try:
             with self.get_connection() as conn:
-                if params:
-                    conn.execute(sql, params)
-                else:
-                    conn.execute(sql)
-                return True
+                _rel = conn.execute(sql, params) if params else conn.execute(sql)
+                _rc = getattr(_rel, 'rowcount', -1)
+                if _rc is None or _rc < 0:
+                    # DDL 等无行数:尝试取计数行,否则记1(已执行)
+                    try:
+                        _row = _rel.fetchone()
+                        _rc = int(_row[0]) if _row and isinstance(_row[0], int) else 1
+                    except Exception:
+                        _rc = 1
+                self.last_command_rowcount = int(_rc)
+                self.last_command_error = None
+                self.last_error = None
+                return int(_rc)
         except Exception as e:
+            self.last_command_error = str(e)
+            self.last_error = str(e)
+            self.last_command_rowcount = None
             logger.error(f"命令执行失败: {e}")
             return False
 
@@ -207,8 +244,11 @@ class DuckDBConnectionPool:
         try:
             with self.get_connection() as conn:
                 conn.executemany(sql, params_list)
+                self.last_command_error = None
                 return True
         except Exception as e:
+            self.last_command_error = str(e)
+            self.last_error = str(e)
             logger.error(f"批量执行失败: {e}")
             return False
 
@@ -228,6 +268,9 @@ class DuckDBConnectionPool:
             status = self.pool.status()
             return {
                 'status': status,
+                'closed': getattr(self, '_closed', False),
+                'pool_pre_ping': getattr(self, 'pool_pre_ping', None),
+                'last_error': getattr(self, 'last_error', None),
                 'pool_size': self.pool.size(),
                 'checked_out': self.pool.checkedout(),
                 'overflow': self.pool.overflow(),
@@ -253,6 +296,7 @@ class DuckDBConnectionPool:
             close_connections: 是否关闭所有已检入的连接，默认True
         """
         try:
+            self._closed = True  # 先置闸:dispose后不得自动复活,须recreate()
             if close_connections:
                 self.pool.dispose()
                 logger.info("连接池已销毁，所有连接已关闭")
@@ -271,6 +315,7 @@ class DuckDBConnectionPool:
         """
         try:
             self.pool.recreate()
+            self._closed = False
             logger.info("连接池已重新创建"); return True
         except Exception as e:
             logger.error(f"重新创建连接池失败: {e}"); return False
