@@ -89,6 +89,32 @@ class StockInfo:
             _v = getattr(self, _f)
             if _v is not None and not isinstance(_v, str):
                 raise ValueError(f"{_f}须字符串或None: {_v!r}")
+        # code-market互核:A股6位码后缀/代码段与market冲突拒绝,垃圾后缀拒绝
+        _alias = {'SH': 'SH', 'SSE': 'SH', 'SHANGHAI': 'SH', 'SZ': 'SZ', 'SZSE': 'SZ',
+                  'SHENZHEN': 'SZ', 'BJ': 'BJ', 'BSE': 'BJ', 'BEIJING': 'BJ'}
+        _mkt = _alias.get(self.market.strip().upper()) if self.market != 'unknown' else None
+        if self.market != 'unknown' and _mkt is None and len(self.code.split('.')[0]) == 6 \
+                and self.code.split('.')[0].isdigit():
+            raise ValueError(f"market非法: {self.market!r}")
+        try:
+            from core.symbol_identity import parse_symbol, a_share_market_code, identity_conflict
+            _pm, _pc = parse_symbol(self.code)
+            if _pm == 'CONFLICT' or not _pc:
+                raise ValueError(f"code身份非法: {self.code!r}")
+            if len(_pc) == 6 and _pc.isdigit():
+                if _pm is not None and _pm not in ('SH', 'SZ', 'BJ'):
+                    raise ValueError(f"code市场后缀非法: {self.code!r}")
+                from core.quant_rules import infer_market as _infer
+                _am = _infer(_pc)  # 未知代码段(可转债等)不拒,只拒与后缀/market冲突
+                if _am is not None and _pm is not None and _pm != _am:
+                    raise ValueError(f"code与代码段市场冲突: {self.code!r}")
+                _eff = _pm or _am
+                if _mkt is not None and _eff is not None and _mkt != _eff:
+                    raise ValueError(f"code-market不一致: {self.code!r} vs {self.market!r}")
+            elif _mkt is not None and _pm is not None and _pm in ('SH', 'SZ', 'BJ') and _pm != _mkt:
+                raise ValueError(f"code-market不一致: {self.code!r} vs {self.market!r}")
+        except ImportError:
+            pass
         _check_not_future(self.list_date, 'list_date')
         if self.market_cap is not None:
             self.market_cap = _finite_nonbool(self.market_cap, 'market_cap', min_value=0)
@@ -128,6 +154,30 @@ class KlineData:
         """数据验证:身份/数值/OHLC/量额/日期/count一致/df身份互核/深拷贝"""
         self.stock_code = _nonempty_str(self.stock_code, 'stock_code')
         self.period = _nonempty_str(self.period, 'period')
+        # period须可normalize(lower后尝试),未知周期拒绝不贴标签;归一为规范值
+        try:
+            from core.plugin_types import Period as _Period
+            _norm = None
+            for _cand in (self.period, self.period.lower(), self.period.upper()):
+                try:
+                    _norm = _Period.normalize(_cand); break
+                except Exception:
+                    continue
+            if _norm is None:
+                raise ValueError(f"period非法: {self.period!r}")
+            self.period = _norm
+        except ImportError:
+            pass
+        # stock_code身份:前后缀冲突/垃圾后缀拒绝
+        try:
+            from core.symbol_identity import parse_symbol as _ps
+            _pm, _pc = _ps(self.stock_code)
+            if _pm == 'CONFLICT' or not _pc:
+                raise ValueError(f"stock_code身份非法: {self.stock_code!r}")
+            if _pm is not None and len(_pc) == 6 and _pc.isdigit() and _pm not in ('SH', 'SZ', 'BJ'):
+                raise ValueError(f"stock_code市场后缀非法: {self.stock_code!r}")
+        except ImportError:
+            pass
         if not isinstance(self.data, pd.DataFrame):
             raise ValueError(f"data须DataFrame: {type(self.data).__name__}")
         self.data = self.data.copy(deep=True)
@@ -157,16 +207,13 @@ class KlineData:
         def _id_match(_v):
             if _v is None or (isinstance(_v, float) and _math.isnan(_v)):
                 return False
-            _i = str(_v).strip().upper(); _r = self.stock_code.strip().upper()
-            if not _i:
+            if not str(_v).strip():
                 return False
-            if _i == _r:
-                return True
-            if '.' not in _i and _i == _r.split('.')[0]:
-                return True
-            if '.' not in _r and _r == _i.split('.')[0]:
-                return True
-            return False
+            try:
+                from core.symbol_identity import identity_conflict
+                return not identity_conflict([_v, self.stock_code])
+            except ImportError:
+                return str(_v).strip().upper() == self.stock_code.strip().upper()
         for _ic in ('symbol', 'stock_code', 'code', 'ts_code'):
             if _ic in self.data.columns:
                 if not all(_id_match(_v) for _v in self.data[_ic]):
@@ -182,8 +229,8 @@ class KlineData:
             if _vals.isna().any() or not _vals.map(_math.isfinite).all():
                 raise ValueError(f"df数值列{_c}含非有限/不可解析值")
             _num[_c] = _vals.astype(float)
-        if (_num['open'] < 0).any() or (_num['high'] < 0).any() or (_num['low'] < 0).any() or (_num['close'] < 0).any():
-            raise ValueError("OHLC不得为负")
+        if (_num['open'] <= 0).any() or (_num['high'] <= 0).any() or (_num['low'] <= 0).any() or (_num['close'] <= 0).any():
+            raise ValueError("OHLC须为正价")
         if ((_num['high'] < _num['open']) | (_num['high'] < _num['close'])
                 | (_num['low'] > _num['open']) | (_num['low'] > _num['close'])
                 | (_num['high'] < _num['low'])).any():
@@ -210,10 +257,28 @@ class KlineData:
                 if not ((_parsed[_dc] == _first)
                         | (_parsed[_dc].dt.normalize() == _first.dt.normalize())).all():
                     raise ValueError("df多日期列冲突")
+            if _first.duplicated().any() or not _first.is_monotonic_increasing:
+                raise ValueError("df日期重复/非单调递增")
+            # start/end与实际数据互核:声明范围不得与内容错配
+            _lo, _hi = _first.min(), _first.max()
+            def _as_ts(_v):
+                _t = pd.Timestamp(_v)
+                return _t.tz_localize(None) if _t.tzinfo is not None else _t
+            _lo_n = _lo.tz_localize(None) if getattr(_lo, 'tzinfo', None) else _lo
+            _hi_n = _hi.tz_localize(None) if getattr(_hi, 'tzinfo', None) else _hi
+            if self.start_date is not None and _as_ts(self.start_date) > _lo_n:
+                raise ValueError("start_date晚于数据首日,范围与内容错配")
+            if self.end_date is not None and _as_ts(self.end_date) < _hi_n.normalize():
+                raise ValueError("end_date早于数据末日,范围与内容错配")
             if self.start_date is None:
                 self.start_date = _first.min()
             if self.end_date is None:
                 self.end_date = _first.max()
+        # attrs身份与stock_code互核
+        _attrs = getattr(self.data, 'attrs', {}) or {}
+        for _ak in ('symbol', 'stock_code', 'code', 'ts_code'):
+            if _attrs.get(_ak) is not None and not _id_match(_attrs[_ak]):
+                raise ValueError(f"df attrs.{_ak}与stock_code不一致")
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -247,16 +312,29 @@ class MarketData:
             raise ValueError("date不得为空")
         self.index_code = _nonempty_str(self.index_code, 'index_code')
         self.index_name = _nonempty_str(self.index_name, 'index_name')
-        self.open = _finite_nonbool(self.open, 'open', min_value=0)
-        self.high = _finite_nonbool(self.high, 'high', min_value=0)
-        self.low = _finite_nonbool(self.low, 'low', min_value=0)
-        self.close = _finite_nonbool(self.close, 'close', min_value=0)
+        self.open = _finite_nonbool(self.open, 'open', positive=True)
+        self.high = _finite_nonbool(self.high, 'high', positive=True)
+        self.low = _finite_nonbool(self.low, 'low', positive=True)
+        self.close = _finite_nonbool(self.close, 'close', positive=True)
         _check_ohlc(self.open, self.high, self.low, self.close)
         self.volume = _finite_nonbool(self.volume, 'volume', min_value=0)
         self.amount = _finite_nonbool(self.amount, 'amount', min_value=0)
         for _f in ('change', 'change_pct'):
             if getattr(self, _f) is not None:
                 setattr(self, _f, _finite_nonbool(getattr(self, _f), _f))
+        # change/change_pct与close互核:昨收=close-change须为正,涨跌幅须对得上(百分/小数任一口径)
+        if self.change is not None and self.close - self.change <= 0:
+            raise ValueError("change与close矛盾:昨收非正")
+        if self.change_pct is not None and self.change_pct <= -100:
+            raise ValueError("change_pct<=-100%不可能")
+        if self.change is not None and self.change_pct is not None:
+            if (self.change > 0) != (self.change_pct > 0) or (self.change < 0) != (self.change_pct < 0):
+                raise ValueError("change与change_pct符号矛盾")
+            _prev = self.close - self.change
+            _pct = self.change / _prev * 100
+            if abs(self.change_pct - _pct) > max(0.15, abs(_pct) * 0.05) \
+                    and abs(self.change_pct - _pct / 100) > max(0.0015, abs(_pct) * 0.0005):
+                raise ValueError(f"change_pct与change/close不一致: {self.change_pct} vs {_pct:.4f}%")
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""

@@ -9,6 +9,125 @@ from typing import Dict, List, Any, Optional
 from loguru import logger
 
 
+def _load_yaml_no_dup(text):
+    """YAML 重复键拒绝静默覆盖(后值吞前值假配置)。"""
+    class _Loader(yaml.SafeLoader):
+        pass
+    def _construct_mapping(loader, node, deep=False):
+        keys = []
+        for _k_node, _v_node in node.value:
+            _k = loader.construct_object(_k_node, deep=deep)
+            if _k in keys:
+                raise ValueError(f'JIT config重复键拒绝: {_k!r}')
+            keys.append(_k)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+    _Loader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+    return yaml.load(text, Loader=_Loader)
+
+
+def _validate_jit_nested(loaded):
+    """嵌套段 schema:modules/functions.options/字符串字段/区间/
+    strict bool 全校验,垃圾值整份拒绝不静默改 False/填默认。"""
+    import math as _math
+    from core.bool_parsing import is_valid_bool_value as _ivb
+    _bool_keys = ('enabled', 'cache_enabled', 'fastmath_enabled',
+                  'parallel_enabled', 'detailed_logging', 'auto_cleanup',
+                  'compress_cache', 'cache', 'fastmath', 'parallel')
+    def _check_bools(d, where):
+        for _k in _bool_keys:
+            if _k in d and not _ivb(d[_k]):
+                raise ValueError(f'JIT {where}.{_k}须合法bool: {d[_k]!r}')
+    def _check_str(d, keys, where, nonempty=()):
+        for _k in keys:
+            if _k in d:
+                if not isinstance(d[_k], str) or len(d[_k]) > 4096:
+                    raise ValueError(f'JIT {where}.{_k}须字符串: {d[_k]!r}')
+                if _k in nonempty and not d[_k].strip():
+                    raise ValueError(f'JIT {where}.{_k}须非空字符串')
+    for _sec in ('global', 'auto_discovery', 'monitoring',
+                 'cache_management'):
+        _d = loaded.get(_sec)
+        if isinstance(_d, dict):
+            _check_bools(_d, _sec)
+    _check_str(loaded.get('global') or {}, ('cache_dir',), 'global',
+               nonempty=('cache_dir',))
+    _check_str(loaded.get('monitoring') or {}, ('log_file',), 'monitoring')
+    _check_str(loaded.get('cache_management') or {}, ('cache_dir',),
+               'cache_management', nonempty=('cache_dir',))
+    # 数值区间上界
+    _ranges = {('monitoring', 'stats_interval'): (0, 86400),
+               ('monitoring', 'performance_warning_threshold'): (0, 3600),
+               ('cache_management', 'cleanup_interval'): (0, 3650),
+               ('cache_management', 'max_cache_size'): (0, 10 ** 7),
+               ('auto_discovery', 'scan_interval'): (0, 86400 * 30)}
+    for (_sec, _k), (_lo, _hi) in _ranges.items():
+        _d = loaded.get(_sec)
+        if isinstance(_d, dict) and _k in _d:
+            _v = _d[_k]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _math.isfinite(_v) or not (_lo < _v <= _hi):
+                raise ValueError(f'JIT {_sec}.{_k}区间非法: {_v!r}')
+    # auto_discovery.modules 条目 schema
+    _ad = loaded.get('auto_discovery') or {}
+    _mods = _ad.get('modules')
+    if _mods is not None:
+        if len(_mods) > 512:
+            raise ValueError('JIT auto_discovery.modules超512上限')
+        _seen = set()
+        for _m in _mods:
+            _unk = set(_m) - {'name', 'pattern', 'enabled', 'description'}
+            if _unk:
+                raise ValueError(f'JIT module未知键: {sorted(map(str, _unk))}')
+            _check_bools(_m, 'module')
+            _check_str(_m, ('name', 'pattern', 'description'), 'module',
+                       nonempty=('name',))
+            if 'name' not in _m:
+                raise ValueError('JIT module缺name')
+            if _m['name'] in _seen:
+                raise ValueError(f"JIT module重名拒绝: {_m['name']}")
+            _seen.add(_m['name'])
+    # functions 条目:priority 枚举/数值、字符串字段、options 深度
+    _fns = loaded.get('functions') or []
+    if len(_fns) > 4096:
+        raise ValueError('JIT functions超4096上限')
+    def _depth(v, _d=0):
+        if _d > 16:
+            raise ValueError('JIT options嵌套超16层')
+        if isinstance(v, dict):
+            if len(v) > 256 or any(not isinstance(_k, str) for _k in v):
+                raise ValueError('JIT options键须字符串且<=256')
+            for _x in v.values():
+                _depth(_x, _d + 1)
+        elif isinstance(v, list):
+            if len(v) > 4096:
+                raise ValueError('JIT options列表超4096')
+            for _x in v:
+                _depth(_x, _d + 1)
+        elif isinstance(v, float) and not _math.isfinite(v):
+            raise ValueError('JIT options非有限数值')
+        elif not isinstance(v, (str, int, float, bool, type(None))):
+            raise ValueError(f'JIT options值类型非法: {type(v).__name__}')
+    for _fn in _fns:
+        _check_bools(_fn, 'function')
+        _check_str(_fn, ('module', 'category', 'description', 'signature'),
+                   'function', nonempty=('module',))
+        if 'priority' in _fn:
+            _pv = _fn['priority']
+            if isinstance(_pv, str):
+                if _pv.strip().lower() not in ('high', 'medium', 'low',
+                                                'critical'):
+                    raise ValueError(f'JIT function priority非法: {_pv!r}')
+                _fn['priority'] = _pv.strip().lower()
+            elif isinstance(_pv, bool) or not isinstance(_pv, (int, float)) \
+                    or not _math.isfinite(_pv) or not (0 <= _pv <= 1000):
+                raise ValueError(f'JIT function priority非法: {_pv!r}')
+        if 'options' in _fn:
+            if not isinstance(_fn['options'], dict):
+                raise ValueError('JIT function options须mapping')
+            _depth(_fn['options'])
+
+
 class JITConfigManager:
     """JIT配置管理器
     
@@ -40,7 +159,11 @@ class JITConfigManager:
             bool: 是否成功加载
         """
         try:
-            if not self.config_path.exists():
+            # 单次打开:同一 fd 读字节算指纹再解析同一份字节,消除
+            # 指纹与读入两次打开之间的 TOCTOU(换文件指纹与内容不一致)
+            try:
+                _fh = open(self.config_path, 'rb')
+            except FileNotFoundError:
                 logger.warning(f"配置文件不存在: {self.config_path}")
                 # 文件已删/失效:旧配置不得继续冒充当前配置
                 self._config = self._get_default_config()
@@ -53,22 +176,28 @@ class JITConfigManager:
                 self._last_modified = None
                 self.last_config_error = 'config_missing'
                 return False
-            
-            # 检查文件是否被修改
-            _st=self.config_path.stat()
-            import hashlib as _h
-            if _st.st_size>10*1024*1024: raise ValueError('JIT config too large')
-            _hh=_h.sha256()
-            with open(self.config_path,'rb') as _fh:
-                for _chunk in iter(lambda:_fh.read(65536),b''): _hh.update(_chunk)
-            _fp=(_st.st_mtime_ns,_st.st_size,_hh.hexdigest())
-            current_modified = _st.st_mtime
-            if _fp == getattr(self,'_last_fingerprint',None):
-                return True
-            
-            # 加载配置
-            with open(self.config_path, 'r', encoding='utf-8') as f:
-                _loaded = yaml.safe_load(f)
+            with _fh as f:
+                _st = __import__('os').fstat(f.fileno())
+                import hashlib as _h
+                if _st.st_size > 10 * 1024 * 1024:
+                    raise ValueError('JIT config too large')
+                _hh = _h.sha256()
+                _raw = bytearray()
+                while True:
+                    _chunk = f.read(65536)
+                    if not _chunk:
+                        break
+                    _raw.extend(_chunk)
+                    if len(_raw) > 10 * 1024 * 1024:
+                        raise ValueError('JIT config too large')
+                    _hh.update(_chunk)
+                if len(_raw) != _st.st_size:
+                    raise ValueError('JIT config changed during read')
+                _fp = (_st.st_mtime_ns, _st.st_size, _hh.hexdigest())
+                current_modified = _st.st_mtime
+                if _fp == getattr(self, '_last_fingerprint', None):
+                    return True
+                _loaded = _load_yaml_no_dup(bytes(_raw).decode('utf-8'))
                 if not isinstance(_loaded, dict):
                     raise ValueError('JIT config empty/not a mapping')
                 _unknown=set(_loaded)-{'global','auto_discovery','monitoring','cache_management','functions'}
@@ -101,6 +230,7 @@ class JITConfigManager:
                     if not isinstance(_nm,str) or not _nm.strip(): raise ValueError('JIT function name须非空字符串')
                     if _nm in _seen: raise ValueError(f'JIT function重名拒绝静默吞: {_nm}')
                     _seen.add(_nm)
+                _validate_jit_nested(_loaded)
                 from core.bool_parsing import strict_bool as _sb
                 for _sec in ('global','auto_discovery','monitoring','cache_management'):
                     _d = _loaded.get(_sec)
@@ -112,6 +242,9 @@ class JITConfigManager:
                     if isinstance(_fn, dict):
                         for _bk in ('enabled','cache','fastmath','parallel'):
                             if _bk in _fn: _fn[_bk] = _sb(_fn[_bk])
+                for _m in ((_loaded.get('auto_discovery') or {}).get('modules') or []):
+                    if isinstance(_m, dict) and 'enabled' in _m:
+                        _m['enabled'] = _sb(_m['enabled'])
                 import math as _math
                 _num_rules={('monitoring','stats_interval'):(0,None,True),('monitoring','performance_warning_threshold'):(0,None,False),('cache_management','cleanup_interval'):(0,None,True),('cache_management','max_cache_size'):(0,None,True),('auto_discovery','scan_interval'):(0,None,False)}
                 _ad=_loaded.get('auto_discovery')
@@ -119,11 +252,8 @@ class JITConfigManager:
                     for _pk in ('exclude_patterns','include_patterns'):
                         if _pk in _ad and (not isinstance(_ad[_pk],list) or len(_ad[_pk])>256 or any(not isinstance(x,str) for x in _ad[_pk])):
                             raise ValueError(f'JIT auto_discovery.{_pk}须字符串列表')
-                for _fn in _loaded.get('functions') or []:
-                    if 'priority' in _fn and (isinstance(_fn['priority'],bool) or not isinstance(_fn['priority'],(int,float)) or not _math.isfinite(_fn['priority'])):
-                        raise ValueError('JIT function priority须有限数值')
-                    if 'options' in _fn and not isinstance(_fn['options'],dict):
-                        raise ValueError('JIT function options须mapping')
+                # priority/options 已由 _validate_jit_nested 校验
+                # (priority 支持 high/medium/low 枚举与数值)
                 for (_sec,_k),(_lo,_hi,_int) in _num_rules.items():
                     _d=_loaded.get(_sec)
                     if isinstance(_d,dict) and _k in _d:
@@ -379,26 +509,38 @@ class JITConfigManager:
         try:
             if not isinstance(updates,dict) or 'name' in updates:
                 logger.warning("update_function_config禁止改名/非dict updates"); return False
-            updates=dict(updates)
+            updates=__import__('copy').deepcopy(updates)  # options不留活引用
             _allowed={'module','enabled','category','description','priority','cache','fastmath','parallel','signature','options'}
             _unk=set(updates)-_allowed
             if _unk:
                 logger.warning(f"update_function_config未知键拒绝(防写坏整份配置): {sorted(_unk)}")
                 return False
-            from core.bool_parsing import strict_bool as _sb
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb_u
             for _bk in ('enabled','cache','fastmath','parallel'):
                 if _bk in updates:
-                    try: updates[_bk]=_sb(updates[_bk])
-                    except Exception: return False
+                    if not _ivb_u(updates[_bk]): return False
+                    updates[_bk]=_sb(updates[_bk])
             for _sk in ('module','category','description','signature'):
                 if _sk in updates and not isinstance(updates[_sk], str):
                     return False
             import math as _math
-            if 'priority' in updates and (isinstance(updates['priority'],bool)
-                    or not isinstance(updates['priority'],(int,float)) or not _math.isfinite(updates['priority'])):
-                return False
-            if 'options' in updates and not isinstance(updates['options'], dict):
-                return False
+            if 'priority' in updates:
+                _pv = updates['priority']
+                if isinstance(_pv, str):
+                    if _pv.strip().lower() not in ('high','medium','low','critical'):
+                        return False
+                    updates['priority'] = _pv.strip().lower()
+                elif isinstance(_pv,bool) or not isinstance(_pv,(int,float)) \
+                        or not _math.isfinite(_pv) or not (0 <= _pv <= 1000):
+                    return False
+            if 'options' in updates:
+                if not isinstance(updates['options'], dict):
+                    return False
+                try:
+                    _validate_jit_nested({'functions': [
+                        {'name': '_probe', 'options': updates['options']}]})
+                except Exception:
+                    return False
             functions = self.get_functions_config()
             
             # 查找并更新函数配置

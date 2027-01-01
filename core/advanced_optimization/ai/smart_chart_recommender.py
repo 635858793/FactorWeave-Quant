@@ -100,6 +100,34 @@ class RecommendationResult:
     expected_user_satisfaction: float = 0.0
     adaptation_suggestions: List[str] = field(default_factory=list)
 
+
+def _canonical_for_cache(obj):
+    """缓存键规范序列化:dict 排序、Enum 取值、dataclass 展开、set 排序,
+    类型标记防 1/"1"/True 碰撞。"""
+    import dataclasses as _dc
+    if obj is None or isinstance(obj, bool):
+        return ['bool' if isinstance(obj, bool) else 'none', obj]
+    if isinstance(obj, (int, float)):
+        return ['num', repr(float(obj)) if isinstance(obj, float) else obj]
+    if isinstance(obj, str):
+        return ['str', obj]
+    if isinstance(obj, Enum):
+        return ['enum', type(obj).__name__, _canonical_for_cache(obj.value)]
+    if _dc.is_dataclass(obj) and not isinstance(obj, type):
+        return ['dataclass', type(obj).__name__,
+                {f.name: _canonical_for_cache(getattr(obj, f.name)) for f in _dc.fields(obj)}]
+    if isinstance(obj, dict):
+        return ['dict', [[str(k), _canonical_for_cache(obj[k])]
+                          for k in sorted(obj, key=lambda x: str(x))]]
+    if isinstance(obj, (list, tuple)):
+        return ['seq', [_canonical_for_cache(x) for x in obj]]
+    if isinstance(obj, (set, frozenset)):
+        return ['set', sorted((_canonical_for_cache(x) for x in obj),
+                               key=lambda x: json.dumps(x, sort_keys=True, default=str))]
+    if isinstance(obj, Counter):
+        return ['counter', [[str(k), obj[k]] for k in sorted(obj, key=str)]]
+    return ['obj', type(obj).__name__, repr(obj)]
+
 class UserBehaviorAnalyzer:
     """用户行为分析器"""
     
@@ -637,7 +665,7 @@ class SmartChartRecommender:
             'total_users': 0,
             'total_charts': 0,
             'total_recommendations': 0,
-            'recommendation_accuracy': 0.0
+            'recommendation_accuracy': None  # 从未实测,未知不假零
         }
         
         # 缓存
@@ -682,18 +710,39 @@ class SmartChartRecommender:
         # 更新全局统计
         self.global_stats['total_charts'] += 1
     
-    def get_recommendations(self, user_id: str, data_context: Dict[str, Any], 
+    def _recommendation_cache_key(self, user_id, data_context, chart_context, user_profile):
+        """结构化键 sha256:含 chart_context/配置/画像维度,用户命名空间隔离。
+        此前 hash(str(data_context)) 缺 chart_context 且 hash 碰撞/进程随机。"""
+        import hashlib as _hl
+        from urllib.parse import quote as _q
+        _profile = None
+        if isinstance(user_profile, dict):
+            _profile = {k: v for k, v in user_profile.items() if k != 'last_active'}
+        _cfg = {k: self.config.get(k) for k in
+                ('strategy', 'collaborative_weight', 'content_weight',
+                 'trending_weight', 'min_user_activities', 'max_recommendations')}
+        _digest = _hl.sha256(json.dumps(
+            _canonical_for_cache([user_id, data_context, chart_context, _cfg, _profile]),
+            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        return f"u:{_q(str(user_id), safe='')}:{_digest}"
+
+    def get_recommendations(self, user_id: str, data_context: Dict[str, Any],
                           chart_context: Optional[ChartContext] = None) -> List[RecommendationResult]:
         """获取推荐"""
-        # 检查缓存
-        cache_key = f"{user_id}_{hash(str(data_context))}"
-        if self.config['cache_recommendations'] and cache_key in self.user_recommendations:
+        from core.bool_parsing import strict_bool as _sb_cache
+        _cache_on = _sb_cache(self.config.get('cache_recommendations'))
+        _max_rec = self.config.get('max_recommendations')
+        if isinstance(_max_rec, bool) or not isinstance(_max_rec, int) or _max_rec < 0:
+            _max_rec = 5
+        # 获取用户画像(缓存键含画像维度)
+        user_profile = self.behavior_analyzer.get_user_profile(user_id)
+        cache_key = self._recommendation_cache_key(
+            user_id, data_context, chart_context, user_profile)
+        if _cache_on and cache_key in self.user_recommendations:
             cached_result, timestamp = self.user_recommendations[cache_key]
             if is_fresh_ts(timestamp, self.config['cache_ttl']):
-                return cached_result
-        
-        # 获取用户画像
-        user_profile = self.behavior_analyzer.get_user_profile(user_id)
+                import copy as _cp
+                return _cp.deepcopy(cached_result)[:_max_rec]  # 命中同截断+副本
         
         # 检查用户是否足够活跃
         if not user_profile or user_profile['total_activities'] < self.config['min_user_activities']:
@@ -706,14 +755,18 @@ class SmartChartRecommender:
         # 添加替代推荐
         self._add_alternative_recommendations(recommendations, data_context, user_profile)
         
-        # 缓存结果
-        if self.config['cache_recommendations']:
-            self.user_recommendations[cache_key] = (recommendations, time.time())
-        
+        # 缓存结果(存副本,调用方改写不毒化缓存)
+        if _cache_on:
+            import copy as _cp2
+            self.user_recommendations[cache_key] = (_cp2.deepcopy(recommendations), time.time())
+            while len(self.user_recommendations) > 1000:
+                self.user_recommendations.pop(next(iter(self.user_recommendations)))
+
         # 更新统计
         self.global_stats['total_recommendations'] += len(recommendations)
-        
-        return recommendations[:self.config['max_recommendations']]
+
+        import copy as _cp3
+        return _cp3.deepcopy(recommendations)[:_max_rec]
     
     def _get_content_based_recommendations(self, user_id: str, 
                                          data_context: Dict[str, Any]) -> List[RecommendationResult]:
@@ -921,10 +974,12 @@ class SmartChartRecommender:
         return suitability_scores.get(chart_type, 0.5)
     
     def _invalidate_user_cache(self, user_id: str):
-        """使用户缓存失效"""
+        """使用户缓存失效(命名空间精确前缀,不误删 a_b 等他户)"""
+        from urllib.parse import quote as _q_inv
+        _prefix = f"u:{_q_inv(str(user_id), safe='')}:"
         keys_to_remove = []
         for cache_key in self.user_recommendations.keys():
-            if cache_key.startswith(f"{user_id}_"):
+            if cache_key.startswith(_prefix):
                 keys_to_remove.append(cache_key)
         
         for key in keys_to_remove:
@@ -936,7 +991,7 @@ class SmartChartRecommender:
         expired_keys = []
         
         for cache_key, (result, timestamp) in self.user_recommendations.items():
-            if current_time - timestamp > self.config['cache_ttl']:
+            if not is_fresh_ts(timestamp, self.config['cache_ttl']):
                 expired_keys.append(cache_key)
         
         for key in expired_keys:
@@ -946,13 +1001,20 @@ class SmartChartRecommender:
         """获取推荐统计信息"""
         user_profiles = self.behavior_analyzer.user_profiles
         
+        import copy as _cp_stats
+        _global = _cp_stats.deepcopy(self.global_stats)  # 统计副本,外部改写不回毒
+        if _global.get('recommendation_accuracy') == 0.0:
+            _global['recommendation_accuracy'] = None  # 从未实测,未知不假零
+        _acts = [p['total_activities'] for p in user_profiles.values()
+                 if isinstance(p.get('total_activities'), (int, float))
+                 and not isinstance(p.get('total_activities'), bool)]
         return {
-            'global_stats': self.global_stats,
+            'global_stats': _global,
             'active_users': len(user_profiles),
             'cached_recommendations': len(self.user_recommendations),
             'chart_catalog_size': len(self.chart_catalog),
             'trending_charts_count': len(self.trending_charts),
-            'average_user_activities': np.mean([p['total_activities'] for p in user_profiles.values()]) if user_profiles else 0,
+            'average_user_activities': float(np.mean(_acts)) if _acts else None,
             'top_chart_types': dict(Counter(self.trending_charts).most_common(10))
         }
     

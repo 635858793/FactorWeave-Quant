@@ -43,6 +43,63 @@ class BacktestPerformanceMetrics:
     optimization_level: BacktestOptimizationLevel
     timestamp: datetime
 
+
+def _marker_degraded(value) -> bool:
+    """degraded/partial 标记 strict_bool 语义:True/1/1.0/'true'/'1'
+    为降级,False/0/'false' 为未降级,None=未声明;其余歧义值
+    (2/'yes'/NaN/容器) fail-closed 按降级,整数标记不得漏检。"""
+    if value is None:
+        return False
+    from core.bool_parsing import is_valid_bool_value, strict_bool
+    if is_valid_bool_value(value):
+        return strict_bool(value)
+    return True
+
+
+def _assessed_bad(value) -> bool:
+    """assessed 标记:False/0/'false' 或歧义值=未评估;None=未声明。"""
+    if value is None:
+        return False
+    from core.bool_parsing import is_valid_bool_value, strict_bool
+    if is_valid_bool_value(value):
+        return not strict_bool(value)
+    return True
+
+
+def _run_degraded(result_data) -> bool:
+    """单 run 降级判定:顶层与 result.attrs 的 degraded/partial/
+    assessed/coverage 全透传互核。"""
+    if not isinstance(result_data, dict):
+        return False
+    for _k in ('degraded', 'partial'):
+        if _marker_degraded(result_data.get(_k)):
+            return True
+    if _assessed_bad(result_data.get('assessed')):
+        return True
+    _cov = result_data.get('coverage', result_data.get('returns_coverage'))
+    if _cov is not None and (isinstance(_cov, bool)
+                             or not isinstance(_cov, (int, float))
+                             or not np.isfinite(float(_cov))
+                             or not (0 <= float(_cov) <= 1)
+                             or float(_cov) < 1.0):
+        return True
+    _attrs = getattr(result_data.get('result'), 'attrs', None)
+    if isinstance(_attrs, dict):
+        for _k in ('degraded', 'partial'):
+            if _marker_degraded(_attrs.get(_k)):
+                return True
+        if _assessed_bad(_attrs.get('assessed')):
+            return True
+        _acov = _attrs.get('coverage', _attrs.get('returns_coverage'))
+        if _acov is not None and (isinstance(_acov, bool)
+                                  or not isinstance(_acov, (int, float))
+                                  or not np.isfinite(float(_acov))
+                                  or not (0 <= float(_acov) <= 1)
+                                  or float(_acov) < 1.0):
+            return True
+    return False
+
+
 class VectorizedBacktestEngine:
     """
     向量化回测引擎
@@ -206,6 +263,7 @@ class VectorizedBacktestEngine:
             if _code is None or str(_code).strip() in ('', 'nan', 'None'):
                 _code = code
             if not _code:
+                can_buy[i] = False; can_sell[i] = False
                 continue  # 身份缺失bar fail-closed不交易,不编造600000
             _is_st = parse_is_st(sts[i])
             _code6 = str(_code).split('.')[0]
@@ -223,30 +281,165 @@ class VectorizedBacktestEngine:
         return can_buy, can_sell, limit_up, limit_down
 
     @staticmethod
-    def _validate_single_symbol(data, code=None):
-        """单标的状态机入口门:全身份列互核(保留市场后缀)/全日期列单调,防串号拼序列。"""
+    def _has_bool_values(col) -> bool:
+        if col.dtype == bool:
+            return True
+        if col.dtype == object:
+            return bool(col.map(
+                lambda v: isinstance(v, bool)
+                or type(v).__name__ == 'bool_').any())
+        return False
+
+    @classmethod
+    def _extract_prices_signals(cls, data, price_col, signal_col,
+                                initial_capital, position_size):
+        """风控/非风控共用入口校验:object bool价格/信号、有限正价、
+        信号域、position_size/initial_capital类型域(bool/字符串不强转)。
+        返回 (prices, signals);空数据返回 (empty, empty) 由调用方处理。"""
+        if cls._has_bool_values(data[price_col]) \
+                or cls._has_bool_values(data[signal_col]):
+            raise ValueError('bool价格/信号拒绝')
+        prices = data[price_col].astype(float).values
+        signals = data[signal_col].astype(float).values
+        if len(prices) == 0:
+            return prices, signals
+        if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
+            raise ValueError("价格数据包含NaN或无穷大值")
+        if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
+            raise ValueError("信号数据包含NaN或无穷大值")
+        if np.any(prices <= 0):
+            raise ValueError("价格必须为正")
+        import math as _math
+        import numbers as _num
+        if isinstance(position_size, bool) \
+                or type(position_size).__name__ == 'bool_' \
+                or not isinstance(position_size, _num.Real) \
+                or not _math.isfinite(float(position_size)) \
+                or not (0 < float(position_size) <= 1):
+            raise ValueError(
+                f"position_size 必须为(0,1]有限数值: {position_size!r}")
+        if isinstance(initial_capital, bool) \
+                or type(initial_capital).__name__ == 'bool_' \
+                or not isinstance(initial_capital, _num.Real) \
+                or not _math.isfinite(float(initial_capital)) \
+                or float(initial_capital) <= 0:
+            raise ValueError(
+                f"initial_capital 必须为有限正数: {initial_capital!r}")
+        if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
+            raise ValueError("信号只能为 -1/0/1")
+        return prices, signals
+
+    @staticmethod
+    def _parse_time_axis(values, col_name):
+        """解析一条时间轴。返回 ('full', DatetimeIndex) 或
+        ('timeofday', 秒数组);不可解析抛ValueError不静默忽略该轴。"""
+        import re as _re
+        if isinstance(values, pd.DatetimeIndex):
+            if values.isna().any():
+                raise ValueError(f'日期索引含NaT')
+            return 'full', values
+        _s = values
+        if pd.api.types.is_bool_dtype(_s):
+            raise ValueError(f'日期列{col_name}bool口径非法')
+        if pd.api.types.is_numeric_dtype(_s):
+            _vals = pd.to_numeric(_s, errors='coerce')
+            if _vals.isna().any() or not np.isfinite(_vals.astype(float)).all():
+                raise ValueError(f'日期列{col_name}含不可解析值')
+            if len(_vals) and _vals.between(19000101, 21001231).all() \
+                    and (_vals == _vals.astype('int64')).all():
+                _dates = pd.to_datetime(_vals.astype('int64').astype(str),
+                                        format='%Y%m%d', errors='coerce')
+                if _dates.isna().any():
+                    raise ValueError(f'日期列{col_name}含不可解析值')
+                return 'full', pd.DatetimeIndex(_dates)
+            if col_name in ('timestamp', 'time') and len(_vals) \
+                    and (_vals.abs() >= 1e9).all():
+                _mx = float(_vals.abs().max())
+                _unit = ('s' if _mx < 1e11 else 'ms' if _mx < 1e14
+                         else 'us' if _mx < 1e17 else 'ns')
+                return 'full', pd.DatetimeIndex(
+                    pd.to_datetime(_vals, unit=_unit, errors='coerce'))
+            raise ValueError(f'日期列{col_name}数值口径非法')
+        _raw = list(_s)
+        if _raw and all(isinstance(v, str) and _re.fullmatch(
+                r'\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?', v.strip())
+                for v in _raw):
+            _secs = []
+            for v in _raw:
+                _parts = v.strip().split(':')
+                _secs.append(int(_parts[0]) * 3600 + int(_parts[1]) * 60
+                             + (float(_parts[2]) if len(_parts) > 2 else 0))
+            if any(not (0 <= x < 86400) for x in _secs):
+                raise ValueError(f'时间列{col_name}含非法时刻')
+            return 'timeofday', np.array(_secs, dtype=float)
+        _dates = pd.to_datetime(_s, errors='coerce')
+        if len(_dates) and _dates.isna().any():
+            raise ValueError(f'日期列{col_name}含不可解析值')
+        return 'full', pd.DatetimeIndex(_dates)
+
+    @classmethod
+    def _validate_single_symbol(cls, data, code=None):
+        """单标的状态机入口门:全身份列互核(保留市场后缀)/全时间轴
+        (date/trade_date/datetime/timestamp/time/DatetimeIndex)
+        逐轴单调无重复、跨轴逐行互核、未来日期拒绝,防串号拼序列
+        与陈旧/未来轴被首列掩盖。"""
         from core.symbol_identity import validate_identity_columns
         validate_identity_columns(data, expected=code)
-        _any_date = False
-        for _c in ('date', 'trade_date', 'datetime'):
+        if len(data) == 0:
+            return
+        _axes = {}
+        for _c in ('date', 'trade_date', 'datetime', 'timestamp', 'time'):
             if _c in data.columns:
-                _any_date = True
-                _s = data[_c]
-                if pd.api.types.is_numeric_dtype(_s):
-                    if len(_s.dropna()) and _s.dropna().between(19000101, 21001231).all():
-                        _dates = pd.to_datetime(_s.astype('Int64').astype(str), format='%Y%m%d', errors='coerce')
-                    else:
-                        raise ValueError(f'日期列{_c}数值口径非法')
-                else:
-                    _dates = pd.to_datetime(_s, errors='coerce')
-                if len(_dates):
-                    if _dates.isna().any():
-                        raise ValueError(f'日期列{_c}含不可解析值')
-                    if not _dates.is_monotonic_increasing or _dates.duplicated().any():
-                        raise ValueError(f'日期列{_c}倒序/重复,拒绝回测(防跨段拼接)')
-        if not _any_date and isinstance(data.index, pd.DatetimeIndex) and len(data.index):
-            if not data.index.is_monotonic_increasing or data.index.duplicated().any():
-                raise ValueError('日期索引倒序/重复,拒绝回测')
+                _axes[_c] = cls._parse_time_axis(data[_c], _c)
+        if isinstance(data.index, pd.DatetimeIndex):
+            _axes['index'] = cls._parse_time_axis(data.index, 'index')
+        _full = {k: v[1] for k, v in _axes.items() if v[0] == 'full'}
+        for _name, _idx in _full.items():
+            if not _idx.is_monotonic_increasing or _idx.duplicated().any():
+                raise ValueError(
+                    f'日期轴{_name}倒序/重复,拒绝回测(防跨段拼接)')
+            _mx = _idx.max()
+            _now = (pd.Timestamp.now(tz=_mx.tzinfo)
+                    if _mx.tzinfo is not None else pd.Timestamp.now())
+            if _mx > _now + pd.Timedelta(days=1):
+                raise ValueError(f'日期轴{_name}含未来日期: {_mx}')
+        _names = list(_full)
+        for _i in range(len(_names)):
+            for _j in range(_i + 1, len(_names)):
+                _a, _b = _full[_names[_i]], _full[_names[_j]]
+                _an = _a.tz_convert('UTC').tz_localize(None) \
+                    if _a.tz is not None else _a
+                _bn = _b.tz_convert('UTC').tz_localize(None) \
+                    if _b.tz is not None else _b
+                if (_a.tz is None) != (_b.tz is None):
+                    raise ValueError(
+                        f'时间轴{_names[_i]}与{_names[_j]}时区口径冲突')
+                if not (_an.normalize().values
+                        == _bn.normalize().values).all():
+                    raise ValueError(
+                        f'时间轴{_names[_i]}与{_names[_j]}逐行日期冲突,'
+                        '拒绝回测')
+                _a_intra = not (_an == _an.normalize()).all()
+                _b_intra = not (_bn == _bn.normalize()).all()
+                if _a_intra and _b_intra and not (
+                        np.abs((_an - _bn).total_seconds()) <= 1).all():
+                    raise ValueError(
+                        f'时间轴{_names[_i]}与{_names[_j]}逐行时刻冲突,'
+                        '拒绝回测')
+        for _name, (_kind, _secs) in _axes.items():
+            if _kind != 'timeofday':
+                continue
+            for _fname, _idx in _full.items():
+                _fn = _idx.tz_convert('UTC').tz_localize(None) \
+                    if _idx.tz is not None else _idx
+                if (_fn == _fn.normalize()).all():
+                    continue  # 日期轴无时刻可核
+                _fsecs = (_fn.hour * 3600 + _fn.minute * 60
+                          + _fn.second + _fn.microsecond / 1e6)
+                if not (np.abs(np.asarray(_fsecs, dtype=float)
+                               - _secs) <= 1).all():
+                    raise ValueError(
+                        f'时间轴{_name}与{_fname}逐行时刻冲突,拒绝回测')
 
     @staticmethod
     def _bar_dates(data):
@@ -553,10 +746,8 @@ class VectorizedBacktestEngine:
         """
         try:
             self._validate_single_symbol(data, code)
-            if str(data[price_col].dtype)=='bool' or str(data[signal_col].dtype)=='bool':
-                raise ValueError("价格/信号列bool拒绝")
-            prices = data[price_col].astype(float).values
-            signals = data[signal_col].astype(float).values
+            prices, signals = self._extract_prices_signals(
+                data, price_col, signal_col, initial_capital, position_size)
             if len(prices) == 0:
                 result = data.copy()
                 for _c in ('position','capital','returns','cumulative_returns','exit_reason','holding_periods'):
@@ -564,20 +755,6 @@ class VectorizedBacktestEngine:
                 result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20
                 result.attrs['empty_data'] = True
                 return result
-
-            if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
-                raise ValueError("价格数据包含NaN或无穷大值")
-            if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
-                raise ValueError("信号数据包含NaN或无穷大值")
-            if np.any(prices <= 0):
-                raise ValueError("价格必须为正")
-            if not (0 < float(position_size) <= 1):
-                raise ValueError("position_size 必须在 (0,1]")
-            import math as _math
-            if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital) <= 0:
-                raise ValueError("initial_capital 必须为有限正数")
-            if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
-                raise ValueError("信号只能为 -1/0/1")
 
             import math as _math2
             for _nm,_v in (('stop_loss_pct',stop_loss_pct),('take_profit_pct',take_profit_pct)):
@@ -596,7 +773,7 @@ class VectorizedBacktestEngine:
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
                 allow_short=allow_short, lot_size=lot_size)
-            _cb, _cs, _lu, _ld = self._tradeability_arrays(data, prices)
+            _cb, _cs, _lu, _ld = self._tradeability_arrays(data, prices, code)
             positions, capital, returns, exit_reasons, holding_periods = self._vectorized_backtest_with_risk(
                 prices, signals, initial_capital, position_size,
                 cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
@@ -627,6 +804,10 @@ class VectorizedBacktestEngine:
             result.attrs['exit_reason_legend'] = {
                 0: 'none', 1: 'stop_loss(next-bar)', 2: 'take_profit(next-bar)',
                 3: 'max_holding', 4: 'signal'}
+            if not code and not any(c in data.columns for c in
+                                    ('symbol','code','stock_code','ts_code')):
+                result.attrs['degraded'] = True
+                result.attrs['degraded_reason'] = 'missing_symbol_identity'
 
             return result
 
@@ -665,16 +846,8 @@ class VectorizedBacktestEngine:
         try:
             # 提取数据为NumPy数组，确保数据类型正确
             self._validate_single_symbol(data, code if 'code' in locals() else None)
-            def _has_bool(_col):
-                if _col.dtype == bool:
-                    return True
-                if _col.dtype == object:
-                    return bool(_col.map(lambda v: isinstance(v, bool)).any())
-                return False
-            if _has_bool(data[price_col]) or _has_bool(data[signal_col]):
-                raise ValueError('bool价格/信号拒绝')
-            prices = data[price_col].astype(float).values
-            signals = data[signal_col].astype(float).values
+            prices, signals = self._extract_prices_signals(
+                data, price_col, signal_col, initial_capital, position_size)
             if len(prices) == 0:
                 result = data.copy()
                 for _c in ('position','capital','returns','cumulative_returns','exit_reason','holding_periods'):
@@ -683,20 +856,7 @@ class VectorizedBacktestEngine:
                 result.attrs['empty_data'] = True
                 return (result, (float(initial_capital if init_cash is None else init_cash), float(init_position), int(init_buy_day), float(init_pending), int(init_pending_age))) if return_state else result
 
-            # 检查数据有效性
-            if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
-                raise ValueError("价格数据包含NaN或无穷大值")
-            if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
-                raise ValueError("信号数据包含NaN或无穷大值")
-            if np.any(prices <= 0):
-                raise ValueError("价格必须为正")
-            if not (0 < float(position_size) <= 1):
-                raise ValueError("position_size 必须在 (0,1]")
             import math as _math
-            if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital) <= 0:
-                raise ValueError("initial_capital 必须为有限正数")
-            if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
-                raise ValueError("信号只能为 -1/0/1")
 
             for _nm,_v in (('init_cash',init_cash),('init_position',init_position),('prev_signal',prev_signal),('prev_equity',prev_equity),('init_pending',init_pending),('prev_price',prev_price)):
                 if _v is not None and (isinstance(_v,bool) or not _math.isfinite(float(_v))): raise ValueError(f'{_nm}须有限')
@@ -736,6 +896,10 @@ class VectorizedBacktestEngine:
             result.attrs['t_plus_1_day_semantics'] = (
                 'approx_each_bar_distinct_day_no_dates'
                 if self._bar_days_approx(data) else 'calendar_dates')
+            if not code and not any(c in data.columns for c in
+                                    ('symbol','code','stock_code','ts_code')):
+                result.attrs['degraded'] = True
+                result.attrs['degraded_reason'] = 'missing_symbol_identity'
             if return_state:
                 return result, self._last_state
             return result
@@ -935,9 +1099,17 @@ class ParallelBacktestEngine:
             raise ValueError("purge_bars must be int >= 0")
         if isinstance(cv_folds,bool) or not isinstance(cv_folds,int) or cv_folds < 1:
             raise ValueError("cv_folds must be int >= 1")
+        if not isinstance(param_grid, dict) or not param_grid:
+            raise ValueError("param_grid须非空dict,空网格拒绝[{}]假优化(iter190)")
         for _k,_v in param_grid.items():
-            if isinstance(_v,(str,bytes)) or not hasattr(_v,'__iter__'):
-                raise ValueError(f"param_grid[{_k}]须为值列表,字符串/标量拒绝展开")
+            # 只接受list/tuple/range(iter190):生成器无len绕组合上限
+            # 全物化OOM,set无序不可复现,一律拒绝不流式消费
+            if not isinstance(_v, (list, tuple, range)):
+                raise ValueError(
+                    f"param_grid[{_k}]须list/tuple/range,拒绝"
+                    f"{type(_v).__name__}(生成器/集合/标量/字符串)")
+            if len(_v) == 0:
+                raise ValueError(f"param_grid[{_k}]候选为空,拒绝空网格")
         if data is not None and len(data)>1:
             _idx=data.index
             if _idx.has_duplicates or not _idx.is_monotonic_increasing:
@@ -948,7 +1120,7 @@ class ParallelBacktestEngine:
             param_values = list(param_grid.values())
             _total=1
             for _v in param_values:
-                _total*=len(_v) if hasattr(_v,'__len__') else 1
+                _total*=len(_v)
                 if _total>100000: raise ValueError('参数组合超100000拒绝全物化')
             param_combinations = [
                 dict(zip(param_names, combo))
@@ -974,8 +1146,11 @@ class ParallelBacktestEngine:
                 # One causal run per combo over the full sample: fold
                 # segments are sliced from it (warmup/position carry).
                 try:
+                    # 统一校验(iter190):策略改价/改身份/错位造假收益
+                    # 不得进入选优,与并行/分块路径同门
                     full = self.vectorized_engine.run_vectorized_backtest(
-                        strategy_func(data.copy(), **params))
+                        _validate_strategy_output(
+                            data, strategy_func(data.copy(), **params)))
                 except Exception as e:
                     self.logger.warning(f"参数组合 {params} 失败: {e}")
                     failed_combinations += 1
@@ -988,9 +1163,14 @@ class ParallelBacktestEngine:
                     continue
                 last_train_end = cv_folds * fold_size
                 train_seg = full.iloc[:max(0, last_train_end - purge_bars)]
+                _train_cov = _test_cov = None
+                _metric_degraded = False
                 if len(train_seg) >= 2:
                     train_score = self._calculate_optimization_metric(
                         train_seg, optimization_metric)
+                    _train_cov = getattr(self, 'last_metric_coverage', None)
+                    _metric_degraded = bool(
+                        getattr(self, 'last_metric_degraded', True))
                 # 只评最后一折 holdout: 前折落在选参段内冒充OOS
                 for fold in range(cv_folds, cv_folds + 1):
                     test_start = fold * fold_size
@@ -1007,6 +1187,9 @@ class ParallelBacktestEngine:
                     test_seg = full.iloc[seg_start:test_end]
                     _ts = self._calculate_optimization_metric(
                         test_seg, optimization_metric)
+                    _test_cov = getattr(self, 'last_metric_coverage', None)
+                    _metric_degraded = _metric_degraded or bool(
+                        getattr(self, 'last_metric_degraded', True))
                     import math as _m
                     if _ts is not None and _m.isfinite(_ts):
                         test_scores.append(_ts)
@@ -1032,6 +1215,10 @@ class ParallelBacktestEngine:
                         # strategy_func 全样本一次运行再切段:含全样本
                         # 归一化/未来函数的策略会泄漏,披露不冒充隔离
                         'strategy_saw_full_sample': True,
+                        # NaN子集指标覆盖披露,不冒充全样本完整
+                        'returns_coverage': _train_cov,
+                        'test_returns_coverage': _test_cov,
+                        'degraded': _metric_degraded,
                     })
             optimization_results.sort(key=lambda x: x['score'], reverse=True)
             best_result = optimization_results[0] if optimization_results else None
@@ -1062,6 +1249,11 @@ class ParallelBacktestEngine:
         segment end are not counted as wins/losses."""
         if 'position' not in result.columns or 'capital' not in result.columns:
             return None  # 无样本未评估,0分可被选best冒充
+        for _bc in ('position', 'capital'):
+            _col = result[_bc]
+            if _col.dtype == bool or (_col.dtype == object and _col.map(
+                    lambda v: isinstance(v, (bool, np.bool_))).any()):
+                return None  # bool持仓/权益当1.0算胜率是假样本
         pos = result['position'].astype(float).values
         eq = result['capital'].astype(float).values
         if not (np.isfinite(pos).all() and np.isfinite(eq).all()):
@@ -1096,12 +1288,37 @@ class ParallelBacktestEngine:
         return wins / total if total else None
 
     def _calculate_optimization_metric(self, result: pd.DataFrame, metric: str) -> float:
-        """计算优化指标"""
+        """计算优化指标。NaN行剔除后子集指标必须披露覆盖:
+        last_metric_coverage/degraded 随每次调用更新,调用方入结果;
+        bool/Inf/<-100%收益整组未评估 None,不子集冒充完整。"""
+        self.last_metric_coverage = None
+        self.last_metric_degraded = True
+        self.last_metric_valid_rows = 0
+        self.last_metric_total_rows = 0
         try:
             if 'returns' not in result.columns:
                 return None  # 无收益列未评估, 0分会被选为best冒充
 
-            returns = result['returns'].dropna()
+            _col = result['returns']
+            _total = len(_col)
+            self.last_metric_total_rows = int(_total)
+            if _col.dtype == bool or (_col.dtype == object and _col.map(
+                    lambda v: isinstance(v, (bool, np.bool_))).any()):
+                self.last_metric_coverage = 0.0 if _total else None
+                return None
+            _num = pd.to_numeric(_col, errors='coerce')
+            _vals_all = _num.values.astype(float)
+            _nan_mask = np.isnan(_vals_all)
+            _bad = (~_nan_mask) & (~np.isfinite(_vals_all) | (_vals_all < -1.0))
+            if _bad.any():
+                self.last_metric_coverage = (
+                    float((~_nan_mask & ~_bad).sum()) / _total if _total else None)
+                return None
+            returns = _num[~_nan_mask]
+            self.last_metric_valid_rows = int(len(returns))
+            self.last_metric_coverage = (
+                float(len(returns)) / _total if _total else None)
+            self.last_metric_degraded = bool(_nan_mask.any() or _total == 0)
 
             if len(returns) == 0:
                 return None
@@ -1196,7 +1413,7 @@ class MemoryOptimizedBacktestEngine:
                     warm_data = global_data_manager.get_data_copy(
                         data.iloc[warm_start:chunk_end], copy_strategy='smart')
                     warm_signals = _validate_strategy_output(
-                        warm_data, strategy_func(warm_data, **kwargs))
+                        warm_data, strategy_func(warm_data.copy(), **kwargs))
                     # align by index, not position: strategy may drop warmup rows
                     if warm_signals.index.has_duplicates or data.index.has_duplicates:
                         # 重复索引 loc[intersection] 扩张行数静默重复计入(迭代109)
@@ -1340,7 +1557,10 @@ class ProfessionalBacktestOptimizer:
             if isinstance(engine, VectorizedBacktestEngine):
                 _bt={k:v for k,v in kwargs.items() if k in ('signal_col','price_col','initial_capital','position_size','commission_pct','slippage_pct','code','min_commission','stamp_tax_pct','transfer_fee_pct','allow_short','cost_model','lot_size','lot_step')}
                 _strat={k:v for k,v in kwargs.items() if k not in _bt}
-                data_with_signals = strategy_func(data, **_strat)
+                # 向量化路径统一校验+拷贝(iter190):策略原地改价
+                # 不得污染调用方data并造假收益
+                data_with_signals = _validate_strategy_output(
+                    data, strategy_func(data.copy(), **_strat))
                 result = engine.run_vectorized_backtest(data_with_signals, **_bt)
             elif isinstance(engine, MemoryOptimizedBacktestEngine):
                 result = engine.run_chunked_backtest(
@@ -1434,17 +1654,67 @@ class ProfessionalBacktestOptimizer:
             # 分析结果
             analysis = self._analyze_batch_results(results)
 
+            # 顶层状态与逐run分类互斥对账:全降级零成功不得报
+            # completed;整数/字符串降级标记与 attrs 透传同口径
+            from core.bool_parsing import (
+                _negative_marker_bad as _nmb_top,
+                is_valid_bool_value as _ivb_top, strict_bool as _sb_top)
+            _cls = {'successful': 0, 'degraded': 0, 'failed': 0, 'unknown': 0}
+            for _v in results.values():
+                if not isinstance(_v, dict):
+                    _cls['unknown'] += 1
+                    continue
+                _st = str(getattr(_v.get('status'), 'value',
+                                  _v.get('status')) or '').strip().lower()
+                if _st in ('completed', 'success', 'succeeded'):
+                    _hard = any(
+                        (_k in _v and (not _ivb_top(_v.get(_k))
+                                       or not _sb_top(_v.get(_k))))
+                        for _k in ('success', 'ok')) or any(
+                        (_k in _v and _nmb_top(_v.get(_k)))
+                        for _k in ('error', 'errors', 'error_code',
+                                   'error_message', 'failed', 'stale'))
+                    if _hard:
+                        _cls['failed'] += 1
+                    elif _run_degraded(_v):
+                        _cls['degraded'] += 1
+                    else:
+                        _cls['successful'] += 1
+                elif _st in ('failed', 'error', 'failure', 'cancelled',
+                             'canceled', 'timeout', 'rejected'):
+                    _cls['failed'] += 1
+                else:
+                    _cls['unknown'] += 1
+            if not results:
+                _top_status = 'no_data'
+            elif _cls['successful'] == len(results):
+                _top_status = 'completed'
+            elif _cls['successful'] > 0:
+                _top_status = 'partial'
+            elif _cls['degraded'] > 0:
+                _top_status = 'degraded'
+            elif _cls['unknown'] > 0 and _cls['failed'] == 0:
+                _top_status = 'unknown'
+            else:
+                _top_status = 'failed'
             return {
                 'results': results,
                 'analysis': analysis,
                 'total_combinations': len(param_combinations) * len(data_dict),
-                'successful_runs': sum(1 for v in results.values() if v.get('status') in ('completed','success','succeeded')),
-                'failed_runs': sum(1 for v in results.values() if v.get('status') not in ('completed','success','succeeded')),
-                'unknown_runs': sum(1 for v in results.values() if v.get('status') not in ('completed','success','succeeded','failed')),
-                'status': ('no_data' if not results
-                           else 'failed' if all(v.get('status') not in ('completed','success','succeeded') for v in results.values())
-                           else 'partial' if any(v.get('status') not in ('completed','success','succeeded') for v in results.values())
-                           else 'completed'),
+                'successful_runs': _cls['successful'],
+                'degraded_runs': _cls['degraded'],
+                # failed 含 unknown(旧口径:非成功非降级全计失败,
+                # unknown 为其中终态不明子集,两数重叠不相加对账)
+                'failed_runs': _cls['failed'] + _cls['unknown'],
+                'unknown_runs': sum(
+                    1 for _v in results.values()
+                    if not isinstance(_v, dict) or str(getattr(
+                        _v.get('status'), 'value', _v.get('status'))
+                        or '').strip().lower() not in (
+                        'completed', 'success', 'succeeded', 'failed')),
+                'degraded': _top_status in ('degraded', 'partial', 'unknown'),
+                'partial': _top_status == 'partial',
+                'status': _top_status,
             }
 
         except Exception as e:
@@ -1460,20 +1730,82 @@ class ProfessionalBacktestOptimizer:
             # 提取性能指标
             performance_metrics = []
             _skipped_empty = _skipped_nonfinite = _skipped_failed = 0
+            _skipped_bool = 0
+            _skipped_degraded = 0
+            _coverages = []
             for key, result_data in results.items():
                 _st = result_data.get('status') if isinstance(result_data, dict) else None
-                if _st is not None and str(_st).lower() not in ('completed','success','succeeded'):
+                # status不在成功集(含None/缺失/非dict)一律skipped_failed,
+                # 未知终态不得放行选best冒充成功
+                if str(_st).lower() not in ('completed','success','succeeded'):
                     _skipped_failed += 1
                     continue
+                # 回执互核:completed但success=False/error矛盾计失败;
+                # degraded/partial/coverage透传,降级默认不参与best
+                from core.bool_parsing import _negative_marker_bad as _nmb_bo, strict_bool as _sb_bo, is_valid_bool_value as _ivb_bo
+                _hard = False
+                for _k in ('success','ok'):
+                    if _k in result_data and (not _ivb_bo(result_data.get(_k)) or not _sb_bo(result_data.get(_k))):
+                        _hard = True
+                for _k in ('error','errors','error_code','error_message','failed','stale'):
+                    if _k in result_data and _nmb_bo(result_data.get(_k)):
+                        _hard = True
+                if _hard:
+                    _skipped_failed += 1
+                    continue
+                _deg_reason = None
+                for _k in ('degraded','partial'):
+                    _v = result_data.get(_k)
+                    if _marker_degraded(_v):
+                        _deg_reason = f'{_k}:{_v}'
+                if _assessed_bad(result_data.get('assessed')):
+                    _deg_reason = _deg_reason or 'assessed_false'
+                _cov = result_data.get('coverage', result_data.get('returns_coverage'))
+                if _cov is not None:
+                    if isinstance(_cov, bool) or not isinstance(_cov, (int, float)) \
+                            or not np.isfinite(float(_cov)) or not (0 <= float(_cov) <= 1):
+                        _deg_reason = _deg_reason or 'coverage_invalid'
+                    else:
+                        _coverages.append(float(_cov))
+                        if float(_cov) < 1.0:
+                            _deg_reason = _deg_reason or f'coverage:{float(_cov)}'
                 result = result_data.get('result')
+                _attrs = getattr(result, 'attrs', None) or {}
+                if isinstance(_attrs, dict):
+                    for _k in ('degraded','partial'):
+                        _v = _attrs.get(_k)
+                        if _marker_degraded(_v):
+                            _deg_reason = _deg_reason or f'attrs_{_k}:{_v}'
+                    if _assessed_bad(_attrs.get('assessed')):
+                        _deg_reason = _deg_reason or 'attrs_assessed_false'
+                    _acov = _attrs.get('coverage', _attrs.get('returns_coverage'))
+                    if _acov is not None:
+                        if isinstance(_acov, bool) \
+                                or not isinstance(_acov, (int, float)) \
+                                or not np.isfinite(float(_acov)) \
+                                or not (0 <= float(_acov) <= 1):
+                            _deg_reason = _deg_reason or 'attrs_coverage_invalid'
+                        elif float(_acov) < 1.0:
+                            _deg_reason = _deg_reason or f'attrs_coverage:{float(_acov)}'
+                            _coverages.append(float(_acov))
+                if _deg_reason:
+                    _skipped_degraded += 1
+                    continue
                 if result is None or 'returns' not in getattr(result, 'columns', []):
                     _skipped_empty += 1
                     continue
-                _raw = pd.to_numeric(result['returns'], errors='coerce')
+                _ret_col = result['returns']
+                if _ret_col.dtype == bool or (
+                        _ret_col.dtype == object and _ret_col.map(
+                            lambda v: isinstance(v, (bool, np.bool_))).any()):
+                    _skipped_bool += 1  # bool收益当+100%选best是假成功
+                    continue
+                _raw = pd.to_numeric(_ret_col, errors='coerce')
                 if len(_raw) == 0:
                     _skipped_empty += 1
                     continue
-                if not np.isfinite(_raw.values.astype(float)).all():
+                if not np.isfinite(_raw.values.astype(float)).all() \
+                        or (_raw.values.astype(float) < -1.0).any():
                     _skipped_nonfinite += 1
                     continue
                 _vals = _raw.values.astype(float)
@@ -1497,9 +1829,15 @@ class ProfessionalBacktestOptimizer:
             return {
                 # 任一跳过即partial/degraded,幸存者偏差不冒充完整
                 'degraded': (not performance_metrics or _skipped_empty > 0
-                             or _skipped_nonfinite > 0 or _skipped_failed > 0),
-                'partial': _skipped_empty > 0 or _skipped_nonfinite > 0 or _skipped_failed > 0,
+                             or _skipped_nonfinite > 0 or _skipped_failed > 0
+                             or _skipped_bool > 0 or _skipped_degraded > 0),
+                'partial': (_skipped_empty > 0 or _skipped_nonfinite > 0
+                            or _skipped_failed > 0 or _skipped_bool > 0
+                            or _skipped_degraded > 0),
+                'skipped_degraded': _skipped_degraded,
+                'coverage': (min(_coverages) if _coverages else None),
                 'skipped_failed': _skipped_failed,
+                'skipped_bool_returns': _skipped_bool,
                 'best_performance': performance_metrics[0] if performance_metrics else None,
                 'worst_performance': performance_metrics[-1] if performance_metrics else None,
                 'avg_sharpe': float(np.mean([m['sharpe_ratio'] for m in performance_metrics])) if performance_metrics else None,

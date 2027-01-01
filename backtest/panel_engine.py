@@ -367,8 +367,13 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
             mp = mark_price[i, j]
             if mp == mp and mp > 0.0 and mp != np.inf:
                 last_mark = mp
-            # R8: 停牌/缺失 bar 估值沿用上一有效价,不把持仓估成 0
-            equity[i, j] = cash + pos * last_mark
+            # R8: 停牌/缺失 bar 估值沿用上一有效价,不把持仓估成 0;
+            # 从未有有效 mark 且有持仓:估值未评估 NaN,不按 0 估值
+            # 交付有限假权益(与 stale 沿用上一有效价严格区分)
+            if pos != 0.0 and last_mark == 0.0:
+                equity[i, j] = np.nan
+            else:
+                equity[i, j] = cash + pos * last_mark
         trade_count[j] = trades
         fees_paid[j] = fees
         div_received[j] = divs
@@ -401,17 +406,35 @@ class PanelResult:
         """Mark-to-market final equity (open positions at last close,
         BEFORE terminal liquidation costs). Use performance() for the
         liquidation-adjusted figure."""
-        return self.equity[-1].copy() if len(self.equity) else np.zeros(len(self.codes))  # 副本防视图毒化
+        # 空 equity 未评估 NaN,不假零权益;副本防视图毒化
+        if not len(self.equity):
+            return np.full(len(self.codes), np.nan)
+        _out = self.equity[-1].astype(float).copy()
+        # 手工构造结果同样守门:有持仓但从未有效 mark(last_mark<=0/
+        # 非有限)末权益未评估 NaN,不交付按 0 估值的有限假值
+        try:
+            if self.last_mark is not None and len(self.positions):
+                _pos = np.asarray(self.positions[-1], dtype=float)
+                _lm = np.asarray(self.last_mark, dtype=float)
+                if len(_pos) == len(_out) and len(_lm) == len(_out):
+                    _bad = (_pos != 0) & ~(np.isfinite(_lm) & (_lm > 0))
+                    _out[_bad] = np.nan
+        except Exception:
+            _out[:] = np.nan
+        return _out
 
     def liquidation_equity(self) -> np.ndarray:
         """Final equity after force-liquidating open positions at the
         last mark with adverse slippage + full sell/cover fees
         (min commission, stamp tax, transfer fee). Mark-only final
         equity systematically overstates end-of-period wealth."""
-        mark_eq = self.final_equity.astype(float).copy()
         if self.cash_end is None or self.last_mark is None \
-                or len(self.positions) == 0:
-            return mark_eq
+                or len(self.positions) == 0 or len(self.equity) == 0 \
+                or len(np.atleast_1d(self.cash_end)) != len(self.codes) \
+                or len(np.atleast_1d(self.last_mark)) != len(self.codes):
+            # cash_end/last_mark 缺失:清算权益未评估 NaN,
+            # 不以 mark 权益冒充清算后权益(performance assessed=False)
+            return np.full(len(self.codes), np.nan)
         cm = self.cost_model or DEFAULT_COST_MODEL
         pos = self.positions[-1].astype(float)
         out = np.array(self.cash_end, dtype=float)
@@ -457,12 +480,20 @@ class PanelResult:
                            float(initial_capital))
         max_dd = np.where(np.isfinite(eq).all(axis=0), max_dd, np.nan)  # NaN权益回撤未评估不假0
         liq = self.liquidation_equity()
+        _final = self.final_equity  # 含从未有效mark有持仓→NaN守门
+        _warnings = list(self.warnings)
+        _no_mark = ~np.isfinite(_final) & np.isfinite(eq[-1])
+        if _no_mark.any() and not any(
+                'no_valid_mark_open_position' in str(_w) for _w in _warnings):
+            _warnings.append(
+                "no_valid_mark_open_position: "
+                f"{[str(self.codes[_j]) for _j in np.flatnonzero(_no_mark)[:20]]}")
         return {
-            "final_equity": eq[-1].copy(),
+            "final_equity": _final,
             "liquidation_equity": liq,
-            "liquidation_cost": eq[-1] - liq,
+            "liquidation_cost": _final - liq,
             "total_return": liq / initial_capital - 1.0,
-            "mark_total_return": eq[-1] / initial_capital - 1.0,
+            "mark_total_return": _final / initial_capital - 1.0,
             "max_drawdown": max_dd,
             "trade_count": self.trade_count.copy(),
             "fees_paid": self.fees_paid.copy(),
@@ -473,9 +504,9 @@ class PanelResult:
                              else self.div_tax_paid.copy()),
             "last_mark_age_bars": (None if self.last_mark_age_bars is None else self.last_mark_age_bars.copy()),
             "position_semantics": "all_in_all_out",  # 无部分平仓/加仓,分批策略勿用此引擎冒充
-            "warnings": list(self.warnings), "notes": list(getattr(self,"notes",())), "degraded": bool(self.warnings) or not np.isfinite(eq).all(),
-            "assessed": bool(np.isfinite(eq).all() and np.isfinite(liq).all()),
-            "assessed_columns": np.isfinite(eq).all(axis=0) & np.isfinite(liq),
+            "warnings": _warnings, "notes": list(getattr(self,"notes",())), "degraded": bool(_warnings) or not np.isfinite(eq).all() or not np.isfinite(_final).all(),
+            "assessed": bool(np.isfinite(eq).all() and np.isfinite(liq).all() and np.isfinite(_final).all()),
+            "assessed_columns": np.isfinite(eq).all(axis=0) & np.isfinite(liq) & np.isfinite(_final),
         }
 
 
@@ -653,6 +684,12 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     _stale = [str(codes[_j]) for _j in range(n) if _age[_j] > 20 and positions[-1, _j] != 0]
     if _stale:
         _warnings.append(f"stale_mark_over_20_bars_open_positions: {_stale[:20]}")
+    # 从未有效 mark 且末端有持仓:与 stale(有过有效价沿用)区分,
+    # equity 已置 NaN,此处显式披露 degraded 原因
+    _no_mark = [str(codes[_j]) for _j in range(n)
+                if last_mark[_j] == 0 and positions[-1, _j] != 0]
+    if _no_mark:
+        _warnings.append(f"no_valid_mark_open_position: {_no_mark[:20]}")
     return PanelResult(equity=equity, positions=positions, last_mark_age_bars=_age,
                        trade_count=trade_count, fees_paid=fees_paid,
                        div_received=div_received, codes=list(codes),
@@ -706,6 +743,12 @@ def ema_cross_signals(close: np.ndarray, fast: int = 12,
     """
     if isinstance(fast,bool) or isinstance(slow,bool) or int(fast)!=fast or int(slow)!=slow or fast <= 0 or slow <= 0 or fast >= slow:
         raise ValueError("EMA fast/slow must be positive ints with fast<slow")
+    _raw = np.asarray(close)
+    if _raw.ndim != 2:
+        raise ValueError(f"ema_cross_signals close须2D panel,收到{_raw.ndim}D")
+    if _raw.dtype == bool or (_raw.dtype == object and any(
+            isinstance(v, (bool, np.bool_)) for v in _raw.flat)):
+        raise ValueError("ema_cross_signals close bool矩阵拒绝冒充价格")
     close = np.ascontiguousarray(close, dtype=np.float64)
     signals = np.zeros_like(close)
     if close.size:

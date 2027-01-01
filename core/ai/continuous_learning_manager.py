@@ -595,6 +595,18 @@ class ModelVersionManager:
             logger.error(f"添加模型版本失败: {e}")
             return False
 
+    def remove_version(self, version: ModelVersion) -> bool:
+        """摘除登记(原子替换失败回滚用);落盘失败恢复登记返False。"""
+        with self._lock:
+            _lst = self.versions.get(version.model_id, [])
+            if version not in _lst:
+                return False
+            _lst.remove(version)
+            if not self._save_versions():
+                _lst.append(version)
+                return False
+            return True
+
     def get_active_version(self, model_id: str) -> Optional[ModelVersion]:
         """获取活跃版本"""
         if model_id not in self.versions:
@@ -819,6 +831,15 @@ class ContinuousLearningManager:
                 self.scheduler_thread.join(timeout=5)
             if self.scheduler_thread and self.scheduler_thread.is_alive():
                 logger.error("持续学习调度线程未真停"); return False
+            # 清排队残留:stop后start不跑陈旧任务
+            _cleared=0
+            while True:
+                try:
+                    _p,_s,_t=self.learning_tasks.get_nowait()
+                    _t.status='cancelled'; _cleared+=1
+                except Exception:
+                    break
+            self.last_stop_cleared=_cleared
             self.task_executor.shutdown(wait=True)
             logger.info("持续学习服务已停止"); return True
         except Exception as e:
@@ -877,6 +898,12 @@ class ContinuousLearningManager:
                 logger.warning("priority须1..5整数,拒绝触发"); return ""
             if config is not None and not isinstance(config,dict):
                 logger.warning("config须dict,拒绝触发"); return ""
+            if not isinstance(model_id,str) or not model_id.strip() or len(model_id)>128:
+                logger.warning("model_id须非空字符串,拒绝触发"); return ""
+            if not isinstance(trigger,LearningTrigger):
+                logger.warning(f"trigger须LearningTrigger枚举,拒绝入队: {trigger!r}"); return ""
+            if not isinstance(learning_mode,LearningMode):
+                logger.warning(f"learning_mode须LearningMode枚举,拒绝入队: {learning_mode!r}"); return "" 
             config=__import__('copy').deepcopy(config or {})
             # 同model已有活跃/排队任务去重
             _queued=[t for _,_,t in list(getattr(self.learning_tasks,'queue',[]))] if hasattr(self.learning_tasks,'queue') else []
@@ -1069,9 +1096,24 @@ class ContinuousLearningManager:
                 raise ValueError('model_id路径身份非法')
             if not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', str(metrics.version)) or '..' in str(metrics.version):
                 raise ValueError('version路径身份非法')
+            # 先身份/重复校验再写任何文件:错票metrics/重复版本不得覆写旧模型文件
+            if getattr(metrics, 'model_id', None) != task.model_id:
+                logger.error(f"新版本身份不一致拒绝: task={task.model_id} metrics={getattr(metrics,'model_id',None)}")
+                return
+            for _rk in ('model_id', 'version'):
+                if _rk in result and str(result[_rk]) != str(getattr(task, 'model_id', None) if _rk == 'model_id' else metrics.version):
+                    logger.error(f"新版本result身份不一致拒绝: {_rk}={result[_rk]!r}")
+                    return
+            if any(v.version == metrics.version
+                   for v in self.version_manager.versions.get(task.model_id, [])):
+                logger.error(f"重复版本拒绝覆写: {task.model_id} v{metrics.version}")
+                return
             model_dir = Path(self.storage_path) / "models" / task.model_id
-            model_dir.mkdir(parents=True, exist_ok=True)
             model_file = model_dir / f"model_{metrics.version}.pkl"
+            if model_file.exists():
+                logger.error(f"版本文件已存在拒绝覆写(孤儿/重复): {model_file}")
+                return
+            model_dir.mkdir(parents=True, exist_ok=True)
 
             _model_obj=result.get('model') or result.get('model_obj')
             model_data = {
@@ -1087,8 +1129,15 @@ class ContinuousLearningManager:
             if _model_obj is None:
                 logger.warning(f"持续学习版本无模型本体,仅元数据不可激活: {task.model_id}")
 
-            with open(model_file, 'wb') as f:
-                pickle.dump(model_data, f)
+            # 临时文件写:登记成功后原子替换,任一步失败删临时不留半成品冒充版本
+            import os as _os, uuid as _uuid
+            _tmp_file = model_dir / f".model_{metrics.version}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(_tmp_file, 'wb') as f:
+                    pickle.dump(model_data, f)
+            except Exception:
+                _tmp_file.unlink(missing_ok=True)
+                raise
 
             # 创建版本记录
             version = ModelVersion(
@@ -1106,9 +1155,17 @@ class ContinuousLearningManager:
                 is_baseline=False
             )
 
-            # 添加版本
+            # 添加版本:登记成功才原子替换到正式文件;登记失败删临时
             if not self.version_manager.add_version(version):
+                _tmp_file.unlink(missing_ok=True)
                 logger.error(f"新版本落盘失败,不激活: {task.model_id} v{metrics.version}")
+                return
+            try:
+                _tmp_file.replace(model_file)
+            except Exception as _re:
+                _tmp_file.unlink(missing_ok=True)
+                self.version_manager.remove_version(version)
+                logger.error(f"新版本原子替换失败已回滚登记: {task.model_id} v{metrics.version}: {_re}")
                 return
 
             # 自动激活门:默认开去留待主人决策,但激活前必须过证据门——

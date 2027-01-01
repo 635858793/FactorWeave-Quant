@@ -594,7 +594,7 @@ class JITOptimizer:
             return None  # 故障与发现0个区分
 
 # 优化的回测核心函数
-@njit(cache=True, fastmath=True, parallel=False)  # 序列依赖，不能并行
+@njit(cache=True, parallel=False)  # 序列依赖不能并行;不用fastmath:其有限性假设击穿isfinite守门(NaN价假成交/Inf价假0收益)
 def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                             initial_capital: float, position_size: float,
                             commission_pct: float = DEFAULT_COST_MODEL.commission_pct,
@@ -624,15 +624,15 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
     if (not np.isfinite(lot_size) or lot_size <= 0 or not np.isfinite(lot_step) or lot_step <= 0):
         return (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64),
                 np.zeros(0, dtype=np.float64))
+    if n == 0 or len(signals) != n:  # 长度先于索引,短信号不得越界/静默空结果
+        return (np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64))
     for _i in range(n):
         if not np.isfinite(prices[_i]) or prices[_i] <= 0 or not np.isfinite(signals[_i]) \
                 or (signals[_i] != -1.0 and signals[_i] != 0.0 and signals[_i] != 1.0):
             return (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64),
                     np.zeros(0, dtype=np.float64))
-    if n == 0 or len(signals) != n:
-        return (np.zeros(0, dtype=np.float64),
-                np.zeros(0, dtype=np.float64),
-                np.zeros(0, dtype=np.float64))
     positions = np.zeros(n, dtype=np.float64)
     capital = np.zeros(n, dtype=np.float64)
     returns = np.zeros(n, dtype=np.float64)
@@ -689,50 +689,98 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
             returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
     return positions, capital, returns
 
+_optimized_backtest_core_njit = optimized_backtest_core
+
 # 并行优化的风险指标计算
-@njit(cache=True, fastmath=True)
+@njit(cache=True)  # 不用fastmath:isfinite守门是承重的
 def calculate_sharpe_ratio_jit(returns: np.ndarray, risk_free_rate: float = 0.02) -> float:
     """计算夏普比率（JIT优化）"""
     n = len(returns)
-    if n < 2:
+    if n < 2 or not np.isfinite(risk_free_rate):
         return np.nan  # undefined, not a measured zero
-    mean_return = np.mean(returns)
-    # Sample std (ddof=1), matching core.risk_metrics.sharpe_ratio.
-    var = np.sum((returns - mean_return) ** 2) / (n - 1)
-    std_return = np.sqrt(var)
+    for _i in range(n):  # 收益域:有限且单期>=-1,非法整组未评估
+        if not np.isfinite(returns[_i]) or returns[_i] < -1.0:
+            return np.nan
+    _scale = 0.0
+    for _i in range(n):
+        _a = returns[_i] if returns[_i] >= 0 else -returns[_i]
+        if _a > _scale:
+            _scale = _a
+    if _scale == 0.0:
+        return np.nan
+    _mean_s = 0.0
+    for _i in range(n):
+        _mean_s += returns[_i] / _scale
+    _mean_s /= n
+    _var_s = 0.0
+    for _i in range(n):
+        _d = returns[_i] / _scale - _mean_s
+        _var_s += _d * _d
+    _var_s /= (n - 1)  # Sample std (ddof=1), matching risk_metrics
+    std_return = np.sqrt(_var_s)
     if std_return < 1e-12:
         return np.nan  # zero-variance Sharpe undefined
-    excess_mean = mean_return - risk_free_rate / 252.0
-    return excess_mean / std_return * np.sqrt(252.0)
+    excess_mean = _mean_s - (risk_free_rate / 252.0) / _scale
+    _out = excess_mean / std_return * np.sqrt(252.0)
+    return _out if np.isfinite(_out) else np.nan
 
-@njit(cache=True, fastmath=True)
+_calculate_sharpe_ratio_jit_njit = calculate_sharpe_ratio_jit
+
+@njit(cache=True)  # 不用fastmath:isfinite守门是承重的
 def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
     """计算最大回撤（JIT优化）"""
     if len(returns) == 0:
         return np.nan
+    for _i in range(len(returns)):  # 单期<-100%回撤>1是坏数据
+        if not np.isfinite(returns[_i]) or returns[_i] < -1.0:
+            return np.nan
 
-    cumulative = np.cumprod(1 + returns)
+    # 对数权益防cumprod溢出inf/inf;峰值种子1.0(log 0)
+    _log_eq = 0.0
+    _log_peak = 0.0
+    _worst = 0.0
+    for i in range(len(returns)):
+        if returns[i] == -1.0:
+            return 1.0  # 权益归零,最大回撤100%
+        _log_eq += np.log1p(returns[i])
+        if _log_eq > _log_peak:
+            _log_peak = _log_eq
+        _dd = np.expm1(_log_eq - _log_peak) if _log_eq < _log_peak else 0.0
+        if _dd < _worst:
+            _worst = _dd
+    return -_worst + 0.0  # positive fraction, mirrors core.risk_metrics
 
-    # Peak seeded with starting equity 1.0: a first-bar loss is a real
-    # drawdown (was 0). Mirrors core.risk_metrics.max_drawdown.
-    running_max = np.zeros_like(cumulative)
-    running_max[0] = max(1.0, cumulative[0])
-    for i in range(1, len(cumulative)):
-        running_max[i] = max(running_max[i-1], cumulative[i])
+_calculate_max_drawdown_jit_njit = calculate_max_drawdown_jit
 
-    drawdown = (cumulative - running_max) / running_max
-
-    return -np.min(drawdown)  # positive fraction, mirrors core.risk_metrics
-
-@njit(cache=True, fastmath=True)
+@njit(cache=True)  # 不用fastmath:isfinite守门是承重的
 def calculate_volatility_jit(returns: np.ndarray) -> float:
     """计算波动率（JIT优化）"""
     n = len(returns)
     if n < 2:
         return np.nan  # undefined, not a measured zero
-    mean_return = np.mean(returns)
-    var = np.sum((returns - mean_return) ** 2) / (n - 1)  # ddof=1
-    return np.sqrt(var) * np.sqrt(252.0)
+    for _i in range(n):
+        if not np.isfinite(returns[_i]) or returns[_i] < -1.0:
+            return np.nan
+    _scale = 0.0
+    for _i in range(n):
+        _a = returns[_i] if returns[_i] >= 0 else -returns[_i]
+        if _a > _scale:
+            _scale = _a
+    if _scale == 0.0:
+        return 0.0
+    _mean_s = 0.0
+    for _i in range(n):
+        _mean_s += returns[_i] / _scale
+    _mean_s /= n
+    _var_s = 0.0
+    for _i in range(n):
+        _d = returns[_i] / _scale - _mean_s
+        _var_s += _d * _d
+    _var_s /= (n - 1)  # ddof=1
+    _out = np.sqrt(_var_s) * _scale * np.sqrt(252.0)
+    return _out if np.isfinite(_out) else np.nan
+
+_calculate_volatility_jit_njit = calculate_volatility_jit
 
 # 技术指标函数
 @njit(cache=True)
@@ -747,20 +795,22 @@ def moving_average_jit(prices: np.ndarray, window: int) -> np.ndarray:
     bad = 0
     for i in range(n):
         v = prices[i]
-        if np.isnan(v) or np.isinf(v):
+        if np.isnan(v) or np.isinf(v) or v < 0:
             bad += 1
         else:
             running += v
         out = i - window
         if out >= 0:
             ov = prices[out]
-            if np.isnan(ov) or np.isinf(ov):
+            if np.isnan(ov) or np.isinf(ov) or ov < 0:
                 bad -= 1
             else:
                 running -= ov
         if i >= window - 1 and bad == 0:
             ma[i] = running / window
     return ma
+
+_moving_average_jit_njit = moving_average_jit
 
 @njit(cache=True)
 def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
@@ -773,7 +823,7 @@ def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
     # bad前缀计数判窗O(1)
     bad_pref = np.zeros(n + 1, dtype=np.int64)
     for i in range(n):
-        bad_pref[i + 1] = bad_pref[i] + (1 if (np.isnan(prices[i]) or np.isinf(prices[i])) else 0)
+        bad_pref[i + 1] = bad_pref[i] + (1 if (np.isnan(prices[i]) or np.isinf(prices[i]) or prices[i] < 0) else 0)
     avg_gain = 0.0
     avg_loss = 0.0
     seed = 0
@@ -803,7 +853,9 @@ def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
             rsi[i] = 100.0 - (100.0 / (1.0 + rs))
     return rsi
 
-@njit(cache=True, fastmath=True, parallel=True)
+_rsi_jit_njit = rsi_jit
+
+@njit(cache=True, parallel=True)  # 不用fastmath:isfinite守门是承重的
 def batch_calculate_metrics(returns_matrix: np.ndarray) -> np.ndarray:
     """批量计算多个策略的指标（JIT优化）"""
     n_strategies, n_periods = returns_matrix.shape
@@ -813,20 +865,144 @@ def batch_calculate_metrics(returns_matrix: np.ndarray) -> np.ndarray:
 
     for i in prange(n_strategies):
         returns = returns_matrix[i, :]
+        _bad = False
+        for _k in range(len(returns)):
+            if not np.isfinite(returns[_k]) or returns[_k] < -1.0:
+                _bad = True
+                break
+        if _bad:
+            continue  # 整行未评估NaN,总收益不以坏行复利交付
 
         # Sharpe比率
-        metrics[i, 0] = calculate_sharpe_ratio_jit(returns)
+        metrics[i, 0] = _calculate_sharpe_ratio_jit_njit(returns)
 
         # 最大回撤
-        metrics[i, 1] = calculate_max_drawdown_jit(returns)
+        metrics[i, 1] = _calculate_max_drawdown_jit_njit(returns)
 
         # 波动率
-        metrics[i, 2] = calculate_volatility_jit(returns)
+        metrics[i, 2] = _calculate_volatility_jit_njit(returns)
 
-        # 总收益率
-        metrics[i, 3] = np.prod(1 + returns) - 1
+        # 总收益率:对数复利防溢出inf,非有限整行未评估由包装层清行
+        _log_g = 0.0
+        _wiped = False
+        for _k in range(len(returns)):
+            if returns[_k] == -1.0:
+                _wiped = True
+                break
+            _log_g += np.log1p(returns[_k])
+        metrics[i, 3] = -1.0 if _wiped else (
+            np.expm1(_log_g) if _log_g < 709.0 else np.inf)
 
     return metrics
+
+_batch_calculate_metrics_njit = batch_calculate_metrics
+
+# ---- Python 入口/出口门(iter199):njit 前校验一维/长度/dtype/有限,
+# bool/object/字符串不得强转成价格/信号成交;指标非有限整行未评估。
+# 上方 njit 原名定义保留(源码抽取测试),此处同名包装层覆盖对外入口。
+def _jit_1d(values, name):
+    _arr = np.asarray(values)
+    if _arr.dtype == object or _arr.dtype.kind in 'bUSc':
+        raise ValueError(f'{name} dtype非法拒绝强转: {_arr.dtype}')
+    if _arr.ndim != 1:
+        raise ValueError(f'{name} 须一维: ndim={_arr.ndim}')
+    return np.asarray(_arr, dtype=np.float64)
+
+
+def _jit_window(window):
+    if isinstance(window, bool) or type(window).__name__ == 'bool_' \
+            or not isinstance(window, (int, np.integer)):
+        raise ValueError(f'window须正整数: {window!r}')
+    return int(window)
+
+
+def optimized_backtest_core(prices, signals, initial_capital, position_size,
+                            commission_pct=DEFAULT_COST_MODEL.commission_pct,
+                            slippage_pct=DEFAULT_COST_MODEL.slippage_pct,
+                            min_commission=DEFAULT_COST_MODEL.min_commission,
+                            stamp_tax_pct=DEFAULT_COST_MODEL.stamp_tax_pct,
+                            transfer_fee_pct=DEFAULT_COST_MODEL.transfer_fee_pct,
+                            allow_short=DEFAULT_COST_MODEL.allow_short,
+                            lot_size=float(DEFAULT_COST_MODEL.lot_size),
+                            lot_step=float(DEFAULT_COST_MODEL.lot_size)):
+    _p = _jit_1d(prices, 'prices')
+    _s = _jit_1d(signals, 'signals')
+    if len(_p) != len(_s):
+        raise ValueError(f'prices/signals长度不一致拒绝静默空结果: {len(_p)} vs {len(_s)}')
+    if len(_p) and (not np.isfinite(_p).all() or (_p <= 0).any()):
+        raise ValueError('prices须有限正数,坏价拒绝成交')
+    if len(_s) and (not np.isfinite(_s).all()
+                    or not np.isin(_s, (-1.0, 0.0, 1.0)).all()):
+        raise ValueError('signals须精确-1/0/1,分数/坏信号拒绝成交')
+    for _v in (initial_capital, position_size, commission_pct, slippage_pct,
+               min_commission, stamp_tax_pct, transfer_fee_pct, lot_size, lot_step):
+        if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                or not isinstance(_v, (int, float, np.integer, np.floating)):
+            raise ValueError(f'回测标量参数类型非法拒绝bool/字符串强转: {_v!r}')
+    if not isinstance(allow_short, (bool, np.bool_)):
+        raise ValueError(f'allow_short须bool: {allow_short!r}')
+    _out = _optimized_backtest_core_njit(
+        _p, _s, float(initial_capital), float(position_size),
+        float(commission_pct), float(slippage_pct), float(min_commission),
+        float(stamp_tax_pct), float(transfer_fee_pct), bool(allow_short),
+        float(lot_size), float(lot_step))
+    if len(_out[0]) and not all(np.isfinite(_a).all() for _a in _out):
+        raise ValueError('回测核心输出非有限(溢出),拒绝交付假结果')
+    return _out
+
+
+def calculate_sharpe_ratio_jit(returns, risk_free_rate=0.02):
+    _r = _jit_1d(returns, 'returns')
+    if isinstance(risk_free_rate, bool) or type(risk_free_rate).__name__ == 'bool_' \
+            or not isinstance(risk_free_rate, (int, float, np.integer, np.floating)):
+        raise ValueError(f'risk_free_rate类型非法: {risk_free_rate!r}')
+    _v = float(_calculate_sharpe_ratio_jit_njit(_r, float(risk_free_rate)))
+    return _v if np.isfinite(_v) else float('nan')
+
+
+def calculate_max_drawdown_jit(returns):
+    _v = float(_calculate_max_drawdown_jit_njit(_jit_1d(returns, 'returns')))
+    return _v if np.isfinite(_v) else float('nan')
+
+
+def calculate_volatility_jit(returns):
+    _v = float(_calculate_volatility_jit_njit(_jit_1d(returns, 'returns')))
+    return _v if np.isfinite(_v) else float('nan')
+
+
+def moving_average_jit(prices, window):
+    _p = _jit_1d(prices, 'prices').copy()
+    _w = _jit_window(window)
+    _finite = np.isfinite(_p) & (_p > 0)
+    _scale = float(np.max(_p[_finite])) if _finite.any() else 1.0
+    if _scale > 1e150:  # 尺度归一防滑动和溢出inf假均线
+        _out = _moving_average_jit_njit(_p / _scale, _w) * _scale
+    else:
+        _out = _moving_average_jit_njit(_p, _w)
+    return np.where(np.isfinite(_out), _out, np.nan)
+
+
+def rsi_jit(prices, window=14):
+    _p = _jit_1d(prices, 'prices')
+    _out = _rsi_jit_njit(_p, _jit_window(window))
+    return np.where(np.isfinite(_out), _out, np.nan)
+
+
+def batch_calculate_metrics(returns_matrix):
+    _m = np.asarray(returns_matrix)
+    if _m.dtype == object or _m.dtype.kind in 'bUSc':
+        raise ValueError(f'returns_matrix dtype非法拒绝强转: {_m.dtype}')
+    if _m.ndim != 2:
+        raise ValueError(f'returns_matrix须二维: ndim={_m.ndim}')
+    _out = np.asarray(_batch_calculate_metrics_njit(
+        np.asarray(_m, dtype=np.float64)), dtype=np.float64)
+    # 出口有限性门:任一指标NaN/inf(溢出/零方差/坏行)整行未评估,
+    # 不得其余指标冒充完整行交付
+    _bad_rows = ~np.isfinite(_out).all(axis=1) if _out.size else np.zeros(0, dtype=bool)
+    if _bad_rows.any():
+        _out[_bad_rows] = np.nan
+    return _out
+
 
 # 全局JIT优化器实例
 jit_optimizer = JITOptimizer()

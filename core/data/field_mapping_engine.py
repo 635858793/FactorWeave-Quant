@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Any, Tuple, Set
 from dataclasses import dataclass, field
 from enum import Enum
 import difflib
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal
 
 from ..plugin_types import DataType
@@ -206,10 +206,16 @@ class FieldTypeDetector:
         return FieldType.STRING
 
     def _is_date_like(self, sample_values: pd.Series) -> bool:
-        """检查是否为日期类型"""
+        """检查是否为日期类型;整数20200101是数值不是日期(pd.to_datetime按ns误判)。"""
         try:
-            # 尝试转换为日期
-            pd.to_datetime(sample_values.head(10))
+            if getattr(sample_values.dtype, 'kind', '') in 'biufc':
+                return False
+            vals = sample_values.head(10)
+            if all(isinstance(v, (datetime, date)) for v in vals):
+                return True
+            if not all(isinstance(v, str) for v in vals):
+                return False
+            pd.to_datetime(vals)
             return True
         except Exception:
             return False
@@ -265,7 +271,8 @@ class FieldMappingEngine:
         """
         self.logger = logger.bind(module=self.__class__.__name__)
         # 基础映射规则
-        self.base_mappings = field_mappings or {}
+        import copy as _copy
+        self.base_mappings = _copy.deepcopy(field_mappings) if field_mappings else {}
 
         # 自定义映射规则
         self.custom_rules: Dict[DataType, List[FieldMappingRule]] = {}
@@ -283,30 +290,30 @@ class FieldMappingEngine:
             "exact_matches": 0,
             "fuzzy_matches": 0,
             "inferred_matches": 0,
-            "failed_matches": 0
+            "failed_matches": 0,
+            "conflict_matches": 0,
+            "custom_matches": 0
         }
 
     def add_custom_mapping(self, data_type: DataType, mappings: Dict[str, List[str]]):
-        """
-        添加自定义映射规则
-
-        Args:
-            data_type: 数据类型
-            mappings: 映射规则字典 {target_field: [source_patterns]}
-        """
-        if data_type not in self.custom_rules:
-            self.custom_rules[data_type] = []
-
+        """添加/更新自定义规则:同target替换旧规则,新规则优先于旧规则。"""
+        if not isinstance(mappings, dict) or not mappings:
+            raise ValueError("自定义映射须为非空dict")
+        rules = self.custom_rules.setdefault(data_type, [])
         for target_field, source_patterns in mappings.items():
-            rule = FieldMappingRule(
-                source_patterns=source_patterns,
-                target_field=target_field,
-                field_type=FieldType.STRING,  # 默认类型，后续可以推断
-                priority=100  # 自定义规则优先级较高
-            )
-            self.custom_rules[data_type].append(rule)
-
-        self.logger.info(f"添加了 {len(mappings)} 个自定义映射规则到 {data_type}")
+            if not isinstance(target_field, str) or not target_field.strip():
+                raise ValueError(f"target_field非法: {target_field!r}")
+            patterns = [source_patterns] if isinstance(source_patterns, str) else list(source_patterns or [])
+            if not patterns:
+                raise ValueError(f"源模式为空: {target_field}")
+            for pat in patterns:
+                re.compile(pat)  # 非法正则当场拒绝,不留到映射时崩
+            rules[:] = [r for r in rules if r.target_field != target_field]
+            rules.insert(0, FieldMappingRule(
+                source_patterns=patterns, target_field=target_field,
+                field_type=FieldType.STRING, priority=100))
+        self._mapping_cache.clear()
+        self.logger.info(f"添加/更新了 {len(mappings)} 个自定义映射规则到 {data_type}")
 
     def map_fields(self, raw_data: pd.DataFrame, data_type: DataType) -> pd.DataFrame:
         """
@@ -328,6 +335,12 @@ class FieldMappingEngine:
 
         mapped_data = raw_data.copy()
         mapping_results = []
+        conflicts = []
+        _dup_cols = [c for c in dict.fromkeys(raw_data.columns)
+                     if list(raw_data.columns).count(c) > 1]
+        for _c in _dup_cols:
+            conflicts.append({'source_field': str(_c), 'target_field': str(_c),
+                              'reason': 'duplicate_source_column'})
 
         # 获取映射规则
         base_mapping = self.base_mappings.get(data_type, {})
@@ -354,18 +367,25 @@ class FieldMappingEngine:
                         f"字段映射冲突: {result.source_field} -> {result.target_field} "
                         f"目标列已存在, 保留原列名以规避重复列"
                     )
+                    result.validation_passed = False
+                    result.error_message = 'mapping_conflict_target_exists'
+                    conflicts.append({'source_field': result.source_field,
+                                      'target_field': result.target_field,
+                                      'reason': 'target_exists'})
                     continue
                 mapped_data = mapped_data.rename(columns={result.source_field: result.target_field})
 
         # 更新统计信息
         self._update_stats(mapping_results)
 
-        # 验证映射结果
-        validation_passed = self.validate_mapping_result(mapped_data, data_type)
+        # 验证映射结果(冲突即不通过,不报覆盖率100%假成功)
+        validation_passed = self.validate_mapping_result(mapped_data, data_type) and not conflicts
 
         self.logger.info(f"字段映射完成，映射后字段数: {len(mapped_data.columns)}, 验证通过: {validation_passed}")
         mapped_data.attrs=dict(getattr(mapped_data,'attrs',{}) or {})
         mapped_data.attrs['validation_passed']=bool(validation_passed)
+        mapped_data.attrs['mapping_conflicts']=conflicts
+        mapped_data.attrs['mapping_conflict_count']=len(conflicts)
         if not validation_passed:
             mapped_data.attrs['degraded']=True
         return mapped_data
@@ -527,6 +547,12 @@ class FieldMappingEngine:
             验证是否通过
         """
         try:
+            if mapped_data is None or len(mapped_data) == 0 or len(mapped_data.columns) == 0:
+                self.logger.warning("映射结果为空,验证不通过")
+                return False
+            if data_type not in self._required_fields_map():
+                self.logger.warning(f"数据类型未覆盖验证规则,未知不放行: {data_type}")
+                return False
             # 基本验证：检查必需字段
             required_fields = self._get_required_fields(data_type)
             missing_fields = set(required_fields) - set(mapped_data.columns)
@@ -543,6 +569,8 @@ class FieldMappingEngine:
                 self.logger.warning(f"存在重复列: {duplicate_fields}")
                 return False
 
+            if not self._validate_ohlc_time_identity(mapped_data):
+                return False
             # 数据类型验证
             for column in mapped_data.columns:
                 if not self._validate_column_data(mapped_data[column], column):
@@ -555,16 +583,62 @@ class FieldMappingEngine:
             self.logger.error(f"映射结果验证失败: {e}")
             return False
 
-    def _get_required_fields(self, data_type: DataType) -> List[str]:
-        """获取必需字段列表"""
-        required_fields_map = {
+    @staticmethod
+    def _required_fields_map():
+        return {
             DataType.HISTORICAL_KLINE: ['open', 'high', 'low', 'close', 'volume'],
             DataType.REAL_TIME_QUOTE: ['current_price', 'volume'],
             DataType.FINANCIAL_STATEMENT: ['symbol', 'report_date', 'report_type'],
             DataType.MACRO_ECONOMIC: ['indicator_code', 'value', 'data_date']
         }
 
-        return required_fields_map.get(data_type, [])
+    def _get_required_fields(self, data_type: DataType) -> List[str]:
+        """获取必需字段列表;未覆盖类型返[]由validate显式拒绝。"""
+        return self._required_fields_map().get(data_type, [])
+
+    def _validate_ohlc_time_identity(self, df: pd.DataFrame) -> bool:
+        cols = set(df.columns)
+        if {'high', 'low'}.issubset(cols):
+            high = pd.to_numeric(df['high'], errors='coerce')
+            low = pd.to_numeric(df['low'], errors='coerce')
+            both = high.notna() & low.notna()
+            if bool((high[both] < low[both]).any()):
+                self.logger.warning("high<low,OHLC不一致")
+                return False
+            for col in ('open', 'close'):
+                if col in cols:
+                    vals = pd.to_numeric(df[col], errors='coerce')
+                    m = both & vals.notna()
+                    if bool((vals[m] > high[m]).any()) or bool((vals[m] < low[m]).any()):
+                        self.logger.warning(f"{col}超出[low,high],OHLC不一致")
+                        return False
+        for col in ('datetime', 'date', 'time', 'timestamp', 'report_date', 'data_date'):
+            if col in cols:
+                parsed = pd.to_datetime(df[col], errors='coerce')
+                if parsed.notna().any():
+                    try:
+                        vals = parsed.dropna()
+                        if getattr(vals.dtype, 'tz', None) is not None:
+                            vals = vals.dt.tz_localize(None)
+                        if bool((vals > pd.Timestamp(datetime.now() + timedelta(days=1))).any()):
+                            self.logger.warning(f"{col}含未来时间,拒绝")
+                            return False
+                    except Exception:
+                        return False
+        if 'symbol' in cols and 'code' in cols:
+            a = df['symbol'].astype(str).str.strip().str.upper()
+            b = df['code'].astype(str).str.strip().str.upper()
+            mask = df['symbol'].notna() & df['code'].notna()
+            if bool((a[mask] != b[mask]).any()):
+                self.logger.warning("symbol与code身份冲突")
+                return False
+        for col in ('symbol', 'code'):
+            if col in cols:
+                vals = df[col].dropna().astype(str).str.strip()
+                if bool(vals.str.lower().isin(['nan', 'none', 'null', '']).any()):
+                    self.logger.warning(f"{col}含非法身份值")
+                    return False
+        return True
 
     def _validate_column_data(self, column_data: pd.Series, column_name: str) -> bool:
         """验证列数据"""
@@ -617,7 +691,10 @@ class FieldMappingEngine:
         self.stats["total_mappings"] += len(mapping_results)
 
         for result in mapping_results:
-            if result.match_type == "exact":
+            if not getattr(result, 'validation_passed', True):
+                self.stats["conflict_matches"] = self.stats.get("conflict_matches", 0) + 1
+                self.stats["failed_matches"] += 1
+            elif result.match_type == "exact":
                 self.stats["exact_matches"] += 1
             elif result.match_type == "fuzzy":
                 self.stats["fuzzy_matches"] += 1
@@ -634,8 +711,11 @@ class FieldMappingEngine:
         if stats["total_mappings"] > 0:
             stats["exact_match_rate"] = stats["exact_matches"] / stats["total_mappings"]
             stats["fuzzy_match_rate"] = stats["fuzzy_matches"] / stats["total_mappings"]
-            stats["mapping_coverage"] = (stats["exact_matches"] + stats["fuzzy_matches"] + stats.get("custom_matches", 0)) / stats["total_mappings"]  # 已应用覆盖率,非成功率;inferred未应用不计
-
+            stats["mapping_coverage"] = (stats["exact_matches"] + stats["fuzzy_matches"] + stats.get("custom_matches", 0)) / stats["total_mappings"]
+        else:
+            stats["exact_match_rate"] = None
+            stats["fuzzy_match_rate"] = None
+            stats["mapping_coverage"] = None
         return stats
 
     def clear_cache(self):

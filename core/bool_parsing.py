@@ -97,8 +97,84 @@ def receipt_delivered(receipt) -> bool:
 
 _OK_STATUSES = ('ok', 'success', 'succeeded', 'done', 'completed', 'active',
                 'healthy', 'registered', 'started', 'running')
+# 与 success/ok=True 并存时可接受的正向 status(单独出现仍只认 _OK_STATUSES,
+# 防把 ready/sent 等弱状态单独冒充成功;未知/pending/failed 一律冲突拒绝)
+_OK_STATUSES_CROSS = _OK_STATUSES + (
+    'complete', 'ready', 'sent', 'loaded', 'initialized', 'available',
+    'valid', 'resolved', 'imported', 'evaluated', 'booked', 'filled',
+    'created', 'updated', 'deleted', 'saved', 'persisted', 'applied',
+    'accepted', 'passed', 'pass', 'up', 'online', 'connected', 'enabled',
+    'true', '1')
 _FAIL_STRINGS = ('false', '0', 'failed', 'failure', 'error', 'fail', 'unhealthy',
-                 'degraded', 'unavailable', 'cancelled', 'canceled', 'timeout')
+                 'degraded', 'unavailable', 'cancelled', 'canceled', 'timeout',
+                 'pending', 'queued', 'processing', 'in_progress', 'submitted',
+                 'unknown', 'partial', 'stale', 'reconciliation_required')
+# 负向标记:非空/strict真即失败(error_code=500/failed='boom'/stale=True
+# 不得被 success=True 或 payload_ok 洗白);0/''/'false'/False/None 为无错
+_NEGATIVE_KEYS = ('error', 'errors', 'error_code', 'error_message',
+                  'failed', 'failure', 'reconciliation_required', 'stale')
+_MARKER_KEYS = ('success', 'ok', 'status', 'degraded', 'partial') + _NEGATIVE_KEYS
+
+
+def _negative_marker_bad(value) -> bool:
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ('', 'false', '0', 'none', 'null', 'no')
+    _num = _as_number(value)
+    if _num is not None:
+        return _num != 0
+    if isinstance(value, (int, float)):
+        import math as _math
+        return not _math.isfinite(value) or value != 0
+    from decimal import Decimal as _Decimal
+    if isinstance(value, _Decimal):
+        return not value.is_finite() or value != 0
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return len(value) > 0
+    return True  # 未知非空形态 fail-closed
+
+
+def _markers_verdict(get, present):
+    """success/ok/status/error/errors/degraded/partial 全部出现标记互核。
+
+    返回 True=有标记且一致成功, False=任一标记失败/冲突/歧义,
+    None=无任何标记(由 payload_ok 口径决定)。
+    """
+    if not any(present(_k) for _k in _MARKER_KEYS):
+        return None
+    for _k in _NEGATIVE_KEYS:
+        if present(_k) and _negative_marker_bad(get(_k)):
+            return False
+    for _k in ('degraded', 'partial'):
+        if present(_k):
+            _v = get(_k)
+            if _v is None:
+                continue  # 与 error=None 同口径:未声明降级
+            if not is_valid_bool_value(_v) or strict_bool(_v):
+                return False  # 降级/部分完成/歧义值不得冒充完整成功
+    _bool_seen = False
+    for _k in ('success', 'ok'):
+        if present(_k):
+            _bool_seen = True
+            _v = get(_k)
+            if not is_valid_bool_value(_v) or not strict_bool(_v):
+                return False
+    if present('status'):
+        _v = get('status')
+        _v = getattr(_v, 'value', _v)  # 枚举 status 取 value
+        if not isinstance(_v, str):
+            return False
+        _s = _v.strip().lower().replace('-', '_').replace(' ', '_')
+        _allowed = _OK_STATUSES_CROSS if _bool_seen else _OK_STATUSES
+        if _s not in _allowed:
+            return False  # status 与 success 冲突/未知状态 fail-closed
+    if _bool_seen or present('status'):
+        return True
+    # 只有 error/degraded 等负向标记且均为空/假:无正向证据,按无标记处理
+    return None
 
 
 def receipt_ok(receipt, *, none_ok=False, payload_ok=False) -> bool:
@@ -106,58 +182,89 @@ def receipt_ok(receipt, *, none_ok=False, payload_ok=False) -> bool:
     error/degraded 标记一律不计成功(fail-closed)。
 
     none_ok: None 视为成功(void 初始化类)。
-    payload_ok: 无成功/失败标记的数据载荷(dict 数据/字符串/对象)视为成功
-                (批量处理返回数据类);带 success/ok/status/error 标记时仍 strict 互核。
+    payload_ok: 无成功/失败标记的数据载荷(dict 数据/对象)视为成功
+                (批量处理返回数据类);带任一标记时仍 strict 全互核。
+                未知字符串/非0/1数值即使 payload_ok 也不默认成功
+                (状态/计数冒充回执);list/tuple 逐项判定,任一失败即失败。
     """
     import inspect as _inspect
-    if _inspect.isgenerator(receipt) or _inspect.iscoroutine(receipt) \
-            or _inspect.isasyncgen(receipt):
-        try:
-            receipt.close()
-        except Exception:
-            pass
-        return False  # 未执行的生成器/协程不是成功回执
+    if _inspect.isawaitable(receipt) or hasattr(receipt, '__next__') \
+            or hasattr(receipt, '__anext__'):
+        # 未 await 的 Future/协程、未消费迭代器(map/filter/生成器)不是成功回执
+        _close = getattr(receipt, 'close', None)
+        if callable(_close) and (_inspect.isgenerator(receipt)
+                                 or _inspect.iscoroutine(receipt)
+                                 or _inspect.isasyncgen(receipt)):
+            try:
+                _close()
+            except Exception:
+                pass
+        return False
     if receipt is None:
         return bool(none_ok)
     if isinstance(receipt, bool):
         return receipt
+    _scalar = _as_number(receipt)  # numpy bool_/整数/浮点标量
+    if _scalar is not None:
+        import math as _math2
+        return _math2.isfinite(_scalar) and _scalar == 1
     if isinstance(receipt, dict):
         if not receipt:
             return False
-        if receipt.get('error') or receipt.get('errors'):
-            return False
-        if strict_bool(receipt.get('degraded')) or strict_bool(receipt.get('partial')):
-            return False
-        for _k in ('success', 'ok'):
-            if _k in receipt:
-                return is_valid_bool_value(receipt[_k]) and strict_bool(receipt[_k])
-        if 'status' in receipt:
-            return str(receipt.get('status') or '').strip().lower() in _OK_STATUSES
-        return bool(payload_ok)
+        _verdict = _markers_verdict(receipt.get, lambda _k: _k in receipt)
+        return bool(payload_ok) if _verdict is None else _verdict
     if isinstance(receipt, str):
         _v = receipt.strip().lower()
-        if _v in ('true', '1', 'ok', 'success', 'succeeded', 'done', 'completed'):
+        if _v in ('true', '1') or _v in _OK_STATUSES:
             return True
-        if _v in _FAIL_STRINGS or not _v:
-            return False
-        return bool(payload_ok)
+        return False  # 失败/未完成(pending等)/未知字符串一律不默认成功
     if isinstance(receipt, (int, float)):
+        import math as _math
+        if not _math.isfinite(receipt):
+            return False  # inf/-inf/NaN 不计成功(payload_ok 也不行)
         if receipt == 1:
             return True
         if receipt == 0:
             return False
-        return bool(payload_ok) and receipt == receipt  # NaN 不计成功
+        return False  # 非0/1数值(计数/金额)不是成功回执
+    # Decimal/numpy 标量等非 int/float 数值:非有限一律拒绝
+    import numbers as _numbers
+    from decimal import Decimal as _Decimal
+    if isinstance(receipt, _Decimal):
+        if not receipt.is_finite():
+            return False
+        if receipt == 1:
+            return True
+        if receipt == 0:
+            return False
+        return False  # 非0/1数值(计数/金额)不是成功回执
+    if isinstance(receipt, _numbers.Real) and not isinstance(receipt, bool):
+        import math as _math
+        try:
+            _f = float(receipt)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not _math.isfinite(_f):
+            return False
+        if _f == 1:
+            return True
+        if _f == 0:
+            return False
+        return False
     if isinstance(receipt, (list, tuple)):
-        return bool(payload_ok) and len(receipt) > 0
-    # 鸭子对象:带 success/ok/status/error 属性须互核,否则按载荷口径
-    if any(hasattr(receipt, _a) for _a in ('success', 'ok', 'status', 'error', 'errors')):
-        if getattr(receipt, 'error', None) or getattr(receipt, 'errors', None):
+        # 逐项判定:任一失败/未完成项不得被整表真值洗白;空表无证据
+        return len(receipt) > 0 and all(
+            receipt_ok(_item, payload_ok=payload_ok) for _item in receipt)
+    # 鸭子对象:带标记属性须全部互核,否则按载荷口径;属性访问异常 fail-closed
+    try:
+        _present = {k: hasattr(receipt, k) for k in _MARKER_KEYS}
+    except Exception:
+        return False
+    if any(_present.values()):
+        try:
+            _verdict = _markers_verdict(
+                lambda _k: getattr(receipt, _k, None), lambda _k: _present[_k])
+        except Exception:
             return False
-        if strict_bool(getattr(receipt, 'degraded', None)):
-            return False
-        for _a in ('success', 'ok'):
-            if hasattr(receipt, _a):
-                _v = getattr(receipt, _a)
-                return is_valid_bool_value(_v) and strict_bool(_v)
-        return str(getattr(receipt, 'status', '') or '').strip().lower() in _OK_STATUSES
+        return bool(payload_ok) if _verdict is None else _verdict
     return bool(payload_ok)

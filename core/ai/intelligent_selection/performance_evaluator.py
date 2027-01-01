@@ -39,7 +39,9 @@ class ModelPerformance:
     sample_size: int = 0
     evaluation_timestamp: datetime = field(default_factory=datetime.now)
     assessed: bool = False  # 零证据不得默认已评估
-    
+    metric_coverage: float = 0.0  # 已测指标权重占比,综合分按此封顶
+    covered_metrics: List[str] = field(default_factory=list)
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         return {
@@ -49,9 +51,78 @@ class ModelPerformance:
             'reliability_score': self.reliability_score,
             'sample_size': self.sample_size,
             'evaluation_timestamp': self.evaluation_timestamp.isoformat(),
-            'assessed': self.assessed
+            'assessed': self.assessed,
+            'metric_coverage': self.metric_coverage,
+            'covered_metrics': list(self.covered_metrics)
         }
 
+
+_IDENTITY_KEYS = ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+_DATE_KEYS = ('date', 'datetime', 'trade_date', 'timestamp', 'time')
+
+def _parse_pair_date(v):
+    try:
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, datetime):
+            return v.replace(tzinfo=None)
+        from datetime import date as _date
+        if isinstance(v, _date):
+            return datetime(v.year, v.month, v.day)
+        if isinstance(v, (int, float)):
+            s = str(int(v))
+            if len(s) == 8:
+                return datetime.strptime(s, '%Y%m%d')
+            if abs(v) >= 1e12:  # epoch ms
+                return datetime.fromtimestamp(v / 1000)
+            if abs(v) >= 1e9:  # epoch s
+                return datetime.fromtimestamp(v)
+            return None
+        s = str(v).strip()
+        if not s:
+            return None
+        if len(s) == 8 and s.isdigit():
+            return datetime.strptime(s, '%Y%m%d')
+        return datetime.fromisoformat(s.replace('Z', '+00:00')).replace(tzinfo=None)
+    except Exception:
+        return None
+
+def _pair_identity_date_ok(pred, actual) -> bool:
+    """逐行全身份列+全日期别名互核:任一侧带身份/日期而另一侧缺失、
+    任一值冲突/不可解析即无效配对。两侧皆无(旧数据)才放行。"""
+    if not isinstance(pred, dict) or not isinstance(actual, dict):
+        return False
+    _p_id = [pred[k] for k in _IDENTITY_KEYS if k in pred]
+    _a_id = [actual[k] for k in _IDENTITY_KEYS if k in actual]
+    if bool(_p_id) != bool(_a_id):
+        return False
+    if _p_id:
+        from core.symbol_identity import identity_conflict
+        if identity_conflict(_p_id + _a_id):
+            return False
+    _p_dt = [pred[k] for k in _DATE_KEYS if k in pred]
+    _a_dt = [actual[k] for k in _DATE_KEYS if k in actual]
+    if bool(_p_dt) != bool(_a_dt):
+        return False
+    if _p_dt:
+        _parsed = [_parse_pair_date(v) for v in _p_dt + _a_dt]
+        if any(v is None for v in _parsed) or len(set(_parsed)) != 1:
+            return False
+    return True
+
+def _sanitize_pairs(predictions, actuals):
+    """无效配对置 value=None 占位(保位置,不压缩成相邻方向样本)。"""
+    if not isinstance(predictions, (list, tuple)) or not isinstance(actuals, (list, tuple)) \
+            or len(predictions) != len(actuals):
+        return [], [], 0
+    _preds, _acts, _valid = [], [], 0
+    for _p, _a in zip(predictions, actuals):
+        if (_pair_identity_date_ok(_p, _a)
+                and _valid_value(_p.get('value')) and _valid_value(_a.get('value'))):
+            _preds.append(_p); _acts.append(_a); _valid += 1
+        else:
+            _preds.append({'value': None}); _acts.append({'value': None})
+    return _preds, _acts, _valid
 
 class AccuracyCalculator:
     """准确率计算器"""
@@ -62,7 +133,10 @@ class AccuracyCalculator:
         try:
             if len(predictions) != len(actuals) or len(predictions) == 0:
                 return None  # 无样本未评估,不报0准确率
-            
+            predictions, actuals, _valid_pairs = _sanitize_pairs(predictions, actuals)
+            if _valid_pairs == 0:
+                return None
+
             # 按原始下标逐对判方向:无效相邻对跳过不压缩成相邻(防编造方向样本)
             if len(predictions) == 1:
                 _p,_a = predictions[0],actuals[0]
@@ -98,6 +172,7 @@ def _direction_counts(predictions, actuals):
     """方向分类计数: 正类=实际上涨, 预测正类=预测上涨。"""
     if len(predictions) != len(actuals):
         return None  # 长度不一致不静默截断
+    predictions, actuals, _ = _sanitize_pairs(predictions, actuals)
     tp = fp = fn = 0
     for i in range(1, len(predictions)):
         _vals=[predictions[i].get('value'),predictions[i-1].get('value'),actuals[i].get('value'),actuals[i-1].get('value')]
@@ -163,7 +238,7 @@ class MAPECalculator:
         try:
             if len(predictions) != len(actuals) or len(predictions) == 0:
                 return None  # 无样本未评估
-            
+            predictions, actuals, _ = _sanitize_pairs(predictions, actuals)
             mape_sum = 0.0
             valid_count = 0
             
@@ -197,7 +272,7 @@ class SharpeRatioCalculator:
         try:
             if len(predictions) < 2 or len(predictions) != len(actuals):
                 return None
-            
+            predictions, actuals, _ = _sanitize_pairs(predictions, actuals)
             # 计算收益率
             returns = []
             for i in range(1, len(predictions)):
@@ -269,6 +344,8 @@ class PerformanceDatabase:
                 ''')
                 try: cursor.execute('ALTER TABLE model_performance ADD COLUMN assessed INTEGER DEFAULT 0')
                 except Exception: pass
+                try: cursor.execute('ALTER TABLE model_performance ADD COLUMN metric_coverage REAL')
+                except Exception: pass
         except Exception as e:
             logger.error(f"数据库初始化失败: {e}")
     
@@ -281,9 +358,9 @@ class PerformanceDatabase:
                 
                 _md=asdict(performance.metrics); _md['timestamp']=performance.metrics.timestamp.isoformat()
                 cursor.execute('''
-                    INSERT INTO model_performance 
-                    (model_type, metrics, composite_score, reliability_score, sample_size, evaluation_timestamp, assessed)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO model_performance
+                    (model_type, metrics, composite_score, reliability_score, sample_size, evaluation_timestamp, assessed, metric_coverage)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     performance.model_type,
                     json.dumps(_md),
@@ -291,7 +368,8 @@ class PerformanceDatabase:
                     performance.reliability_score,
                     performance.sample_size,
                     performance.evaluation_timestamp.isoformat(),
-                    1 if performance.assessed else 0
+                    1 if performance.assessed else 0,
+                    float(getattr(performance, 'metric_coverage', 0.0) or 0.0)
                 ))
             return True
             
@@ -311,8 +389,8 @@ class PerformanceDatabase:
                 since_date = (datetime.now() - timedelta(days=days)).isoformat()
                 until_date = (datetime.now() + timedelta(seconds=60)).isoformat()
                 cursor.execute('''
-                    SELECT model_type, metrics, composite_score, reliability_score, 
-                           sample_size, evaluation_timestamp, assessed
+                    SELECT model_type, metrics, composite_score, reliability_score,
+                           sample_size, evaluation_timestamp, assessed, metric_coverage
                     FROM model_performance
                     WHERE model_type = ? AND evaluation_timestamp >= ? AND evaluation_timestamp <= ?
                     ORDER BY evaluation_timestamp DESC
@@ -329,11 +407,23 @@ class PerformanceDatabase:
                         metrics_dict = json.loads(row[1])
                         if isinstance(metrics_dict.get('timestamp'),str): metrics_dict['timestamp']=datetime.fromisoformat(metrics_dict['timestamp'])
                         metrics = ModelMetrics(**metrics_dict)
+                        _cov = row[7] if len(row) > 7 else None
+                        if _cov is None or isinstance(_cov, bool):
+                            # 旧行无coverage:按已测指标权重重算,不默认满覆盖
+                            _w = {'accuracy': 0.3, 'precision': 0.2, 'recall': 0.2,
+                                  'f1_score': 0.15, 'mape': 0.1, 'sharpe_ratio': 0.05}
+                            _cov = sum(w for k, w in _w.items()
+                                       if getattr(metrics, k, None) is not None) / sum(_w.values())
+                        _cov = float(_cov) if _cov == _cov and abs(float(_cov)) != float('inf') else 0.0
+                        _assessed = (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[6])
+                                     if len(row) > 6 and row[6] is not None else False) and _cov >= 0.6
                         performance = ModelPerformance(
                             model_type=row[0], metrics=metrics, composite_score=row[2],
                             reliability_score=row[3], sample_size=row[4],
                             evaluation_timestamp=datetime.fromisoformat(row[5]),
-                            assessed=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[6]) if len(row)>6 and row[6] is not None else False)
+                            assessed=_assessed, metric_coverage=max(0.0, min(1.0, _cov)),
+                            covered_metrics=[k for k in ('accuracy','precision','recall','f1_score','mape','sharpe_ratio')
+                                             if getattr(metrics, k, None) is not None])
                         performances.append(performance)
                     except Exception as _e:
                         self.last_history_dropped+=1; logger.warning(f"性能历史坏行隔离: {_e}")
@@ -383,7 +473,11 @@ class ModelPerformanceEvaluator:
                 logger.warning("没有预测结果可评估")
                 return self._get_default_performance(model_type)
             
-            # 计算各项指标
+            _sp, _sa, _valid_pairs = _sanitize_pairs(prediction_results, actual_results)
+            self.last_valid_pair_count = _valid_pairs
+            self.last_invalid_pair_count = len(prediction_results) - _valid_pairs
+            # 计算各项指标(占位保位置,无效配对不进任何指标)
+            prediction_results, actual_results = _sp, _sa
             metrics = {}
             for metric_name, calculator in self.metric_calculators.items():
                 try:
@@ -405,9 +499,12 @@ class ModelPerformanceEvaluator:
                 metrics=ModelMetrics(**metrics),
                 composite_score=composite_score,
                 reliability_score=reliability,
-                sample_size=len(prediction_results),
+                sample_size=_valid_pairs,
                 evaluation_timestamp=datetime.now(),
-                assessed=bool(self.last_metric_coverage) and len(prediction_results) >= 5
+                assessed=(getattr(self, 'last_metric_coverage_ratio', 0.0) >= 0.6
+                          and _valid_pairs >= 5),
+                metric_coverage=getattr(self, 'last_metric_coverage_ratio', 0.0),
+                covered_metrics=list(getattr(self, 'last_metric_coverage', []))
             )
             
             if not self.performance_db.save_performance(performance):
@@ -418,7 +515,7 @@ class ModelPerformanceEvaluator:
             self._recent_evaluations.append(performance)
             
             logger.info(f"模型{model_type}性能评估完成: 综合评分={composite_score:.3f}, "
-                       f"可靠性={reliability if reliability is None else round(reliability,3)}, 样本数={len(prediction_results)}")
+                       f"可靠性={reliability if reliability is None else round(reliability,3)}, 有效配对={_valid_pairs}")
             
             return performance
             
@@ -439,19 +536,20 @@ class ModelPerformanceEvaluator:
         
         score = 0.0
         total_weight = 0.0
-        
+        all_weight = 0.0
         self.last_metric_coverage=[]
         for metric_name, weight in weights.items():
             if isinstance(weight,bool) or not isinstance(weight,(int,float)) or not math.isfinite(weight) or weight<0:
                 raise ValueError(f'指标权重非法: {metric_name}={weight!r}')
+            all_weight += weight
             if metric_name in metrics and isinstance(metrics[metric_name],(int,float)) and not isinstance(metrics[metric_name],bool) and math.isfinite(metrics[metric_name]):
                 self.last_metric_coverage.append(metric_name)
-                # 标准化指标值
                 normalized_value = self._normalize_metric(metric_name, metrics[metric_name])
                 score += normalized_value * weight
                 total_weight += weight
-        
-        return score / total_weight if total_weight > 0 else 0.0
+        # 按覆盖封顶:单指标满分不得重归一成综合满分
+        self.last_metric_coverage_ratio = (total_weight / all_weight) if all_weight > 0 else 0.0
+        return score / all_weight if all_weight > 0 else 0.0
     
     def _normalize_metric(self, metric_name: str, value: float) -> float:
         """标准化指标值;非有限记0不钳满分"""
@@ -471,9 +569,10 @@ class ModelPerformanceEvaluator:
                            actuals: List[Dict[str, Any]]) -> float:
         """误差一致性/稳定性评分（未校准，非概率可靠性）"""
         try:
-            if len(predictions) < 5:
-                return None  # 样本太少未评估
-            
+            _, _, _valid_pairs = _sanitize_pairs(predictions, actuals)
+            if _valid_pairs < 5:
+                return None  # 有效配对太少未评估
+
             # 计算预测一致性
             consistency_score = self._calculate_consistency(predictions, actuals)
             
@@ -493,6 +592,7 @@ class ModelPerformanceEvaluator:
     def _calculate_consistency(self, predictions: List[Dict[str, Any]], 
                               actuals: List[Dict[str, Any]]) -> float:
         """计算预测一致性"""
+        predictions, actuals, _ = _sanitize_pairs(predictions, actuals)
         try:
             errors = [
                 abs(pred.get('value') - actual.get('value')) / abs(actual.get('value'))
@@ -524,6 +624,7 @@ class ModelPerformanceEvaluator:
     def _calculate_stability(self, predictions: List[Dict[str, Any]], 
                             actuals: List[Dict[str, Any]]) -> float:
         """计算稳定性"""
+        predictions, actuals, _ = _sanitize_pairs(predictions, actuals)
         try:
             if len(predictions) < 3:
                 return 0.0  # 样本太少不编造

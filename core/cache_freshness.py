@@ -70,12 +70,25 @@ def attrs_cacheable(attrs) -> bool:
     stale/is_degraded/complete=False/status异常一律不可(防降级冒充新鲜)。"""
     if not isinstance(attrs, dict):
         return attrs is None
-    if any(attrs.get(k) for k in ('error','degraded','partial','stale','is_degraded','_degraded','_error')):
+    if any(attrs.get(k) for k in ('error','errors','error_message','degraded','partial','stale','is_degraded','_degraded','_error')):
         return False
-    _comp = attrs.get('complete')
-    if _comp is not None:
+    # error_code 非空非0 即带错结果,不得入正缓存(0/'0'/0.0/''/None 为无错)
+    if 'error_code' in attrs:
+        _ec = attrs.get('error_code')
+        if _ec is not None and _ec is not False:
+            if isinstance(_ec, str):
+                if _ec.strip() not in ('', '0'):
+                    return False
+            elif isinstance(_ec, (int, float)):
+                import math as _m
+                if not _m.isfinite(_ec) or _ec != 0:
+                    return False
+            else:
+                return False
+    if 'complete' in attrs:
+        # complete 歧义(garbage/None/2/'yes')按未完整处理,只认 strict 真
         from core.bool_parsing import strict_bool as _sb
-        if _sb(_comp, default=True) is False:
+        if not _sb(attrs.get('complete')):
             return False
     _st = attrs.get('status')
     if _st is not None and str(_st).lower() not in ('ok','success','complete','completed','ready'):

@@ -150,6 +150,29 @@ class RiskManagementLevel(Enum):
     PROFESSIONAL = "professional"
 
 
+EXECUTION_MODELS = ('fixed', 'vwap', 'typical_price', 'random')
+
+
+def _coerce_enum_level(value, enum_cls, name):
+    """级别归一:枚举或其值字符串;拼错拒绝,不得静默升最高档。"""
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_cls(value.strip().lower())
+        except ValueError:
+            pass
+    raise ValueError(
+        f"{name} must be one of {[e.value for e in enum_cls]}: {value!r}")
+
+
+def _validate_execution_model(value):
+    if value not in EXECUTION_MODELS:
+        raise ValueError(
+            f"execution_model must be fixed/typical_price/vwap/random: {value!r}")
+    return value
+
+
 @dataclass
 class UnifiedRiskMetrics:
     """统一风险指标数据类"""
@@ -259,6 +282,13 @@ class UnifiedBacktestEngine:
             raise ValueError(
                 f"max_participation_rate must be in (0,1]: "
                 f"{max_participation_rate!r}")
+        # 构造时枚举/白名单校验:拼错级别此前落 else 升最高档,
+        # execution_model 拼错此前到运行期才暴露/被当 fixed。
+        backtest_level = _coerce_enum_level(
+            backtest_level, BacktestLevel, 'backtest_level')
+        risk_management_level = _coerce_enum_level(
+            risk_management_level, RiskManagementLevel, 'risk_management_level')
+        execution_model = _validate_execution_model(execution_model)
         self.backtest_level = backtest_level
         self.risk_management_level = risk_management_level
         from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
@@ -369,10 +399,12 @@ class UnifiedBacktestEngine:
             self.precision_level = 8
             self.risk_metrics_count = 20
             self.enable_parallel = True
-        else:  # INVESTMENT_BANK
+        elif self.backtest_level == BacktestLevel.INVESTMENT_BANK:
             self.precision_level = 10
             self.risk_metrics_count = 25
             self.enable_parallel = True
+        else:
+            raise ValueError(f'未知 backtest_level: {self.backtest_level!r}')
 
     def run_backtest(self, *args, **kwargs):
         import threading as _th
@@ -457,10 +489,7 @@ class UnifiedBacktestEngine:
         if not _math.isfinite(float(initial_capital)) or initial_capital <= 0:
             raise ValueError(
                 f"initial_capital must be finite > 0: {initial_capital!r}")
-        if execution_model not in ('fixed', 'vwap', 'typical_price', 'random'):
-            raise ValueError(
-                f"execution_model must be fixed/typical_price/vwap/random: "
-                f"{execution_model!r}")
+        _validate_execution_model(execution_model)
         _semantics = signal_semantics or getattr(
             self, 'signal_semantics', 'state')
         if _semantics not in ('state', 'event'):
@@ -1389,6 +1418,7 @@ class UnifiedBacktestEngine:
             'pending_signal': 0.0,
             'pending_expires_bar': None,
             'pending_reason': None,
+            'pending_exit_reason': None,
         }
 
     def _check_exit_conditions(self, trade_state: Dict[str, Any], current_price: float,
@@ -1942,6 +1972,14 @@ class UnifiedBacktestEngine:
         if (trade_state['position'] != 0 and _same_day
                 and signal == -trade_state['position']):
             self._set_pending(trade_state, signal, i, 't_plus_1')
+        # T+1挡住的止损/止盈/持有期退出意图保留pending至下一交易日:
+        # 此前pending_exit_reason在尝试bar被消费清掉、同日挡住后
+        # 意图消失,价格次日恢复便永不退出。逐bar同日重挂,下一
+        # 交易日由主循环消费执行(理由保留);已平仓时主循环会清掉
+        # 旧意图不误杀新仓。
+        if trade_state['position'] != 0 and _same_day and exit_triggered:
+            trade_state['pending_exit_reason'] = (
+                exit_reason or 'Risk Exit (t_plus_1_pending)')
 
     def _execute_open_position(self, results: pd.DataFrame, i: int,
                                trade_state: Dict[str, Any], signal: float,
@@ -2658,7 +2696,8 @@ class PortfolioBacktestEngine:
     """组合回测引擎 - 整合到统一回测系统"""
 
     def __init__(self, backtest_level: BacktestLevel = BacktestLevel.PROFESSIONAL):
-        self.backtest_level = backtest_level
+        self.backtest_level = _coerce_enum_level(
+            backtest_level, BacktestLevel, 'backtest_level')
         self.logger = logger
 
     def run_portfolio_backtest(self, portfolio_data: Dict[str, pd.DataFrame],
@@ -2697,16 +2736,85 @@ class PortfolioBacktestEngine:
             raise ValueError("portfolio_data 为空")
         # B10: portfolio engine has no lot/T+1 accounting; intraday
         # bars would allow same-day round trips. Fail closed.
-        for _sym, _df in portfolio_data.items():
+        # 每标的 index 与全部时间列逐行互核:未来 date 列(2099)与
+        # index 冲突不得被忽略,numeric YYYYMMDD 严格解析不变1970
+        def _parse_axis(_vals, _sym, _name):
+            import datetime as _dt
+            _out = []
+            for _v in _vals:
+                if isinstance(_v, bool) or _v is None:
+                    raise ValueError(f"组合回测时间非法({_sym}/{_name}): {_v!r}")
+                if isinstance(_v, pd.Timestamp):
+                    if pd.isna(_v):
+                        raise ValueError(f"组合回测时间NaT({_sym}/{_name})拒绝")
+                    _out.append(_v); continue
+                if isinstance(_v, _dt.datetime):
+                    _out.append(pd.Timestamp(_v)); continue
+                if isinstance(_v, _dt.date):
+                    _out.append(pd.Timestamp(_v)); continue
+                if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+                    _f = float(_v)
+                    _s = str(int(_f)) if _f == int(_f) else ''
+                    try:
+                        if len(_s) == 8:
+                            _out.append(pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d')))
+                        elif len(_s) == 14:
+                            _out.append(pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S')))
+                        else:
+                            raise ValueError('numeric日期须YYYYMMDD')
+                    except ValueError as _e:
+                        raise ValueError(f"组合回测时间非法({_sym}/{_name}): {_v!r}") from _e
+                    continue
+                _s = str(_v).strip()
+                if _s.isdigit() and len(_s) in (8, 14):
+                    _out.append(_parse_axis([int(_s)], _sym, _name)[0]); continue
+                _ts = pd.to_datetime(_s, errors='coerce')
+                if pd.isna(_ts):
+                    raise ValueError(f"组合回测时间不可解析({_sym}/{_name}): {_v!r}")
+                _out.append(pd.Timestamp(_ts))
             try:
-                _days = pd.to_datetime(_df.index).normalize()
-            except Exception as e:
-                raise ValueError(
-                    f"组合回测索引不可解析({_sym}), 无法确认日线粒度, 拒绝: {e}") from e
+                return pd.DatetimeIndex(_out)
+            except Exception as _e:
+                raise ValueError(f"组合回测时间时区混杂({_sym}/{_name})拒绝: {_e}") from _e
+        _today = pd.Timestamp.now().normalize()
+        for _sym, _df in portfolio_data.items():
+            _axes = [('index', _parse_axis(list(_df.index), _sym, 'index'))]
+            for _tc in ('date', 'datetime', 'timestamp', 'time', 'trade_date'):
+                if _tc in _df.columns:
+                    _axes.append((_tc, _parse_axis(list(_df[_tc]), _sym, _tc)))
+            for _name, _times in _axes:
+                if _times.isna().any() or not _times.is_monotonic_increasing:
+                    raise ValueError(f"组合回测时间乱序/NaT({_sym}/{_name})拒绝")
+                _naive = _times.tz_convert('UTC').tz_localize(None) \
+                    if _times.tz is not None else _times
+                if (_naive.normalize() > _today).any():
+                    raise ValueError(f'组合回测含未来bar({_sym}/{_name})拒绝')
+            _days = _axes[0][1].normalize()
             if _days.duplicated().any():
                 raise ValueError(
                     f"组合回测不支持日内K线({_sym}同日多根bar): "
                     "无T+1批次账本, 请用日线数据")
+            for _name, _times in _axes[1:]:
+                _a, _b = _axes[0][1], _times
+                if (_a.tz is None) != (_b.tz is None):
+                    raise ValueError(f"组合回测时间轴时区冲突({_sym}/index vs {_name})拒绝")
+                _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+                _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+                if (_an.normalize() != _bn.normalize()).any():
+                    raise ValueError(f"组合回测时间轴冲突({_sym}/index vs {_name})拒绝")
+                _a_day = bool((_an == _an.normalize()).all()) if len(_an) else True
+                _b_day = bool((_bn == _bn.normalize()).all()) if len(_bn) else True
+                if not _a_day and not _b_day and bool(
+                        (abs((_an - _bn).total_seconds()) > 1).any()):
+                    raise ValueError(f"组合回测时间轴冲突({_sym}/index vs {_name})拒绝")
+            # 时间列之间同样互核(不只对 index)
+            for _i in range(1, len(_axes)):
+                for _j in range(_i + 1, len(_axes)):
+                    _a, _b = _axes[_i][1], _axes[_j][1]
+                    if (_a.tz is None) != (_b.tz is None) or \
+                            (_a.normalize() != _b.normalize()).any():
+                        raise ValueError(
+                            f"组合回测时间轴冲突({_sym}/{_axes[_i][0]} vs {_axes[_j][0]})拒绝")
         def _canon(_c):
             _s=str(_c).strip().upper(); _s=_s.split('.')[0]
             for _p in ('SH','SZ','BJ'):
@@ -2715,10 +2823,7 @@ class PortfolioBacktestEngine:
         _canons=[_canon(_c) for _c in portfolio_data]
         if len(set(_canons))!=len(_canons) or any(not _c for _c in _canons):
             raise ValueError('组合标的规范化后重复/空,拒绝重复计入')
-        _today=pd.Timestamp.now().normalize()
         for _sym,_df in portfolio_data.items():
-            _days=pd.to_datetime(_df.index).normalize()
-            if (_days>_today).any(): raise ValueError(f'组合回测含未来bar({_sym})拒绝')
             for _idc in ('symbol','code','stock_code','ts_code'):
                 if _idc in _df.columns:
                     _raw=_df[_idc]; _ids=_raw.astype(str).str.strip()

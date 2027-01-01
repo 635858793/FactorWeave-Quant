@@ -247,6 +247,10 @@ class PersonalizedStockSelectionEngine:
         for _f in ('created_at', 'updated_at'):
             if not isinstance(getattr(profile, _f), datetime):
                 return f'{_f}须datetime'
+            _t=getattr(profile,_f)
+            _now=datetime.now(_t.tzinfo) if _t.tzinfo else datetime.now()
+            if (_t-_now).total_seconds()>86400:
+                return f'{_f}未来日期拒绝'
         if getattr(profile, 'profile_source', 'unknown') not in (
                 'unknown', 'default_prior', 'user_set', 'default_prior_unpersisted'):
             return 'profile_source未知'
@@ -262,8 +266,14 @@ class PersonalizedStockSelectionEngine:
         try:
             # 先检查缓存(TTL 300s,外部更新不长期陈旧)
             _cached_at = getattr(self, '_profile_cached_at', {}).get(user_id, 0)
-            if user_id in self._investment_profiles and __import__('time').time() - _cached_at < 300:
-                return __import__('copy').deepcopy(self._investment_profiles[user_id])
+            _age=__import__('time').time() - _cached_at if isinstance(_cached_at,(int,float)) and not isinstance(_cached_at,bool) else -1
+            if user_id in self._investment_profiles and 0 <= _age < 300:
+                _cp=self._investment_profiles[user_id]
+                if getattr(_cp,'user_id',None)!=user_id or self._validate_profile(_cp):
+                    self._investment_profiles.pop(user_id,None)
+                    getattr(self,'_profile_cached_at',{}).pop(user_id,None)
+                else:
+                    return __import__('copy').deepcopy(_cp)
                 
             # 从数据库加载
             with self._db_instance.get_connection() as conn:
@@ -457,8 +467,8 @@ class PersonalizedStockSelectionEngine:
             profile.updated_at = datetime.now()
             profile.profile_source = 'user_set'
             
-            # 记录学习进度
-            if 'learning_progress' not in profile.learning_progress:
+            # 记录学习进度:保留既有learning_progress,不得因缺同名键清零历史
+            if not isinstance(profile.learning_progress, dict):
                 profile.learning_progress = {}
             profile.learning_progress[f'update_{datetime.now().isoformat()}'] = {
                 'updated_fields': list(updates.keys()),

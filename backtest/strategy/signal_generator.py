@@ -1,6 +1,6 @@
 import math
 import pandas as pd
-from core.bool_parsing import strict_bool
+from core.bool_parsing import receipt_ok, strict_bool
 from loguru import logger
 
 logger = logger.bind(module=__name__)
@@ -32,7 +32,12 @@ class SignalGenerator:
             _kid=None; _kfull=None
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if _idc in kdata.columns:
-                    _vals=[str(v).strip().upper() for v in kdata[_idc] if str(v).strip() and str(v).strip().lower() not in ('nan','none','<na>')]
+                    _raw=list(kdata[_idc])
+                    if any(not isinstance(v, str) or not v.strip()
+                           or v.strip().lower() in ('nan','none','<na>','nat','true','false')
+                           for v in _raw):
+                        raise RuntimeError('kdata身份类型非法(bool/数值/空不得当标的)')
+                    _vals=[v.strip().upper() for v in _raw]
                     if len(_vals)!=len(kdata) or len(set(_vals))!=1: raise RuntimeError('kdata身份缺失或多标的')
                     from core.symbol_identity import symbols_match as _sm
                     if _kfull is not None and not _sm(_vals[0],_kfull): raise RuntimeError('kdata身份列冲突')
@@ -44,18 +49,36 @@ class SignalGenerator:
                 strategy, kdata, use_cache=True, save_to_db=False,
                 params=strategy_params or None
             )
-            if not strict_bool(exec_info.get('success')):
+            # 全标记互核:success=True 与 status=failed/error/degraded
+            # 并存的矛盾回执不得放行(只看 success 会洗白失败)
+            if not receipt_ok(exec_info):
+                _em = exec_info.get('error_message') if isinstance(exec_info, dict) else None
                 raise RuntimeError(
-                    f"策略信号生成失败: {strategy}: {exec_info.get('error_message')}")
-            if strict_bool(exec_info.get('degraded')) or strict_bool(exec_info.get('partial')):
-                raise RuntimeError(f"策略信号降级/部分结果拒绝冒充完整: {strategy}")
+                    f"策略信号生成失败/回执矛盾: {strategy}: {_em or exec_info!r}")
+            # completed 回执须带合法 signals 列表:None/字典/字符串不得
+            # 产全零信号冒充完整无信号回测;空 list 为真无信号合法。
+            if not isinstance(signals, (list, tuple)):
+                raise RuntimeError(
+                    f"策略回执成功但signals非法({type(signals).__name__}),拒绝零信号冒充")
+            if isinstance(exec_info, dict) and 'signals_count' in exec_info:
+                _sc = exec_info.get('signals_count')
+                if isinstance(_sc, bool) or not isinstance(_sc, int) \
+                        or _sc != len(signals):
+                    raise RuntimeError(
+                        f"信号计数与回执不一致: signals={len(signals)} count={_sc!r}")
+            if len(signals) > len(kdata):
+                raise RuntimeError('信号数超过bar数,时间轴不可对齐拒绝partial冒充完整')
             if signals:
                 _dropped = _unknown = 0
                 for s in signals:
                     _md=getattr(s,'metadata',None) or {}
                     from core.symbol_identity import symbols_match as _sm2
+                    if not isinstance(_md, dict):
+                        raise RuntimeError('信号metadata非dict拒绝')
                     _sids=[getattr(s,'symbol',None)]+[_md.get(k) for k in ('symbol','code','stock_code','ts_code')]
-                    _sids=[str(x) for x in _sids if x]
+                    if any(x is not None and not isinstance(x, str) for x in _sids):
+                        raise RuntimeError('信号身份类型非法(bool/数值不得当标的)')
+                    _sids=[x.strip() for x in _sids if isinstance(x, str) and x.strip()]
                     if _kid and (not _sids or any(not _sm2(x,_kfull) for x in _sids)):
                         raise RuntimeError(f"信号标的串号 {_sids} vs {_kid}")
                     if getattr(s,'strategy_name',None) and str(s.strategy_name)!=str(strategy):

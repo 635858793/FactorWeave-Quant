@@ -29,6 +29,17 @@ from concurrent.futures import ThreadPoolExecutor
 import weakref
 from core.cache_freshness import is_fresh_ts
 
+def _valid_ttl(ttl_seconds, *, allow_none=True):
+    """ttl 区分 None/0/负:None=用默认(allow_none时),0/负/NaN/inf/bool
+    一律拒绝(0 不得永不过期也不得被 or 换成默认时长)。"""
+    if ttl_seconds is None:
+        return allow_none
+    import math as _math
+    return (not isinstance(ttl_seconds, bool)
+            and isinstance(ttl_seconds, (int, float))
+            and _math.isfinite(float(ttl_seconds)) and float(ttl_seconds) > 0)
+
+
 class CacheLevel(Enum):
     """缓存层级"""
     L1_MEMORY = "memory"           # L1内存缓存（最快）
@@ -206,6 +217,8 @@ class L1MemoryCache:
     """L1内存缓存"""
     
     def __init__(self, max_size: int = 1000, ttl_seconds: int = 3600):
+        if not _valid_ttl(ttl_seconds, allow_none=False):
+            raise ValueError(f'ttl_seconds须有限正数: {ttl_seconds!r}')
         self.cache = OrderedDict()
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
@@ -237,6 +250,7 @@ class L1MemoryCache:
     
     def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None):
         if _is_empty_value(value): return False
+        if not _valid_ttl(ttl_seconds): return False  # ttl=0/负拒绝,不永生
         with self.lock:
             if len(self.cache) >= self.max_size and key not in self.cache:
                 # 淘汰最久未使用的项
@@ -342,6 +356,7 @@ class L2DiskCache:
     
     def set(self, key: str, value: Any, ttl_seconds: int = 3600):
         if _is_empty_value(value): return False
+        if not _valid_ttl(ttl_seconds, allow_none=False): return False
         with self.lock:
             file_path = self._get_file_path(key)
             
@@ -529,10 +544,12 @@ class IntelligentCache:
     def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None,
             preload_hints: Optional[List[str]] = None):
         if _is_empty_value(value): return False
+        if not _valid_ttl(ttl_seconds): return False  # ttl=0拒绝,不换默认3600续命
         data_size = len(pickle.dumps(value))
-        
+
         _ok1 = bool(self.l1_cache.set(key, value, ttl_seconds))
-        _ok2 = bool(self.l2_cache.set(key, value, ttl_seconds or 3600))
+        _ok2 = bool(self.l2_cache.set(
+            key, value, ttl_seconds if ttl_seconds is not None else 3600))
         self.last_set_degraded = not (_ok1 and _ok2)
         
         # 更新ML模型
