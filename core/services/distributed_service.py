@@ -94,6 +94,11 @@ class NodeInfo:
     api_key: Optional[str] = None  # 节点 X-API-Key (健康探测/任务下发用, 不序列化外泄)
 
     def __post_init__(self):
+        # node_id 白名单:字母数字-_ (防 ../x 路径穿越/身份注入),非法拒绝
+        import re as _re
+        if not isinstance(self.node_id, str) or not _re.fullmatch(
+                r'[A-Za-z0-9_-]{1,128}', self.node_id or ''):
+            raise ValueError(f'node_id非法(须字母数字-_): {self.node_id!r}')
         if self.capabilities is None:
             self.capabilities = []
         if self.created_at is None:
@@ -294,7 +299,30 @@ class NodeDiscovery:
                     isinstance(c, str) and len(c) <= 64 for c in caps):
                 logger.warning("丢弃非法发现报文 capabilities")
                 return
-            node_id = str(message.get('node_id') or uuid.uuid4())[:128]
+            _raw_id = message.get('node_id')
+            import re as _re_disc
+            if _raw_id is not None and (not isinstance(_raw_id, str)
+                    or not _re_disc.fullmatch(r'[A-Za-z0-9_-]{1,128}', _raw_id)):
+                logger.warning("丢弃非法发现报文 node_id(超长/非字符串不截断冒充)")
+                return
+            node_id = _raw_id or str(uuid.uuid4())
+            # 数值字段校验:bool/NaN/负数/超界报文丢弃,不进候选表毒化展示与调度
+            import math as _m
+            def _num(key, lo, hi, integer=False):
+                v = message.get(key, 0)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or not _m.isfinite(float(v)) or not (lo <= float(v) <= hi) \
+                        or (integer and float(v) != int(float(v))):
+                    return None
+                return int(v) if integer else float(v)
+            _cpu_count = _num('cpu_count', 0, 4096, integer=True)
+            _mem_total = _num('memory_total', 0, 1 << 62)
+            _cpu_usage = _num('cpu_usage', 0, 100)
+            _mem_usage = _num('memory_usage', 0, 100)
+            _task_count = _num('task_count', 0, 10 ** 9, integer=True)
+            if None in (_cpu_count, _mem_total, _cpu_usage, _mem_usage, _task_count):
+                logger.warning("丢弃非法发现报文 数值字段越界/非有限")
+                return
             if node_id not in self.discovered_nodes \
                     and len(self.discovered_nodes) >= 128:
                 logger.warning("发现候选已达上限128, 丢弃新报文")
@@ -305,11 +333,11 @@ class NodeDiscovery:
                 port=port,
                 status="discovered",
                 node_type=str(message.get('node_type', 'worker'))[:32],
-                cpu_count=message.get('cpu_count', 0),
-                memory_total=message.get('memory_total', 0),
-                cpu_usage=message.get('cpu_usage', 0.0),
-                memory_usage=message.get('memory_usage', 0.0),
-                task_count=message.get('task_count', 0),
+                cpu_count=_cpu_count,
+                memory_total=_mem_total,
+                cpu_usage=_cpu_usage,
+                memory_usage=_mem_usage,
+                task_count=_task_count,
                 last_heartbeat=datetime.now(),
                 capabilities=list(caps)
             )
@@ -360,7 +388,9 @@ class DistributedTaskScheduler:
                 if node is not None and node.node_id not in self.nodes and len(self.nodes)>=1000:
                     return False
                 if node is not None:
-                    if (not node.node_id or not node.ip_address or isinstance(node.port,bool)
+                    import re as _re_nid2
+                    if (not isinstance(node.node_id, str) or not _re_nid2.fullmatch(r'[A-Za-z0-9_-]{1,128}', node.node_id or '')
+                        or not node.ip_address or isinstance(node.port,bool)
                         or not isinstance(node.port,int) or not 1<=node.port<=65535
                         or node.status not in ('active','busy','overloaded','inactive','unknown',None,'')
                         or (node.task_count is not None and (isinstance(node.task_count,bool) or not isinstance(node.task_count,int) or node.task_count<0))
@@ -372,6 +402,9 @@ class DistributedTaskScheduler:
                         return False
                     node=_cp.deepcopy(node)
                 if node_id and host and port:
+                    import re as _re_nid
+                    if not isinstance(node_id, str) or not _re_nid.fullmatch(r'[A-Za-z0-9_-]{1,128}', node_id):
+                        return False
                     if isinstance(port,bool) or not isinstance(port,int) or not 1<=port<=65535 or any(ch in str(host) for ch in '/@:?#[] \\'):
                         return False
                     if node_id not in self.nodes and len(self.nodes)>=1000:
@@ -449,7 +482,9 @@ class DistributedTaskScheduler:
         _status = str(payload.get('status') or 'unknown').strip().lower()
         if _status not in ('active','busy','overloaded','unavailable','inactive','disabled','unknown'):
             raise ValueError(f'unknown node status: {_status}')
-        if not node_id or not host or not isinstance(port, int) \
+        import re as _re_reg
+        if not _re_reg.fullmatch(r'[A-Za-z0-9_-]{1,128}', node_id) \
+                or not host or not isinstance(port, int) \
                 or isinstance(port, bool) or not (1 <= port <= 65535):
             raise ValueError('node_id/host/port invalid')
         if any(ch in host for ch in '/@:?#[] \\') or len(host) > 253:
@@ -899,6 +934,10 @@ class DistributedTaskScheduler:
                 return False
             if any(t.task_id == task.task_id for t in self.task_queue):
                 return False
+            if any(t.task_id == task.task_id for t in self.completed_tasks):
+                return False  # 终态ID(异对象)不得复活
+            if len(self.task_queue) >= 10000:
+                return False  # requeue不得绕队列上限
             if str(getattr(task, 'status', '')).lower() in (
                     'completed', 'failed', 'cancelled', 'cancelling',
                     'running', 'running_locally') or getattr(task, 'result_unknown', False) or getattr(task, 'cancel_requested', False):
@@ -1078,14 +1117,34 @@ class DistributedTaskScheduler:
 
             # 内层状态向上传播: degraded/failed/service_unavailable/error/
             # saved_to_db=False 不得报 completed (旧实现一律 completed)。
-            if isinstance(result, dict):
+            if not isinstance(result, dict) or not result:
+                task.result = result if isinstance(result, dict) else None
+                raise RuntimeError(f"task result empty/non-dict: {type(result).__name__}")
+            if True:
                 inner_status = result.get('status')
-                if result.get('error') or result.get('saved_to_db') is False or (
-                        inner_status is not None and inner_status != 'completed'):
+                from core.bool_parsing import receipt_ok as _rok, strict_bool as _sb
+                _markers = any(k in result for k in ('success','ok','status','error','errors','degraded','partial'))
+                # 成功回执带标记但 result 载荷为 None/空:判失败不报完成
+                _empty_payload = ('result' in result and not result.get('result')
+                                  and (_sb(result.get('success')) or _sb(result.get('ok'))
+                                       or str(inner_status or '').strip().lower()
+                                       in ('completed', 'success', 'ok', 'done', 'complete')))
+                try:
+                    from distributed_node.api.models import _result_marker_error as _rme
+                    _marker_err = _rme(result, completed=True)
+                except Exception:
+                    _marker_err = None
+                _bad_inner = _empty_payload or bool(_marker_err) or (_markers and not _rok(result)) or result.get('error') or result.get('errors') \
+                    or ('saved_to_db' in result and not _sb(result.get('saved_to_db'))) \
+                    or _sb(result.get('degraded')) or _sb(result.get('partial')) \
+                    or (isinstance(result.get('failed_count'),(int,float)) and not isinstance(result.get('failed_count'),bool) and result.get('failed_count')>0) \
+                    or (isinstance(result.get('failed_nodes'),(int,float)) and not isinstance(result.get('failed_nodes'),bool) and result.get('failed_nodes')>0)
+                if _bad_inner:
                     task.result = result
                     raise RuntimeError(
-                        str(result.get('error') or
-                            f"inner status: {inner_status}"))
+                        str(result.get('error') or _marker_err or
+                            ('success receipt with empty result payload' if _empty_payload
+                             else f"inner status: {inner_status}")))
             with self._lock:
                 if task.cancel_requested:
                     task.status = "cancelled"
@@ -1369,53 +1428,61 @@ class DistributedTaskScheduler:
             }
 
     def _execute_optimization_task(self, task: DistributedTask, node: NodeInfo) -> Dict[str, Any]:
-        """执行真实优化任务"""
+        """执行真实优化任务:签名对齐 optimize_parameters(data: dict),
+        结果 None/空/失败标记判失败,成功回执带 status/success 标记。"""
         pattern = task.task_data.get("pattern", "head_shoulders")
         method = task.task_data.get("method", "genetic")
-
         try:
-            # 调用真实优化服务
             logger.info(f"执行真实优化: {pattern}, 方法: {method}")
-
             from core.containers import get_service_container
             container = get_service_container()
-
-            # 尝试获取AI优化服务
             from core.services.ai_prediction_service import AIPredictionService
-
-            if container.is_registered(AIPredictionService):
-                ai_service = container.resolve(AIPredictionService)
-
-                # 调用AI服务的优化功能
-                # 注意：根据实际API调整
-                optimization_result = ai_service.optimize_parameters(pattern, method)
-
-                return {
-                    "task_type": "optimization",
-                    "pattern": pattern,
-                    "method": method,
-                    "result": optimization_result,
-                    "processed_by": node.node_id,
-                    "is_mock": False  # 真实数据
-                }
-            else:
+            if not container.is_registered(AIPredictionService):
                 logger.warning("AIPredictionService未注册")
-                return {
-                    "task_type": "optimization",
-                    "pattern": pattern,
-                    "status": "service_unavailable",
-                    "processed_by": node.node_id,
-                    "is_mock": False
-                }
+                return {"task_type": "optimization", "pattern": pattern,
+                        "status": "service_unavailable", "success": False,
+                        "error": "AIPredictionService未注册",
+                        "processed_by": node.node_id, "is_mock": False}
+            ai_service = container.resolve(AIPredictionService)
+            _current = task.task_data.get("current_config")
+            if not isinstance(_current, dict):
+                _current = {"pattern": pattern, "method": method}
+            _hist = task.task_data.get("historical_data")
+            if not isinstance(_hist, (list, tuple)):
+                _hist = []
+            optimization_result = ai_service.optimize_parameters({
+                "current_config": _current,
+                "historical_data": list(_hist),
+                "pattern": pattern, "method": method,
+            })
+            if not optimization_result:
+                return {"task_type": "optimization", "pattern": pattern,
+                        "method": method, "status": "failed", "success": False,
+                        "error": "optimization_result_empty",
+                        "result": None,
+                        "processed_by": node.node_id, "is_mock": False}
+            if isinstance(optimization_result, dict):
+                from core.bool_parsing import receipt_ok as _rok
+                _markers = any(k in optimization_result for k in
+                               ('success', 'ok', 'status', 'error', 'errors', 'degraded', 'partial'))
+                if (_markers and not _rok(optimization_result)) or optimization_result.get('error'):
+                    return {"task_type": "optimization", "pattern": pattern,
+                            "method": method, "status": "failed", "success": False,
+                            "error": str(optimization_result.get('error')
+                                         or optimization_result.get('status')
+                                         or 'optimization_failed'),
+                            "result": optimization_result,
+                            "processed_by": node.node_id, "is_mock": False}
+            return {"task_type": "optimization", "pattern": pattern,
+                    "method": method, "status": "completed", "success": True,
+                    "result": optimization_result,
+                    "processed_by": node.node_id, "is_mock": False}
         except Exception as e:
             logger.error(f"优化任务失败: {e}")
-            return {
-                "task_type": "optimization",
-                "pattern": pattern,
-                "error": str(e),
-                "processed_by": node.node_id,
-                "is_mock": False
-            }
+            return {"task_type": "optimization", "pattern": pattern,
+                    "status": "failed", "success": False,
+                    "error": str(e), "processed_by": node.node_id,
+                    "is_mock": False}
 
     def _execute_data_import_task(self, task: DistributedTask, node: NodeInfo) -> Dict[str, Any]:
         """执行数据导入任务（分布式）"""

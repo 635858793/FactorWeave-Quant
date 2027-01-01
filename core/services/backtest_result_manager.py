@@ -59,20 +59,49 @@ class BacktestResult:
             raise ValueError('trades须list[dict]')
         if len(self.trades) > 100000:
             raise ValueError('trades超100000上限')
-        def _chk(v, depth=0):
+        _budget = [100000]  # 总节点预算:breadth 无上限拒绝
+        def _norm(v, depth=0):
             if depth > 20:
                 raise ValueError('backtest_results嵌套过深')
-            if isinstance(v, float) and not _m.isfinite(v):
-                raise ValueError('backtest_results/trades含NaN/Inf拒绝')
+            _budget[0] -= 1
+            if _budget[0] < 0:
+                raise ValueError('backtest_results/trades 节点超100000上限')
+            if v is None or isinstance(v, (bool, str)):
+                if isinstance(v, str) and len(v) > 1000000:
+                    raise ValueError('字符串超长拒绝')
+                return v
+            if isinstance(v, int):
+                return v
+            if isinstance(v, float):
+                if not _m.isfinite(v):
+                    raise ValueError('backtest_results/trades含NaN/Inf拒绝')
+                return v
             if isinstance(v, dict):
+                out = {}
                 for _k, _x in v.items():
                     if not isinstance(_k, str):
                         raise ValueError('backtest_results键须字符串')
-                    _chk(_x, depth + 1)
-            elif isinstance(v, (list, tuple)):
-                for _x in v:
-                    _chk(_x, depth + 1)
-        _chk(self.backtest_results); _chk(self.trades)
+                    out[_k] = _norm(_x, depth + 1)
+                return out
+            if isinstance(v, (list, tuple)):
+                return [_norm(_x, depth + 1) for _x in v]
+            # numpy/Decimal/Enum/datetime 归一为 JSON 原生,不靠 default=str
+            if type(v).__module__.startswith('numpy'):
+                return _norm(v.item(), depth + 1)
+            from decimal import Decimal as _Dec
+            if isinstance(v, _Dec):
+                if not v.is_finite():
+                    raise ValueError('Decimal非有限拒绝')
+                return float(v)
+            from enum import Enum as _Enum
+            if isinstance(v, _Enum):
+                return _norm(v.value, depth + 1)
+            import datetime as _dtm
+            if isinstance(v, (_dtm.datetime, _dtm.date)):
+                return v.isoformat()
+            raise ValueError(f'backtest_results/trades含不可序列化值: {type(v).__name__}')
+        self.backtest_results = _norm(self.backtest_results)
+        self.trades = _norm(self.trades)
         from core.bool_parsing import is_valid_bool_value as _ibv, strict_bool as _sb12
         if not _ibv(self.is_professional):
             raise ValueError(f'is_professional非法: {self.is_professional!r}')
@@ -101,8 +130,12 @@ class BacktestResult:
                 raise ValueError(f'BacktestResult {_k}非法: {_v!r}')
         if not isinstance(data.get('backtest_results', {}), dict) or not isinstance(data.get('trades', []), list):
             raise ValueError('BacktestResult results/trades类型非法')
-        from core.bool_parsing import strict_bool as _sb
-        return cls(stock_code=data['stock_code'], stock_name=str(data.get('stock_name','')),
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ibv2
+        if not _ibv2(data.get('is_professional', False)):
+            raise ValueError('BacktestResult is_professional非法')
+        if not isinstance(data.get('stock_name', ''), str):
+            raise ValueError('BacktestResult stock_name须字符串')
+        return cls(stock_code=data['stock_code'], stock_name=data.get('stock_name',''),
                    strategy_name=data['strategy_name'], backtest_time=float(data['backtest_time']),
                    backtest_results=data.get('backtest_results',{}), trades=data.get('trades',[]),
                    duration=float(data['duration']), is_professional=_sb(data.get('is_professional', False)))
@@ -134,7 +167,9 @@ class BacktestResultManager:
         
         self._duckdb_available = False
         self._duckdb_ops = None
-        self._active_duckdb_ctx = None  # HVD-241-P0-C: 借出 ctx 句柄, release 归还同一连接
+        self._active_duckdb_ctx = None  # 兼容旧属性,不再单槽归还
+        self._duckdb_ctx_by_conn = {}
+        self._duckdb_ctx_lock = RLock()
         
         self._persistence_enabled = True
         self._persistence_dir = os.path.join("data", "backtest_results")
@@ -180,6 +215,11 @@ class BacktestResultManager:
             self._cache_service = None
             self._connection_manager = None
             self._active_duckdb_ctx = None
+            for _ctx in list(getattr(self, '_duckdb_ctx_by_conn', {}).values()):
+                try: _ctx.__exit__(None, None, None)
+                except Exception: pass
+            if hasattr(self, '_duckdb_ctx_by_conn'):
+                self._duckdb_ctx_by_conn.clear()
 
             self._disposed = True
             logger.info("BacktestResultManager disposed")
@@ -204,40 +244,47 @@ class BacktestResultManager:
             self._duckdb_available = False
     
     def _get_duckdb_connection(self):
-        """获取 DuckDB 连接 (HVD-241-P0-C: 保存 ctx 句柄, release 归还同一连接)
-
-        Why: 原实现仅返回 conn, 释放时新建 ctx → 借出的池连接永不归还 (双 ctx bug, R241-C 子智能体)
-        """
+        """获取 DuckDB 连接:ctx 按 conn 身份登记(局部映射),
+        并发借出不互相覆盖归还。"""
         if not self._duckdb_available:
             return None
-        
         try:
             ctx = self._connection_manager.get_connection(self._db_path)
             conn = ctx.__enter__()
-            self._active_duckdb_ctx = ctx  # 保存 ctx, release 用它归还同一连接
+            if not hasattr(self, '_duckdb_ctx_by_conn'):
+                self._duckdb_ctx_by_conn = {}; self._duckdb_ctx_lock = RLock()
+            with self._duckdb_ctx_lock:
+                self._duckdb_ctx_by_conn[id(conn)] = (conn, ctx)
             return conn
         except Exception as e:
             logger.warning(f"获取 DuckDB 连接失败: {e}")
             return None
-    
+
     def _release_duckdb_connection(self, conn):
-        """释放 DuckDB 连接 (HVD-241-P0-C: 归还借出的同一连接)"""
-        if conn:
-            try:
-                ctx = self._active_duckdb_ctx
-                self._active_duckdb_ctx = None
-                if ctx is not None:
-                    ctx.__exit__(None, None, None)
-                else:
-                    # 防御: 无 ctx 句柄时直接归还当前连接
-                    from core.database.duckdb_manager import get_connection_manager
-                    cm = get_connection_manager()
-                    with cm.get_connection(self._db_path) as _:
-                        pass
-            except Exception as e:
-                # 连接归还失败会泄漏连接池，后续回测落盘可能阻塞，必须留痕
-                logger.warning(f"释放 DuckDB 连接失败: {e}")
-    
+        """释放:只归还该 conn 对应的 ctx;未知 conn 不借新 ctx 冒充归还。"""
+        if not conn:
+            return False
+        try:
+            _map = getattr(self, '_duckdb_ctx_by_conn', None) or {}
+            _lock = getattr(self, '_duckdb_ctx_lock', None)
+            if _lock is not None:
+                with _lock:
+                    _entry = _map.pop(id(conn), None)
+            else:
+                _entry = _map.pop(id(conn), None)
+            if _entry is None or _entry[0] is not conn:
+                logger.warning("DuckDB 连接无对应 ctx 登记,拒绝错归还")
+                self.degraded = True
+                self.last_query_error = 'duckdb_ctx_unknown_connection'
+                return False
+            _entry[1].__exit__(None, None, None)
+            return True
+        except Exception as e:
+            logger.warning(f"释放 DuckDB 连接失败: {e}")
+            self.degraded = True
+            self.last_query_error = f'duckdb_ctx_release_failed:{e}'
+            return False
+
     def _execute_sql(self, sql: str, params: list = None) -> Any:
         """执行 SQL 并返回结果"""
         conn = self._get_duckdb_connection()
@@ -382,8 +429,8 @@ class BacktestResultManager:
                 result.stock_name,
                 result.strategy_name,
                 datetime.datetime.fromtimestamp(result.backtest_time),
-                json.dumps(result.backtest_results, default=str, allow_nan=False),
-                json.dumps(result.trades, default=str, allow_nan=False),
+                json.dumps(result.backtest_results, allow_nan=False),
+                json.dumps(result.trades, allow_nan=False),
                 result.duration,
                 result.is_professional
             ]
@@ -419,8 +466,17 @@ class BacktestResultManager:
                     results = self._results.get(stock_code, [])
                     results_dict = [result.to_dict() for result in results]
                 
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(results_dict, f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
+                import tempfile as _tf
+                _fd, _tmp = _tf.mkstemp(dir=os.path.dirname(file_path), suffix='.tmp')
+                try:
+                    with os.fdopen(_fd, 'w', encoding='utf-8') as f:
+                        json.dump(results_dict, f, ensure_ascii=False, indent=2, allow_nan=False)
+                        f.flush(); os.fsync(f.fileno())
+                    os.replace(_tmp, file_path)
+                except Exception:
+                    try: os.unlink(_tmp)
+                    except OSError: pass
+                    raise
             
             logger.debug(f"保存回测结果到文件: {file_path}")
             return True
@@ -622,12 +678,25 @@ class BacktestResultManager:
         """
         if getattr(self, '_disposed', False):
             return [], 0
+        # 空过滤不得扩大为全表;分页非法不得静默重置假应用
+        for _n, _v in (('stock_code', stock_code), ('strategy_name', strategy_name)):
+            if _v is not None and (not isinstance(_v, str) or not _v.strip()):
+                raise ValueError(f'{_n}须非空字符串或None: {_v!r}')
         if isinstance(page,bool) or not isinstance(page,int) or page < 1:
-            page = 1
-        if isinstance(page_size,bool) or not isinstance(page_size,int) or page_size < 1:
-            page_size = 10
-        if page_size > 1000:
-            page_size = 1000
+            raise ValueError(f'page须正整数: {page!r}')
+        if isinstance(page_size,bool) or not isinstance(page_size,int) \
+                or not (1 <= page_size <= 1000):
+            raise ValueError(f'page_size须1..1000: {page_size!r}')
+        if start_time is not None and end_time is not None and start_time > end_time:
+            raise ValueError('start_time>end_time')
+        for _lo, _hi, _n in ((min_return, max_return, 'return'),
+                             (min_success_rate, max_success_rate, 'success_rate')):
+            if _lo is not None and _hi is not None and _lo > _hi:
+                raise ValueError(f'min_{_n}>max_{_n}')
+        for _v in (min_success_rate, max_success_rate):
+            if _v is not None and isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool) and not (0.0 <= float(_v) <= 1.0):
+                raise ValueError(f'success_rate界须[0,1]: {_v!r}')
         import math as _mf
         for _n,_v in (('start_time',start_time),('end_time',end_time),('min_return',min_return),('max_return',max_return),('min_success_rate',min_success_rate),('max_success_rate',max_success_rate)):
             if _v is not None and (isinstance(_v,(bool,str)) or not isinstance(_v,(int,float)) or not _mf.isfinite(_v)):
@@ -808,6 +877,15 @@ class BacktestResultManager:
         Returns:
             是否导出成功
         """
+        if getattr(self, '_disposed', False):
+            logger.error('BacktestResultManager已dispose,拒绝export覆盖旧文件')
+            self.last_export_error = 'disposed'
+            return False
+        if file_format not in ('json', 'csv', 'excel'):
+            logger.error(f"不支持的导出格式: {file_format}")
+            return False
+        if not isinstance(file_path, str) or not file_path.strip():
+            return False
         try:
             # get_filtered_results 单页上限1000, 旧导出请求10000被截断; 按 total 分页取全
             filter_params.pop('page',None); filter_params.pop('page_size',None)
@@ -821,21 +899,28 @@ class BacktestResultManager:
                 results.extend(batch); page+=1
             
             export_data = [result.to_dict() for result in results]
-            
-            if file_format == 'json':
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
-            elif file_format == 'csv':
-                import pandas as pd
-                df = pd.json_normalize(export_data)
-                df.to_csv(file_path, index=False, encoding='utf-8-sig')
-            elif file_format == 'excel':
-                import pandas as pd
-                df = pd.json_normalize(export_data)
-                df.to_excel(file_path, index=False)
-            else:
-                logger.error(f"不支持的导出格式: {file_format}")
-                return False
+            # 原子写:失败不覆盖旧导出
+            import tempfile as _tf
+            _dir = os.path.dirname(os.path.abspath(file_path))
+            _fd, _tmp = _tf.mkstemp(dir=_dir, suffix='.tmp')
+            os.close(_fd)
+            try:
+                if file_format == 'json':
+                    with open(_tmp, 'w', encoding='utf-8') as f:
+                        json.dump(export_data, f, ensure_ascii=False, indent=2, allow_nan=False)
+                        f.flush(); os.fsync(f.fileno())
+                elif file_format == 'csv':
+                    import pandas as pd
+                    pd.json_normalize(export_data).to_csv(
+                        _tmp, index=False, encoding='utf-8-sig')
+                else:
+                    import pandas as pd
+                    pd.json_normalize(export_data).to_excel(_tmp, index=False)
+                os.replace(_tmp, file_path)
+            except Exception:
+                try: os.unlink(_tmp)
+                except OSError: pass
+                raise
             
             logger.info(f"导出回测结果成功: {file_path}")
             return True
@@ -853,6 +938,7 @@ class BacktestResultManager:
             import datetime
             select_sql = f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY backtest_time DESC) AS _rn FROM {self._TABLE_NAME}) WHERE _rn<=10 ORDER BY stock_code, backtest_time ASC"""
             columns, data = self._execute_sql(select_sql)
+            _bad_rows = 0
             stock_results: Dict[str, List[BacktestResult]] = {}
             for row in (data or []):
               try:
@@ -861,13 +947,15 @@ class BacktestResultManager:
                 trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
                 bt_time = row_dict['backtest_time']
                 bt_timestamp = bt_time.timestamp() if isinstance(bt_time, datetime.datetime) else float(bt_time)
-                stock_results.setdefault(row_dict['stock_code'], []).append(BacktestResult(
+                _loaded_r = BacktestResult(
                     stock_code=row_dict['stock_code'], stock_name=row_dict.get('stock_name', ''),
                     strategy_name=row_dict.get('strategy_name', ''), backtest_time=bt_timestamp,
                     backtest_results=backtest_results, trades=trades,
                     duration=float(row_dict.get('duration', 0) or 0),
-                    is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
+                    is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False)))
+                stock_results.setdefault(_loaded_r.stock_code, []).append(_loaded_r)
               except Exception as _re:
+                _bad_rows += 1
                 self.degraded = True
                 self.last_query_error = f'bad_db_row_skipped:{_re}'
                 continue
@@ -883,8 +971,9 @@ class BacktestResultManager:
             with self._lock:
                 self._results = stock_results  # 空也替换,旧内存不得冒充当前
             self.last_load_error = None
-            logger.info(f"从 DuckDB 加载回测结果: {len(self._results)} 个股票")
-            return True
+            self.last_load_failures = [f'bad_db_rows:{_bad_rows}'] if _bad_rows else []
+            logger.info(f"从 DuckDB 加载回测结果: {len(self._results)} 个股票, 坏行{_bad_rows}")
+            return _bad_rows == 0  # 坏行跳过=partial,不报完整成功
         except Exception as e:
             self.last_load_error = str(e)
             self.degraded = True; self.last_query_error = f'db_load_fallback_json:{e}'

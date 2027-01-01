@@ -91,6 +91,7 @@ class DeduplicationConfig:
 
 
 class AlertDeduplicationService:
+    MAX_ALERTS = 10000  # 硬上限:process内即淘汰,不等5分钟清理
     """
     告警去重服务
 
@@ -116,6 +117,7 @@ class AlertDeduplicationService:
 
         # 告警存储
         self._alerts: Dict[str, AlertMessage] = {}
+        self._fingerprint_index: Dict[str, set] = {}
         self._alert_history: deque = deque(maxlen=10000)
 
         # 去重统计
@@ -123,7 +125,8 @@ class AlertDeduplicationService:
             "total_alerts": 0,
             "deduplicated_alerts": 0,
             "active_alerts": 0,
-            "resolved_alerts": 0
+            "resolved_alerts": 0,
+            "dropped_alerts": 0
         }
 
         # 线程安全
@@ -134,6 +137,68 @@ class AlertDeduplicationService:
         self._start_cleanup_timer()
 
         self.logger.info("告警去重服务初始化完成")
+
+
+    @staticmethod
+    def _norm_identity(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            if value != value:
+                return None
+        except Exception:
+            pass
+        text = str(value).strip().upper()
+        if not text or text in ("NAN", "NONE", "NULL"):
+            return None
+        for suffix in (".SH", ".SZ", ".BJ", ".SS"):
+            if text.endswith(suffix):
+                text = text[:-len(suffix)]
+        for prefix in ("SH", "SZ", "BJ"):
+            if text.startswith(prefix) and text[len(prefix):].isdigit():
+                text = text[len(prefix):]
+        return text
+
+    def _index(self):
+        idx = getattr(self, '_fingerprint_index', None)
+        if idx is None:
+            idx = {}
+            for aid, a in self._alerts.items():
+                idx.setdefault(a.get_fingerprint(), set()).add(aid)
+            self._fingerprint_index = idx
+        return idx
+
+    def _index_add(self, alert):
+        self._index().setdefault(alert.get_fingerprint(), set()).add(alert.id)
+
+    def _index_remove(self, alert):
+        idx = self._index()
+        fp = alert.get_fingerprint()
+        ids = idx.get(fp)
+        if ids:
+            ids.discard(alert.id)
+            if not ids:
+                idx.pop(fp, None)
+
+    def _same_fingerprint(self, alert):
+        ids = self._index().get(alert.get_fingerprint(), ())
+        return [self._alerts[i] for i in list(ids) if i in self._alerts]
+
+    def _enforce_cap(self):
+        cap = int(getattr(self, 'MAX_ALERTS', 10000))
+        while len(self._alerts) >= cap:
+            # 先淘汰最旧已解决,其次最旧非CRITICAL,最后最旧
+            ordered = list(self._alerts.values())  # 插入序≈时间序,避免满容量时排序
+            victim = next((a for a in ordered if a.is_resolved), None) \
+                or next((a for a in ordered if a.level != AlertLevel.CRITICAL), None) \
+                or (ordered[0] if ordered else None)
+            if victim is None:
+                break
+            self._alerts.pop(victim.id, None)
+            self._index_remove(victim)
+            key = "resolved_alerts" if victim.is_resolved else "active_alerts"
+            self._dedup_stats[key] = max(0, self._dedup_stats.get(key, 0) - 1)
+            self._dedup_stats["dropped_alerts"] = self._dedup_stats.get("dropped_alerts", 0) + 1
 
     def process_alert(self, level: AlertLevel, category: str, message: str,
                       source: str, metadata: Dict[str, Any] = None) -> Optional[AlertMessage]:
@@ -152,6 +217,17 @@ class AlertDeduplicationService:
         """
         with self._lock:
             if getattr(self,'_disposed',False): raise RuntimeError('告警去重服务已dispose拒绝复活')
+            _md = metadata or {}
+            if not isinstance(_md, dict):
+                raise ValueError('告警metadata须为dict')
+            _sym = self._norm_identity(_md.get('symbol')) if 'symbol' in _md else None
+            _code = self._norm_identity(_md.get('stock_code')) if 'stock_code' in _md else None
+            if ('symbol' in _md and _sym is None) or ('stock_code' in _md and _code is None):
+                raise ValueError('告警身份非法(symbol/stock_code为空或NaN)')
+            if _sym is not None and _code is not None and _sym != _code:
+                raise ValueError(f'告警身份冲突: symbol={_md.get("symbol")!r} stock_code={_md.get("stock_code")!r}')
+            if not isinstance(level, AlertLevel):
+                raise ValueError(f'告警level非法: {level!r}')
             # 创建告警消息
             alert_id = self._generate_alert_id(level, category, message, source)
             alert = AlertMessage(
@@ -169,8 +245,10 @@ class AlertDeduplicationService:
                 self.logger.debug(f"告警被去重: {alert.id}")
                 return None
 
-            # 存储告警
+            # 存储告警(硬上限+指纹索引,O(同指纹)非O(n)全扫)
+            self._enforce_cap()
             self._alerts[alert.id] = alert
+            self._index_add(alert)
             self._alert_history.append(alert)
 
             # 更新统计
@@ -272,6 +350,9 @@ class AlertDeduplicationService:
                 level_distribution[alert.level.value] += 1
 
             stats["level_distribution"] = dict(level_distribution)
+            stats["stored_alerts"] = len(self._alerts)
+            stats["max_alerts"] = int(getattr(self, 'MAX_ALERTS', 10000))
+            stats["active_alerts_actual"] = sum(1 for a in self._alerts.values() if not a.is_resolved)
 
             return stats
 
@@ -308,10 +389,8 @@ class AlertDeduplicationService:
 
         # 检查相同指纹的告警
         similar_alerts = [
-            existing_alert for existing_alert in self._alerts.values()
-            if (existing_alert.get_fingerprint() == fingerprint and
-                existing_alert.timestamp >= cutoff_time and
-                not existing_alert.is_resolved)
+            a for a in self._same_fingerprint(alert)
+            if a.timestamp >= cutoff_time and not a.is_resolved
         ]
 
         return len(similar_alerts) >= self.config.max_duplicates
@@ -321,9 +400,8 @@ class AlertDeduplicationService:
         fingerprint = alert.get_fingerprint()
 
         # 检查是否存在相同指纹的活跃告警
-        for existing_alert in self._alerts.values():
-            if (existing_alert.get_fingerprint() == fingerprint and
-                    not existing_alert.is_resolved):
+        for existing_alert in self._same_fingerprint(alert):
+            if not existing_alert.is_resolved:
                 return True
 
         return False
@@ -339,9 +417,8 @@ class AlertDeduplicationService:
         level_weight = self.config.level_weights.get(alert.level, 0.5)
         max_allowed = max(1,int(self.config.max_duplicates * level_weight))
 
-        similar_count = sum(1 for existing_alert in self._alerts.values()
-                            if (existing_alert.get_fingerprint() == fingerprint and
-                                not existing_alert.is_resolved))
+        similar_count = sum(1 for a in self._same_fingerprint(alert)
+                            if not a.is_resolved)
 
         return similar_count >= max_allowed
 
@@ -354,8 +431,9 @@ class AlertDeduplicationService:
     def _generate_alert_id(self, level: AlertLevel, category: str,
                            message: str, source: str) -> str:
         """生成告警ID"""
-        content = f"{level.value}:{category}:{message}:{source}:{time.time()}"
-        return hashlib.sha256(content.encode()).hexdigest()[:16]
+        import uuid as _uuid
+        content = f"{level.value}:{category}:{message}:{source}:{time.time()}:{_uuid.uuid4().hex}"
+        return hashlib.sha256(content.encode()).hexdigest()[:32]
 
     def _start_cleanup_timer(self) -> None:
         """启动清理定时器"""
@@ -385,6 +463,7 @@ class AlertDeduplicationService:
 
             for alert_id in expired_ids:
                 _a = self._alerts.pop(alert_id)
+                self._index_remove(_a)
                 if _a.is_resolved:
                     self._dedup_stats["resolved_alerts"] = max(0,self._dedup_stats["resolved_alerts"]-1)
                 else:
@@ -396,6 +475,7 @@ class AlertDeduplicationService:
                 _old = min(self._alerts.values(), key=lambda a: a.timestamp)
                 if self._alerts.pop(_old.id, None) is None:
                     break  # 无进展保护防持锁死循环 (迭代112)
+                self._index_remove(_old)
                 _k = "resolved_alerts" if _old.is_resolved else "active_alerts"
                 self._dedup_stats[_k] = max(0, self._dedup_stats[_k]-1)
 

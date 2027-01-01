@@ -216,13 +216,16 @@ class ChartService(CacheableService, ConfigurableService):
 
         try:
             if chart_type in self._get_supported_chart_types():
+                _old_type = self._current_chart_type
                 self._current_chart_type = chart_type
-                logger.info(f"Chart type updated to: {chart_type}")
-                # 触发图表重新加载
                 if self._current_stock_code:
-                    event = StockSelectedEvent(
-                        stock_code=self._current_stock_code)
-                    self.event_bus.publish(event)
+                    from core.bool_parsing import receipt_delivered, receipt_ok
+                    _r = self.event_bus.publish(StockSelectedEvent(stock_code=self._current_stock_code))
+                    if not (receipt_delivered(_r) or receipt_ok(_r)) or (isinstance(_r, dict) and 'handlers' in _r and not receipt_delivered(_r)):
+                        self._current_chart_type = _old_type
+                        logger.warning(f"图表类型发布未送达回滚: {_r!r}")
+                        return False
+                logger.info(f"Chart type updated to: {chart_type}")
                 return True
             else:
                 logger.warning(f"Unsupported chart type: {chart_type}")
@@ -244,13 +247,16 @@ class ChartService(CacheableService, ConfigurableService):
         self._ensure_initialized()
         try:
             if period in self.get_supported_periods():
+                _old_period = self._current_period
                 self._current_period = period
-                logger.info(f"Period updated to: {period}")
-                # 触发图表重新加载
                 if self._current_stock_code:
-                    event = StockSelectedEvent(
-                        stock_code=self._current_stock_code)
-                    self.event_bus.publish(event)
+                    from core.bool_parsing import receipt_delivered, receipt_ok
+                    _r = self.event_bus.publish(StockSelectedEvent(stock_code=self._current_stock_code))
+                    if not (receipt_delivered(_r) or receipt_ok(_r)) or (isinstance(_r, dict) and 'handlers' in _r and not receipt_delivered(_r)):
+                        self._current_period = _old_period
+                        logger.warning(f"周期发布未送达回滚: {_r!r}")
+                        return False
+                logger.info(f"Period updated to: {period}")
                 return True
             else:
                 logger.warning(f"Unsupported period: {period}")
@@ -286,10 +292,12 @@ class ChartService(CacheableService, ConfigurableService):
                         event = StockSelectedEvent(
                             stock_code=self._current_stock_code)
                         _receipt = self.event_bus.publish(event)
-                        if _receipt is False or (isinstance(_receipt, dict) and (
-                                _receipt.get('success') is False
-                                or _receipt.get('published') is False)):
-                            raise RuntimeError(f"publish未确认: {_receipt!r}")
+                        from core.bool_parsing import receipt_delivered, receipt_ok
+                        # {'success':'false','handlers':0}等未送达回滚;真送达须published+handler
+                        if not (receipt_delivered(_receipt) or receipt_ok(_receipt)):
+                            raise RuntimeError(f"publish未送达: {_receipt!r}")
+                        if isinstance(_receipt, dict) and 'handlers' in _receipt and not receipt_delivered(_receipt):
+                            raise RuntimeError(f"publish无handler接收: {_receipt!r}")
                 except Exception:
                     self._current_indicators.remove(indicator)  # publish失败回滚,不部分应用
                     raise
@@ -314,13 +322,16 @@ class ChartService(CacheableService, ConfigurableService):
 
         try:
             if indicator in self._current_indicators:
+                _pos = self._current_indicators.index(indicator)
                 self._current_indicators.remove(indicator)
-                logger.info(f"Indicator removed: {indicator}")
-                # 触发图表重新加载
                 if self._current_stock_code:
-                    event = StockSelectedEvent(
-                        stock_code=self._current_stock_code)
-                    self.event_bus.publish(event)
+                    from core.bool_parsing import receipt_delivered, receipt_ok
+                    _r = self.event_bus.publish(StockSelectedEvent(stock_code=self._current_stock_code))
+                    if not (receipt_delivered(_r) or receipt_ok(_r)) or (isinstance(_r, dict) and 'handlers' in _r and not receipt_delivered(_r)):
+                        self._current_indicators.insert(_pos, indicator)
+                        logger.warning(f"移除指标发布未送达回滚: {_r!r}")
+                        return False
+                logger.info(f"Indicator removed: {indicator}")
                 return True
             return False
         except Exception as e:

@@ -624,8 +624,9 @@ class AISelectionRiskControlService:
                   'model_risk_score', 'overfitting_risk_score', 'bias_risk_score',
                   'data_quality_risk_score', 'correlation_risk'):
             v = getattr(m, f, None)
-            # 缺失/非有限=未评估按最高风险,不以0掩盖
-            scores.append(float(v) if not isinstance(v, bool) and isinstance(v, (int, float)) and _m.isfinite(float(v)) else 1.0)
+            # 缺失/非有限/越域[0,1]=未评估按最高风险,不以负分/0掩盖
+            scores.append(float(v) if not isinstance(v, bool) and isinstance(v, (int, float))
+                          and _m.isfinite(float(v)) and 0.0 <= float(v) <= 1.0 else 1.0)
         return max(scores) if scores else 1.0
 
     def _determine_risk_level(self, score: float) -> str:
@@ -646,6 +647,16 @@ class AISelectionRiskControlService:
             except Exception: return True
             if (_date.today()-dd).days>max_age_days or dd>_date.today(): return True
         return False
+    @staticmethod
+    def _identity_coverage_ok(rows, selected_stocks) -> bool:
+        """覆盖率核身份集合:行 symbol 规范集须恰覆盖选中集,错标的不计数。"""
+        from core.symbol_identity import canonical_key as _ck
+        _want = {_ck(x) for x in (selected_stocks or [])}
+        if not _want or None in _want:
+            return False
+        _got = {_ck(d.get('symbol')) for d in (rows or []) if isinstance(d, dict)}
+        return _got == _want
+
     def _assess_market_risk(self, selected_stocks: List[str], 
                             selection_criteria: StockSelectionCriteria) -> float:
         """评估市场风险"""
@@ -655,7 +666,7 @@ class AISelectionRiskControlService:
             
             # 获取市场风险数据
             market_data = self._get_market_risk_data(selected_stocks)
-            if not market_data or len({d.get('symbol') for d in market_data}) < len(set(selected_stocks)):
+            if not market_data or not self._identity_coverage_ok(market_data, selected_stocks):
                 return 1.0  # 覆盖不全最高风险,样本不冒充全池
             if self._is_stale(market_data): return 1.0
 
@@ -667,6 +678,11 @@ class AISelectionRiskControlService:
             if market_data:
                 # 波动率风险
                 volatilities = [data['volatility'] for data in market_data if data.get('volatility') is not None]
+                if len(volatilities) < len(market_data) or any(
+                        isinstance(v, bool) or not isinstance(v, (int, float))
+                        or not __import__('math').isfinite(float(v)) or float(v) < 0
+                        for v in volatilities):
+                    return 1.0  # 负波动/缺失=未评估最高风险,不产生负风险
                 if not volatilities:
                     volatility_risk = 1.0  # 缺失按最高, 不编造0.2
                 else:
@@ -675,6 +691,11 @@ class AISelectionRiskControlService:
                 
                 # Beta风险
                 betas = [data['beta'] for data in market_data if data.get('beta') is not None]
+                if len(betas) < len(market_data) or any(
+                        isinstance(v, bool) or not isinstance(v, (int, float))
+                        or not __import__('math').isfinite(float(v)) or not (-10 <= float(v) <= 10)
+                        for v in betas):
+                    return 1.0
                 if not betas:
                     beta_risk = 1.0
                 else:
@@ -689,8 +710,7 @@ class AISelectionRiskControlService:
             
             # 综合市场风险
             market_risk = (volatility_risk + beta_risk + market_cap_risk) / 3
-            
-            return market_risk
+            return min(1.0, max(0.0, market_risk))
             
         except Exception as e:
             logger.error(f"评估市场风险失败: {e}")
@@ -736,7 +756,7 @@ class AISelectionRiskControlService:
             
             # 获取流动性数据
             liquidity_data = self._get_liquidity_data(selected_stocks)
-            if not liquidity_data or len({d.get('symbol') for d in liquidity_data}) < len(set(selected_stocks)) or self._is_stale(liquidity_data):
+            if not liquidity_data or not self._identity_coverage_ok(liquidity_data, selected_stocks) or self._is_stale(liquidity_data):
                 return 1.0
 
             # 计算流动性风险指标
@@ -747,6 +767,10 @@ class AISelectionRiskControlService:
             if liquidity_data:
                 # 日均成交量风险
                 volumes = [data.get('avg_daily_volume', 0) for data in liquidity_data]
+                if any(isinstance(v, bool) or not isinstance(v, (int, float))
+                       or not __import__('math').isfinite(float(v)) or float(v) < 0
+                       for v in volumes):
+                    return 1.0
                 if volumes:
                     min_volume = min(volumes)
                     avg_volume = np.mean(volumes)
@@ -757,6 +781,10 @@ class AISelectionRiskControlService:
                 
                 # 买卖价差风险
                 spreads = [data.get('bid_ask_spread', 0) for data in liquidity_data]
+                if any(s is not None and (isinstance(s, bool) or not isinstance(s, (int, float))
+                       or not __import__('math').isfinite(float(s)) or float(s) < 0)
+                       for s in spreads):
+                    return 1.0
                 if spreads:
                     max_spread = max(spreads)
                     avg_spread = np.mean(spreads)
@@ -771,8 +799,7 @@ class AISelectionRiskControlService:
             
             # 综合流动性风险
             liquidity_risk = (avg_daily_volume_risk + bid_ask_spread_risk + market_impact_risk) / 3
-            
-            return liquidity_risk
+            return min(1.0, max(0.0, liquidity_risk))
             
         except Exception as e:
             logger.error(f"评估流动性风险失败: {e}")
@@ -823,14 +850,23 @@ class AISelectionRiskControlService:
             sector_count = len(sector_data) if sector_data else 0
             
             if sector_data:
-                # 行业集中度
+                # 行业集中度:权重域[0,1]且和≈1,覆盖不足的低权重和不冒充低集中
                 sector_weights = [data.get('weight', 0) for data in sector_data]
+                if any(isinstance(w, bool) or not isinstance(w, (int, float))
+                       or not __import__('math').isfinite(float(w))
+                       or not (0.0 <= float(w) <= 1.0) for w in sector_weights) \
+                        or not (0.99 <= sum(float(w) for w in sector_weights) <= 1.01):
+                    return 1.0
                 if sector_weights:
                     # 使用赫芬达尔指数(HHI)衡量集中度
                     sector_concentration = sum(weight ** 2 for weight in sector_weights)
                 
-            # 单只股票集中度 (等权 1/n): 持仓越多越分散
-            single_stock_concentration = 1.0 / len(selected_stocks)
+            # 单只股票集中度:按规范身份去重计数,同股重复行不稀释
+            from core.symbol_identity import canonical_key as _ck_conc
+            _uniq = {_ck_conc(x) for x in selected_stocks}
+            if None in _uniq or not _uniq:
+                return 1.0
+            single_stock_concentration = 1.0 / len(_uniq)
 
             # 综合集中度风险 (批次7: 旧版 (1-1/n) 方向反了,
             # 股票越多集中度风险反而越高)
@@ -842,53 +878,96 @@ class AISelectionRiskControlService:
                 logger.warning("行业数据缺失, 集中度按最高风险")
                 return 1.0
             
-            return min(1.0, concentration_risk)
+            return min(1.0, max(0.0, concentration_risk))
             
         except Exception as e:
             logger.error(f"评估集中度风险失败: {e}")
             return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _get_sector_data(self, selected_stocks: List[str]) -> List[Dict[str, Any]]:
-        """获取行业分布数据"""
+        """行业分布:原始权重和须≈1(归一化不洗覆盖不足),同股重复
+        冲突整批未评估(不首行胜),as_of 陈旧/未来/冲突未评估。"""
         try:
-            if not self._database_service:
+            if not self._database_service or not selected_stocks:
+                self.last_sector_error = 'sector_data_unavailable'
                 return []
-            
-            # 获取股票行业数据
             placeholders = ','.join(['?' for _ in selected_stocks])
-            query = f"""
-            SELECT symbol, sector, weight
-            FROM stock_sector_data
-            WHERE symbol IN ({placeholders})
-            """
-            
-            results = self._rows(query, selected_stocks)
-            
-            # 按行业汇总权重
-            sector_weights = {}; _seen=set()
-            for row in results or []:
-                symbol, sector, weight = row[0], row[1], row[2] if row[2] else 0
-                if symbol in _seen: continue
-                _seen.add(symbol)
-                sector_weights[sector] = sector_weights.get(sector, 0) + weight
-            if len(_seen) < len(set(selected_stocks)): return []  # 覆盖不全不冒充全池
-            
-            # 转换为列表格式
-            total_weight = sum(sector_weights.values())
-            if total_weight > 0:
-                # 归一化权重
-                sector_data = [
-                    {'sector': sector, 'weight': weight / total_weight}
-                    for sector, weight in sector_weights.items()
-                ]
-                return sector_data
-            else:
+            results = None
+            for _q in (f"SELECT symbol, sector, weight, date FROM stock_sector_data WHERE symbol IN ({placeholders})",
+                       f"SELECT symbol, sector, weight FROM stock_sector_data WHERE symbol IN ({placeholders})"):
+                try:
+                    results = self._rows(_q, selected_stocks)
+                    break
+                except Exception:
+                    results = None
+            if results is None:
+                self.last_sector_error = 'sector_query_failed'
                 return []
-            
+            if results:
+                self.last_risk_data_error = None  # fallback 成功不留假降级
+            from core.symbol_identity import canonical_key as _ck_sec
+            _by_stock = {}
+            _as_ofs = []
+            for row in results or []:
+                if len(row) < 3:
+                    self.last_sector_error = 'sector_row_width'
+                    return []
+                symbol, sector, weight = row[0], row[1], row[2]
+                _ck = _ck_sec(symbol)
+                if _ck is None or not isinstance(sector, str) or not sector.strip() \
+                        or isinstance(weight, bool) \
+                        or not isinstance(weight, (int, float)) \
+                        or not __import__('math').isfinite(float(weight)) \
+                        or not (0.0 <= float(weight) <= 1.0):
+                    self.last_sector_error = 'sector_row_invalid'
+                    return []
+                _entry = (sector.strip(), float(weight))
+                if _ck in _by_stock and _by_stock[_ck] != _entry:
+                    self.last_sector_error = f'sector_duplicate_conflict:{symbol}'
+                    return []  # 冲突未评估,不首行胜
+                _by_stock[_ck] = _entry
+                if len(row) > 3 and row[3] is not None:
+                    _as_ofs.append(row[3])
+            _want = {_ck_sec(x) for x in selected_stocks}
+            if None in _want or set(_by_stock) != _want:
+                self.last_sector_error = 'sector_coverage_incomplete'
+                return []
+            _raw_total = sum(w for _sec, w in _by_stock.values())
+            if not (0.99 <= _raw_total <= 1.01):
+                # 原始覆盖门:0.001x10 归一化成等权是洗覆盖
+                self.last_sector_error = f'sector_raw_weight_sum:{_raw_total}'
+                return []
+            _as_of = None
+            if _as_ofs:
+                from datetime import datetime as _dt, date as _date
+                _dates = []
+                for _v in _as_ofs:
+                    try:
+                        _d = _v.date() if hasattr(_v, 'date') and not isinstance(_v, _date) \
+                            else (_v if isinstance(_v, _date)
+                                  else _dt.fromisoformat(str(_v)[:10]).date())
+                    except Exception:
+                        self.last_sector_error = 'sector_as_of_invalid'
+                        return []
+                    _dates.append(_d)
+                if (max(_dates) - min(_dates)).days > 5 or max(_dates) > _date.today() \
+                        or (_date.today() - min(_dates)).days > 30:
+                    self.last_sector_error = 'sector_as_of_stale_or_conflicting'
+                    return []
+                _as_of = min(_dates).isoformat()
+            sector_weights = {}
+            for _sec, _w in _by_stock.values():
+                sector_weights[_sec] = sector_weights.get(_sec, 0.0) + _w
+            self.last_sector_error = None
+            self.last_sector_as_of = _as_of
+            return [{'sector': sector, 'weight': weight / _raw_total,
+                     'raw_weight': weight, 'as_of': _as_of}
+                    for sector, weight in sector_weights.items()]
         except Exception as e:
             logger.error(f"获取行业分布数据失败: {e}")
+            self.last_sector_error = str(e)
             return []
-    
+
     def _assess_model_risk(self, strategy: SelectionStrategy, 
                            selection_criteria: StockSelectionCriteria) -> float:
         """评估模型风险"""
@@ -1184,9 +1263,18 @@ class AISelectionRiskControlService:
             if not results:
                 return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
-            # 计算偏好行业匹配度
-            sector_matches = sum(1 for row in results if row[1] in preferred_sectors)
-            sector_match_ratio = sector_matches / max(1, len(selected_stocks))  # 分母=选中数
+            from core.symbol_identity import canonical_key as _ck_sb
+            _sec_by = {}
+            for row in results:
+                _k = _ck_sb(row[0])
+                if _k is None or (_k in _sec_by and _sec_by[_k] != row[1]):
+                    return 1.0  # 身份/行业冲突未评估
+                _sec_by[_k] = row[1]
+            _want_sb = {_ck_sb(x) for x in selected_stocks}
+            if set(_sec_by) != _want_sb:
+                return 1.0
+            sector_matches = sum(1 for v in _sec_by.values() if v in preferred_sectors)
+            sector_match_ratio = sector_matches / max(1, len(_want_sb))
             
             # 如果偏好行业匹配度太高，可能存在偏见
             bias = min(1.0, sector_match_ratio)
@@ -1673,9 +1761,18 @@ class AISelectionRiskControlService:
             if not results:
                 return 0.0  # 未评估/异常记0,不冒充中等适当
             
-            # 计算行业匹配度
-            sector_matches = sum(1 for row in results if row[1] in _sectors)
-            sector_match_ratio = sector_matches / max(1, len(selected_stocks))  # 分母=选中数
+            from core.symbol_identity import canonical_key as _ck_sa
+            _sec_by2 = {}
+            for row in results:
+                _k = _ck_sa(row[0])
+                if _k is None or (_k in _sec_by2 and _sec_by2[_k] != row[1]):
+                    return 0.0  # 冲突未评估
+                _sec_by2[_k] = row[1]
+            _want_sa = {_ck_sa(x) for x in selected_stocks}
+            if set(_sec_by2) != _want_sa:
+                return 0.0
+            sector_matches = sum(1 for v in _sec_by2.values() if v in _sectors)
+            sector_match_ratio = sector_matches / max(1, len(_want_sa))
             
             # 适当的匹配度应该在0.4-0.7之间
             if 0.4 <= sector_match_ratio <= 0.7:

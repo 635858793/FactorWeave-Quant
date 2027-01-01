@@ -222,6 +222,97 @@ def _cache_budget_bytes(config) -> float:
         return -1.0  # 非法预算 fail-closed,NaN 不得绕过字节预算
     return float(_mb)*1024*1024
 
+def _estimate_size_capped(value, budget):
+    """预算内估算大小:遍历中途超预算即停,不先pickle物化整值。
+
+    ndarray按nbytes、pandas按deep memory_usage、普通对象递归
+    __dict__/__slots__(seen防循环/共享重复计);无法度量的未知类型
+    fail-closed返超预算,禁止256字节假估算让大对象进小预算。
+    """
+    import datetime as _dt
+    import decimal as _dec
+    import enum as _enum
+    import fractions as _frac
+    import numbers as _num
+    import pathlib as _pl
+    import uuid as _uuid
+    total = 0; stack = [value]; seen = set(); nodes = 0
+    while stack:
+        v = stack.pop(); nodes += 1
+        if nodes > 2000000:
+            return budget + 1
+        if v is None or isinstance(v, (bool, int, float, complex)):
+            total += sys.getsizeof(v)
+        elif isinstance(v, (str, bytes, bytearray)):
+            total += sys.getsizeof(v)
+        elif isinstance(v, memoryview):
+            total += v.nbytes + 64
+        elif isinstance(v, (_dt.datetime, _dt.date, _dt.timedelta, _dec.Decimal,
+                            _frac.Fraction, _uuid.UUID, _pl.PurePath, _enum.Enum)):
+            total += sys.getsizeof(v) + 64
+        elif isinstance(v, _num.Number):
+            total += sys.getsizeof(v) + 64  # numpy标量等
+        else:
+            _id = id(v)
+            if _id in seen:
+                continue
+            seen.add(_id)
+            _mod = type(v).__module__ or ''
+            _name = type(v).__name__
+            if _name in ('DataFrame', 'Series') and _mod.startswith('pandas'):
+                try:
+                    _mu = v.memory_usage(index=True, deep=True)
+                    total += int(_mu.sum() if hasattr(_mu, 'sum') else _mu) + 1024
+                except Exception:
+                    return budget + 1  # 度量失败fail-closed,不按1024假估
+            elif _name == 'ndarray' and _mod.startswith('numpy'):
+                try:
+                    total += int(v.nbytes) + 256
+                    if getattr(v.dtype, 'kind', None) == 'O':
+                        # object数组:nbytes只是指针,元素本体另计
+                        stack.extend(v.flat)
+                except Exception:
+                    return budget + 1
+            elif isinstance(v, dict):
+                total += sys.getsizeof(v)
+                for k, x in v.items():
+                    stack.append(k); stack.append(x)
+            elif isinstance(v, (list, tuple, set, frozenset, deque)):
+                total += sys.getsizeof(v)
+                stack.extend(v)
+            elif _name == 'array' and _mod == 'array':
+                total += len(v) * v.itemsize + 64
+            else:
+                _parts = []
+                _d = getattr(v, '__dict__', None)
+                if isinstance(_d, dict):
+                    _parts.append(_d)
+                _slots = []
+                for _cls in type(v).__mro__:
+                    _sl = _cls.__dict__.get('__slots__')
+                    if isinstance(_sl, str):
+                        _slots.append(_sl)
+                    elif _sl:
+                        _slots.extend(_sl)
+                for _sl in _slots:
+                    if _sl in ('__dict__', '__weakref__'):
+                        continue
+                    try:
+                        _parts.append(getattr(v, _sl))
+                    except AttributeError:
+                        pass
+                if not _parts and not _slots:
+                    return budget + 1  # 未知不可度量类型fail-closed
+                total += sys.getsizeof(v) + 64
+                stack.extend(_parts)
+        if total > budget:
+            return total
+    return total
+
+def _valid_cache_key(key, namespace):
+    return (isinstance(key,str) and bool(key) and len(key)<=4096
+            and isinstance(namespace,str) and bool(namespace.strip()) and len(namespace)<=128)
+
 class MemoryCache:
     """内存缓存实现"""
 
@@ -269,16 +360,12 @@ class MemoryCache:
         if isinstance(self.config.max_size,bool) or not isinstance(self.config.max_size,int) or self.config.max_size<=0:
             return False
         with self._lock:
-            try:
-                if isinstance(value,(str,bytes,bytearray)):
-                    size=len(value)
-                else:
-                    size=len(pickle.dumps(value,protocol=4))
-            except Exception:
-                size = len(str(value))
-
-            if size > _cache_budget_bytes(self.config):
-                return False  # 超预算/非法预算在深拷贝物化前拒绝
+            _budget=_cache_budget_bytes(self.config)
+            if _budget<=0:
+                return False
+            size=_estimate_size_capped(value,_budget)
+            if size > _budget:
+                return False  # 超预算在pickle/深拷贝物化前拒绝
             # 创建缓存条目
             # 存副本:生产者事后原地修改不毒化缓存
             try:
@@ -486,6 +573,13 @@ class DiskCache:
             if not isinstance(entry_info, dict):
                 self.delete(key); self._stats.misses += 1; return None
 
+            if entry_info.get('ttl') is None:
+                try:
+                    _ca=datetime.fromisoformat(entry_info['created_at'])
+                    if not (-timedelta(seconds=60) <= datetime.now()-_ca <= timedelta(days=30)):
+                        self.delete(key); self._stats.misses+=1; return None
+                except Exception:
+                    self.delete(key); self._stats.misses+=1; return None
             # 检查是否过期(ttl=0立即过期;时间戳损坏不交付)
             if entry_info.get('ttl') is not None:
                 try:
@@ -554,6 +648,8 @@ class DiskCache:
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         """设置缓存值,返回是否真存入"""
         import math as _m
+        if ttl is None:
+            ttl=getattr(self.config,'default_ttl',None) or timedelta(days=30)  # DiskCache不永不过期
         if isinstance(ttl,bool):
             return False
         if isinstance(ttl,(int,float)):
@@ -572,6 +668,10 @@ class DiskCache:
             try:
                 # 迭代121: set 前试序列化+safe_load 回读校验,
                 # 自定义类写入成功读出必丢不得报成功
+                if _estimate_size_capped(value,_cache_budget_bytes(self.config)) > _cache_budget_bytes(self.config):
+                    self.last_set_degraded = True
+                    logger.error(f"单条缓存超预算拒绝写入(估算,落盘前): {key}")
+                    return False
                 _blob = pickle.dumps(value)
                 if len(_blob) > _cache_budget_bytes(self.config):
                     self.last_set_degraded = True
@@ -973,7 +1073,9 @@ class CacheService(BaseService):
             缓存值或默认值
         """
         start_time = time.time()
-        namespace = namespace or self._default_namespace
+        namespace = self._default_namespace if namespace is None else namespace
+        if not _valid_cache_key(key, namespace):
+            return default  # 键类型碰撞(1/'1'/True)拒绝
         namespaced_key = _ns_key(namespace, key)
 
         # get纯读不驱逐(驱逐只在set)
@@ -982,12 +1084,15 @@ class CacheService(BaseService):
 
             if self._l1_cache:
                 value = self._l1_cache.get(namespaced_key)
-                if value is not None:
+                _entry=getattr(self._l1_cache,'_cache',{}).get(namespaced_key)
+                if value is not None or (_entry is not None and not _entry.is_expired()):
                     self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.GET, True, start_time)
-                    return value
+                    return value  # 存入的None与未命中区分
 
             if self._l2_cache:
                 value = self._l2_cache.get(namespaced_key)
+                if value is None and namespaced_key in getattr(self._l2_cache,'_index',{}):
+                    return None  # L2存入的None命中
                 if value is not None:
                     if self._l1_cache:
                         # 回填TTL不得超过L2剩余寿命,否则过期后L1续命交付陈旧
@@ -1034,7 +1139,20 @@ class CacheService(BaseService):
             priority: 优先级（0-10，值越大优先级越高，默认5）
         """
         start_time = time.time()
-        namespace = namespace or self._default_namespace
+        namespace = self._default_namespace if namespace is None else namespace
+        if not _valid_cache_key(key, namespace):
+            return False
+        if group is not None and (not isinstance(group,str) or not group.strip()):
+            return False
+        if not isinstance(level, CacheLevel):
+            self.last_set_degraded=True
+            return False  # 无效level不写其他层冒充成功
+        if level==CacheLevel.L1_MEMORY and not self._l1_cache:
+            self.last_set_degraded=True; return False
+        if level==CacheLevel.L2_DISK and not self._l2_cache:
+            self.last_set_degraded=True; return False
+        if not self._l1_cache and not self._l2_cache:
+            self.last_set_degraded=True; return False
         namespaced_key = _ns_key(namespace, key)
         import math as _m
         priority = (max(0, min(10, priority)) if isinstance(priority, (int, float))
@@ -1119,9 +1237,17 @@ class CacheService(BaseService):
                         ns_meta.groups[group].add(namespaced_key)
                 with self._service_lock:
                     self._priority_queue[priority].add(namespaced_key)
+            if not stored:
+                # 失败set回滚新值,不留可读残留(旧L2值保留)
+                try:
+                    if self._l1_cache: self._l1_cache.delete(namespaced_key)
+                except Exception: pass
             return stored
 
         except Exception as e:
+            try:
+                if self._l1_cache: self._l1_cache.delete(namespaced_key)
+            except Exception: pass
             logger.error(f"Error setting cache key {namespaced_key}: {e}")
             self._update_metrics(level, CacheOperation.SET, False, start_time)
             return False
@@ -1138,7 +1264,9 @@ class CacheService(BaseService):
             是否删除成功
         """
         start_time = time.time()
-        namespace = namespace or self._default_namespace
+        namespace = self._default_namespace if namespace is None else namespace
+        if not _valid_cache_key(key, namespace):
+            return False
         namespaced_key = _ns_key(namespace, key)
         success = False
 
@@ -1189,6 +1317,14 @@ class CacheService(BaseService):
         """
         start_time = time.time()
         _ok = True
+        if level is not None and not isinstance(level, CacheLevel):
+            return False
+        if level==CacheLevel.L1_MEMORY and not self._l1_cache:
+            return False
+        if level==CacheLevel.L2_DISK and not self._l2_cache:
+            return False
+        if level is None and not self._l1_cache and not self._l2_cache:
+            return False
         try:
             if level is None or level == CacheLevel.L1_MEMORY:
                 if self._l1_cache:
@@ -1198,7 +1334,7 @@ class CacheService(BaseService):
                 if self._l2_cache:
                     _ok = bool(self._l2_cache.clear()) and _ok
                     self._update_metrics(CacheLevel.L2_DISK, CacheOperation.CLEAR, _ok, start_time)
-            if level is None:
+            if level is None and _ok:
                 with self._pattern_lock:
                     self._access_patterns.clear(); self._hot_keys.clear(); self._cold_keys.clear()
                 # 命名空间/优先级登记与实际键对账:全清后不得留幻影登记
@@ -1221,7 +1357,11 @@ class CacheService(BaseService):
         Returns:
             是否存在
         """
-        return self.get(key, namespace=namespace) is not None
+        namespace = self._default_namespace if namespace is None else namespace
+        if not _valid_cache_key(key, namespace):
+            return False
+        _sentinel=object()
+        return self.get(key, default=_sentinel, namespace=namespace) is not _sentinel
 
     def get_size(self, level: Optional[CacheLevel] = None) -> int:
         """
@@ -1547,10 +1687,12 @@ class CacheService(BaseService):
             l1_healthy = False
             l2_healthy = False
 
-            # 测试L1缓存
+            import uuid as _uuid
+            _probe=_uuid.uuid4().hex
+            # 测试L1缓存(唯一键不覆盖用户数据)
             if self._l1_cache:
                 try:
-                    test_key = "__health_check_l1__"
+                    test_key = f"__health_check_l1_{_probe}__"
                     self._l1_cache.set(test_key, "test")
                     result = self._l1_cache.get(test_key)
                     self._l1_cache.delete(test_key)
@@ -1561,7 +1703,7 @@ class CacheService(BaseService):
             # 测试L2缓存
             if self._l2_cache:
                 try:
-                    test_key = "__health_check_l2__"
+                    test_key = f"__health_check_l2_{_probe}__"
                     self._l2_cache.set(test_key, "test")
                     result = self._l2_cache.get(test_key)
                     self._l2_cache.delete(test_key)
@@ -1571,8 +1713,10 @@ class CacheService(BaseService):
 
             stats = self.get_stats()
 
+            _configured=[h for h,c in ((l1_healthy,self._l1_cache),(l2_healthy,self._l2_cache)) if c]
             return {
-                "status": ("healthy" if (l1_healthy and l2_healthy) else "degraded" if (l1_healthy or l2_healthy) else "unhealthy"),
+                "status": ("healthy" if _configured and all(_configured) else "degraded" if any(_configured) else "unhealthy"),
+                "assessed": bool(_configured),
                 "l1_cache_healthy": l1_healthy,
                 "l2_cache_healthy": l2_healthy,
                 "l1_cache_size": stats.get("l1_memory", {}).get("entry_count", 0),
@@ -1709,15 +1853,29 @@ class CacheService(BaseService):
              同名重复调用幂等 (namespace 已存在仅 warning, 仍返回适配对象)
         TDD: tests/test_r241_p0c_dispose_chains_tools_cache.py T15
         """
+        if not isinstance(name,str) or not name.strip() or len(name)>128:
+            raise ValueError(f'命名空间名非法: {name!r}')
+        if config is not None and not isinstance(config, CacheConfig):
+            raise TypeError('config须CacheConfig')
         if config is None:
             config = self._l1_config
-        self.create_namespace(
+        _created=self.create_namespace(
             name,
             max_size=getattr(config, "max_size", None),
             default_ttl=getattr(config, "default_ttl", None),
             priority=5,
             description="R241-P2-A async namespace cache",
         )
+        with self._namespace_lock:
+            if name not in self._namespaces:
+                raise ValueError(f'命名空间创建失败: {name}')
+            if not _created:
+                # 已存在:应用新config,不静默忽略
+                _meta=self._namespaces[name]
+                if getattr(config,'max_size',None) is not None:
+                    _meta.max_size=config.max_size
+                if getattr(config,'default_ttl',None) is not None:
+                    _meta.default_ttl=config.default_ttl
         return _AsyncNamespaceCache(name, self)
 
     def get_namespace_keys(self, name: str) -> List[str]:
@@ -1850,6 +2008,8 @@ class CacheService(BaseService):
         Returns:
             清除的条目数
         """
+        if not isinstance(name,str) or not name.strip():
+            return -1
         try:
             with self._namespace_lock:
                 # 重启后登记表为空但L2实际键仍在:按前缀扫实际键,不报0假清空
@@ -2072,9 +2232,11 @@ class CacheService(BaseService):
 
         try:
             stats = self.get_stats()
-            hit_rate = stats.get("hit_rate", 0)
+            _hits=sum(stats.get(k,{}).get('hits',0) for k in ('l1_memory','l2_disk'))
+            _miss=sum(stats.get(k,{}).get('misses',0) for k in ('l1_memory','l2_disk'))
+            hit_rate = (_hits/(_hits+_miss)) if (_hits+_miss)>0 else None
 
-            if hit_rate < 0.6:
+            if hit_rate is not None and hit_rate < 0.6:
                 recommendations.append({
                     "type": "resize",
                     "description": "命中率较低，建议增加缓存容量",
@@ -2090,8 +2252,10 @@ class CacheService(BaseService):
                     "implementation_cost": "low"
                 })
 
+            _actual=self._actual_keys()
             for ns_name, ns_meta in self._namespaces.items():
-                if ns_meta.max_size and len(ns_meta.keys) >= ns_meta.max_size * 0.9:
+                _cnt=len([k for k in _actual if k.startswith(_ns_prefix(ns_name))])
+                if ns_meta.max_size and _cnt >= ns_meta.max_size * 0.9:
                     recommendations.append({
                         "type": "resize",
                         "description": f"命名空间 '{ns_name}' 容量接近上限",
@@ -2328,6 +2492,8 @@ class _AsyncNamespaceCache:
     """
 
     def __init__(self, namespace: str, cache_service: CacheService):
+        if not isinstance(namespace,str) or not namespace.strip():
+            raise ValueError(f'命名空间名非法: {namespace!r}')
         self._namespace = namespace
         self._cache_service = cache_service
 
@@ -2356,6 +2522,8 @@ class _AsyncNamespaceCache:
 
     async def clear(self) -> bool:
         try:
+            if self._namespace not in self._cache_service.list_namespaces():
+                return False  # 未登记命名空间clear不假成功
             return self._cache_service.clear_namespace(self._namespace) >= 0
         except Exception as e:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] clear 失败: {e}")

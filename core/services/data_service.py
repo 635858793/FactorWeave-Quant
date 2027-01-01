@@ -798,23 +798,56 @@ class DataService(BaseService):
         return suitable_sources
 
     def _assess_data_quality(self, data: Any, request: DataRequest) -> DataQualityLevel:
-        """评估数据质量"""
-        try:
-            # 无真评估接口时按数据本身判定,不得恒HIGH
+        """评估数据质量:单元格空值率(分母=行×列)+关键价格列有限正价比例。
 
+        全NaN/垃圾帧不得 MEDIUM、非空不得恒 HIGH;无可评估价格列
+        且空值率不高时诚实 UNKNOWN,不冒充已评估。
+        """
+        try:
             if data is None:
                 return DataQualityLevel.UNKNOWN
-
-            if isinstance(data, pd.DataFrame):
-                if len(data) == 0:
-                    return DataQualityLevel.LOW
-                elif data.isnull().sum().sum() > len(data) * 0.3:  # 超过30%的缺失值
-                    return DataQualityLevel.MEDIUM
-                else:
-                    return DataQualityLevel.HIGH
-
-            return DataQualityLevel.MEDIUM
-
+            if not isinstance(data, pd.DataFrame):
+                return DataQualityLevel.UNKNOWN  # 无列可评估,不冒充MEDIUM
+            _rows, _cols = data.shape
+            if _rows == 0 or _cols == 0:
+                return DataQualityLevel.LOW
+            import math as _math
+            _bad_cells = 0
+            _key_cols = {}  # 规范名 -> 列位置(防重名列)
+            for _i, _c in enumerate(data.columns):
+                _s = data.iloc[:, _i]
+                _bad_cells += int(_s.isnull().sum())
+                _bad_cells += int(_s.map(
+                    lambda v: (isinstance(v, str) and not v.strip())
+                    or (isinstance(v, float) and not _math.isfinite(v))).sum())
+                _k = str(_c).strip().lower()
+                if _k in ('open', 'high', 'low', 'close', 'price', 'last_price') \
+                        and _k not in _key_cols:
+                    _key_cols[_k] = _i
+            _bad_rate = _bad_cells / (_rows * _cols)
+            if not _key_cols:
+                return (DataQualityLevel.LOW if _bad_rate > 0.3
+                        else DataQualityLevel.UNKNOWN)
+            # 关键列逐行:全部有限正价(且OHLC齐时高低关系成立)才算好行
+            import numpy as _np
+            _good = _np.ones(_rows, dtype=bool)
+            _vals = {}
+            for _k, _i in _key_cols.items():
+                _s = data.iloc[:, _i]
+                _num = pd.to_numeric(_s, errors='coerce').to_numpy(dtype=float)
+                _vals[_k] = _num
+                _is_bool = _s.map(lambda v: isinstance(v, (bool, _np.bool_))).to_numpy(dtype=bool)
+                _good &= _np.isfinite(_num) & (_num > 0) & ~_is_bool
+            if all(_k in _vals for _k in ('open', 'high', 'low', 'close')):
+                _good &= (_vals['high'] >= _vals['low']) \
+                    & (_vals['close'] <= _vals['high']) & (_vals['close'] >= _vals['low']) \
+                    & (_vals['open'] <= _vals['high']) & (_vals['open'] >= _vals['low'])
+            _good_rate = float(_good.sum()) / _rows
+            if _bad_rate <= 0.05 and _good_rate >= 0.95:
+                return DataQualityLevel.HIGH
+            if _bad_rate <= 0.3 and _good_rate >= 0.7:
+                return DataQualityLevel.MEDIUM
+            return DataQualityLevel.LOW
         except Exception as e:
             logger.error(f"Error assessing data quality: {e}")
             return DataQualityLevel.UNKNOWN

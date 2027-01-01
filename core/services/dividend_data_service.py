@@ -172,28 +172,72 @@ class DividendDataService(BaseService):
             if df.empty:
                 return events, None
             
-            seen = set()
+            _required = ('公告日期', '分红送转日期', '每股现金分红', '每股送股比例',
+                         '每股转增比例', '拆股比例', '送转股比例')
+            _missing_cols = [c for c in _required if c not in df.columns]
+            if _missing_cols:
+                raise ValueError(f'分红数据缺列拒绝填假零: {_missing_cols}')
+            from datetime import date as _date, timedelta as _td
+            _today = _date.today()
+            _bounds = {'每股现金分红': 10000.0, '每股送股比例': 100.0,
+                       '每股转增比例': 100.0, '拆股比例': 100.0, '送转股比例': 100.0}
+            seen = {}
             for row_dict in df.to_dict('records'):
                 try:
-                    # R3: str(None/NaT) -> 'None'/'NaT' truthy, later parse
-                    # crash; normalize missing dates to '' and dedup.
-                    def _d(v):
-                        t = str(v).strip() if v is not None else ''
-                        return '' if t.lower() in ('none', 'nat', 'nan', '<na>') else t[:10]
-                    _ann, _div = _d(row_dict.get('公告日期')), _d(row_dict.get('分红送转日期'))
+                    def _d(v, required=False):
+                        if v is None:
+                            t = ''
+                        elif hasattr(v, 'strftime') and not isinstance(v, str):
+                            t = v.strftime('%Y-%m-%d')
+                        else:
+                            t = str(v).strip()
+                        if t.lower() in ('none', 'nat', 'nan', '<na>', ''):
+                            if required:
+                                raise ValueError('公告日期缺失')
+                            return ''
+                        # 严格解析:只认 YYYY-MM-DD / YYYY/MM/DD 完整日期
+                        _parsed = None
+                        for _fmt in ('%Y-%m-%d', '%Y/%m/%d'):
+                            try:
+                                _parsed = datetime.strptime(t[:10], _fmt).date()
+                                break
+                            except ValueError:
+                                continue
+                        if _parsed is None or len(t) < 10:
+                            raise ValueError(f'日期格式非法: {t!r}')
+                        return _parsed
+                    _ann_d = _d(row_dict.get('公告日期'), required=True)
+                    _div_d = _d(row_dict.get('分红送转日期'))
+                    if _ann_d > _today + _td(days=1):
+                        raise ValueError(f'公告日期未来: {_ann_d}')
+                    if _div_d and _div_d > _today + _td(days=366):
+                        raise ValueError(f'分红日期远期异常: {_div_d}')
+                    _ann = _ann_d.isoformat()
+                    _div = _div_d.isoformat() if _div_d else ''
                     def _f(k):
-                        v=row_dict.get(k)
-                        if v is None: return 0.0
-                        v=float(v)
-                        if not __import__('math').isfinite(v): raise ValueError(f'{k}非有限')
+                        v = row_dict.get(k)
+                        if isinstance(v, bool):
+                            raise ValueError(f'{k} bool拒绝冒充数值')
+                        if v is None or (isinstance(v, str) and not v.strip()):
+                            return 0.0  # 缺值(列在)与缺列区分:缺列已在上方报错
+                        v = float(v)
+                        if v != v:  # NaN缺值
+                            return 0.0
+                        if not __import__('math').isfinite(v):
+                            raise ValueError(f'{k}非有限')
+                        if v < 0 or v > _bounds[k]:
+                            raise ValueError(f'{k}负数/超界: {v}')
                         return v
-                    _vals={k:_f(k) for k in ('每股现金分红','每股送股比例','每股转增比例','拆股比例','送转股比例')}
-                    _key = (_ann, _div, _vals['每股现金分红'], _vals['送转股比例'])
-                    if _key in seen:
-                        continue
-                    seen.add(_key)
+                    _vals = {k: _f(k) for k in _bounds}
+                    _date_key = (_ann, _div)
+                    _full_key = (_ann, _div) + tuple(_vals[k] for k in _required[2:])
+                    if _date_key in seen:
+                        if seen[_date_key] == _full_key:
+                            continue  # 完全重复行去重
+                        raise ValueError(f'同日期分红冲突行拒绝静默丢弃: {_date_key}')
+                    seen[_date_key] = _full_key
                     event = DividendEvent(
-                        symbol=symbol,
+                        symbol=symbol_clean,
                         announcement_date=_ann,
                         dividend_date=_div,
                         cash_dividend=_vals['每股现金分红'],
@@ -208,7 +252,7 @@ class DividendDataService(BaseService):
                     bad_rows += 1
                     logger.warning(f"解析分红记录失败: {e}")
                     continue
-            
+
             logger.debug(f"从AKShare获取 {symbol} 分红数据: {len(events)} 条 bad={bad_rows}")
         except Exception:
             raise

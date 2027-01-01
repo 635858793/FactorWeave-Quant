@@ -112,6 +112,8 @@ class BaseService(ABC):
         子类可以重写此方法来执行初始化逻辑。
         为架构精简重构提供增强的初始化流程。
         """
+        if getattr(self,'_dispose_failed',False):
+            raise RuntimeError(f"Service {self._name} dispose未完成,须先重试dispose")
         if self._initialized and not self._disposed:
             logger.warning(f"Service {self._name} is already initialized")
             return
@@ -181,14 +183,16 @@ class BaseService(ABC):
 
         子类可以重写此方法来执行清理逻辑。
         """
-        if self._disposed:
+        if self._disposed and not getattr(self,'_dispose_failed',False):
             logger.warning(f"Service {self._name} is already disposed")
             return
+        # dispose失败后重试真再执行_do_dispose,不假成功
 
         self._shutdown_event.set()  # 先停后台循环,防dispose后继续写/挂起
         try:
             self._do_dispose()
             self._disposed = True
+            self._dispose_failed=False; self._dispose_error=None
             self._initialized = False
             logger.info(f"Service {self._name} disposed successfully")
         except Exception as e:
@@ -358,8 +362,22 @@ class AsyncBaseService(BaseService):
 
     async def initialize_async(self) -> None:
         """
-        异步初始化服务
+        异步初始化服务;与同步版同守卫:dispose失败未重试成功前拒绝复活,
+        全程持_lifecycle_lock与同步initialize/dispose串行化。
         """
+        # threading RLock同线程可重入,协程交错须另加busy守卫防并发复活
+        if getattr(self, '_async_lifecycle_busy', False):
+            raise RuntimeError(f"Service {self._name} 异步生命周期操作进行中")
+        self._async_lifecycle_busy = True
+        try:
+            with self._lifecycle_lock:
+                await self._initialize_async_locked()
+        finally:
+            self._async_lifecycle_busy = False
+
+    async def _initialize_async_locked(self) -> None:
+        if getattr(self, '_dispose_failed', False):
+            raise RuntimeError(f"Service {self._name} dispose未完成,须先重试dispose")
         if self._initialized and not self._disposed:
             logger.warning(f"Service {self._name} is already initialized")
             return
@@ -374,22 +392,35 @@ class AsyncBaseService(BaseService):
         except Exception as e:
             self._disposed = _was_disposed
             self._initialized = False
+            if _was_disposed:
+                self._shutdown_event.set()
             logger.error(
                 f"Failed to initialize service {self._name} (async): {e}")
             raise
 
     async def dispose_async(self) -> None:
         """
-        异步释放服务资源
+        异步释放服务资源;持_lifecycle_lock与initialize串行化,
+        失败置_dispose_failed,重试成功才清标记。
         """
-        if self._disposed:
+        if getattr(self, '_async_lifecycle_busy', False):
+            raise RuntimeError(f"Service {self._name} 异步生命周期操作进行中")
+        self._async_lifecycle_busy = True
+        try:
+            with self._lifecycle_lock:
+                await self._dispose_async_locked()
+        finally:
+            self._async_lifecycle_busy = False
+
+    async def _dispose_async_locked(self) -> None:
+        if self._disposed and not getattr(self,'_dispose_failed',False):
             logger.warning(f"Service {self._name} is already disposed")
             return
-
         self._shutdown_event.set()
         try:
             await self._do_dispose_async()
             self._disposed = True
+            self._dispose_failed=False; self._dispose_error=None
             self._initialized = False
             logger.info(f"Service {self._name} disposed successfully (async)")
         except Exception as e:

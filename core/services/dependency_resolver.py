@@ -17,6 +17,19 @@ from ..containers import ServiceContainer, get_service_container
 from ..events import EventBus, get_event_bus
 
 
+def _node_name(node) -> str:
+    return getattr(node, "__name__", None) or str(node)
+
+
+def _normalize_deps(deps):
+    """字符串是单个依赖,不是字符迭代;非迭代单值同理。"""
+    if deps is None:
+        return []
+    if isinstance(deps, (str, bytes)) or not hasattr(deps, "__iter__"):
+        return [deps]
+    return list(deps)
+
+
 class DependencyType(Enum):
     """依赖类型"""
     REQUIRED = "required"
@@ -71,21 +84,26 @@ class DependencyResolver:
                          service_type: Type,
                          dependencies: Optional[List[Type]] = None,
                          service_name: Optional[str] = None) -> None:
-        """注册服务及其依赖"""
+        """注册服务及其依赖;重注册以新依赖集为准(旧边同步撤销)。"""
         with self._lock:
-            if service_type not in self._dependency_graph:
-                self._dependency_graph[service_type] = ServiceNode(
-                    service_type=service_type,
-                    service_name=service_name or service_type.__name__,
-                    dependencies=set(),
-                    dependents=set()
-                )
-
-            if dependencies:
-                for dep_type in dependencies:
+            node = self._dependency_graph.get(service_type)
+            if node is None:
+                node = ServiceNode(service_type=service_type,
+                                   service_name=service_name or _node_name(service_type),
+                                   dependencies=set(), dependents=set())
+                self._dependency_graph[service_type] = node
+            elif service_name:
+                node.service_name = service_name
+            if dependencies is not None:
+                new_deps = set(_normalize_deps(dependencies))
+                for old in list(node.dependencies - new_deps):
+                    node.dependencies.discard(old)
+                    old_node = self._dependency_graph.get(old)
+                    if old_node is not None:
+                        old_node.dependents.discard(service_type)
+                for dep_type in new_deps:
                     self.add_dependency(service_type, dep_type)
-
-            logger.debug(f"Service registered: {service_type.__name__}")
+            logger.debug(f"Service registered: {_node_name(service_type)}")
 
     def add_dependency(self, from_service: Type, to_service: Type) -> None:
         """添加服务依赖关系"""
@@ -94,7 +112,7 @@ class DependencyResolver:
             if from_service not in self._dependency_graph:
                 self._dependency_graph[from_service] = ServiceNode(
                     service_type=from_service,
-                    service_name=from_service.__name__,
+                    service_name=_node_name(from_service),
                     dependencies=set(),
                     dependents=set()
                 )
@@ -102,7 +120,7 @@ class DependencyResolver:
             if to_service not in self._dependency_graph:
                 self._dependency_graph[to_service] = ServiceNode(
                     service_type=to_service,
-                    service_name=to_service.__name__,
+                    service_name=_node_name(to_service),
                     dependencies=set(),
                     dependents=set()
                 )
@@ -111,7 +129,7 @@ class DependencyResolver:
             self._dependency_graph[from_service].dependencies.add(to_service)
             self._dependency_graph[to_service].dependents.add(from_service)
 
-            logger.debug(f"Dependency added: {from_service.__name__} -> {to_service.__name__}")
+            logger.debug(f"Dependency added: {_node_name(from_service)} -> {_node_name(to_service)}")
 
     def detect_circular_dependencies(self) -> List[CircularDependency]:
         """检测循环依赖"""
@@ -121,60 +139,65 @@ class DependencyResolver:
     def _detect_circular_locked(self) -> List[CircularDependency]:
         circular_deps = []
         visited = set()
-        rec_stack = set()
-
-        def dfs(service_type: Type, path: List[Type]) -> None:
-            if service_type in rec_stack:
-                # 找到循环依赖
-                cycle_start = path.index(service_type)
-                cycle_path = path[cycle_start:] + [service_type]
-
-                circular_dep = CircularDependency(
-                    cycle_path=cycle_path,
-                    severity="ERROR",
-                    suggestion=f"Circular dependency: {' -> '.join([s.__name__ for s in cycle_path])}"
-                )
-                circular_deps.append(circular_dep)
-                return
-
-            if service_type in visited:
-                return
-
-            visited.add(service_type)
-            rec_stack.add(service_type)
-
-            if service_type in self._dependency_graph:
-                for dep_service in self._dependency_graph[service_type].dependencies:
-                    dfs(dep_service, path + [service_type])
-
-            rec_stack.remove(service_type)
-
-        for service_type in self._dependency_graph:
-            if service_type not in visited:
-                dfs(service_type, [])
-
+        for root in list(self._dependency_graph.keys()):
+            if root in visited:
+                continue
+            # 迭代 DFS:深链不爆栈;path/stack 同步维护
+            path = [root]
+            on_path = {root}
+            iters = [iter(list(self._dependency_graph[root].dependencies)
+                          if root in self._dependency_graph else [])]
+            visited.add(root)
+            while iters:
+                advanced = False
+                for dep in iters[-1]:
+                    if dep in on_path:
+                        cycle_path = path[path.index(dep):] + [dep]
+                        circular_deps.append(CircularDependency(
+                            cycle_path=cycle_path, severity="ERROR",
+                            suggestion="Circular dependency: " + " -> ".join(
+                                _node_name(x) for x in cycle_path)))
+                        continue
+                    if dep in visited:
+                        continue
+                    visited.add(dep)
+                    path.append(dep); on_path.add(dep)
+                    node = self._dependency_graph.get(dep)
+                    iters.append(iter(list(node.dependencies) if node else []))
+                    advanced = True
+                    break
+                if not advanced:
+                    iters.pop()
+                    on_path.discard(path.pop())
         return circular_deps
 
     def detect_cycles(self, dependencies: Dict[Any, Any]) -> List[List[Any]]:
-        """检测任意依赖图 {node: [deps]} 中的环（UI 依赖可视化调用，此前缺失）。"""
+        """检测任意依赖图 {node: deps} 中的环;字符串 deps 是单个节点,迭代不爆栈。"""
+        if not isinstance(dependencies, dict):
+            raise ValueError("dependencies须为dict")
         cycles: List[List[Any]] = []
-        visited, stack = set(), []
-
-        def dfs(node):
-            if node in stack:
-                cycles.append(stack[stack.index(node):] + [node])
-                return
-            if node in visited:
-                return
-            visited.add(node)
-            stack.append(node)
-            for dep in dependencies.get(node, []) or []:
-                dfs(dep)
-            stack.pop()
-
-        for n in list(dependencies.keys()):
-            if n not in visited:
-                dfs(n)
+        visited = set()
+        for root in list(dependencies.keys()):
+            if root in visited:
+                continue
+            path = [root]; on_path = {root}; visited.add(root)
+            iters = [iter(_normalize_deps(dependencies.get(root)))]
+            while iters:
+                advanced = False
+                for dep in iters[-1]:
+                    if dep in on_path:
+                        cycles.append(path[path.index(dep):] + [dep])
+                        continue
+                    if dep in visited:
+                        continue
+                    visited.add(dep)
+                    path.append(dep); on_path.add(dep)
+                    iters.append(iter(_normalize_deps(dependencies.get(dep))))
+                    advanced = True
+                    break
+                if not advanced:
+                    iters.pop()
+                    on_path.discard(path.pop())
         return cycles
 
     def get_initialization_order(self) -> List[Type]:
@@ -204,7 +227,7 @@ class DependencyResolver:
                         queue.append(dependent)
 
         if len(order) != len(self._dependency_graph):
-            _missing = [t.__name__ for t in self._dependency_graph if t not in order]
+            _missing = [_node_name(t) for t in self._dependency_graph if t not in order]
             raise ValueError(f"依赖图有环/不可达,初始化顺序不完整: {_missing}")
         # 设置初始化顺序
         for i, service_type in enumerate(order):
@@ -218,18 +241,18 @@ class DependencyResolver:
         return len(self.detect_circular_dependencies()) > 0
 
     def get_service_status(self, service_type: Type) -> Dict[str, Any]:
-        """获取服务状态"""
-        node = self._dependency_graph.get(service_type)
-        if not node:
-            return {'error': 'Service not found'}
-
-        return {
-            'service_name': node.service_name,
-            'state': node.state.value,
-            'initialization_order': node.initialization_order,
-            'dependencies': [svc.__name__ for svc in node.dependencies],
-            'dependents': [svc.__name__ for svc in node.dependents]
-        }
+        """获取服务状态(持锁快照,不返活引用)"""
+        with self._lock:
+            node = self._dependency_graph.get(service_type)
+            if not node:
+                return {'error': 'Service not found'}
+            return {
+                'service_name': node.service_name,
+                'state': node.state.value,
+                'initialization_order': node.initialization_order,
+                'dependencies': sorted(_node_name(svc) for svc in node.dependencies),
+                'dependents': sorted(_node_name(svc) for svc in node.dependents)
+            }
 
     def export_dependency_graph(self) -> Dict[str, Any]:
         """导出依赖图"""
@@ -252,15 +275,15 @@ class DependencyResolver:
                 'service_name': node.service_name,
                 'state': node.state.value,
                 'initialization_order': node.initialization_order,
-                'dependencies': [svc.__name__ for svc in node.dependencies],
-                'dependents': [svc.__name__ for svc in node.dependents]
+                'dependencies': sorted(_node_name(svc) for svc in node.dependencies),
+                'dependents': sorted(_node_name(svc) for svc in node.dependents)
             }
 
         # 导出循环依赖
-        circular_deps = self.detect_circular_dependencies()
+        circular_deps = self._detect_circular_locked()
         for circular_dep in circular_deps:
             export_data['circular_dependencies'].append({
-                'cycle_path': [svc.__name__ for svc in circular_dep.cycle_path],
+                'cycle_path': [_node_name(svc) for svc in circular_dep.cycle_path],
                 'severity': circular_dep.severity,
                 'suggestion': circular_dep.suggestion
             })
@@ -270,13 +293,14 @@ class DependencyResolver:
 
 # 全局实例
 _dependency_resolver: Optional[DependencyResolver] = None
+_dependency_resolver_lock = threading.Lock()
 
 
 def get_dependency_resolver() -> DependencyResolver:
     """获取依赖解析器实例"""
     global _dependency_resolver
 
-    if _dependency_resolver is None:
-        _dependency_resolver = DependencyResolver()
-
-    return _dependency_resolver
+    with _dependency_resolver_lock:
+        if _dependency_resolver is None:
+            _dependency_resolver = DependencyResolver()
+        return _dependency_resolver

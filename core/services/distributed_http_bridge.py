@@ -163,6 +163,8 @@ class DistributedHTTPBridge:
         Returns:
             任务结果
         """
+        if getattr(self,'_closed',False):
+            return TaskResult(task_id=task_id,status=TaskStatus.FAILED,result={'status':'failed'},error='bridge_closed',started_at=datetime.now(),completed_at=datetime.now())
         if task_type=="data_import" and isinstance(task_data,dict) and "symbols" in task_data:
             _syms=_valid_symbols(task_data.get("symbols"))
             if _syms is None:
@@ -204,6 +206,8 @@ class DistributedHTTPBridge:
         2. 如果任务不可拆分，选择单个最佳节点
         3. 收集所有节点的结果并合并
         """
+        if getattr(self,'_closed',False):
+            raise RemoteNotAcceptedError('bridge_closed')
         # 检查任务是否可拆分（当前支持data_import类型的股票列表拆分）
         if task_type == "data_import" and "symbols" in task_data:
             symbols = task_data["symbols"]
@@ -323,7 +327,7 @@ class DistributedHTTPBridge:
         import math
         symbols_per_node = math.ceil(len(symbols) / len(available_nodes))
 
-        sub_tasks = []
+        sub_tasks = []; _sub_meta=[]
         for i, node in enumerate(available_nodes):
             start_idx = i * symbols_per_node
             end_idx = min(start_idx + symbols_per_node, len(symbols))
@@ -344,7 +348,7 @@ class DistributedHTTPBridge:
             sub_task = self._execute_on_specific_node(
                 node, sub_task_id, task_type, sub_task_data, priority, timeout
             )
-            sub_tasks.append(sub_task)
+            sub_tasks.append(sub_task); _sub_meta.append((sub_task_id,list(sub_symbols)))
 
         # 并行等待所有子任务完成
         logger.info(f"并行执行 {len(sub_tasks)} 个子任务...")
@@ -363,9 +367,14 @@ class DistributedHTTPBridge:
             else:
                 if result.status != "completed":
                     failed_nodes.append(i)
+                _exp_id,_exp_syms=_sub_meta[i] if i<len(_sub_meta) else (None,[])
+                if str(getattr(result,'task_id','')) != str(_exp_id):
+                    failed_nodes.append(i)  # 子任务回执串号不计入
+                    continue
                 if result.result:
                     _ic=_count(result.result.get("imported_count",0)); _tr=_count(result.result.get("total_records",0))
-                    if _ic is None or _tr is None:
+                    _kd=result.result.get("kdata",[])
+                    if _ic is None or _tr is None or _ic>len(_exp_syms) or not isinstance(_kd,(list,tuple)) or _tr!=len(_kd):
                         failed_nodes.append(i)
                     else:
                         total_imported += _ic; total_records += _tr
@@ -380,7 +389,7 @@ class DistributedHTTPBridge:
 
         # 任一节点失败或数据未落库 => failed, 不报 completed
         # (旧 "partial_completed" 不在 TaskStatus 枚举内, 构造即抛错)。
-        overall_ok = not failed_nodes and saved_to_db
+        overall_ok = not failed_nodes and saved_to_db and total_imported<=len(symbols) and total_records==len(all_kdata)
         merged_result = TaskResult(
             task_id=task_id,
             status=TaskStatus.COMPLETED if overall_ok else TaskStatus.FAILED,
@@ -564,6 +573,8 @@ class DistributedHTTPBridge:
                                task_data: Dict[str, Any],
                                timeout: int) -> TaskResult:
         """本地执行任务（fallback模式）"""
+        if getattr(self,'_closed',False):
+            return TaskResult(task_id=task_id,status=TaskStatus.FAILED,result={'status':'failed'},error='bridge_closed',started_at=datetime.now(),completed_at=datetime.now())
         logger.info(f"本地执行任务: {task_id} (类型: {task_type})")
 
         # 导入本地执行器
@@ -699,7 +710,9 @@ class DistributedHTTPBridge:
         nodes = [self.available_nodes[node_id]] if node_id and node_id in self.available_nodes else ([] if node_id else list(self.available_nodes.values()))
         if not nodes:  # 钉IP路径不依赖httpx客户端
             return {"cancelled": False, "status": "unconfirmed", "reason": "no_node_or_client"}
-        last = None
+        if getattr(self,'_closed',False):
+            return {"cancelled": False, "status": "unconfirmed", "reason": "bridge_closed"}
+        last = None; _results=[]
         for node in nodes:
             from urllib.parse import quote as _q
             _url = f"http://{node['host']}:{node['port']}/api/v1/task/{_q(str(task_id),safe='')}/cancel"
@@ -710,28 +723,38 @@ class DistributedHTTPBridge:
                     max_bytes=1024*1024)
                 if _status == 404:
                     last = {"cancelled": False, "status": "not_found"}
-                    continue
+                    _results.append(last); continue
                 if _status >= 400:
                     raise RuntimeError(f'HTTP {_status}')
                 import json as _json
                 data = _json.loads(_body.decode('utf-8'))
                 _tid=data.get('task_id') or (data.get('data') or {}).get('task_id') if isinstance(data.get('data'),dict) else data.get('task_id')
                 if _tid is None:
-                    last={"cancelled":False,"status":"result_unknown"}; continue  # 回执无task_id不得报未取消掩盖已执行
+                    last={"cancelled":False,"status":"result_unknown"}; _results.append(last); continue
                 if str(_tid)!=str(task_id):
-                    last={"cancelled":False,"status":"task_id_mismatch"}; continue
+                    last={"cancelled":False,"status":"task_id_mismatch"}; _results.append(last); continue
                 _d = data.get("data")
                 if isinstance(_d, dict) and _d:
                     _out = dict(_d)
                     if 'cancelled' in _out:
                         from core.bool_parsing import strict_bool as _sb
                         _out['cancelled'] = _sb(_out.get('cancelled'))
-                    return _out
+                    _results.append(_out); last=_out; continue
                 from core.bool_parsing import strict_bool as _sb
-                return {"cancelled": _sb(data.get("success")), "status": "unknown"}
+                _out={"cancelled": _sb(data.get("success")), "status": "unknown"}
+                _results.append(_out); last=_out; continue
             except Exception as e:
                 last = {"cancelled": False, "status": "unconfirmed", "reason": type(e).__name__}
-        return last or {"cancelled": False, "status": "unconfirmed"}
+                _results.append(last)
+        # 多节点(split)须逐节点确认:任一未确认/串号不报已取消;
+        # not_found节点视为该节点无此任务,不阻断其余已确认取消
+        _confirmed=[r for r in _results if r.get('cancelled') is True]
+        _blocking=[r for r in _results if r.get('cancelled') is not True and r.get('status')!='not_found']
+        if _confirmed and not _blocking:
+            return {"cancelled": True, "status": "cancelled", "nodes": _results}
+        if _blocking:
+            return {"cancelled": False, "status": "partial_unconfirmed" if _confirmed else (_blocking[0].get('status') or 'unconfirmed'), "nodes": _results}
+        return last or {"cancelled": False, "status": "unconfirmed", "nodes": _results}
 
     def _invalidate_health(self, node_id: str):
         # iter178: 键为 len:node_id@host:port,精确匹配防含@串号误清/漏清

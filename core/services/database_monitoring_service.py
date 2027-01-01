@@ -19,6 +19,8 @@ from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 import json
 import statistics
+import math
+import copy
 import numpy as np
 from loguru import logger
 
@@ -120,6 +122,50 @@ class DatabaseMonitoringService(BaseService):
         
         logger.info("数据库监控服务初始化完成")
     
+
+    @staticmethod
+    def _finite(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and math.isfinite(float(value))
+
+    @staticmethod
+    def _validate_hours(hours):
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) \
+                or not math.isfinite(float(hours)) or float(hours) < 0:
+            raise ValueError(f"hours非法: {hours!r}")
+        return float(hours)
+
+    def _stale_after_seconds(self):
+        interval = getattr(self, '_monitoring_interval', 30) or 30
+        try:
+            interval = float(interval)
+        except Exception:
+            interval = 30.0
+        return max(120.0, 3.0 * interval)
+
+    def _pool_queries(self, pool_name):
+        """按池过滤:无池标识的全局查询不得串到每个池。
+        仅当系统只有一个池时全局查询才可归属该池。"""
+        pools = getattr(self._database_service, '_connection_pools', {}) or {}
+        queries = list((getattr(self._database_service, '_query_metrics', {}) or {}).values())
+        explicit = []
+        unattributed = []
+        for q in queries:
+            qpool = None
+            for attr in ('pool_name', 'connection_pool', 'pool', 'database_pool'):
+                if hasattr(q, attr):
+                    qpool = getattr(q, attr)
+                    break
+            if qpool is None:
+                unattributed.append(q)
+            elif str(qpool) == str(pool_name):
+                explicit.append(q)
+        if explicit:
+            return explicit
+        if len(pools) == 1 and str(next(iter(pools))) == str(pool_name):
+            return unattributed
+        return []
+
     def start_monitoring(self) -> bool:
         """启动监控"""
         try:
@@ -175,7 +221,13 @@ class DatabaseMonitoringService(BaseService):
                     # 计算连接池利用率
                     active_connections = pool_metrics.active_connections
                     total_connections = pool_metrics.total_connections
-                    utilization = active_connections / max(total_connections, 1)
+                    if not self._finite(active_connections) or not self._finite(total_connections) \
+                            or total_connections <= 0 or active_connections < 0 \
+                            or active_connections > total_connections:
+                        logger.warning(f"连接池{pool_name}指标非法,跳过不报healthy: "
+                                       f"{active_connections}/{total_connections}")
+                        continue
+                    utilization = active_connections / total_connections
                     
                     # 计算查询性能指标
                     query_performance = self._calculate_query_performance(pool_name)
@@ -205,14 +257,14 @@ class DatabaseMonitoringService(BaseService):
         try:
             # 获取最近的查询记录
             recent_queries = [
-                q for q in self._database_service._query_metrics.values()
+                q for q in self._pool_queries(pool_name)
                 if q.end_time and is_fresh_dt(q.end_time, 300)  # 最近5分钟
             ]
-            
             if not recent_queries:
                 return {"P50": None, "P95": None, "P99": None, "avg": None}
-            
-            latencies = [q.execution_time for q in recent_queries if q.success]
+            latencies = [float(q.execution_time) for q in recent_queries
+                         if q.success is True and self._finite(q.execution_time)
+                         and float(q.execution_time) >= 0]
             
             if not latencies:
                 return {"P50": None, "P95": None, "P99": None, "avg": None}
@@ -232,14 +284,13 @@ class DatabaseMonitoringService(BaseService):
         """计算错误率"""
         try:
             recent_queries = [
-                q for q in self._database_service._query_metrics.values()
+                q for q in self._pool_queries(pool_name)
                 if q.end_time and is_fresh_dt(q.end_time, 300)
+                and isinstance(q.success, bool)
             ]
-            
             if not recent_queries:
                 return None
-            
-            error_count = sum(1 for q in recent_queries if not q.success)
+            error_count = sum(1 for q in recent_queries if q.success is False)
             return error_count / len(recent_queries)
             
         except Exception as e:
@@ -263,7 +314,11 @@ class DatabaseMonitoringService(BaseService):
                 return
             
             latest_data = list(self._monitoring_history)[-10:]  # 最近10条记录
-            
+            _now = datetime.now()
+            latest_data = [d for d in latest_data
+                           if isinstance(d.timestamp, datetime)
+                           and -60 <= (_now - d.timestamp).total_seconds() <= self._stale_after_seconds()
+                           and self._finite(d.connection_utilization)]
             for data in latest_data:
                 # 检查连接池利用率
                 if data.connection_utilization >= self._thresholds["connection_utilization_critical"]:
@@ -280,13 +335,13 @@ class DatabaseMonitoringService(BaseService):
                     )
                 
                 # 检查查询延迟
-                if data.query_performance.get("P99") is not None and data.query_performance["P99"] >= self._thresholds["query_latency_p99"]:
+                if self._finite(data.query_performance.get("P99")) and data.query_performance["P99"] >= self._thresholds["query_latency_p99"]:
                     await self._create_alert(
                         "critical", data.pool_name, "latency",
                         data.query_performance["P99"], self._thresholds["query_latency_p99"],
                         f"连接池 {data.pool_name} P99查询延迟 {data.query_performance['P99']:.2f}s，超过严重阈值"
                     )
-                elif data.query_performance.get("P95") is not None and data.query_performance["P95"] >= self._thresholds["query_latency_p95"]:
+                elif self._finite(data.query_performance.get("P95")) and data.query_performance["P95"] >= self._thresholds["query_latency_p95"]:
                     await self._create_alert(
                         "high", data.pool_name, "latency",
                         data.query_performance["P95"], self._thresholds["query_latency_p95"],
@@ -294,13 +349,13 @@ class DatabaseMonitoringService(BaseService):
                     )
                 
                 # 检查错误率
-                if data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_critical"]:
+                if self._finite(data.error_rate) and data.error_rate >= self._thresholds["error_rate_critical"]:
                     await self._create_alert(
                         "critical", data.pool_name, "error_rate",
                         data.error_rate, self._thresholds["error_rate_critical"],
                         f"连接池 {data.pool_name} 错误率达到 {data.error_rate:.2%}，超过严重阈值"
                     )
-                elif data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_high"]:
+                elif self._finite(data.error_rate) and data.error_rate >= self._thresholds["error_rate_high"]:
                     await self._create_alert(
                         "high", data.pool_name, "error_rate",
                         data.error_rate, self._thresholds["error_rate_high"],
@@ -349,28 +404,43 @@ class DatabaseMonitoringService(BaseService):
                 if recent_data:
                     latest = max(recent_data, key=lambda x: x.timestamp)
                     
+                    _st = self._get_pool_status(latest)
+                    _age = (datetime.now() - latest.timestamp).total_seconds() \
+                        if isinstance(latest.timestamp, datetime) else None
                     status[pool_name] = {
                         "active_connections": latest.active_connections,
                         "total_connections": latest.total_connections,
-                        "utilization": latest.connection_utilization,
-                        "avg_latency": latest.query_performance.get("avg"),
-                        "p95_latency": latest.query_performance.get("P95"),
-                        "error_rate": latest.error_rate,
-                        "last_update": latest.timestamp.isoformat(),
-                        "status": self._get_pool_status(latest)
+                        "utilization": latest.connection_utilization
+                            if self._finite(latest.connection_utilization) else None,
+                        "avg_latency": latest.query_performance.get("avg")
+                            if self._finite(latest.query_performance.get("avg")) else None,
+                        "p95_latency": latest.query_performance.get("P95")
+                            if self._finite(latest.query_performance.get("P95")) else None,
+                        "error_rate": latest.error_rate
+                            if self._finite(latest.error_rate) else None,
+                        "last_update": latest.timestamp.isoformat()
+                            if isinstance(latest.timestamp, datetime) else None,
+                        "age_seconds": _age,
+                        "stale": _st == "stale",
+                        "degraded": _st in ("stale", "unknown"),
+                        "status": _st
                     }
                 else:
                     # 如果没有监控数据，显示基本信息
                     pool_metrics = self._database_service.get_pool_metrics(pool_name)
                     if pool_metrics:
+                        _ac, _tc = pool_metrics.active_connections, pool_metrics.total_connections
+                        _ok = self._finite(_ac) and self._finite(_tc) and _tc > 0 and 0 <= _ac <= _tc
                         status[pool_name] = {
-                            "active_connections": pool_metrics.active_connections,
-                            "total_connections": pool_metrics.total_connections,
-                            "utilization": pool_metrics.active_connections / max(pool_metrics.total_connections, 1),
-                            "status": "unknown"
+                            "active_connections": _ac if _ok else None,
+                            "total_connections": _tc if _ok else None,
+                            "utilization": (_ac / _tc) if _ok else None,
+                            "status": "unknown", "degraded": True,
+                            "stale": False, "age_seconds": None,
                         }
                     else:
-                        status[pool_name] = {"status": "no_data"}
+                        status[pool_name] = {"status": "no_data", "degraded": True,
+                                             "stale": False, "age_seconds": None}
             
             return status
             
@@ -379,17 +449,37 @@ class DatabaseMonitoringService(BaseService):
             return {'error': str(e), 'degraded': True}
     
     def _get_pool_status(self, data: PoolMonitoringData) -> str:
-        """获取连接池状态"""
+        """陈旧/NaN/非法一律 stale/unknown,不报healthy。"""
+        if not isinstance(data.timestamp, datetime):
+            return "unknown"
+        age = (datetime.now() - data.timestamp).total_seconds()
+        if age < -60:
+            return "unknown"  # 未来时间戳不可信
+        if age > self._stale_after_seconds():
+            return "stale"
+        if not self._finite(data.connection_utilization) \
+                or not (0 <= float(data.connection_utilization) <= 1) \
+                or not self._finite(data.total_connections) \
+                or data.total_connections <= 0 \
+                or not self._finite(data.active_connections) \
+                or not (0 <= data.active_connections <= data.total_connections):
+            return "unknown"
+        if data.error_rate is not None and (not self._finite(data.error_rate)
+                                            or not (0 <= float(data.error_rate) <= 1)):
+            return "unknown"
+        for _k in ("avg", "P95", "P99"):
+            _v = (data.query_performance or {}).get(_k)
+            if _v is not None and (not self._finite(_v) or float(_v) < 0):
+                return "unknown"
         if data.connection_utilization >= self._thresholds["connection_utilization_critical"]:
             return "critical"
-        elif data.connection_utilization >= self._thresholds["connection_utilization_high"]:
+        if data.connection_utilization >= self._thresholds["connection_utilization_high"]:
             return "warning"
-        elif data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_high"]:
+        if data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_high"]:
             return "warning"
-        elif data.error_rate is None:
+        if data.error_rate is None:
             return "unknown"  # 错误率未评估不报healthy
-        else:
-            return "healthy"
+        return "healthy"
     
     def get_performance_alerts(self, severity: Optional[str] = None, 
                               unresolved_only: bool = False) -> List[Dict[str, Any]]:
@@ -420,6 +510,7 @@ class DatabaseMonitoringService(BaseService):
     
     def generate_performance_report(self, hours: int = 1) -> SystemPerformanceReport:
         """生成性能报告"""
+        hours = self._validate_hours(hours)
         try:
             period_end = datetime.now()
             period_start = period_end - timedelta(hours=hours)
@@ -427,7 +518,10 @@ class DatabaseMonitoringService(BaseService):
             # 收集期间内的监控数据
             period_data = [
                 d for d in self._monitoring_history
-                if period_start <= d.timestamp <= period_end
+                if isinstance(d.timestamp, datetime)
+                and period_start <= d.timestamp <= period_end
+                and self._finite(d.connection_utilization)
+                and 0 <= float(d.connection_utilization) <= 1
             ]
             
             # 生成连接池摘要
@@ -438,8 +532,8 @@ class DatabaseMonitoringService(BaseService):
                     pool_summary[pool_name] = {
                         "avg_utilization": statistics.mean(d.connection_utilization for d in pool_data),
                         "max_utilization": max(d.connection_utilization for d in pool_data),
-                        "avg_latency": (statistics.mean([d.query_performance["avg"] for d in pool_data if d.query_performance.get("avg") is not None]) if any(d.query_performance.get("avg") is not None for d in pool_data) else None),
-                        "avg_error_rate": (statistics.mean([d.error_rate for d in pool_data if d.error_rate is not None]) if any(d.error_rate is not None for d in pool_data) else None),
+                        "avg_latency": (statistics.mean([d.query_performance["avg"] for d in pool_data if self._finite(d.query_performance.get("avg"))]) if any(self._finite(d.query_performance.get("avg")) for d in pool_data) else None),
+                        "avg_error_rate": (statistics.mean([d.error_rate for d in pool_data if self._finite(d.error_rate)]) if any(self._finite(d.error_rate) for d in pool_data) else None),
                         "data_points": len(pool_data)
                     }
             
@@ -447,14 +541,18 @@ class DatabaseMonitoringService(BaseService):
             all_latencies = []
             all_utilizations = []
             for d in period_data:
-                all_latencies.extend([v for v in d.query_performance.values() if v is not None])
+                _avg = (d.query_performance or {}).get("avg")
+                if self._finite(_avg):
+                    all_latencies.append(float(_avg))
                 all_utilizations.append(d.connection_utilization)
             
             performance_summary = {
                 "total_data_points": len(period_data),
-                "avg_system_utilization": statistics.mean(all_utilizations) if all_utilizations else 0,
+                "data_status": "ok" if period_data else "no_data",
+                "degraded": not period_data,
+                "avg_system_utilization": statistics.mean(all_utilizations) if all_utilizations else None,
                 "avg_query_latency": statistics.mean(all_latencies) if all_latencies else None,
-                "peak_utilization": max(all_utilizations) if all_utilizations else 0
+                "peak_utilization": max(all_utilizations) if all_utilizations else None
             }
             
             # 生成告警摘要
@@ -496,7 +594,8 @@ class DatabaseMonitoringService(BaseService):
                                  alert_summary: Dict[str, int]) -> List[str]:
         """生成优化建议"""
         recommendations = []
-        
+        if not period_data:
+            return ["无监控数据（no_data）：未评估系统状态，不得据此判断运行正常"]
         try:
             # 基于告警生成建议
             if alert_summary["critical"] > 0:
@@ -508,7 +607,7 @@ class DatabaseMonitoringService(BaseService):
             # 基于利用率生成建议
             high_util_pools = [
                 d.pool_name for d in period_data
-                if d.connection_utilization > 0.8
+                if self._finite(d.connection_utilization) and d.connection_utilization > 0.8
             ]
             
             if high_util_pools:
@@ -518,7 +617,7 @@ class DatabaseMonitoringService(BaseService):
             # 基于查询延迟生成建议
             high_latency_data = [
                 d for d in period_data
-                if d.query_performance.get("P95", 0) > 5.0
+                if self._finite(d.query_performance.get("P95")) and d.query_performance["P95"] > 5.0
             ]
             
             if high_latency_data:
@@ -535,6 +634,7 @@ class DatabaseMonitoringService(BaseService):
     
     def get_historical_data(self, hours: int = 1) -> List[Dict[str, Any]]:
         """获取历史监控数据"""
+        hours = self._validate_hours(hours)
         try:
             cutoff_time = datetime.now() - timedelta(hours=hours)
             
@@ -547,10 +647,10 @@ class DatabaseMonitoringService(BaseService):
                     "utilization": d.connection_utilization,
                     "avg_wait_time": d.avg_wait_time,
                     "error_rate": d.error_rate,
-                    "query_performance": d.query_performance
+                    "query_performance": copy.deepcopy(d.query_performance)
                 }
                 for d in self._monitoring_history
-                if d.timestamp >= cutoff_time
+                if isinstance(d.timestamp, datetime) and cutoff_time <= d.timestamp <= datetime.now() + timedelta(seconds=60)
             ]
             
             return sorted(historical_data, key=lambda x: x["timestamp"])
@@ -560,17 +660,28 @@ class DatabaseMonitoringService(BaseService):
             return []
     
     def update_thresholds(self, new_thresholds: Dict[str, float]) -> bool:
-        """更新告警阈值"""
-        try:
-            for key, value in new_thresholds.items():
-                if key in self._thresholds:
-                    self._thresholds[key] = value
-                    logger.info(f"更新阈值 {key}: {value}")
-                else:
-                    logger.warning(f"未知的阈值配置: {key}")
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"更新阈值失败: {e}")
+        """更新告警阈值:未知键/NaN/越界/序关系错整批拒绝,不部分生效假成功。"""
+        if not isinstance(new_thresholds, dict) or not new_thresholds:
             return False
+        merged = dict(self._thresholds)
+        for key, value in new_thresholds.items():
+            if key not in self._thresholds:
+                logger.warning(f"未知的阈值配置: {key}")
+                return False
+            if not self._finite(value):
+                logger.warning(f"阈值非法 {key}: {value!r}")
+                return False
+            v = float(value)
+            if key.startswith(("connection_utilization", "error_rate")) and not (0 <= v <= 1):
+                return False
+            if key.startswith("query_latency") and v < 0:
+                return False
+            merged[key] = v
+        if merged["connection_utilization_high"] > merged["connection_utilization_critical"] \
+                or merged["error_rate_high"] > merged["error_rate_critical"] \
+                or merged["query_latency_p95"] > merged["query_latency_p99"]:
+            logger.warning("阈值序关系非法(high>critical或p95>p99),整批拒绝")
+            return False
+        self._thresholds = merged
+        logger.info(f"更新阈值: {new_thresholds}")
+        return True

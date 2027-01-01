@@ -116,8 +116,9 @@ class AsyncPluginDiscoveryWorker(QThread):
 
             self.progress_updated.emit(60, "注册数据源插件...")
 
-            # 数据标准化器模式下跳过插件发现过程
-            self.progress_updated.emit(90, "数据源插件注册完成（数据标准化器模式）")
+            # 数据标准化器模式下并未真注册任何数据源:计skipped,汇总标partial,不报完成
+            self._skipped += 1
+            self.progress_updated.emit(90, "数据源插件注册跳过（数据标准化器模式，未实际注册）")
 
         except Exception as e:
             logger.error(f"数据源插件发现失败: {e}")
@@ -177,8 +178,10 @@ class AsyncPluginDiscoveryWorker(QThread):
     def _load_plugin_safe(self, plugin_name: str, plugin_path: Path) -> bool:
         """安全加载插件"""
         try:
-            # 使用插件管理器的load_plugin方法
-            return self.plugin_manager.load_plugin(plugin_name, plugin_path)
+            # 使用插件管理器的load_plugin方法;回执receipt_ok判定,
+            # 裸真值(如'false'/失败dict/生成器)不计成功
+            from core.bool_parsing import receipt_ok
+            return receipt_ok(self.plugin_manager.load_plugin(plugin_name, plugin_path))
         except Exception as e:
             logger.warning(f"加载插件失败 {plugin_name}: {e}")
             return False

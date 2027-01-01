@@ -113,6 +113,13 @@ class StockSelectionCriteria:
     use_nlp: bool = False  # 是否使用自然语言模式
     nlp_query: str = ""  # 自然语言查询内容
 
+    def __post_init__(self):
+        # enabled 类开关 strict_bool:'false' 不得真值启用
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if not _ivb(self.use_nlp):
+            raise ValueError(f'use_nlp须布尔: {self.use_nlp!r}')
+        self.use_nlp = _sb(self.use_nlp)
+
 
 @dataclass
 class SelectionPerformanceMetrics:
@@ -169,6 +176,9 @@ def survivorship_bias_metadata(*, pool_source: str, selection_date=None,
             sel = pd.Timestamp(selection_date)
         except Exception:
             sel = None
+    from core.bool_parsing import strict_bool as _sb_meta
+    pit_universe_available = _sb_meta(pit_universe_available)
+    hardcoded_pool = _sb_meta(hardcoded_pool)
     historical = bool(sel is not None
                       and sel.date() < pd.Timestamp(snapshot).date())
     warning = bool(hardcoded_pool
@@ -187,8 +197,8 @@ def survivorship_bias_metadata(*, pool_source: str, selection_date=None,
         "survivorship_bias_warning": warning,
         "survivorship_bias_reason": reason,
         "pool_source": pool_source,
-        "hardcoded_pool": bool(hardcoded_pool),
-        "pit_universe_available": bool(pit_universe_available),
+        "hardcoded_pool": hardcoded_pool,
+        "pit_universe_available": pit_universe_available,
         "selection_date": sel.isoformat() if sel is not None else None,
         "candidate_count": candidate_count,
         # When this pool list was obtained (factual), vs when its
@@ -778,7 +788,8 @@ class AISelectionIntegrationService:
             # 使用DatabaseService保存策略
             if hasattr(self._database_service, 'save_ai_strategy'):
                 _r = await self._database_service.save_ai_strategy(strategy_data)
-                if _r is False:
+                from core.bool_parsing import receipt_ok as _rok37
+                if not _rok37(_r, none_ok=True):
                     raise RuntimeError('save_ai_strategy 返回 False,未落盘')
             else:
                 # 如果DatabaseService没有相应方法，直接保存到数据库
@@ -2709,8 +2720,9 @@ class AISelectionIntegrationService:
                 _r = await self._database_service.save_ai_strategy(strategy_data)
             else:
                 _r = await self._database_service.save_data('ai_strategies', strategy_data)
-            if _r is False:
-                raise RuntimeError('save_ai_strategy 返回 False,未落盘')
+            from core.bool_parsing import receipt_ok as _rok37c
+            if not _rok37c(_r, none_ok=True):
+                raise RuntimeError('save_ai_strategy 回执非成功,未落盘')
             logger.info(f"策略保存成功: {strategy_data['strategy_id']}")
             return True
         except Exception as e:
@@ -3128,7 +3140,8 @@ class AISelectionIntegrationService:
             # 保存所有股票的选股结果
             if results_to_save:
                 _ok = self._database_service.save_ai_selection_results(results_to_save)
-                if _ok is False:
+                from core.bool_parsing import receipt_ok as _rok37b
+                if not _rok37b(_ok, none_ok=True):
                     raise RuntimeError("选股结果落库回执失败")
                 logger.info(f"成功保存选股结果: {result.result_id}, 共 {len(results_to_save)} 只股票")
             else:

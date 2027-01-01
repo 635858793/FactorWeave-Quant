@@ -148,6 +148,25 @@ class AIStockSelector:
             logger.error(f"初始化深度学习模型失败: {e}")
             self.model = None
 
+    @staticmethod
+    def _positive_class_index(classes):
+        """正类列定位,口径同 core/signal/enhanced.py:True/数值1/
+        buy/long/positive/up;无正类返回 None。"""
+        for _i, _c in enumerate(classes):
+            _cn = _c.item() if hasattr(_c, 'item') else _c
+            if _cn is True or (isinstance(_cn, (int, float))
+                    and not isinstance(_cn, bool) and _cn == 1) \
+                    or (isinstance(_cn, str)
+                        and _cn.strip().lower() in ('buy', 'long', 'positive', 'up')):
+                return _i
+        return None
+
+    def _reject_training(self, reason: str):
+        self.is_trained = False
+        self.degraded = True
+        self.degraded_reason = reason
+        logger.error(f"拒绝训练(标签退化,不得报已训练): {reason}")
+
     def train_model(self, X_train: pd.DataFrame, y_train: pd.Series):
         """
         训练模型
@@ -162,7 +181,21 @@ class AIStockSelector:
                 return
             
             if self.model_type == 'ml':
+                # 单类/无正类标签训练出的模型 predict_proba 只有负类列,
+                # 此前被当买入概率全 1.0;拒绝训练,不报 is_trained。
+                _labels = list(pd.unique(pd.Series(y_train).dropna()))
+                if len(_labels) < 2:
+                    self._reject_training(f'single_class_labels:{_labels!r}')
+                    return
+                if self._positive_class_index(_labels) is None:
+                    self._reject_training(f'positive_class_missing:{_labels!r}')
+                    return
                 self.model.fit(X_train, y_train)
+                _raw_classes = getattr(self.model, 'classes_', None)
+                _classes = list(_raw_classes) if _raw_classes is not None else []
+                if len(_classes) < 2 or self._positive_class_index(_classes) is None:
+                    self._reject_training(f'ml_classes_invalid:{_classes!r}')
+                    return
                 self.is_trained = True
                 
                 # 提取特征重要性
@@ -172,6 +205,10 @@ class AIStockSelector:
                 logger.info("机器学习模型训练完成")
                 
             elif self.model_type == 'dl':
+                _labels = list(pd.unique(pd.Series(y_train).dropna()))
+                if len(_labels) < 2:
+                    self._reject_training(f'single_class_labels:{_labels!r}')
+                    return
                 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
                 # 定义回调函数
                 early_stopping = EarlyStopping(
@@ -207,6 +244,8 @@ class AIStockSelector:
         except Exception as e:
             logger.error(f"模型训练失败: {e}")
             self.is_trained = False
+            self.degraded = True
+            self.degraded_reason = f'train_failed:{e}'
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         """
@@ -223,14 +262,52 @@ class AIStockSelector:
                 raise RuntimeError("模型未训练, 拒绝预测(fail-closed)")
             
             if self.model_type == 'ml':
-                # 返回预测概率
-                proba = self.model.predict_proba(X)
-                return proba[:, 1] if proba.shape[1] > 1 else proba[:, 0]
-                
+                # 按 classes_ 定位正类列(口径同 core/signal/enhanced.py):
+                # 单类/无正类时第 0/1 列语义任意,负类概率不得当买入概率。
+                proba = np.asarray(self.model.predict_proba(X), dtype=float)
+                if proba.ndim != 2 or proba.shape[1] < 2:
+                    self.degraded = True
+                    self.degraded_reason = 'ml_proba_shape_invalid'
+                    raise RuntimeError(
+                        f"模型概率形状异常(单类模型拒绝预测): {proba.shape}")
+                if len(X) != proba.shape[0]:
+                    self.degraded = True
+                    self.degraded_reason = 'ml_proba_length_mismatch'
+                    raise RuntimeError("模型概率行数与输入不一致")
+                _raw_classes = getattr(self.model, 'classes_', None)
+                _classes = list(_raw_classes) if _raw_classes is not None else []
+                if len(_classes) != proba.shape[1] \
+                        or len(set(map(repr, _classes))) != len(_classes):
+                    self.degraded = True
+                    self.degraded_reason = 'ml_classes_mismatch'
+                    raise RuntimeError(
+                        f"模型 classes_ 与概率列数不一致: {_classes!r}")
+                if not np.isfinite(proba).all() or (proba < 0).any() \
+                        or (proba > 1).any() \
+                        or not np.allclose(proba.sum(axis=1), 1.0, atol=1e-3):
+                    self.degraded = True
+                    self.degraded_reason = 'ml_proba_not_distribution'
+                    raise RuntimeError("模型概率不是合法分布")
+                _pos = self._positive_class_index(_classes)
+                if _pos is None:
+                    self.degraded = True
+                    self.degraded_reason = f'ml_positive_class_missing:{_classes!r}'
+                    raise RuntimeError(
+                        f"模型无正类,拒绝把负类概率当买入概率: {_classes!r}")
+                return proba[:, _pos]
+
             elif self.model_type == 'dl':
-                # 返回预测概率
-                proba = self.model.predict(X, verbose=0)
-                return proba.flatten()
+                # sigmoid 单输出即买入概率;形状/范围异常拒绝冒充概率
+                proba = np.asarray(self.model.predict(X, verbose=0), dtype=float)
+                if proba.ndim == 2 and proba.shape[1] == 1:
+                    proba = proba[:, 0]
+                if proba.ndim != 1 or len(proba) != len(X) \
+                        or not np.isfinite(proba).all() \
+                        or (proba < 0).any() or (proba > 1).any():
+                    self.degraded = True
+                    self.degraded_reason = 'dl_proba_invalid'
+                    raise RuntimeError(f"DL 模型概率异常: shape={proba.shape}")
+                return proba
                 
             else:
                 raise RuntimeError(f"模型类型 {self.model_type} 不支持预测")

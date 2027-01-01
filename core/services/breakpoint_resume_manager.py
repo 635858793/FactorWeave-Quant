@@ -133,6 +133,26 @@ class BreakpointResumeManager(QObject):
             logger.error(f"创建断点失败: {e}")
             raise
 
+    @staticmethod
+    def _normalize_accounting(state) -> None:
+        """单一记账口径:历史重复/重叠/越界去重,进度按已记账重算。"""
+        state.symbols = list(dict.fromkeys(state.symbols or []))
+        _syms = set(state.symbols)
+        def _dedup(vals, exclude=()):
+            return [s for s in dict.fromkeys(vals or []) if s in _syms and s not in exclude]
+        state.completed_symbols = _dedup(state.completed_symbols)
+        state.failed_symbols = _dedup(state.failed_symbols, set(state.completed_symbols))
+        state.skipped_symbols = _dedup(state.skipped_symbols,
+            set(state.completed_symbols) | set(state.failed_symbols))
+        _accounted = (len(state.completed_symbols) + len(state.failed_symbols)
+                      + len(state.skipped_symbols))
+        state.progress = (_accounted / len(state.symbols) * 100.0) if state.symbols else 0.0
+        if isinstance(state.metadata, dict):
+            # 共享 last_download_date 会毒化后续标的,历史值只留痕不作起点
+            if 'last_download_date' in state.metadata:
+                state.metadata.pop('last_download_date', None)
+                state.metadata['legacy_shared_last_download_date_ignored'] = True
+
     def start_task(self, task_id: str, resume_if_paused: bool = True) -> bool:
         """启动任务"""
         try:
@@ -155,17 +175,20 @@ class BreakpointResumeManager(QObject):
                 return False
             if task_id in self.running_tasks and not self.running_tasks[task_id].done():
                 return False
-            self._start_task(task_id)
-            return breakpoint_state.status in ("running", "completed", "partial")
+            from core.bool_parsing import receipt_ok as _rok
+            return _rok(self._start_task(task_id))
 
         except Exception as e:
             logger.error(f"启动任务失败: {e}")
             return False
 
-    def _start_task(self, task_id: str):
-        """启动新任务"""
+    def _start_task(self, task_id: str) -> bool:
+        """启动新任务;明确回执:真启动/真完成 True,失败/部分 False。"""
+        breakpoint_state = self.breakpoints.get(task_id)
         try:
-            breakpoint_state = self.breakpoints[task_id]
+            if breakpoint_state is None:
+                return False
+            self._normalize_accounting(breakpoint_state)
 
             # 更新任务状态
             breakpoint_state.status = "running"
@@ -175,36 +198,37 @@ class BreakpointResumeManager(QObject):
             # 获取需要下载的股票列表（排除已完成的）
             _retry_failed = breakpoint_state.strategy in ('resume_from_failure','full_restart','retry_failed')
             if breakpoint_state.strategy=='full_restart':
-                breakpoint_state.completed_symbols=[]; breakpoint_state.failed_symbols=[]
+                breakpoint_state.completed_symbols=[]; breakpoint_state.failed_symbols=[]; breakpoint_state.skipped_symbols=[]; breakpoint_state.progress=0.0
             elif _retry_failed:
                 breakpoint_state.failed_symbols=[]
             symbols_to_download = [s for s in dict.fromkeys(breakpoint_state.symbols)
-                if s not in breakpoint_state.completed_symbols and s not in breakpoint_state.failed_symbols]
+                if s not in breakpoint_state.completed_symbols and s not in breakpoint_state.failed_symbols and s not in breakpoint_state.skipped_symbols]
 
             if not symbols_to_download:
                 _done=len(breakpoint_state.completed_symbols); _fail=len(breakpoint_state.failed_symbols)
+                _skip=len(breakpoint_state.skipped_symbols)
                 if not breakpoint_state.symbols or (_done==0 and _fail>0):
                     breakpoint_state.status = "failed"
-                elif _fail>0:
+                elif _fail>0 or _skip>0:
                     breakpoint_state.status = "partial"
                 else:
                     breakpoint_state.status = "completed"
-                breakpoint_state.progress = 100.0 if breakpoint_state.status=="completed" else breakpoint_state.progress
+                self._normalize_accounting(breakpoint_state)
                 breakpoint_state.metadata['progress_persisted'] = self._save_breakpoint(task_id)
                 if breakpoint_state.status != "completed":
                     self.task_failed.emit(task_id, f"任务{breakpoint_state.status}: completed={_done} failed={_fail}")
-                    return
+                    return False
                 self.task_completed.emit(task_id, {
                     'completed': len(breakpoint_state.completed_symbols),
                     'failed': len(breakpoint_state.failed_symbols),
                     'skipped': len(breakpoint_state.skipped_symbols)
                 })
-                return
+                return True
 
             if not self._save_breakpoint(task_id):
                 breakpoint_state.status = "failed"
                 self.task_failed.emit(task_id, "断点running状态落盘失败,未启动")
-                return
+                return False
             # 创建异步任务
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -228,11 +252,14 @@ class BreakpointResumeManager(QObject):
             task.add_done_callback(_done)
 
             logger.info(f"任务启动成功: {task_id}")
+            return True
 
         except Exception as e:
             logger.error(f"启动任务失败: {e}")
-            breakpoint_state.status = "failed"
+            if breakpoint_state is not None:
+                breakpoint_state.status = "failed"
             self.task_failed.emit(task_id, str(e))
+            return False
 
     def _run_async_task(self, loop: asyncio.AbstractEventLoop, task: asyncio.Task):
         """运行异步任务"""
@@ -260,10 +287,10 @@ class BreakpointResumeManager(QObject):
                     logger.info(f"任务已停止: {task_id}")
                     break
 
-                # 更新当前符号和进度
+                # 更新当前符号;进度只按已记账标的重算,不按循环下标冒充
                 breakpoint_state.current_symbol = symbol
-                progress = (i / total_symbols) * 100
-                breakpoint_state.progress = progress
+                self._normalize_accounting(breakpoint_state)
+                progress = breakpoint_state.progress
                 breakpoint_state.last_updated = datetime.now()
 
                 # 发送进度信号
@@ -278,16 +305,24 @@ class BreakpointResumeManager(QObject):
                         resume_state=breakpoint_state
                     )
 
-                    if success:
-                        breakpoint_state.completed_symbols.append(symbol)
+                    from core.bool_parsing import receipt_ok as _rok2
+                    # 管理器为唯一记账方:下载器不得直接 append;此处去重互斥
+                    if _rok2(success):
+                        if symbol not in breakpoint_state.completed_symbols:
+                            breakpoint_state.completed_symbols.append(symbol)
+                        breakpoint_state.failed_symbols = [s for s in breakpoint_state.failed_symbols if s != symbol]
+                        breakpoint_state.skipped_symbols = [s for s in breakpoint_state.skipped_symbols if s != symbol]
                         logger.info(f"下载成功: {symbol}")
                     else:
-                        breakpoint_state.failed_symbols.append(symbol)
+                        if symbol not in breakpoint_state.completed_symbols and symbol not in breakpoint_state.failed_symbols:
+                            breakpoint_state.failed_symbols.append(symbol)
                         logger.warning(f"下载失败: {symbol}")
 
                 except Exception as e:
-                    breakpoint_state.failed_symbols.append(symbol)
+                    if symbol not in breakpoint_state.completed_symbols and symbol not in breakpoint_state.failed_symbols:
+                        breakpoint_state.failed_symbols.append(symbol)
                     logger.error(f"下载异常: {symbol}, {e}")
+                self._normalize_accounting(breakpoint_state)
                 breakpoint_state.last_updated = datetime.now()
                 if not self._save_breakpoint(task_id):
                     breakpoint_state.metadata['progress_persisted'] = False
@@ -295,12 +330,14 @@ class BreakpointResumeManager(QObject):
                     logger.error(f"断点逐股落盘失败: {task_id} {symbol}")
 
             if breakpoint_state.status != "stopped":
+                self._normalize_accounting(breakpoint_state)
                 _done=len(breakpoint_state.completed_symbols); _fail=len(breakpoint_state.failed_symbols)
+                _skip=len(breakpoint_state.skipped_symbols)
                 _total=len(breakpoint_state.symbols)
-                if _done+_fail >= _total and _total>0:
-                    breakpoint_state.status = ("completed" if _fail==0 else
-                        "failed" if _done==0 else "partial")
-                    breakpoint_state.progress = 100.0 if breakpoint_state.status=="completed" else breakpoint_state.progress
+                if _done+_fail+_skip >= _total and _total>0:
+                    breakpoint_state.status = ("completed" if _fail==0 and _skip==0 else
+                        "failed" if _done==0 and _fail>0 else "partial")
+                    self._normalize_accounting(breakpoint_state)
                     breakpoint_state.metadata['progress_persisted'] = self._save_breakpoint(task_id)
                     self.task_completed.emit(task_id, {
                         'completed': _done, 'failed': _fail,
@@ -376,8 +413,11 @@ class BreakpointResumeManager(QObject):
                     (breakpoint_state.strategy, breakpoint_state.resume_time,
                      breakpoint_state.last_updated) = _old  # 半应用回滚
                     return False
-                # 重新启动任务
-                self._start_task(task_id)
+                # 重新启动任务:仅真启动/真完成才发 resumed 并返 True
+                from core.bool_parsing import receipt_ok as _rok3
+                if not _rok3(self._start_task(task_id)):
+                    logger.error(f"任务恢复启动失败,不发resumed: {task_id} status={breakpoint_state.status}")
+                    return False
                 self.task_resumed.emit(task_id)
                 logger.info(f"任务已恢复: {task_id}")
 
@@ -459,6 +499,7 @@ class BreakpointResumeManager(QObject):
                 return None
 
             breakpoint_state = self.breakpoints[task_id]
+            self._normalize_accounting(breakpoint_state)
             return {
                 'task_id': breakpoint_state.task_id,
                 'task_name': breakpoint_state.task_name,
@@ -576,20 +617,35 @@ class BreakpointResumeManager(QObject):
                     _dt=datetime.fromisoformat(state_dict[_tf])
                     if _dt>datetime.now()+__import__('datetime').timedelta(minutes=5):
                         raise ValueError("断点时间戳未来")
-            _sets={}
+            # 历史重复/重叠/越界:去重重算,不整批丢弃也不重复计数
+            _clean={}
+            _dropped_hist=0
             for _k in ('completed_symbols','failed_symbols','skipped_symbols'):
                 _v = state_dict.get(_k, [])
-                if not isinstance(_v, list) or not all(isinstance(s,str) for s in _v) or len(set(_v))!=len(_v) or not set(_v).issubset(set(_syms)):
-                    raise ValueError(f"断点{_k}非symbols子集/重复")
-                _sets[_k]=set(_v)
-            if _sets['completed_symbols']&_sets['failed_symbols'] or _sets['completed_symbols']&_sets['skipped_symbols'] or _sets['failed_symbols']&_sets['skipped_symbols']:
-                raise ValueError("断点完成/失败/跳过重叠")
+                if not isinstance(_v, list) or not all(isinstance(s,str) for s in _v):
+                    raise ValueError(f"断点{_k}须list[str]")
+                _dedup=[s for s in dict.fromkeys(_v) if s in set(_syms)]
+                _dropped_hist += len(_v)-len(_dedup)
+                _clean[_k]=_dedup
+            _clean['failed_symbols']=[s for s in _clean['failed_symbols'] if s not in set(_clean['completed_symbols'])]
+            _clean['skipped_symbols']=[s for s in _clean['skipped_symbols']
+                if s not in set(_clean['completed_symbols']) and s not in set(_clean['failed_symbols'])]
+            _accounted=sum(len(_clean[_k]) for _k in _clean)
+            _prog=_accounted/len(_syms)*100.0 if _syms else 0.0
             _st=state_dict.get('status')
-            if _st=='completed' and (_sets['failed_symbols'] or _prog!=100.0): raise ValueError("断点completed与失败/progress矛盾")
-            if _st=='ready' and _prog not in (0,0.0): raise ValueError("断点ready progress矛盾")
-            if _st=='partial' and not _sets['failed_symbols']: raise ValueError("断点partial无失败")
-            if state_dict.get('status') == 'completed' and set(state_dict.get('completed_symbols',[])) != set(_syms):
-                raise ValueError("断点completed但completed_symbols未覆盖全部symbols,拒绝假完成")
+            if _st=='completed' and (set(_clean['completed_symbols'])!=set(_syms) or _clean['failed_symbols'] or _clean['skipped_symbols']):
+                _st='partial' if _clean['failed_symbols'] or _clean['skipped_symbols'] else 'paused'
+            if _st=='partial' and not _clean['failed_symbols'] and not _clean['skipped_symbols']:
+                _st='completed' if set(_clean['completed_symbols'])==set(_syms) else 'paused'
+            if _st=='ready' and _accounted:
+                _st='paused'
+            state_dict['completed_symbols']=_clean['completed_symbols']
+            state_dict['failed_symbols']=_clean['failed_symbols']
+            state_dict['skipped_symbols']=_clean['skipped_symbols']
+            state_dict['progress']=_prog
+            state_dict['status']=_st
+            if _dropped_hist:
+                state_dict.setdefault('metadata',{})['history_duplicates_dropped']=_dropped_hist
 
             breakpoint_state = BreakpointState(
                 task_id=state_dict['task_id'],

@@ -867,69 +867,121 @@ class AssetFallbackLoader:
             logger.warning(f"⚠️ 不支持的加密货币 API 提供商: {provider}")
             return None
 
+    @staticmethod
+    async def _read_json_capped(response, cap=2 * 1024 * 1024):
+        """响应流式封顶:超限抛错,不先全量物化。"""
+        _clen = response.headers.get('Content-Length') if getattr(response, 'headers', None) else None
+        try:
+            if _clen is not None and int(_clen) > cap:
+                raise ValueError('响应体超上限')
+        except (TypeError, ValueError) as _e:
+            if '超上限' in str(_e):
+                raise
+        _chunks, _size = [], 0
+        async for _chunk in response.content.iter_chunked(65536):
+            if not _chunk:
+                continue
+            _size += len(_chunk)
+            if _size > cap:
+                raise ValueError('响应体超上限')
+            _chunks.append(_chunk)
+        import json as _json
+        return _json.loads(b''.join(_chunks).decode('utf-8'))
+
+    @staticmethod
+    def _crypto_frame(rows, dropped):
+        if not rows:
+            return None
+        _df = pd.DataFrame(rows)
+        if dropped:
+            _df.attrs.update(degraded=True, partial=True, dropped_items=int(dropped))
+        return _df
+
     def _fetch_from_binance(self) -> Optional[pd.DataFrame]:
-        """从 Binance API 获取加密货币数据"""
+        """从 Binance API 获取加密货币数据(流式封顶+逐项容错)"""
         try:
             import aiohttp
             from utils.async_utils import run_async_blocking
 
             async def fetch():
                 async with aiohttp.ClientSession() as session:
-                    async with session.get(self._api_endpoints['binance']['spot'], timeout=aiohttp.ClientTimeout(total=10)) as response:
-                        if response.status == 200:
-                            data = await response.json()
-                            cryptos = []
-                            for item in data[:50]:
-                                if item['symbol'].endswith('USDT'):
-                                    symbol = item['symbol'].replace('USDT', '')
-                                    cryptos.append({
-                                        'code': symbol,
-                                        'name': symbol,
-                                        'market': 'Global',
-                                        'industry': '加密货币',
-                                        'sector': 'crypto'
-                                    })
-                            return pd.DataFrame(cryptos)
-                        return None
+                    async with session.get(self._api_endpoints['binance']['spot'],
+                                           timeout=aiohttp.ClientTimeout(total=10),
+                                           allow_redirects=False) as response:
+                        if response.status != 200:
+                            return None
+                        data = await self._read_json_capped(response)
+                        if not isinstance(data, list):
+                            return None
+                        cryptos, dropped, seen = [], 0, set()
+                        for item in data[:5000]:
+                            try:
+                                if not isinstance(item, dict):
+                                    dropped += 1; continue
+                                _sym = item.get('symbol')
+                                if not isinstance(_sym, str) or not _sym.endswith('USDT') or len(_sym) > 32:
+                                    if isinstance(_sym, str) and _sym:
+                                        continue  # 非USDT正常过滤不计坏项
+                                    dropped += 1; continue
+                                symbol = _sym[:-4]
+                                if not symbol or symbol in seen:
+                                    dropped += 1; continue
+                                seen.add(symbol)
+                                cryptos.append({'code': symbol, 'name': symbol,
+                                                'market': 'Global', 'industry': '加密货币',
+                                                'sector': 'crypto'})
+                                if len(cryptos) >= 50:
+                                    break
+                            except Exception:
+                                dropped += 1
+                                continue
+                        return self._crypto_frame(cryptos, dropped)
 
             return run_async_blocking(fetch())
-
         except Exception as e:
             logger.warning(f"⚠️ 从 Binance API 获取数据失败: {e}")
             return None
 
     def _fetch_from_coingecko(self) -> Optional[pd.DataFrame]:
-        """从 CoinGecko API 获取加密货币数据"""
+        """从 CoinGecko API 获取加密货币数据(流式封顶+逐项容错)"""
         try:
             import aiohttp
             from utils.async_utils import run_async_blocking
 
             async def fetch():
                 async with aiohttp.ClientSession() as session:
-                    params = {
-                        'vs_currency': 'usd',
-                        'order': 'market_cap_desc',
-                        'per_page': 50,
-                        'page': 1
-                    }
+                    params = {'vs_currency': 'usd', 'order': 'market_cap_desc',
+                              'per_page': 50, 'page': 1}
                     async with session.get(self._api_endpoints['coingecko']['coins'], params=params,
-                                          timeout=aiohttp.ClientTimeout(total=10)) as response:
-                        if response.status == 200:
-                            data = await response.json()
-                            cryptos = []
-                            for item in data:
-                                cryptos.append({
-                                    'code': item['symbol'].upper(),
-                                    'name': item['name'],
-                                    'market': 'Global',
-                                    'industry': '加密货币',
-                                    'sector': 'crypto'
-                                })
-                            return pd.DataFrame(cryptos)
-                        return None
+                                           timeout=aiohttp.ClientTimeout(total=10),
+                                           allow_redirects=False) as response:
+                        if response.status != 200:
+                            return None
+                        data = await self._read_json_capped(response)
+                        if not isinstance(data, list):
+                            return None
+                        cryptos, dropped, seen = [], 0, set()
+                        for item in data[:200]:
+                            try:
+                                if not isinstance(item, dict):
+                                    dropped += 1; continue
+                                _sym, _name = item.get('symbol'), item.get('name')
+                                if not isinstance(_sym, str) or not _sym.strip() or len(_sym) > 32 \
+                                        or not isinstance(_name, str) or not _name.strip() or len(_name) > 128:
+                                    dropped += 1; continue
+                                _code = _sym.strip().upper()
+                                if _code in seen:
+                                    dropped += 1; continue
+                                seen.add(_code)
+                                cryptos.append({'code': _code, 'name': _name.strip(),
+                                                'market': 'Global', 'industry': '加密货币',
+                                                'sector': 'crypto'})
+                            except Exception:
+                                dropped += 1
+                                continue
+                        return self._crypto_frame(cryptos, dropped)
 
             return run_async_blocking(fetch())
-
         except Exception as e:
             logger.warning(f"⚠️ 从 CoinGecko API 获取数据失败: {e}")
             return None
