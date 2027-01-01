@@ -1026,9 +1026,9 @@ tail -f logs/performance_stats.log
 
 欢迎通过以下方式联系我们，获取更多信息和技术支持：
 
-| 📱 微信 | 📧 QQ | 🪐 知识星球 |
+| 📱 微信 | 📧 QQ群 | 🪐 知识星球 |
 | :---: | :---: | :---: |
-| ![微信二维码](docs/images/wechat-me.png) | ![QQ二维码](docs/images/qq.png) | ![知识星球二维码](docs/images/zsxq.png) |
+| <img src="docs/images/wechat-me.png" alt="微信二维码" width="220"> | <img src="docs/images/qq.png" alt="QQ群二维码" width="220"> | <img src="docs/images/zsxq.png" alt="知识星球二维码" width="220"> |
 
 ## 📄 许可证
 
