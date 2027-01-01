@@ -7,7 +7,7 @@ SimNow配置模块
 """
 
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime
 from loguru import logger
@@ -27,9 +27,9 @@ class SimNowConfig:
     environment: SimNowEnvironment = SimNowEnvironment.GROUP_1
     broker_id: str = "9999"
     app_id: str = "simnow_client_test"
-    auth_code: str = "0000000000000000"
+    auth_code: str = field(default="0000000000000000", repr=False)
     investor_id: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     product_info: str = "simnow_client_test"
     
     trade_front: str = ""
@@ -37,7 +37,14 @@ class SimNowConfig:
     
     def __post_init__(self):
         """根据环境自动填充前置地址"""
+        if isinstance(self.environment, str):
+            self.environment = SimNowEnvironment(self.environment)
+        if not isinstance(self.environment, SimNowEnvironment):
+            raise ValueError(f'environment须SimNowEnvironment或合法枚举字符串,拒绝{type(self.environment).__name__}')
+        _tf, _qf = self.trade_front, self.quote_front
         self._update_front_addresses()
+        if _tf: self.trade_front = _tf  # 自定义前置不静默覆盖
+        if _qf: self.quote_front = _qf
     
     def _update_front_addresses(self):
         """更新前置地址"""
@@ -72,7 +79,7 @@ class SimNowConfig:
             'environment': self.environment.value,
             'broker_id': self.broker_id,
             'app_id': self.app_id,
-            'auth_code': self.auth_code,
+            'auth_code': '***' if self.auth_code else '',  # 导出脱敏同password
             'investor_id': self.investor_id,
             'password': '***' if self.password else '',  # 导出脱敏 (迭代112)
             'product_info': self.product_info,

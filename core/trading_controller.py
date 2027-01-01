@@ -49,6 +49,9 @@ class TradingController(QObject):
         self._order_queue = _dq(maxlen=1000)
         import threading as _th
         self._order_queue_lock = _th.Lock()
+        self._disposed = False
+        self._dead_letter = []
+        self.last_execute_results = []
 
         # 初始化服务
         self._initialize_services()
@@ -93,10 +96,18 @@ class TradingController(QObject):
         try:
             logger.info("Initializing trading controller...")
 
+            if self.__dict__.get('_disposed',False):
+                raise RuntimeError('controller_disposed')
+            if not self._trading_service:
+                raise RuntimeError('trading_service_missing: 无服务拒绝假初始化')
             if self._trading_service:
-                # 初始化交易服务
                 if hasattr(self._trading_service, 'initialize'):
-                    self._trading_service.initialize()
+                    _r = self._trading_service.initialize()
+                    from core.bool_parsing import strict_bool as _sb
+                    if _r is not None and not _sb(_r):
+                        raise RuntimeError('trading_service_initialize_failed')
+                    if _r is None:
+                        self.last_initialize_degraded = 'initialize_returned_none_unverified'
 
             self.log_updated.emit("交易控制器初始化完成")
 
@@ -107,6 +118,9 @@ class TradingController(QObject):
 
     def cleanup(self):
         """Clean up resources"""
+        self._disposed = True
+        with self._order_queue_lock:
+            self._order_queue.clear()
         try:
             logger.info("Cleaning up trading controller...")
 
@@ -129,12 +143,21 @@ class TradingController(QObject):
 
     def handle_signal(self, signal):
         """处理交易信号"""
+        if self.__dict__.get('_disposed',False):
+            self.log_updated.emit("处理交易信号失败: 控制器已清理")
+            return False
         try:
-            # 添加风险控制检查
             if self.check_risk(signal):
                 with self._order_queue_lock:
+                    if len(self._order_queue) >= 1000:
+                        self.log_updated.emit("处理交易信号失败: 订单队列已满,显式拒绝")
+                        return False
                     self._order_queue.append(signal)
-                self.execute_orders()
+                _res = self.execute_orders()
+                from core.bool_parsing import strict_bool as _sb3
+                return bool(_res) and all(
+                    isinstance(_r, dict) and _sb3(_r.get('success')) for _r in _res)
+            return False
 
         except Exception as e:
             self.log_updated.emit(f"处理交易信号失败: {str(e)}")
@@ -147,17 +170,105 @@ class TradingController(QObject):
                 return _v
         return None
 
+    _DIRECTION_CLASSES = {
+        'buy': 'long_open', 'long': 'long_open', 'open_long': 'long_open',
+        'buy_open': 'long_open', 'buy_to_open': 'long_open',
+        'short': 'short_open', 'sell_short': 'short_open',
+        'open_short': 'short_open', 'short_open': 'short_open',
+        'sell_to_open': 'short_open',
+        'sell': 'close_long', 'close_long': 'close_long',
+        'sell_close': 'close_long', 'sell_to_close': 'close_long',
+        'cover': 'close_short', 'close_short': 'close_short',
+        'buy_close': 'close_short', 'buy_to_close': 'close_short',
+        'buy_to_cover': 'close_short',
+        'close': 'close_any', 'reduce': 'close_any', 'exit': 'close_any',
+        'flat': 'close_any', 'open': 'open_any',
+        'hold': 'hold', 'neutral': 'hold', 'none': 'hold',
+        'strong_buy': 'long_open', 'weak_buy': 'long_open',
+        'strong_sell': 'close_long', 'weak_sell': 'close_long',
+        'bullish': 'long_open', 'bearish': 'negative',
+        '买入': 'long_open', '做多': 'long_open', '开多': 'long_open',
+        '卖出': 'close_long', '平多': 'close_long',
+        '做空': 'short_open', '开空': 'short_open', '平空': 'close_short',
+        '平仓': 'close_any', '开仓': 'open_any',
+    }
+    # type 字段的非方向取值(订单类型等)不参与方向互核
+    _NON_DIRECTION_VALUES = frozenset({
+        'limit', 'market', 'stop', 'stop_limit', 'order', 'signal',
+        'trade', 'submit', 'cancel', 'modify'})
+
+    @classmethod
+    def _direction_class(cls, value):
+        _v = getattr(value, 'value', value)
+        if isinstance(_v, bool):
+            return None
+        if isinstance(_v, (int, float)):
+            if _v == 1:
+                return 'long_open'
+            if _v == -1:
+                return 'negative'
+            if _v == 0:
+                return 'hold'
+            return None
+        return cls._DIRECTION_CLASSES.get(str(_v).strip().lower())
+
+    @classmethod
+    def _resolve_direction(cls, signal):
+        """方向别名全互核:side/signal_type/type/action/direction 同时存在
+        须一致,冲突返回 (None, True) 拒绝——平仓别名不得绕风险门。
+        返回 (canonical_side_for_closing_check, conflict)。"""
+        _present = []
+        for _n in ('side', 'signal_type', 'type', 'action', 'direction'):
+            _v = signal.get(_n) if isinstance(signal, dict) else getattr(signal, _n, None)
+            if _v is None or (isinstance(_v, str) and not _v.strip()):
+                continue
+            if isinstance(_v, str) and _v.strip().lower() in cls._NON_DIRECTION_VALUES:
+                continue
+            _present.append((_n, _v, cls._direction_class(_v)))
+        if not _present:
+            return None, False
+        if len(_present) > 1 and any(_c is None for _, _, _c in _present):
+            return None, True  # 未知别名与已知方向无法互核
+        _classes = {_c for _, _, _c in _present if _c is not None}
+        if len(_classes) > 1:
+            _compat = (
+                _classes <= {'close_any', 'close_long'}
+                or _classes <= {'close_any', 'close_short'}
+                or _classes <= {'open_any', 'long_open'}
+                or _classes <= {'open_any', 'short_open'}
+                or _classes <= {'negative', 'short_open'}
+                or _classes <= {'negative', 'close_long'}
+                or _classes <= {'negative', 'close_any'})
+            if not _compat:
+                return None, True
+        _cls = next(iter(_classes)) if _classes else None
+        if _cls in ('close_long', 'close_short', 'close_any'):
+            return 'sell', False
+        if _cls == 'negative' and len(_present) == 1:
+            return _present[0][1], False  # 单 -1 保持既有非平仓口径
+        if _cls == 'negative':
+            # 与 short/close 别名一致时以别名类为准
+            _others = _classes - {'negative'}
+            return ('sell' if _others & {'close_long', 'close_any'} else 'short'), False
+        return _present[0][1], False
+
     def check_risk(self, signal) -> bool:
         """风险控制检查。平仓类信号永不被敞口门拦截(防重仓锁死亏损仓);
         开仓按现有市值+信号金额计敞口。"""
         try:
+            from core.quant_rules import is_closing_order
+            if self.__dict__.get('_disposed',False):
+                return False
+            _side, _dir_conflict = self._resolve_direction(signal)
+            if _dir_conflict:
+                self.last_risk_conflict = 'direction_alias_conflict'
+                self.log_updated.emit("风险检查失败: 方向别名冲突,拒绝信号")
+                return False
+            if is_closing_order(_side):
+                return True
             if not self._trading_service:
                 self.log_updated.emit("风险检查失败: 交易服务不可用")
                 return False
-            from core.quant_rules import is_closing_order
-            _side = self._signal_field(signal, 'side', 'signal_type', 'type', 'action', 'direction')
-            if is_closing_order(_side):
-                return True
 
             # 获取当前风险状态:组合未知/资产非正一律 fail-closed,
             # 查询故障不得当作风险通过
@@ -181,11 +292,12 @@ class TradingController(QObject):
             # 开仓信号自身金额计入敞口:79%时任意大买单不得放行
             _qty = self._signal_field(signal, 'quantity', 'volume', 'amount', 'shares')
             _px = self._signal_field(signal, 'price', 'limit_price')
-            _sig_value = 0.0
-            if isinstance(_qty, (int, float)) and not isinstance(_qty, bool) \
-                    and isinstance(_px, (int, float)) and not isinstance(_px, bool) \
-                    and math.isfinite(_qty) and math.isfinite(_px) and _qty > 0 and _px > 0:
-                _sig_value = float(_qty) * float(_px)
+            if not (isinstance(_qty, (int, float)) and not isinstance(_qty, bool)
+                    and isinstance(_px, (int, float)) and not isinstance(_px, bool)
+                    and math.isfinite(_qty) and math.isfinite(_px) and _qty > 0 and _px > 0):
+                self.log_updated.emit("风险检查失败: 开仓数量/价格未知,拒绝信号")
+                return False
+            _sig_value = float(_qty) * float(_px)
             exposure = (market_value_f + _sig_value) / total_assets_f
             if exposure > 0.8:
                 self.log_updated.emit("风险警告: 仓位超过80%")
@@ -202,30 +314,55 @@ class TradingController(QObject):
             return False
 
     def execute_orders(self):
-        """执行订单"""
+        """执行订单,返回逐单结果;失败单进死信不静默丢失"""
+        _results = []
+        self.last_execute_results = _results
+        if self.__dict__.get('_disposed',False):
+            return _results
+        if not self._trading_service:
+            self.log_updated.emit("执行订单失败: 交易服务不可用,订单保留队列")
+            return _results
         while True:
             with self._order_queue_lock:
                 if not self._order_queue:
                     break
                 order = self._order_queue.popleft()
             try:
-                if not self._trading_service:
-                    self.log_updated.emit("执行订单失败: 交易服务不可用")
-                    continue
 
                 # 使用交易服务执行订单
                 if hasattr(self._trading_service, 'execute_signal'):
                     result = self._trading_service.execute_signal(order)
-                    if result:
+                    _raw_ok = result.get('success') if isinstance(result, dict) else getattr(result,'success',None)
+                    _status = str(result.get('status','') if isinstance(result, dict) else getattr(result,'status','')).strip().lower()
+                    _err = result.get('error') if isinstance(result, dict) else getattr(result,'error',None)
+                    from core.bool_parsing import strict_bool as _sb2
+                    _ok = _sb2(_raw_ok) if _raw_ok is not None else _status in ('success','filled','submitted','simulated')
+                    # status/error 矛盾一票否决:已成交不得当失败重试,已拒绝不得当成功
+                    if _status in ('rejected','failed','error','cancelled','canceled') or _err:
+                        _ok = False
+                    elif _status in ('filled','submitted','simulated','success') and _raw_ok is not None and not _sb2(_raw_ok):
+                        _ok = False
+                        self.last_execute_conflict = f'status={_status} success={_raw_ok!r}'
+                    if _ok:
                         self.signal_updated.emit({'type': 'order', 'data': result})
                         self.log_updated.emit(f"订单执行成功: {order}")
+                        _results.append({'order': order, 'success': True, 'result': result})
                     else:
                         self.log_updated.emit(f"订单执行失败: {order}")
+                        self._dead_letter.append({'order': order, 'error': 'execute_failed', 'result': result})
+                        _results.append({'order': order, 'success': False, 'result': result})
                 else:
                     self.log_updated.emit("交易服务不支持信号执行")
+                    self._dead_letter.append({'order': order, 'error': 'unsupported'})
+                    _results.append({'order': order, 'success': False, 'error': 'unsupported'})
 
             except Exception as e:
                 self.log_updated.emit(f"订单执行失败: {str(e)}")
+                self._dead_letter.append({'order': order, 'error': str(e)})
+                _results.append({'order': order, 'success': False, 'error': str(e)})
+        if len(self._dead_letter) > 1000:
+            del self._dead_letter[:-1000]
+        return _results
 
     def handle_log(self, message):
         """处理日志消息"""
@@ -324,27 +461,46 @@ class TradingController(QObject):
                 results['risk_metrics'] = {}
 
             # 将回测结果添加到回测结果管理器
-            if results and isinstance(results, dict):
-                # 构建回测结果对象
+            if not isinstance(results, dict):
+                self.log_updated.emit("回测结果形态非法")
+                return None
+            if results:
                 stock_code = params.get('stock', '')
                 stock_name = params.get('stock_name', '')
                 strategy_name = params.get('strategy_name', '未知策略')
-                
+                _sb13 = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool
+                _is_prof = not (results.get('error') or results.get('errors')
+                                or _sb13(results.get('degraded'))
+                                or _sb13(results.get('persist_failed')))
+                _trades13 = results.get('trades', [])
+                if not isinstance(_trades13, list):
+                    _trades13 = []; results['degraded'] = True; _is_prof = False
+                _dur13 = results.get('duration', 0)
+                if isinstance(_dur13, bool) or not isinstance(_dur13, (int, float)) \
+                        or _dur13 != _dur13 or abs(_dur13) == float('inf') or _dur13 < 0:
+                    _dur13 = 0; results['degraded'] = True; _is_prof = False
                 backtest_result = BacktestResult(
                     stock_code=stock_code,
-                    stock_name=stock_name,
+                    stock_name=stock_name if isinstance(stock_name, str) else '',
                     strategy_name=strategy_name,
                     backtest_time=time.time(),
                     backtest_results=results,
-                    trades=results.get('trades', []),
-                    duration=results.get('duration', 0),
-                    is_professional=not results.get('degraded', False)
+                    trades=_trades13,
+                    duration=_dur13,
+                    is_professional=_is_prof
                 )
-                
-                # 添加到回测结果管理器
-                self._backtest_result_manager.add_result(backtest_result)
-
-            # 发送信号更新UI
+                if self._backtest_result_manager is not None:
+                    _add_receipt = self._backtest_result_manager.add_result(backtest_result)
+                    if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(_add_receipt):
+                        results['persist_failed'] = True
+                        results['degraded'] = True
+                        self.log_updated.emit("回测结果落盘失败")
+                        self.backtest_updated.emit(results)
+                        self.signal_updated.emit(
+                            {'type': 'backtest_persist_failed', 'data': results})
+                        return results
+                else:
+                    results['persist_skipped'] = True
             self.backtest_updated.emit(results)
             self.signal_updated.emit({'type': 'backtest_complete', 'data': results})
 
@@ -365,12 +521,16 @@ class TradingController(QObject):
 
             performance = results.get('performance', {})
 
+            # 统一引擎键名var_95(旧读'var'恒None假未评估)
             return {
                 'max_drawdown': performance.get('max_drawdown'),
                 'sharpe_ratio': performance.get('sharpe_ratio'),
-                'var_95': performance.get('var'),
-                'assessed': all(performance.get(k) is not None
-                                for k in ('max_drawdown', 'sharpe_ratio', 'var')),
+                'var_95': performance.get('var_95'),
+                'assessed': all(isinstance(performance.get(k),(int,float))
+                                and not isinstance(performance.get(k),bool)
+                                and performance.get(k) == performance.get(k)
+                                and abs(performance.get(k)) != float('inf')
+                                for k in ('max_drawdown', 'sharpe_ratio', 'var_95')),
             }
 
         except Exception as e:

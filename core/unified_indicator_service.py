@@ -1041,7 +1041,7 @@ class UnifiedIndicatorService:
                     'description': param_row['description'],
                     'type': param_row['param_type'],
                     'default_value': json.loads(param_row['default_value']),
-                    'is_required': bool(param_row['is_required']),
+                    'is_required': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(param_row['is_required']),
                     'sort_order': param_row['sort_order']
                 }
 
@@ -1067,7 +1067,7 @@ class UnifiedIndicatorService:
                     'engine': impl_row['engine'],
                     'function_name': impl_row['function_name'],
                     'code': impl_row['implementation_code'],
-                    'is_default': bool(impl_row['is_default']),
+                    'is_default': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(impl_row['is_default']),
                     'priority': impl_row['priority'],
                     'performance_score': impl_row['performance_score']
                 })
@@ -1083,7 +1083,7 @@ class UnifiedIndicatorService:
                 'formula': row['formula'],
                 'output_names': json.loads(row['output_names']) if row['output_names'] else [],
                 'version': row['version'],
-                'is_builtin': bool(row['is_builtin']),
+                'is_builtin': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row['is_builtin']),
                 'parameters': parameters,
                 'implementations': implementations,
                 'created_at': row['created_at'],

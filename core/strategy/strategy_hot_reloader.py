@@ -77,6 +77,9 @@ class StrategyHotReloader:
             class_name: 类名
             version: 策略版本
         """
+        if not isinstance(strategy_name, str) or not strategy_name.strip():
+            raise ValueError('strategy_name须非空字符串')
+        strategy_name = strategy_name.strip()
         with self._lock:
             if strategy_name in self._strategies:
                 raise ValueError(f"策略已注册拒绝覆盖: {strategy_name}")
@@ -106,7 +109,7 @@ class StrategyHotReloader:
         with self._strategy_lock(strategy_name):  # 迭代129: 与reload互斥防孤儿复活
          with self._lock:
             if strategy_name in self._strategies:
-                _r = self._unload_strategy(strategy_name)
+                _r = self._unload_strategy(strategy_name, final=True)
                 if _r.status != ReloadStatus.SUCCESS:
                     raise RuntimeError(f"卸载失败拒绝取消注册: {_r.message}")
                 del self._strategies[strategy_name]
@@ -189,7 +192,7 @@ class StrategyHotReloader:
                 self._active_reloads=max(0,getattr(self,'_active_reloads',1)-1)
                 self._status = ReloadStatus.RELOADING if self._active_reloads else ReloadStatus.IDLE
     
-    def _unload_strategy(self, strategy_name: str) -> ReloadResult:
+    def _unload_strategy(self, strategy_name: str, final: bool = False) -> ReloadResult:
         """卸载策略
         
         Args:
@@ -213,7 +216,15 @@ class StrategyHotReloader:
             # 同步注销注册表,旧类不得仍被引擎实例化(终态复活)
             from core.strategy.strategy_registry import get_strategy_registry
             _reg = get_strategy_registry()
-            if _reg.get_strategy_class(strategy_name) is not None and not _reg.unregister(strategy_name):
+            if final:
+                # 终局注销:墓碑+软删DB,防get_strategy_class回载复活
+                if not _reg.unregister(strategy_name, for_reload=False):
+                    # 注册表无此类时仍须墓碑:直接登记终态
+                    with _reg._lock:
+                        if len(_reg._tombstones) >= 8192 and strategy_name not in _reg._tombstones:
+                            raise RuntimeError('墓碑容量耗尽拒绝终局注销')
+                        _reg._tombstones[strategy_name] = True
+            elif _reg.get_strategy_class(strategy_name) is not None and not _reg.unregister(strategy_name, for_reload=True):
                 raise RuntimeError('注册表注销旧类失败')
             return ReloadResult(
                 strategy_name=strategy_name,
@@ -289,7 +300,8 @@ class StrategyHotReloader:
             info.is_active = True
             # 同模块其他策略刷新到新类,不留旧类冒充活跃
             for _n,_i in self._strategies.items():
-                if _n!=strategy_name and _i.module_path==info.module_path and _i.is_active:
+                _norm=lambda _p: _p.replace('/', '.').replace('\\', '.').strip('.').removesuffix('.py')
+                if _n!=strategy_name and _norm(_i.module_path)==_norm(info.module_path) and _i.is_active:
                     _c=getattr(module,_i.class_name,None)
                     if isinstance(_c,type):
                         _i.loaded_class=_c
@@ -297,7 +309,7 @@ class StrategyHotReloader:
                             from core.strategy.strategy_registry import get_strategy_registry as _gr
                             _r=_gr()
                             if _r.get_strategy_class(_n) is not _c:
-                                _r.unregister(_n); _r.register(_n,_c)
+                                _r.unregister(_n, for_reload=True); _r.register(_n,_c)
                         except Exception:
                             _i.is_active=False; _i.loaded_class=None
             # 同步注册表,引擎不跑旧类;同步失败整体失败
@@ -307,7 +319,7 @@ class StrategyHotReloader:
                 if _reg.get_strategy_class(strategy_name) is not None:
                     # 同名不同类注册表拒绝覆盖时先注销再注册
                     if _reg.get_strategy_class(strategy_name) is not strategy_class:
-                        if not _reg.unregister(strategy_name):
+                        if not _reg.unregister(strategy_name, for_reload=True):
                             raise RuntimeError('注册表注销旧类失败')
                         if not _reg.register(strategy_name, strategy_class):
                             raise RuntimeError('注册表注册新类失败')
@@ -331,7 +343,7 @@ class StrategyHotReloader:
                     _info.loaded_class=None  # 旧类不得冒充可用
                 from core.strategy.strategy_registry import get_strategy_registry
                 _reg = get_strategy_registry()
-                if _reg.get_strategy_class(strategy_name) is not None and not _reg.unregister(strategy_name):
+                if _reg.get_strategy_class(strategy_name) is not None and not _reg.unregister(strategy_name, for_reload=True):
                     logger.error(f'加载失败清理注销未完成,旧类仍可路由: {strategy_name}')
                     self.last_cleanup_error=f'unregister_failed:{strategy_name}'
             except Exception as _ce:
@@ -395,10 +407,13 @@ class StrategyHotReloader:
         Args:
             listener: 重载监听器函数
         """
+        if not callable(listener):
+            raise TypeError('重载监听器须callable')
+        _name = getattr(listener, '__name__', repr(listener))
         with self._lock:
             if len(self._reload_listeners)>=128: raise ValueError('重载监听器超128上限')
             if listener not in self._reload_listeners: self._reload_listeners.append(listener)
-            logger.debug(f"添加重载监听器: {listener.__name__}")
+            logger.debug(f"添加重载监听器: {_name}")
     
     def remove_reload_listener(self, listener: Callable[[ReloadResult], None]):
         """移除重载监听器
@@ -406,10 +421,11 @@ class StrategyHotReloader:
         Args:
             listener: 重载监听器函数
         """
+        _name = getattr(listener, '__name__', repr(listener))
         with self._lock:
             if listener in self._reload_listeners:
                 self._reload_listeners.remove(listener)
-                logger.debug(f"移除重载监听器: {listener.__name__}")
+                logger.debug(f"移除重载监听器: {_name}")
     
     def _notify_listeners(self, result: ReloadResult):
         """通知所有监听器

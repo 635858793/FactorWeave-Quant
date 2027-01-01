@@ -20,7 +20,7 @@ miniQMT交易接口
 import time
 from datetime import datetime
 from typing import Dict, List, Any, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from loguru import logger
 
@@ -64,7 +64,7 @@ class MiniQMTConfig:
     port: int = 58610
     account_type: str = "STOCK"  # STOCK, FUTURE, CREDIT
     account_id: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
 
 
 class MiniQMTTradingInterface(TradingInterface):
@@ -85,7 +85,8 @@ class MiniQMTTradingInterface(TradingInterface):
         if not XTTRADER_AVAILABLE:
             logger.warning("xttrader (miniQMT) 尚未加载，将在首次连接时加载")
 
-        self.config = config or MiniQMTConfig()
+        import copy as _copy
+        self.config = _copy.deepcopy(config) if config else MiniQMTConfig()  # iter178
 
         # xttrader连接
         self._trader = None
@@ -166,7 +167,8 @@ class MiniQMTTradingInterface(TradingInterface):
                 self.last_error = 'callback_register_unavailable'
             self._trader.start()
             connect_result = self._trader.connect()
-            if connect_result != 0:
+            # False==0 不得判连接成功;官方返回码须真整数0
+            if isinstance(connect_result, bool) or not isinstance(connect_result, int) or connect_result != 0:
                 self.logger.error(f"miniQMT连接失败，错误代码: {connect_result}")
                 self._stop_trader()
                 return False
@@ -183,7 +185,8 @@ class MiniQMTTradingInterface(TradingInterface):
         try:
             if self._trader is not None:
                 stop = getattr(self._trader, 'stop', None)
-                if callable(stop) and stop() is False:
+                # stop返"false"/失败dict不得清会话;None(void)合法
+                if callable(stop) and not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(stop(), none_ok=True):
                     self.logger.error("miniQMT trader stop返回失败,保留引用待重试")
                     return False
         except Exception as e:
@@ -232,7 +235,7 @@ class MiniQMTTradingInterface(TradingInterface):
                 self.logger.error("miniQMT account_id 未配置")
                 return False
             result = self._trader.subscribe(self._stock_account())
-            if result != 0:
+            if isinstance(result, bool) or not isinstance(result, int) or result != 0:
                 self._logged_in = False
                 self.logger.error(f"miniQMT订阅账户失败，错误代码: {result}")
                 return False
@@ -254,7 +257,7 @@ class MiniQMTTradingInterface(TradingInterface):
                 unsub = getattr(self._trader, 'unsubscribe', None)
                 if callable(unsub):
                     result = unsub(self._stock_account())
-                    if result not in (0, None, True):
+                    if isinstance(result, bool) or result not in (0, None):
                         self.logger.error(f"miniQMT取消订阅失败,错误代码: {result}")
                         ok = False
         except Exception as e:
@@ -410,13 +413,13 @@ class MiniQMTTradingInterface(TradingInterface):
         _c = getattr(self, '_orders_snapshot', None)
         # 迭代125: 快照键含账户+会话世代,年龄下界防时钟回拨永新鲜
         if _c is not None and len(_c) >= 3 and _c[2] == _key and -60 <= _now - _c[0] <= max_age:
-            return list(_c[1])  # 迭代128: 拷贝防调用方毒化缓存
+            return __import__('copy').deepcopy(list(_c[1]))  # 深拷贝行防毒化缓存
         _orders = self._trader.query_stock_orders(account=self._stock_account())
         if _orders is None:  # 迭代128: SDK失败None不冒充真空表入缓存
             self.last_error='委托快照查询失败(None)不缓存'
             raise RuntimeError('query_stock_orders returned None')
-        self._orders_snapshot = (_now, list(_orders), _key)
-        return list(self._orders_snapshot[1])
+        self._orders_snapshot = (_now, __import__('copy').deepcopy(list(_orders)), _key)
+        return __import__('copy').deepcopy(list(self._orders_snapshot[1]))
 
     def _invalidate_orders_snapshot(self):
         self._orders_snapshot = None
@@ -703,7 +706,7 @@ class MiniQMTTradingInterface(TradingInterface):
                     return {'error': '资金字段缺失,不编造零资金'}
                 _acct = _f('account_id')
                 _cfg = str(getattr(self.config, 'account_id', '') or '')
-                if _acct is not None and _cfg and str(_acct) != _cfg:
+                if _cfg and (_acct is None or str(_acct) != _cfg):
                     return {'error': '资金账户不一致拒绝同步'}
                 import math as _m
                 for _k in ('total_asset','cash','market_value','frozen_cash'):
@@ -769,15 +772,28 @@ class MiniQMTTradingInterface(TradingInterface):
                     for pos in positions
                 ]
                 import math as _m
+                _seen=set()
                 for _r in _rows:
                     _q, _ap = _r.get('quantity'), _r.get('avg_price')
-                    if not _r.get('symbol') or isinstance(_q, bool) \
-                            or not isinstance(_q, (int, float)) \
+                    def _bad(v, lo=None):
+                        return v is not None and (isinstance(v, bool)
+                            or not isinstance(v, (int, float))
+                            or not _m.isfinite(float(v))
+                            or (lo is not None and float(v) < lo))
+                    _av=_r.get('available_quantity')
+                    if not _r.get('symbol') or str(_r['symbol']) in _seen \
+                            or isinstance(_q, bool) or not isinstance(_q, (int, float)) \
                             or not _m.isfinite(float(_q)) or float(_q) < 0 \
-                            or (_ap is not None and (isinstance(_ap, bool)
-                                or not isinstance(_ap, (int, float))
-                                or not _m.isfinite(float(_ap)) or float(_ap) < 0)):
-                        return None  # 行字段非法整批拒绝,不假清仓/半同步
+                            or float(_q) != int(float(_q)) \
+                            or _bad(_ap, 0) or _bad(_av, 0) \
+                            or (_av is not None and (float(_av) != int(float(_av)) or float(_av) > float(_q))) \
+                            or _bad(_r.get('current_price'), 0) \
+                            or _bad(_r.get('market_value'), 0) \
+                            or _bad(_r.get('profit_loss')) \
+                            or _bad(_r.get('profit_loss_ratio')) \
+                            or (float(_q) > 0 and _ap is not None and float(_ap) == 0):
+                        return None  # 行字段非法/重复标的整批拒绝,不假清仓/半同步
+                    _seen.add(str(_r['symbol']))
                 return _rows
             else:
                 return []
@@ -795,14 +811,19 @@ class MiniQMTTradingInterface(TradingInterface):
     def _local_id_for(self, obj):
         _remark = obj.get('order_remark') if isinstance(obj, dict) \
             else getattr(obj, 'order_remark', None)
-        if _remark:
-            return str(_remark)
         _oid = obj.get('order_id') if isinstance(obj, dict) \
             else getattr(obj, 'order_id', None)
-        for _lid, _rec in list(getattr(self, '_orders', {}).items()):
-            if str((_rec or {}).get('exchange_order_id')) == str(_oid):
-                return _lid
-        return None
+        _by_remark = str(_remark) if _remark and str(_remark) in getattr(self, '_orders', {}) else None
+        _by_ex = None
+        if _oid is not None and str(_oid).strip() not in ('', '0', 'None', 'null'):
+            for _lid, _rec in list(getattr(self, '_orders', {}).items()):
+                _ex = (_rec or {}).get('exchange_order_id')
+                if _ex is not None and str(_ex) == str(_oid):
+                    _by_ex = _lid; break
+        if _by_remark and _by_ex and _by_remark != _by_ex:
+            self.last_error = '回调remark与交易所单号指向不同本地单拒绝认领待对账'
+            return None
+        return _by_remark or _by_ex
 
     def _on_stock_order(self, order):
         try:
@@ -810,7 +831,7 @@ class MiniQMTTradingInterface(TradingInterface):
             _acct = order.get('account_id') if isinstance(order, dict) \
                 else getattr(order, 'account_id', None)
             _cfg = str(getattr(self.config, 'account_id', '') or '')
-            if _acct is not None and _cfg and str(_acct) != _cfg:
+            if _cfg and (_acct is None or str(_acct) != _cfg):
                 self.last_error = f'回调账户不一致拒绝记账:{_acct}'
                 logger.warning(self.last_error)
                 return
@@ -821,8 +842,6 @@ class MiniQMTTradingInterface(TradingInterface):
                 return
             _ex = order.get('order_id') if isinstance(order, dict) \
                 else getattr(order, 'order_id', None)
-            if _ex is not None:
-                self._orders.setdefault(_local, {})['exchange_order_id'] = _ex
             _raw = order.get('order_status') if isinstance(order, dict) \
                 else getattr(order, 'order_status', None)
             _mapped = self._XT_STATUS.get(_raw) if isinstance(_raw, int) \
@@ -830,16 +849,44 @@ class MiniQMTTradingInterface(TradingInterface):
             if _mapped is None:
                 self.last_error = f'委托回调未知状态码待对账:{_raw!r}'
                 return
+            if _ex is not None and str(_ex).strip() not in ('', '0', 'None', 'null'):
+                _prev = (self._orders.get(_local) or {}).get('exchange_order_id')
+                if _prev is not None and str(_prev) != str(_ex):
+                    self.last_error = '委托回调交易所单号与本地记录冲突拒绝覆写待对账'
+                    return
+                self._orders.setdefault(_local, {})['exchange_order_id'] = _ex
             _cum = order.get('traded_volume') if isinstance(order, dict) \
                 else getattr(order, 'traded_volume', None)
             _avg = order.get('traded_price') if isinstance(order, dict) \
                 else getattr(order, 'traded_price', None)
             _ccb = getattr(self, 'cumulative_callback', None)
             _booked = True
-            if callable(_ccb) and isinstance(_cum, int) \
-                    and not isinstance(_cum, bool):
-                _booked = _ccb(_local, _cum, _avg,
-                               str(_ex) if _ex is not None else None) is not False
+            _cum_norm = None
+            if isinstance(_cum, bool):
+                _cum_norm = None
+            elif isinstance(_cum, int):
+                _cum_norm = _cum
+            elif isinstance(_cum, float) and _cum.is_integer():
+                _cum_norm = int(_cum)
+            elif isinstance(_cum, str) and _cum.strip().lstrip('-').isdigit():
+                _cum_norm = int(_cum.strip())
+            elif _cum is not None:
+                try:
+                    _f = float(_cum)
+                    _cum_norm = int(_f) if _f.is_integer() else None
+                except (TypeError, ValueError):
+                    _cum_norm = None
+            if _cum is not None and (_cum_norm is None or _cum_norm < 0):
+                _booked = False
+                self.last_error = f'累计成交量类型非法待对账:{_local} {_cum!r}'
+            elif callable(_ccb) and _cum_norm is not None:
+                from core.bool_parsing import strict_bool as _sb181
+                _booked = _sb181(_ccb(_local, _cum_norm, _avg,
+                               str(_ex) if _ex is not None else None))
+                if _booked:
+                    _rec = self._orders.get(_local)
+                    if isinstance(_rec, dict): _rec.pop('fill_pending_reconcile', None)
+            _cum = _cum_norm
             _scb = getattr(self, 'status_callback', None)
             if callable(_scb):
                 if not _booked and _mapped in ('filled', 'cancelled',
@@ -858,10 +905,21 @@ class MiniQMTTradingInterface(TradingInterface):
         # 记账由on_stock_order累计量/轮询查单统一对平
         try:
             self._invalidate_orders_snapshot()
+            _acct = trade.get('account_id') if isinstance(trade, dict) else getattr(trade, 'account_id', None)
+            _cfg = str(getattr(self.config, 'account_id', '') or '')
+            if _cfg and (_acct is None or str(_acct) != _cfg):
+                self.last_error = f'成交回调账户不一致拒绝:{_acct}'; logger.warning(self.last_error); return
             _local = self._local_id_for(trade)
             if not _local:
                 self.last_error = '成交回调无法认领本地单待对账'
                 logger.warning(self.last_error)
+            else:
+                _tid = trade.get('trade_id') if isinstance(trade, dict) else getattr(trade, 'trade_id', None)
+                _rec = self._orders.setdefault(_local, {})
+                if isinstance(_rec, dict):
+                    _rec['fill_pending_reconcile'] = True
+                    _rec['pending_trade_id'] = str(_tid) if _tid is not None else None
+                self.last_error = f'成交回调待累计对平:{_local}'
         except Exception as e:
             self.last_error = f'成交回调处理失败待对账:{e}'
 

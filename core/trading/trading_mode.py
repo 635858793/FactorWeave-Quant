@@ -50,6 +50,54 @@ class TradingMode(Enum):
         return descriptions.get(self, "未知模式")
 
 
+_BOOL_KEYS = ('enable_lookahead','enable_auto_trading','enable_risk_control',
+              'enable_logging','risk_check_enabled','use_realtime_data',
+              'performance_critical','use_incremental','use_full_data')
+_RATIO_KEYS = ('commission_rate','slippage','stop_loss','take_profit',
+               'trailing_stop','position_ratio','single_stock_ratio')
+_INT_KEYS = ('max_positions','lot_size')
+
+_KNOWN_CONFIG_KEYS = frozenset(
+    set(_BOOL_KEYS) | set(_RATIO_KEYS) | set(_INT_KEYS) |
+    {'data_delay', 'symbol', 'mode', '_source', '_strategy',
+     'start_date', 'end_date', 'enable_lookahead'})
+_NONE_OK_KEYS = frozenset({'symbol', 'start_date', 'end_date', 'mode'})
+
+
+def _validate_mode_config(config):
+    """已知布尔键strict归一、数值键有限范围校验。
+    未知键(含远键)拒绝假应用;显式None对数值/布尔键拒绝,不绕默认值。"""
+    import math as _m
+    from core.bool_parsing import strict_bool as _sb
+    _unknown = set(config) - _KNOWN_CONFIG_KEYS
+    if _unknown:
+        raise ValueError(f'ModeContext未知配置键拒绝假应用: {sorted(map(str, _unknown))}')
+    for _k, _v in config.items():
+        if _v is None and _k not in _NONE_OK_KEYS:
+            raise ValueError(f'ModeContext配置{_k}显式None拒绝绕默认值')
+    for _k in _BOOL_KEYS:
+        if _k in config and config[_k] is not None:
+            config[_k] = _sb(config[_k], default=(_k == 'risk_check_enabled'))
+    config['enable_lookahead'] = False  # 未来函数永关
+    for _k in _RATIO_KEYS:
+        if _k in config and config[_k] is not None:
+            _v = config[_k]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(_v) or not (0 <= _v <= 1):
+                raise ValueError(f'ModeContext配置{_k}须有限[0,1]: {_v!r}')
+    for _k in _INT_KEYS:
+        if _k in config and config[_k] is not None:
+            _v = config[_k]
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v <= 0:
+                raise ValueError(f'ModeContext配置{_k}须正整数: {_v!r}')
+    if 'data_delay' in config and config['data_delay'] is not None:
+        _v = config['data_delay']
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _m.isfinite(_v) or _v < 0:
+            raise ValueError(f'ModeContext配置data_delay须有限非负: {_v!r}')
+    return config
+
+
 @dataclass
 class ModeContext:
     """
@@ -69,6 +117,37 @@ class ModeContext:
     
     metadata: Dict[str, Any] = field(default_factory=dict)
     """元数据（用于扩展）"""
+
+    def __post_init__(self):
+        if not isinstance(self.mode, TradingMode):
+            raise ValueError(f'ModeContext.mode须TradingMode枚举: {self.mode!r}')
+        if not isinstance(self.config, dict):
+            raise ValueError('ModeContext.config须dict')
+        if not isinstance(self.metadata, dict):
+            raise ValueError('ModeContext.metadata须dict')
+        self.metadata=_copy.deepcopy(self.metadata)
+        self.config = _validate_mode_config(_copy.deepcopy(self.config))
+        _cm=self.config.get('mode')
+        if _cm is not None:
+            _cmv=_cm.value if isinstance(_cm,TradingMode) else str(_cm)
+            if _cmv!=self.mode.value:
+                raise ValueError(f'ModeContext config.mode与mode冲突: {_cmv!r} vs {self.mode.value!r}')
+        _sd,_ed=self.config.get('start_date'),self.config.get('end_date')
+        from datetime import date as _date
+        _parsed={}
+        for _k,_v in (('start_date',_sd),('end_date',_ed)):
+            if _v is not None:
+                try: _parsed[_k]=datetime.fromisoformat(str(_v)[:19]).date()
+                except Exception: raise ValueError(f'ModeContext {_k}不可解析: {_v!r}')
+                if _parsed[_k]>_date.today():
+                    raise ValueError(f'ModeContext {_k}未来日期拒绝: {_v!r}')
+        if 'start_date' in _parsed and 'end_date' in _parsed and _parsed['start_date']>_parsed['end_date']:
+            raise ValueError('ModeContext start_date>end_date倒置拒绝')
+        if not isinstance(self.start_time, datetime):
+            raise ValueError(f'ModeContext.start_time须datetime: {self.start_time!r}')
+        _now=datetime.now(self.start_time.tzinfo) if getattr(self.start_time,'tzinfo',None) else datetime.now()
+        if (self.start_time-_now).total_seconds()>300:
+            raise ValueError('ModeContext.start_time未来拒绝')
     
     @classmethod
     def create_backtest(cls, 
@@ -94,7 +173,7 @@ class ModeContext:
             'data_delay': 0,
         }
         config.update(kwargs)
-        
+        _validate_mode_config(config)
         return cls(
             mode=TradingMode.BACKTEST,
             config=config,
@@ -130,10 +209,10 @@ class ModeContext:
             'max_positions': 5,
             'lot_size': 100,
             '_strategy': 'MA5/MA20金叉死叉+止损止盈+仓位风控',
-            '_source': 'Paper Trading验证: 胜率100% Sharpe=1.60 年化7.44%',
+            '_source': '默认参数(未经验证,不得当实测绩效)',
         }
         config.update(kwargs)
-        
+        _validate_mode_config(config)
         return cls(
             mode=TradingMode.PAPER,
             config=config,
@@ -173,7 +252,7 @@ class ModeContext:
             '_source': '继承Paper Trading最优配置',
         }
         config.update(kwargs)
-        
+        _validate_mode_config(config)
         return cls(
             mode=TradingMode.LIVE,
             config=config,
@@ -197,8 +276,14 @@ class ModeContext:
         return _copy.deepcopy(self.config.get(key, default))  # 活引用防毒化
     
     def set_config(self, key: str, value: Any) -> None:
-        """设置配置项"""
-        self.config[key] = _copy.deepcopy(value)
+        """设置配置项(未来函数永关/布尔归一/数值校验,失败不落)"""
+        if key not in _KNOWN_CONFIG_KEYS:
+            raise ValueError(f'ModeContext未知配置键拒绝假应用: {key!r}')
+        _probe = _validate_mode_config({key: _copy.deepcopy(value)})
+        _new_cfg = _copy.deepcopy(self.config); _new_cfg[key]=_probe[key]
+        # 整表复核:mode冲突/start-end跨字段/未来日期,失败不落
+        ModeContext(mode=self.mode, config=_new_cfg, start_time=self.start_time, metadata=self.metadata)
+        self.config = _new_cfg
     
     def get_metadata(self, key: str, default: Any = None) -> Any:
         """获取元数据"""
@@ -221,16 +306,24 @@ class ModeContext:
     def from_dict(cls, data: Dict[str, Any]) -> 'ModeContext':
         """从字典创建"""
         mode = TradingMode(data['mode'])
+        _cfg = _copy.deepcopy(data.get('config', {})) if isinstance(data.get('config', {}), dict) else {}
+        _validate_mode_config(_cfg)
+        data = {**data, 'config': _cfg}
         context = cls(
             mode=mode,
             config=_copy.deepcopy(data.get('config', {})),
             metadata=_copy.deepcopy(data.get('metadata', {}))
         )
-        if 'start_time' in data:
-            try:
-                context.start_time = datetime.fromisoformat(data['start_time'])
-            except Exception as e:
-                raise ValueError(f"start_time解析失败拒绝冒充新鲜上下文: {data['start_time']!r}") from e
+        if 'start_time' not in data:
+            raise ValueError('start_time缺失拒绝冒充新鲜上下文')
+        try:
+            context.start_time = datetime.fromisoformat(data['start_time'])
+        except Exception as e:
+            raise ValueError(f"start_time解析失败拒绝冒充新鲜上下文: {data['start_time']!r}") from e
+        from datetime import timedelta as _td, timezone as _tz
+        _now = datetime.now(_tz.utc) if context.start_time.tzinfo else datetime.now()
+        if context.start_time > _now+_td(seconds=60):
+            raise ValueError('start_time未来戳拒绝')
         return context
 
 

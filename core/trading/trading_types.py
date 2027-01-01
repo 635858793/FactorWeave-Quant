@@ -23,15 +23,27 @@ class ExecutionStatus(Enum):
     SIMULATED = "simulated"
 
 
-_INVALID_EXCHANGE_IDS = {"", "0", "none", "null", "sim", "sim-0"}
+_INVALID_EXCHANGE_IDS = {"", "0", "0.0", "none", "null", "nan", "inf", "-inf", "sim", "sim-0"}
 
 
 def is_valid_exchange_order_id(value) -> bool:
-    """真实券商单号判据: 非空且不是占位符 0/None (miniQMT 曾回 "0")。"""
-    if value is None or isinstance(value, bool):
+    """真实券商单号判据: 非空、非占位符、非模拟前缀、非负数/浮点伪号。"""
+    if value is None or isinstance(value, bool) or isinstance(value, float):
+        return False
+    if isinstance(value, int) and value <= 0:
         return False
     text = str(value).strip()
-    return bool(text) and text.lower() not in _INVALID_EXCHANGE_IDS
+    low = text.lower()
+    if not text or low in _INVALID_EXCHANGE_IDS or low.startswith(("sim-", "sim_", "mock-", "paper-")):
+        return False
+    import re as _re
+    if not _re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', text):
+        return False
+    if _re.fullmatch(r'\d+([eE][+-]?\d+|_\d+)', text):
+        return False
+    if text.isdigit() and (len(text) > 20 or int(text) <= 0):
+        return False
+    return True
 
 
 @dataclass
@@ -47,6 +59,12 @@ class ExecutionResult:
     simulated: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.order_id, str) or not self.order_id.strip():
+            raise ValueError("order_id须非空字符串")
+        if not isinstance(self.status, ExecutionStatus):
+            self.status = ExecutionStatus(str(self.status).strip().lower())
+        if self.details is not None and not isinstance(self.details, dict):
+            raise ValueError("details须为dict,拒绝静默吞掉降级闸标记")
         # 迭代121: 深拷贝 details,不得持有/改写调用方 dict 串单
         self.details = __import__('copy').deepcopy(self.details) \
             if isinstance(self.details, dict) else {}
@@ -60,10 +78,14 @@ class ExecutionResult:
             self.details["simulated"] = True
             if self.status == ExecutionStatus.SUCCESS:
                 self.status = ExecutionStatus.SIMULATED
+        _op = self.details.get("operation")
+        _op = _op.strip().lower() if isinstance(_op, str) else None
+        if _op is not None:
+            self.details["operation"] = _op
         # 报单 SUCCESS 必须有真实单号, 否则结果未知 (撤单/查询不走此闸:
         # 调用方以 details.operation='submit' 显式声明, 执行器统一补标)
         if (self.status == ExecutionStatus.SUCCESS
-                and self.details.get("operation") == "submit"
+                and _op == "submit"
                 and not self.exchange_order_id):
             self.status = ExecutionStatus.UNKNOWN
             self.error_code = self.error_code or "NO_EXCHANGE_ORDER_ID"
@@ -72,7 +94,7 @@ class ExecutionResult:
         # 撤单请求受理 != 撤单确认: 无券商已撤回报/查单确认不得 SUCCESS,
         # 否则执行器落 CANCELLED+解冻, 拒撤时双倍仓位风险
         if (self.status == ExecutionStatus.SUCCESS
-                and self.details.get("operation") == "cancel"
+                and _op == "cancel"
                 and self.details.get("cancel_confirmed") is not True
                 and not self.simulated):
             self.status = ExecutionStatus.PENDING

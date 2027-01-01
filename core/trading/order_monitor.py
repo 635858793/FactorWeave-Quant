@@ -50,8 +50,8 @@ class OrderAlert:
             'alert_type': self.alert_type,
             'alert_message': self.alert_message,
             'alert_time': self.alert_time.isoformat(),
-            'order_info': self.order_info,
-            'details': self.details
+            'order_info': __import__('copy').deepcopy(self.order_info),
+            'details': __import__('copy').deepcopy(self.details)
         }
 
 
@@ -103,20 +103,36 @@ class OrderMonitor:
             }
         }
 
+    _SUBSCRIPTIONS = ('order_created', 'order_submitted', 'order_filled',
+                      'order_partially_filled', 'order_cancelled',
+                      'order_submitted_failed', 'order_updated')
+
+    def _handler_for(self, name):
+        return getattr(self, '_on_' + name)
+
+    def _subscriptions_present(self) -> bool:
+        handlers = getattr(self.event_bus, '_handlers', None)
+        if not isinstance(handlers, dict):
+            return False
+        return all(any(getattr(h, 'handler', None) == self._handler_for(n)
+                       for h in handlers.get(n, []))
+                   for n in self._SUBSCRIPTIONS)
+
     def _initialize(self):
-        """初始化"""
-        # R255-P2: 共用模块级单例, 保证 OrderCache 一致性
+        """初始化:订阅部分失败回滚已订阅项,不残留重复订阅。"""
         self.repository = get_order_repository(self.service_container, self.event_bus)
-
-        # 订阅事件（事件驱动：订单状态变化时立即响应）
-        self.event_bus.subscribe('order_created', self._on_order_created)
-        self.event_bus.subscribe('order_submitted', self._on_order_submitted)
-        self.event_bus.subscribe('order_filled', self._on_order_filled)
-        self.event_bus.subscribe('order_partially_filled', self._on_order_partially_filled)
-        self.event_bus.subscribe('order_cancelled', self._on_order_cancelled)
-        self.event_bus.subscribe('order_submitted_failed', self._on_order_submitted_failed)
-        self.event_bus.subscribe('order_updated', self._on_order_updated)
-
+        done = []
+        try:
+            for name in self._SUBSCRIPTIONS:
+                self.event_bus.subscribe(name, self._handler_for(name))
+                done.append(name)
+        except Exception:
+            for name in done:
+                try:
+                    self.event_bus.unsubscribe(name, self._handler_for(name))
+                except Exception:
+                    pass
+            raise
         logger.info("订单监控器已订阅所有订单事件")
 
     def _reload_active_orders(self):
@@ -134,10 +150,23 @@ class OrderMonitor:
         if getattr(self, '_disposed', False):
             logger.error("订单监控已dispose,拒绝假启动")
             return False
-        if not self._monitoring_enabled:
-            # stop已退订全部事件, 必须重订阅否则事件驱动全死自报健康
-            self._initialize()
+        if getattr(self.event_bus, '_disposed', False):
+            logger.error("事件总线已dispose,订单监控拒绝假启动")
+            self.last_check_error = 'event_bus_disposed'
+            return False
+        if not self._monitoring_enabled or not self._subscriptions_present():
+            # stop已退订/外部清订阅:重订阅并回读确认,不自报健康
+            try:
+                self._initialize()
+            except Exception as e:
+                self.last_check_error = f'start_monitoring_failed:{e}'
+                logger.error(self.last_check_error)
+                return False
             self._reload_active_orders()
+            if not self._subscriptions_present():
+                self.last_check_error = 'subscriptions_missing_after_start'
+                logger.error(self.last_check_error)
+                return False
         self._monitoring_enabled = True
         logger.info("订单监控已启动（事件驱动 + 轻量级定时检查）")
         return True
@@ -215,10 +244,16 @@ class OrderMonitor:
             self._reload_active_orders()
             _reload_failed = self.last_check_error not in (None, _err_before) or (
                 self.last_check_error and str(self.last_check_error).startswith('reload_active_failed'))
+            _snapshot = {}
             for _key in list(self._order_create_times.keys()):
                 order_id = _key[2] if isinstance(_key,tuple) else _key
                 _acct = _key[0] if isinstance(_key,tuple) and _key[0] else None
-                order = self.repository.get_order(order_id, raise_on_error=True, account_id=_acct)
+                try:
+                    order = self.repository.get_order(order_id, raise_on_error=True, account_id=_acct)
+                except Exception as _oe:
+                    self.last_check_error = f'order_check_failed:{order_id}:{_oe}'
+                    continue  # 单条坏单隔离,不拖死整轮
+                _snapshot[_key] = order
                 if order and order.is_active:
                     for _a in self._check_order_timeout(order, now) + self._check_abnormal_orders([order]):
                         _k = (getattr(order,'account_id',None), _a.order_id, _a.alert_type)
@@ -248,11 +283,11 @@ class OrderMonitor:
             # 去重表过期清理防无限增长
             self._alerted_keys={k:v for k,v in self._alerted_keys.items() if (now-v).total_seconds()<86400}
 
-            # 清理已完成的订单
-            self._cleanup_completed_orders()
+            # 清理已完成的订单(复用本轮快照,不再2N查单)
+            self._cleanup_completed_orders(_snapshot)
 
             self._last_check_time = datetime.now()
-            if not _reload_failed and not str(self.last_check_error or '').startswith('quantity_check_failed'):
+            if not _reload_failed and not str(self.last_check_error or '').startswith(('quantity_check_failed','order_check_failed')):
                 self.last_check_error = None  # reload/数量失败不洗白错误标记
             logger.debug(f"轻量级订单检查完成: 发现 {len(alerts)} 个告警")
             return alerts
@@ -281,7 +316,7 @@ class OrderMonitor:
             timeout = self._config['pending_timeout']
             if elapsed_time > timeout:
                 alert = OrderAlert(
-                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                     order_id=order.order_id,
                     alert_level=AlertLevel.WARNING,
                     alert_type="PENDING_TIMEOUT",
@@ -302,7 +337,7 @@ class OrderMonitor:
             timeout = self._config['submitted_timeout']
             if elapsed_time > timeout:
                 alert = OrderAlert(
-                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                     order_id=order.order_id,
                     alert_level=AlertLevel.ERROR,
                     alert_type="SUBMITTED_TIMEOUT",
@@ -321,7 +356,15 @@ class OrderMonitor:
 
         elif order.order_status == OrderStatus.PARTIALLY_FILLED:
             timeout = self._config['partial_fill_timeout']
-            _elapsed = (now - (order.update_time or order.create_time)).total_seconds()
+            _ref = order.update_time or order.create_time
+            if _ref and (_ref - now).total_seconds() > 60:
+                alerts.append(OrderAlert(
+                    alert_id=f"ALT{order.order_id}-future", order_id=order.order_id,
+                    alert_level=AlertLevel.WARNING, alert_type="FUTURE_UPDATE_TIME",
+                    alert_message=f"订单 {order.order_id} update_time在未来,按create_time计时不得永鲜",
+                    alert_time=now, order_info={'order_id': order.order_id}, details={}))
+                _ref = order.create_time
+            _elapsed = (now - _ref).total_seconds() if _ref else timeout + 1
             if _elapsed > timeout:
                 alerts.append(OrderAlert(
                     alert_id=f"ALT{order.order_id}-partial",
@@ -333,7 +376,7 @@ class OrderMonitor:
                     details={'timeout': timeout}))
         return alerts
 
-    def _cleanup_completed_orders(self):
+    def _cleanup_completed_orders(self, _snapshot=None):
         """清理已完成的订单"""
         try:
             completed_statuses = [
@@ -348,7 +391,13 @@ class OrderMonitor:
             for _key in list(self._order_create_times.keys()):
                 order_id = _key[2] if isinstance(_key,tuple) else _key
                 _acct = _key[0] if isinstance(_key,tuple) and _key[0] else None
-                order = self.repository.get_order(order_id, account_id=_acct)
+                if _snapshot is not None and _key in _snapshot:
+                    order = _snapshot[_key]
+                else:
+                    try:
+                        order = self.repository.get_order(order_id, account_id=_acct)
+                    except Exception:
+                        continue
                 if order and order.order_status in completed_statuses:
                     del self._order_create_times[_key]
                 elif order is None and (_now - self._order_create_times[_key]).total_seconds() > 86400:
@@ -371,7 +420,7 @@ class OrderMonitor:
                 timeout = self._config['pending_timeout']
                 if elapsed_time > timeout:
                     alert = OrderAlert(
-                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                         order_id=order.order_id,
                         alert_level=AlertLevel.WARNING,
                         alert_type="PENDING_TIMEOUT",
@@ -392,7 +441,7 @@ class OrderMonitor:
                 timeout = self._config['submitted_timeout']
                 if elapsed_time > timeout:
                     alert = OrderAlert(
-                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                         order_id=order.order_id,
                         alert_level=AlertLevel.ERROR,
                         alert_type="SUBMITTED_TIMEOUT",
@@ -419,12 +468,15 @@ class OrderMonitor:
         for order in orders:
             # 检查部分成交超时
             if order.order_status == OrderStatus.PARTIALLY_FILLED:
-                elapsed_time = (now - order.update_time).total_seconds()
+                _ref = order.update_time
+                if _ref and (_ref - now).total_seconds() > 60:
+                    _ref = order.create_time  # 未来戳不得永鲜,按创建时间计超时
+                elapsed_time = (now - _ref).total_seconds() if _ref else float('inf')
                 timeout = self._config['partial_fill_timeout']
 
                 if elapsed_time > timeout:
                     alert = OrderAlert(
-                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                         order_id=order.order_id,
                         alert_level=AlertLevel.WARNING,
                         alert_type="PARTIAL_FILL_TIMEOUT",
@@ -445,7 +497,7 @@ class OrderMonitor:
             # 检查价格异常
             if not (isinstance(order.order_price,(int,float)) and order.order_price==order.order_price and abs(order.order_price)!=float('inf')) or order.order_price < 0.01 or order.order_price > 1000000:
                 alert = OrderAlert(
-                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                     order_id=order.order_id,
                     alert_level=AlertLevel.ERROR,
                     alert_type="ABNORMAL_PRICE",
@@ -469,47 +521,87 @@ class OrderMonitor:
             from core.trading.order_models import OrderQuery
 
             # 检查待处理订单数量(分页拉全:单页1000静默截断计数失真,迭代109)
-            def _paged_count(_status, _since=None):
+            def _paged_count(_status, _cap, _since=None):
                 try:
                     return len(self.repository.iter_orders(OrderQuery(
-                        order_status=_status, start_time=_since, sort_order='asc'), max_total=100000))
-                except RuntimeError:
-                    return 100001  # 超上限本身即数量告警,不在最该告警时失明
-            pending_count = _paged_count(OrderStatus.PENDING)
-            pending_orders = [None] * pending_count
-
+                        order_status=_status, start_time=_since, sort_order='asc'), max_total=_cap)), False
+                except RuntimeError as _e:
+                    if '上限' in str(_e):
+                        return _cap + 1, True  # 至少 cap+1,非编造精确计数
+                    raise  # DB 故障不伪造超阈值计数
             threshold = self._config['alert_threshold']['pending_orders']
+            pending_count, _pending_trunc = _paged_count(OrderStatus.PENDING, int(threshold)+1)
+            pending_orders = [None] * pending_count
             if len(pending_orders) > threshold:
                 alert = OrderAlert(
-                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                     order_id="SYSTEM",
                     alert_level=AlertLevel.WARNING,
                     alert_type="TOO_MANY_PENDING_ORDERS",
                     alert_message=f"待处理订单数量过多: {len(pending_orders)}",
                     alert_time=datetime.now(),
-                    order_info={'pending_orders_count': len(pending_orders)},
-                    details={'threshold': threshold}
+                    order_info={'pending_orders_count': len(pending_orders),
+                                'count_at_least': _pending_trunc},
+                    details={'threshold': threshold, 'truncated': _pending_trunc}
                 )
                 alerts.append(alert)
 
             # 检查被拒绝订单数量（最近1小时）
             one_hour_ago = datetime.now() - timedelta(hours=1)
-            recent_rejected = [None] * _paged_count(
-                OrderStatus.REJECTED, _since=one_hour_ago)
-
             threshold = self._config['alert_threshold']['rejected_orders']
+            _rej_count, _rej_trunc = _paged_count(
+                OrderStatus.REJECTED, int(threshold)+1, _since=one_hour_ago)
+            recent_rejected = [None] * _rej_count
             if len(recent_rejected) > threshold:
                 alert = OrderAlert(
-                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                     order_id="SYSTEM",
                     alert_level=AlertLevel.ERROR,
                     alert_type="TOO_MANY_REJECTED_ORDERS",
                     alert_message=f"最近1小时被拒绝订单数量过多: {len(recent_rejected)}",
                     alert_time=datetime.now(),
-                    order_info={'rejected_orders_count': len(recent_rejected)},
-                    details={'threshold': threshold, 'time_range': '1 hour'}
+                    order_info={'rejected_orders_count': len(recent_rejected),
+                                'count_at_least': _rej_trunc},
+                    details={'threshold': threshold, 'time_range': '1 hour',
+                             'truncated': _rej_trunc}
                 )
                 alerts.append(alert)
+
+            # 其余已配置阈值真检查(cancelled 默认在列;submitted/partial/
+            # failed/total 配置后生效,不再是死控件假应用)
+            _thr_cfg = self._config.get('alert_threshold', {})
+            _extra = [
+                ('cancelled_orders', OrderStatus.CANCELLED, one_hour_ago, 'TOO_MANY_CANCELLED_ORDERS'),
+                ('submitted_orders', OrderStatus.SUBMITTED, None, 'TOO_MANY_SUBMITTED_ORDERS'),
+                ('partial_fill_orders', OrderStatus.PARTIALLY_FILLED, None, 'TOO_MANY_PARTIAL_FILL_ORDERS'),
+                ('failed_orders', OrderStatus.FAILED, one_hour_ago, 'TOO_MANY_FAILED_ORDERS'),
+            ]
+            for _key, _status, _since, _atype in _extra:
+                if _key not in _thr_cfg:
+                    continue
+                _thr = _thr_cfg[_key]
+                _cnt, _trunc = _paged_count(_status, int(_thr) + 1, _since=_since)
+                if _cnt > _thr:
+                    alerts.append(OrderAlert(
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
+                        order_id="SYSTEM", alert_level=AlertLevel.WARNING,
+                        alert_type=_atype,
+                        alert_message=f"{_key} 数量过多: {_cnt}",
+                        alert_time=datetime.now(),
+                        order_info={f'{_key}_count': _cnt, 'count_at_least': _trunc},
+                        details={'threshold': _thr, 'truncated': _trunc}))
+            if 'total_orders' in _thr_cfg:
+                _thr = _thr_cfg['total_orders']
+                _cnt, _trunc = _paged_count(None, int(_thr) + 1)
+                if _cnt > _thr:
+                    alerts.append(OrderAlert(
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
+                        order_id="SYSTEM", alert_level=AlertLevel.WARNING,
+                        alert_type="TOO_MANY_TOTAL_ORDERS",
+                        alert_message=f"订单总数过多: {_cnt}",
+                        alert_time=datetime.now(),
+                        order_info={'total_orders_count': _cnt, 'count_at_least': _trunc},
+                        details={'threshold': _thr, 'truncated': _trunc}))
 
         except Exception as e:
             # DB故障不得吞成计数0无异常假健康
@@ -528,8 +620,9 @@ class OrderMonitor:
         try:
             # 发布告警事件:回执有错标降级,不冒充已送达
             _receipt = self.event_bus.publish('order_alert', **alert.to_dict())
-            if _receipt is False or (isinstance(_receipt, dict) and (_receipt.get('errors') or _receipt.get('published') is False)):
-                self.last_alert_publish_error = f"order_alert: {_receipt['errors']} handler(s) failed"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(_receipt):
+                self.last_alert_publish_error = f"order_alert: undelivered {_receipt!r}"
                 logger.error(self.last_alert_publish_error)
                 return False
             self.last_alert_publish_error = None
@@ -570,6 +663,8 @@ class OrderMonitor:
 
     def clear_old_alerts(self, days: int = 7):
         """清理旧告警"""
+        if isinstance(days,bool) or not isinstance(days,int) or days<0:
+            logger.error(f"清理旧告警days非法: {days!r}"); return 0
         try:
             cutoff_time = datetime.now() - timedelta(days=days)
             old_count = len(self._alerts)
@@ -577,6 +672,7 @@ class OrderMonitor:
             new_count = len(self._alerts)
 
             logger.info(f"清理旧告警: 删除 {old_count - new_count} 条，保留 {new_count} 条")
+            return old_count-new_count
 
         except Exception as e:
             logger.error(f"清理旧告警异常: {e}")
@@ -646,6 +742,13 @@ class OrderMonitor:
 
     def update_config(self, config: Dict[str, Any]) -> bool:
         import math as _m
+        if not isinstance(config, dict):
+            return False
+        _allowed = {'pending_timeout','submitted_timeout','partial_fill_timeout','check_interval','enable_alerts','alert_threshold','monitoring_enabled'}
+        _unknown = set(config) - _allowed
+        if _unknown:
+            logger.error(f"监控配置未知键拒绝假应用: {_unknown}")
+            return False
         for _k in ('pending_timeout','submitted_timeout','partial_fill_timeout','check_interval'):
             if _k in config:
                 _v = config[_k]
@@ -663,8 +766,13 @@ class OrderMonitor:
             if not isinstance(_pending['alert_threshold'], dict):
                 return False
             _merged = dict(self._config.get('alert_threshold', {}))
+            _thr_allowed = set(self._config.get('alert_threshold', {})) | {'pending_orders','submitted_orders','partial_fill_orders','total_orders','failed_orders'}
             for _k,_v in _pending['alert_threshold'].items():
-                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v < 0:
+                if _k not in _thr_allowed:
+                    logger.error(f"监控阈值未知子键拒绝: {_k}")
+                    return False
+                if isinstance(_v,bool) or not isinstance(_v,int) or _v < 0 or _v > 199999:
+                    logger.error(f"监控阈值须0..199999整数: {_k}={_v!r}")
                     return False
                 _merged[_k] = _v
             _pending['alert_threshold'] = _merged
@@ -675,15 +783,19 @@ class OrderMonitor:
         if getattr(self, '_disposed', False):
             logger.error("订单监控已dispose,拒绝改配置假启动")
             return False
+        _old_config = __import__('copy').deepcopy(self._config)
+        _old_interval = self._check_interval
         self._config.update(_pending)
         if 'monitoring_enabled' in _pending:
             # 启停必须走start/stop(重订阅/退订),直置标志=事件全死假健康
             _want=_pending['monitoring_enabled']
             if _want and not self._monitoring_enabled:
                 if not self.start_monitoring():
+                    self._config = _old_config; self._check_interval = _old_interval
                     return False
             elif not _want and self._monitoring_enabled:
                 if not self.stop_monitoring():
+                    self._config = _old_config; self._check_interval = _old_interval
                     return False
         if 'check_interval' in _pending:
             self._check_interval=_pending['check_interval']
@@ -733,7 +845,7 @@ class OrderMonitor:
                 # 检查价格异常
                 if not (isinstance(order.order_price,(int,float)) and order.order_price==order.order_price and abs(order.order_price)!=float('inf')) or order.order_price < 0.01 or order.order_price > 1000000:
                     alert = OrderAlert(
-                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                         order_id=order_id,
                         alert_level=AlertLevel.ERROR,
                         alert_type="ABNORMAL_PRICE",
@@ -758,7 +870,7 @@ class OrderMonitor:
         logger.debug(f"监控器收到订单成交事件: {order_id}")
 
         # 优化：订单已成交，从跟踪列表中移除
-        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+        for _k in [k for k in self._order_create_times if k==self._evkey(event,order_id)]:  # 身份不全不扩大删除,防跨账户/资产串删
             del self._order_create_times[_k]
 
     def _on_order_partially_filled(self, event):
@@ -777,7 +889,7 @@ class OrderMonitor:
 
                 if elapsed_time > timeout:
                     alert = OrderAlert(
-                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
                         order_id=order_id,
                         alert_level=AlertLevel.WARNING,
                         alert_type="PARTIAL_FILL_TIMEOUT",
@@ -806,7 +918,7 @@ class OrderMonitor:
         logger.debug(f"监控器收到订单取消事件: {order_id}")
 
         # 优化：订单已取消，从跟踪列表中移除
-        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+        for _k in [k for k in self._order_create_times if k==self._evkey(event,order_id)]:  # 身份不全不扩大删除,防跨账户/资产串删
             del self._order_create_times[_k]
 
     def _on_order_submitted_failed(self, event):
@@ -818,12 +930,12 @@ class OrderMonitor:
         logger.warning(f"监控器收到订单提交失败事件: {order_id} - {error}")
 
         # 优化：订单提交失败，从跟踪列表中移除
-        for _k in [k for k in self._order_create_times if (k[2] if isinstance(k,tuple) else k)==order_id and (not self._evkey(event,order_id)[0] or k[0]==self._evkey(event,order_id)[0])]:
+        for _k in [k for k in self._order_create_times if k==self._evkey(event,order_id)]:  # 身份不全不扩大删除,防跨账户/资产串删
             del self._order_create_times[_k]
 
         # 创建告警
         alert = OrderAlert(
-            alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            alert_id=f"ALT{datetime.now().strftime('%Y%m%d%H%M%S')}-{__import__('uuid').uuid4().hex[:8]}",
             order_id=order_id,
             alert_level=AlertLevel.ERROR,
             alert_type="ORDER_SUBMIT_FAILED",

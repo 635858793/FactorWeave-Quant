@@ -21,6 +21,7 @@
 """
 
 import math
+import threading
 import pandas as pd
 from loguru import logger
 from typing import Dict, List, Optional, Any
@@ -47,11 +48,36 @@ class PositionRiskMonitor:
         self._take_profit = None
         self._money_manager = None
         self._position_manager = None
+        self._tls = threading.local()
+        self._calc_lock = threading.RLock()
         self.last_degraded = None
         self.last_components = []
 
         self._init_components()
-        logger.info("持仓风控执行器初始化完成 (动态止损/止盈/资金管理)")
+        _ok=[n for n,c in (('动态止损',self._stop_loss),('动态止盈',self._take_profit),('资金管理',self._money_manager)) if c is not None]
+        _bad=[n for n,c in (('动态止损',self._stop_loss),('动态止盈',self._take_profit),('资金管理',self._money_manager)) if c is None]
+        if _bad:
+            logger.warning(f"持仓风控执行器部分初始化: 可用{_ok} 不可用{_bad}(降级固定比例)")
+        else:
+            logger.info("持仓风控执行器初始化完成 (动态止损/止盈/资金管理)")
+
+    # 降级披露按线程隔离:多标的并发不串号(共享字段曾把B的invalid_price
+    # 贴到A的有效止损上);组件自身last_*共享,计算段另用_calc_lock串行
+    @property
+    def last_degraded(self):
+        return getattr(self._tls, 'last_degraded', None)
+
+    @last_degraded.setter
+    def last_degraded(self, value):
+        self._tls.last_degraded = value
+
+    @property
+    def last_components(self):
+        return getattr(self._tls, 'last_components', [])
+
+    @last_components.setter
+    def last_components(self, value):
+        self._tls.last_components = value
 
     def _init_components(self):
         """懒初始化量化组件 (延迟 import 防循环依赖; 单个失败不影响整体)"""
@@ -105,29 +131,37 @@ class PositionRiskMonitor:
         if isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
             self.last_degraded = 'invalid_price'
             return 0.0
-        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
+        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position) or position==0:
             self.last_degraded = 'invalid_position'
             return 0.0
         pos_info = dict(position_info or {})
         if 'entry_price' not in pos_info:
             pos_info['entry_price'] = current_price
-        pos_info.setdefault('position', position)
+        if 'position' in pos_info and pos_info['position'] != position:
+            self.last_degraded='position_conflict'
+        pos_info['position'] = position
 
         if self._stop_loss is not None:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if self._kdata_usable(kdata):
+            if self._kdata_usable(kdata, stock_code):
                 try:
-                    stop = self._stop_loss.calculate_stop_price(kdata, current_price, pos_info)
-                    self.last_components = list(getattr(self._stop_loss,'last_components',[]) or [])
-                    self.last_degraded = getattr(self._stop_loss,'last_degraded',None)
-                    if stop and math.isfinite(stop) and stop > 0:
+                    with self._calc_lock:
+                        stop = self._stop_loss.calculate_stop_price(kdata, current_price, pos_info)
+                        _comp = list(getattr(self._stop_loss,'last_components',[]) or [])
+                        _deg = getattr(self._stop_loss,'last_degraded',None)
+                    self.last_components = _comp
+                    self.last_degraded = _deg or self.last_degraded  # 冲突披露不被覆盖
+                    if stop and not isinstance(stop,bool) and math.isfinite(stop) and stop > 0 and ((position>0 and stop<current_price) or (position<0 and stop>current_price)):
                         return float(stop)
+                    if stop:
+                        self.last_degraded = 'wrong_side_stop'
                 except Exception as e:
+                    self.last_degraded = self.last_degraded or 'internal_error'
                     logger.debug(f"自适应止损计算异常, 降级固定比例: {e}")
 
-        self.last_degraded = 'stale_or_insufficient_kline'
+        self.last_degraded = self.last_degraded or ('component_unavailable' if self._stop_loss is None else 'stale_or_insufficient_kline')
         # 降级: 固定比例 (min_stop_loss 默认 2%)
         ratio = self._stop_loss.get_param('min_stop_loss', 0.02) if self._stop_loss else 0.02
         if isinstance(ratio,bool) or not isinstance(ratio,(int,float)) or not math.isfinite(ratio) or not (0 < ratio < 1):
@@ -153,7 +187,7 @@ class PositionRiskMonitor:
         if isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
             self.last_degraded = 'invalid_price'
             return 0.0
-        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
+        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position) or position==0:
             self.last_degraded = 'invalid_position'
             return 0.0
 
@@ -161,19 +195,27 @@ class PositionRiskMonitor:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if self._kdata_usable(kdata):
+            if self._kdata_usable(kdata, stock_code):
                 try:
                     _tp_info = dict(position_info or {})
-                    _tp_info.setdefault('position', position)
-                    tp = self._take_profit.calculate_profit_price(kdata, current_price, _tp_info)
-                    self.last_components = list(getattr(self._take_profit,'last_components',[]) or [])
-                    self.last_degraded = getattr(self._take_profit,'last_degraded',None)
-                    if tp and math.isfinite(tp) and tp > 0:
+                    if 'position' in _tp_info and _tp_info['position'] != position:
+                        self.last_degraded='position_conflict'
+                    _tp_info['position'] = position
+                    with self._calc_lock:
+                        tp = self._take_profit.calculate_profit_price(kdata, current_price, _tp_info)
+                        _comp = list(getattr(self._take_profit,'last_components',[]) or [])
+                        _deg = getattr(self._take_profit,'last_degraded',None)
+                    self.last_components = _comp
+                    self.last_degraded = _deg or self.last_degraded
+                    if tp and not isinstance(tp,bool) and math.isfinite(tp) and tp > 0 and ((position>0 and tp>current_price) or (position<0 and tp<current_price)):
                         return float(tp)
+                    if tp:
+                        self.last_degraded = 'wrong_side_take_profit'
                 except Exception as e:
+                    self.last_degraded = self.last_degraded or 'internal_error'
                     logger.debug(f"自适应止盈计算异常, 降级固定比例: {e}")
 
-        self.last_degraded = self.last_degraded or 'stale_or_insufficient_kline'
+        self.last_degraded = self.last_degraded or ('component_unavailable' if self._take_profit is None else 'stale_or_insufficient_kline')
         ratio = self._take_profit.get_param('min_take_profit', 0.02) if self._take_profit else 0.02
         if isinstance(ratio,bool) or not isinstance(ratio,(int,float)) or not math.isfinite(ratio) or not (0 < ratio < 1):
             self.last_degraded = 'invalid_ratio'
@@ -215,7 +257,10 @@ class PositionRiskMonitor:
         if self._position_manager is None:
             return {'long': None, 'short': None, 'net': None,
                     'assessed': False, 'error': 'position_manager_unavailable'}
-        if not positions:
+        if positions is None or not isinstance(positions, list):
+            return {'long': None, 'short': None, 'net': None,
+                    'assessed': False, 'error': 'positions_unknown'}
+        if len(positions) == 0:
             return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
         try:
             result = self._position_manager.calculate_exposure(positions)
@@ -227,16 +272,28 @@ class PositionRiskMonitor:
                     return {'long': None, 'short': None, 'net': None,
                             'assessed': False, 'error': f'exposure_{_k}_missing_or_nonfinite'}
                 _vals[_k] = float(_v)
+            if _vals['short'] < 0 and abs(_vals['net']-(_vals['long']+_vals['short'])) <= max(1.0, abs(_vals['net'])*0.01):
+                _vals['short']=-_vals['short']  # 旧负数口径归一为正数short
+            if _vals['long'] < 0 or _vals['short'] < 0 or abs(_vals['net']-(_vals['long']-_vals['short'])) > max(1.0, abs(_vals['net'])*0.01):
+                return {'long': None, 'short': None, 'net': None,
+                        'assessed': False, 'error': 'exposure_sign_or_net_inconsistent'}
             return {**_vals, 'assessed': True}
         except Exception as e:
             logger.warning(f"敞口计算异常, 未评估: {e}")
             return {'long': None, 'short': None, 'net': None,
                     'assessed': False, 'error': str(e)}
 
-    def _kdata_usable(self, kdata) -> bool:
+    def _kdata_usable(self, kdata, stock_code=None) -> bool:
         """自适应组件可用门: 根数>=21 且末根10日内, 陈旧/不足降级固定比例。
         无日期列无法验新鲜度同样降级, 不以陈旧K线冒充自适应。"""
         try:
+            if not isinstance(stock_code, str) or not stock_code.strip():
+                # 空/非字符串标的不得跳过身份匹配借他票K线算止损/止盈
+                try:
+                    self.last_degraded = 'stock_code_missing'
+                except Exception:
+                    pass
+                return False
             if kdata is None or len(kdata) < 21:
                 return False
             if 'date' in kdata.columns:
@@ -247,20 +304,41 @@ class PositionRiskMonitor:
                 dates = pd.Series(kdata.index)
             else:
                 return False
+            _id_seen=set()
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if _idc in kdata.columns:
+                    _vals=[str(v).strip().upper() for v in kdata[_idc] if str(v).strip() and str(v).strip().lower()!='nan']
+                    if len(_vals)!=len(kdata) or len(set(_vals))!=1:
+                        return False
+                    _id_seen |= set(_vals)
+            if len({v.split('.')[0] for v in _id_seen})>1 or len({v.split('.',1)[1] for v in _id_seen if '.' in v})>1:
+                return False  # 多身份列冲突(裸码/后缀)不冒充单股
+            if True:
+                _sc=str(stock_code).strip().upper()
+                # ts_code全称与裸code须同标的:任一身份与请求同名或同裸码且后缀不冲突
+                if not _id_seen or any(_v.split('.')[0]!=_sc.split('.')[0] or ('.' in _v and '.' in _sc and _v!=_sc) for _v in _id_seen):
+                    return False
             _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
             if len(_ohlc)<4:
                 return False
             import numpy as _np
+            _num={}
             for _c in _ohlc:
-                _v=pd.to_numeric(kdata[_c],errors='coerce')
-                if not ((_v.notna() & _np.isfinite(_v) & (_v>0)).mean()>=0.9):
+                if kdata[_c].dtype==bool or (kdata[_c].dtype==object and kdata[_c].map(lambda v: isinstance(v,bool)).any()):
                     return False
-            if dates.isna().mean()>0.1 or dates.nunique()<21:
+                _v=pd.to_numeric(kdata[_c],errors='coerce')
+                if not bool((_v.notna() & _np.isfinite(_v) & (_v>0)).all()):
+                    return False
+                _num[_c]=_v
+            if bool(((_num['high']<_num['low'])|(_num['close']>_num['high'])|(_num['close']<_num['low'])
+                     |(_num['open']>_num['high'])|(_num['open']<_num['low'])).any()):
+                return False
+            if dates.isna().any() or dates.duplicated().any() or dates.nunique()<21:
                 return False
             if not dates.dropna().is_monotonic_increasing:
                 return False
             last = pd.Timestamp(dates.iloc[-1])
-            if pd.isna(last) or dates.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
+            if pd.isna(last) or dates.max()>pd.Timestamp.now()+pd.Timedelta(hours=1):
                 return False
             stale = (pd.Timestamp.now().normalize() - last.normalize()).days
             return 0 <= stale <= 10

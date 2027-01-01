@@ -36,8 +36,35 @@ class TradingSignal:
     metadata: Dict[str, Any] = None
 
     def __post_init__(self):
+        # iter178: 本体零校验可构造垃圾信号,字符串asset_type绕最小单位
+        import math as _m
+        if not isinstance(self.symbol,str) or not self.symbol.strip():
+            raise ValueError('symbol须非空字符串')
+        if not isinstance(self.signal_type, SignalType):
+            raise ValueError('signal_type须SignalType枚举')
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError('timestamp须datetime')
+        from datetime import timedelta as _td_te
+        _now_te = datetime.now(self.timestamp.tzinfo) if self.timestamp.tzinfo else datetime.now()
+        if self.timestamp > _now_te + _td_te(minutes=5):
+            raise ValueError('timestamp未来拒绝')
+        if isinstance(self.price,bool) or not isinstance(self.price,(int,float)) or not _m.isfinite(self.price) or self.price<0:
+            raise ValueError('price须有限非负')
+        if self.signal_type not in (SignalType.HOLD, SignalType.NEUTRAL) and self.price<=0:
+            raise ValueError('交易信号price须正数')
+        if isinstance(self.volume,bool) or not isinstance(self.volume,int) or self.volume<0:
+            raise ValueError('volume须非负整数')
+        if isinstance(self.confidence,bool) or not isinstance(self.confidence,(int,float)) or not _m.isfinite(self.confidence) or not (0<=self.confidence<=1):
+            raise ValueError('confidence须[0,1]有限')
+        if not isinstance(self.asset_type, AssetType):
+            raise ValueError('asset_type须AssetType枚举,字符串拒绝回退默认规则')
         if self.metadata is None:
             self.metadata = {}
+        elif not isinstance(self.metadata, dict):
+            raise ValueError('metadata须dict')
+        else:
+            import copy as _cp_te
+            self.metadata = _cp_te.deepcopy(self.metadata)
 
 @dataclass
 class Position:
@@ -52,16 +79,43 @@ class Position:
     timestamp: datetime = None
 
     def __post_init__(self):
+        import math as _m
+        if not isinstance(self.symbol,str) or not self.symbol.strip():
+            raise ValueError('symbol须非空字符串')
+        if not isinstance(self.position_type, PositionType):
+            raise ValueError('position_type须PositionType枚举')
+        if isinstance(self.quantity,bool) or not isinstance(self.quantity,int) or self.quantity<0:
+            raise ValueError('quantity须非负整数')
+        for _f in ('avg_price','current_price','unrealized_pnl','realized_pnl'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v):
+                raise ValueError(f'{_f}须有限数值')
+        if self.avg_price<0 or self.current_price<0:
+            raise ValueError('价格须非负')
+        if (self.position_type == PositionType.EMPTY) != (self.quantity == 0):
+            raise ValueError('EMPTY与quantity不一致:空仓量须0,非空量须>0')
         if self.timestamp is None:
             self.timestamp = datetime.now()
+        elif not isinstance(self.timestamp, datetime):
+            raise ValueError('timestamp须datetime')
+        else:
+            from datetime import timedelta as _td_te2
+            _now_te2 = datetime.now(self.timestamp.tzinfo) if self.timestamp.tzinfo else datetime.now()
+            if self.timestamp > _now_te2 + _td_te2(minutes=5):
+                raise ValueError('timestamp未来拒绝')
 
     @property
-    def market_value(self) -> float:
-        """市值"""
+    def market_value(self):
+        """市值;有仓无价返None未评估,不冒充零市值(iter178)"""
+        if self.quantity>0 and not self.current_price:
+            return None
         return -self.quantity * self.current_price if self.position_type==PositionType.SHORT else self.quantity * self.current_price
 
     def update_price(self, new_price: float):
         """更新当前价格"""
+        import math as _m
+        if isinstance(new_price,bool) or not isinstance(new_price,(int,float)) or not _m.isfinite(new_price) or new_price<=0:
+            raise ValueError(f'无效价格: {new_price!r}')
         self.current_price = new_price
         if self.position_type == PositionType.LONG:
             self.unrealized_pnl = (new_price - self.avg_price) * self.quantity
@@ -99,6 +153,7 @@ class TradingEngine:
         """
         self.service_container = service_container
         self.event_bus = event_bus
+        import threading as _th; self._execute_lock=_th.RLock()
 
         # 当前状态
         self.current_symbol: Optional[str] = None
@@ -263,6 +318,8 @@ class TradingEngine:
             asset_type: 资产类型
         """
         try:
+            if not isinstance(asset_type, AssetType):
+                raise ValueError(f"asset_type须AssetType枚举拒绝字符串毒化状态: {asset_type!r}")
             self.current_asset_type = asset_type
             logger.info(f"设置当前资产类型: {asset_type.value}")
 
@@ -283,6 +340,8 @@ class TradingEngine:
             K线数据DataFrame
         """
         try:
+            if getattr(self, '_disposed', False):
+                self.last_kdata_error='disposed'; return pd.DataFrame()
             if symbol is None:
                 symbol = self.current_symbol
 
@@ -317,21 +376,37 @@ class TradingEngine:
             signal: 交易信号
         """
         try:
+            if getattr(self, '_disposed', False):
+                logger.warning("交易引擎已cleanup拒绝add_signal复活"); return False
             # 验证信号
             if not self._validate_signal(signal):
                 logger.warning(f"信号验证失败: {signal}")
                 return False
 
-            # 添加信号
+            if not isinstance(getattr(signal,'signal_type',None), SignalType):
+                logger.warning(f"信号类型无效拒绝入列: {getattr(signal,'signal_type',None)!r}")
+                return False
+            _label = f"添加交易信号: {signal.symbol} {signal.signal_type.value}"
+            from .events import SignalGeneratedEvent
+            _md = signal.metadata if isinstance(signal.metadata, dict) else {}
+            _receipt = self.event_bus.publish(SignalGeneratedEvent(
+                strategy_id=str(_md.get('strategy_id') or ''),
+                strategy_name=str(_md.get('strategy_name') or ''),
+                signals=[{'symbol': signal.symbol,
+                          'signal_type': signal.signal_type.value,
+                          'price': signal.price, 'volume': signal.volume,
+                          'confidence': signal.confidence,
+                          'timestamp': signal.timestamp.isoformat() if signal.timestamp else None}],
+                symbol=signal.symbol))
+            from .bool_parsing import receipt_delivered
+            if not receipt_delivered(_receipt):
+                self.last_signal_error = 'signal_event_not_delivered'
+                logger.warning(f"信号事件无人接收拒绝假成功: {signal.symbol} receipt={_receipt!r}")
+                return False
             self.signals.append(__import__('copy').deepcopy(signal))
             if len(self.signals) > 10000:
-                del self.signals[:-10000]  # 长驻有界
-
-            # 发送信号事件
-            from .events import SignalGeneratedEvent
-            self.event_bus.publish(SignalGeneratedEvent(signal))
-
-            logger.info(f"添加交易信号: {signal.symbol} {signal.signal_type.value}")
+                del self.signals[:-10000]
+            logger.info(_label)
             return True
 
         except Exception as e:
@@ -339,6 +414,41 @@ class TradingEngine:
             return False
 
     def execute_signal(self, signal: TradingSignal) -> bool:
+        # 幂等/账户绑定 check-then-act 须串行,防并发双执行跨账户串账
+        _lock=getattr(self,'_execute_lock',None)
+        if _lock is None:
+            import threading as _th; _lock=_th.RLock(); self._execute_lock=_lock
+        with _lock:
+            return self._execute_signal_locked(signal)
+
+    def _execute_signal_locked(self, signal: TradingSignal) -> bool:
+        if getattr(signal, 'signal_type', None) in (SignalType.HOLD, SignalType.NEUTRAL):
+            return not getattr(self, '_disposed', False)  # 无操作不绑账户不消费幂等键
+        _md = getattr(signal,'metadata',None) or {}
+        _acct = _md.get('account_id', _md.get('owner_id')) if isinstance(_md,dict) else None
+        _asset = getattr(signal,'asset_type',None) or getattr(self,'current_asset_type',None)
+        _bound_acct = getattr(self,'_bound_account_id',None)
+        _bound_asset = getattr(self,'_bound_asset_type',None)
+        if _acct is not None and _bound_acct is not None and str(_acct)!=str(_bound_acct):
+            self.last_signal_error='account_mismatch'; return False
+        if _asset is not None and _bound_asset is not None and _asset!=_bound_asset:
+            self.last_signal_error='asset_type_mismatch'; return False
+        _cid = _md.get('client_order_id') if isinstance(_md,dict) else None
+        _seen = getattr(self,'_executed_client_order_ids',None)
+        if _seen is None:
+            from collections import OrderedDict as _OD; _seen=_OD(); self._executed_client_order_ids=_seen
+        if _cid is not None and str(_cid) in _seen:
+            self.last_signal_error='duplicate_client_order_id'; return False
+        _ok = self._execute_signal_inner(signal)
+        if _ok:
+            if _acct is not None: self._bound_account_id=_acct
+            if _asset is not None: self._bound_asset_type=_asset
+            if _cid is not None:
+                _seen[str(_cid)]=True
+                while len(_seen)>10000: _seen.popitem(last=False)
+        return _ok
+
+    def _execute_signal_inner(self, signal: TradingSignal) -> bool:
         """
         执行交易信号
 
@@ -561,11 +671,17 @@ class TradingEngine:
             except Exception:
                 return False
 
-        # 验证最小交易单位
-        asset_type = signal.asset_type if signal.asset_type else self.current_asset_type
+        # 验证最小交易单位;构造后篡改字符串asset_type不得回退默认(iter178)
+        if not isinstance(getattr(signal,'asset_type',None), AssetType):
+            return False
+        asset_type = signal.asset_type
         min_trade_unit = self.min_trade_units.get(asset_type, 1)
         
-        if signal.volume % min_trade_unit != 0:
+        _pos = self.positions.get(signal.symbol)
+        _closing_odd = (_pos is not None and signal.volume <= _pos.quantity and (
+            (_pos.position_type==PositionType.LONG and signal.signal_type in (SignalType.SELL,SignalType.STRONG_SELL,SignalType.CLOSE_LONG)) or
+            (_pos.position_type==PositionType.SHORT and signal.signal_type in (SignalType.BUY,SignalType.STRONG_BUY,SignalType.CLOSE_SHORT))))
+        if not _closing_odd and signal.volume % min_trade_unit != 0:
             logger.warning(f"交易数量不符合最小交易单位: {signal.volume}，最小单位: {min_trade_unit} ({asset_type.value})")
             return False
 
@@ -590,7 +706,8 @@ class TradingEngine:
         if any(isinstance(pos.market_value,bool) or not isinstance(pos.market_value,(int,float)) or not _m.isfinite(pos.market_value) for pos in self.positions.values()):
             logger.warning("持仓市值非有限,敞口未知拒绝开仓")
             return False
-        total_value = sum(pos.market_value for pos in self.positions.values())
+        # 总敞口(gross):空头不得抵消多头敞口上限
+        total_value = sum(abs(pos.market_value) for pos in self.positions.values())
         if signal.signal_type in self._BUY_SIGNAL_TYPES:
             new_total = total_value + signal.volume * signal.price
             if new_total > self.max_position_size:
@@ -599,40 +716,49 @@ class TradingEngine:
 
         return True
 
-    def _publish_trade_executed_event(self, signal: TradingSignal, action: str, 
-                                       volume: int, price: float, realized_pnl: float = 0.0):
-        """发布交易执行事件"""
+    def _publish_trade_executed_event(self, signal: TradingSignal, action: str,
+                                       volume: int, price: float, realized_pnl: float = 0.0) -> bool:
+        """发布交易执行事件;回执未送达标 degraded 待对账,不假报成功。"""
         try:
             asset_type = signal.asset_type if signal.asset_type else self.current_asset_type
-            event = TradeExecutedEvent(
-                symbol=signal.symbol,
-                action=action,
-                quantity=volume,
-                price=price,
-                commission=self._calculate_cost(price, volume, is_buy=(action == "buy"), asset_type=asset_type),
-                realized_pnl=realized_pnl,
-                timestamp=datetime.now(),
-                signal_id=str(signal.timestamp.timestamp()) if signal.timestamp else None
-            )
-            self.event_bus.publish(event)
-            logger.debug(f"发布交易执行事件: {signal.symbol} {action} {volume}@{price}")
+            event = TradeExecutedEvent(trade_record={
+                'symbol': signal.symbol, 'action': action, 'quantity': volume,
+                'price': price,
+                'commission': self._calculate_cost(price, volume, is_buy=(action == "buy"), asset_type=asset_type),
+                'realized_pnl': realized_pnl,
+                'timestamp': datetime.now().isoformat(),
+                'signal_id': str(signal.timestamp.timestamp()) if signal.timestamp else None})
+            _receipt = self.event_bus.publish(event)
+            from .bool_parsing import receipt_delivered
+            _ok = receipt_delivered(_receipt)
+            self.last_trade_event_delivered = _ok
+            if not _ok:
+                self.last_trade_event_error = f'trade_event_not_delivered:{_receipt!r}'
+                logger.warning(f"交易执行事件无人接收(已本地记账,待对账): {signal.symbol} {action}")
+            return _ok
         except Exception as e:
-            logger.warning(f"发布交易执行事件失败: {e}")
+            self.last_trade_event_delivered = False
+            self.last_trade_event_error = str(e)
+            logger.warning(f"发布交易执行事件失败(已本地记账,待对账): {e}")
+            return False
 
     def _publish_position_updated_event(self, symbol: str, position: Position):
         """发布仓位更新事件"""
         try:
             event = PositionUpdatedEvent(
-                symbol=symbol,
-                position_type=position.position_type.name,
-                quantity=position.quantity,
-                avg_price=position.avg_price,
-                current_price=position.current_price,
-                unrealized_pnl=position.unrealized_pnl,
-                realized_pnl=position.realized_pnl,
-                timestamp=position.timestamp
-            )
-            self.event_bus.publish(event)
+                portfolio={'symbol': symbol,
+                           'position_type': position.position_type.name,
+                           'quantity': position.quantity,
+                           'avg_price': position.avg_price,
+                           'current_price': position.current_price,
+                           'unrealized_pnl': position.unrealized_pnl,
+                           'realized_pnl': position.realized_pnl},
+                updated_positions=[symbol])
+            _receipt = self.event_bus.publish(event)
+            from .bool_parsing import receipt_delivered
+            if not receipt_delivered(_receipt):
+                self.last_position_event_error = f'position_event_not_delivered:{_receipt!r}'
+                logger.warning(f"仓位更新事件无人接收: {symbol}")
             logger.debug(f"发布仓位更新事件: {symbol} {position.position_type.name} {position.quantity}")
         except Exception as e:
             logger.warning(f"发布仓位更新事件失败: {e}")
@@ -646,6 +772,8 @@ class TradingEngine:
         """
         import math as _m
         _failed = []
+        _missing = [sym for sym, pos in self.positions.items()
+                    if pos.quantity and sym not in (prices or {})]
         for symbol, position in self.positions.items():
             if symbol in prices:
                 _p = prices[symbol]
@@ -656,7 +784,10 @@ class TradingEngine:
                 except Exception as e:
                     _failed.append(symbol); logger.error(f"更新持仓价格失败 {symbol}: {e}")
         self.last_update_prices_failed = _failed
-        return not _failed
+        self.last_update_prices_missing = _missing
+        if _missing:
+            logger.warning(f"持仓缺失最新价(陈旧价未更新): {_missing}")
+        return not _failed and not _missing
 
     def get_position(self, symbol: str) -> Optional[Position]:
         """
@@ -675,18 +806,21 @@ class TradingEngine:
         """获取所有持仓(深副本)"""
         return __import__('copy').deepcopy(self.positions)
 
-    def get_portfolio_value(self) -> float:
-        """获取组合总市值"""
-        return sum(pos.market_value for pos in self.positions.values())
+    def get_portfolio_value(self):
+        """组合总市值;任一有仓无价返None未评估(iter178)"""
+        _vals=[pos.market_value for pos in self.positions.values()]
+        if any(v is None for v in _vals):
+            return None
+        return sum(_vals)
 
     def get_total_pnl(self) -> float:
         """获取总盈亏"""
         return sum(pos.unrealized_pnl + pos.realized_pnl for pos in self.positions.values())
 
     def clear_positions(self):
-        """清空所有持仓"""
+        """清空所有持仓;幂等键与账户绑定保留墓碑,防清仓后同ID换账户重放。"""
         self.positions.clear()
-        logger.info("清空所有持仓")
+        logger.info("清空所有持仓(幂等/绑定墓碑保留)")
 
     def get_signals(self, symbol: str = None, limit: int = 100) -> List[TradingSignal]:
         """
@@ -731,8 +865,12 @@ def get_trading_engine() -> Optional[TradingEngine]:
 def initialize_trading_engine(service_container: ServiceContainer, event_bus: EventBus) -> TradingEngine:
     """初始化全局交易引擎"""
     global _global_engine
+    if _global_engine is not None and getattr(_global_engine, '_disposed', False):
+        _global_engine = None  # 已关停单例不得当新实例报初始化成功
     if _global_engine is None:
         _global_engine = TradingEngine(service_container, event_bus)
+    elif _global_engine.service_container is not service_container or _global_engine.event_bus is not event_bus:
+        raise RuntimeError('全局交易引擎已以不同container/bus初始化,拒绝静默复用旧引擎')
     return _global_engine
 
 def cleanup_trading_engine():

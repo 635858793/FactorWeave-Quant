@@ -864,15 +864,16 @@ class TETRouterEngine:
         Returns:
             Dict[str, Any]: 路由统计信息
         """
+        import copy as _copy
         return {
             'registered_plugins': len(self.registered_plugins),
-            'strategy_performance': self.strategy_performance.copy(),
+            'strategy_performance': _copy.deepcopy(self.strategy_performance),
             'cache_size': len(self.routing_decision_cache),
             'performance_history_size': {
                 plugin_id: len(history)
                 for plugin_id, history in self.plugin_performance_history.items()
             },
-            'load_balancing_state': self.plugin_load_balancing.copy(),
+            'load_balancing_state': _copy.deepcopy(self.plugin_load_balancing),
             'intelligent_routing_enabled': self.intelligent_routing_enabled,
             'adaptive_weights_enabled': self.adaptive_weights_enabled
         }
@@ -918,12 +919,16 @@ class TETRouterEngine:
 
     def enable_intelligent_routing(self, enabled: bool = True) -> None:
         """启用/禁用智能路由"""
+        from core.bool_parsing import strict_bool as _sb
+        enabled = _sb(enabled)
         self.intelligent_routing_enabled = enabled
         self._config_version += 1
         logger.info(f"智能路由已{'启用' if enabled else '禁用'}")
 
     def enable_adaptive_weights(self, enabled: bool = True) -> None:
         """启用/禁用自适应权重调整"""
+        from core.bool_parsing import strict_bool as _sb
+        enabled = _sb(enabled)
         self.adaptive_weights_enabled = enabled
         self._config_version += 1
         logger.info(f"自适应权重调整已{'启用' if enabled else '禁用'}")

@@ -7,7 +7,7 @@ CTP交易接口配置
 """
 
 from typing import Optional, Dict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -27,13 +27,13 @@ class CTPConfig:
     investor_id: str = ""
     
     # 密码
-    password: str = ""
+    password: str = field(default="", repr=False)
     
     # 应用ID（用于认证）
     app_id: str = ""
     
     # 认证码
-    auth_code: str = ""
+    auth_code: str = field(default="", repr=False)
     
     # 产品信息
     product_info: str = ""
@@ -114,6 +114,15 @@ class CTPConfigManager:
         Returns:
             CTPConfig: 配置对象
         """
+        if not isinstance(config_dict, dict):
+            raise ValueError('config_dict须dict')
+        _known={'trade_front','quote_front','broker_id','investor_id','password','app_id','auth_code','product_info','use_simulation'}
+        _unknown=set(config_dict)-_known
+        if _unknown:
+            raise ValueError(f'CTP配置未知键拒绝假应用(拼写?): {sorted(_unknown)}')
+        for _k in _known-{'use_simulation'}:
+            if _k in config_dict and not isinstance(config_dict[_k], str):
+                raise ValueError(f'CTP配置{_k}须字符串')
         return CTPConfig(
             trade_front=config_dict.get('trade_front', ''),
             quote_front=config_dict.get('quote_front', ''),

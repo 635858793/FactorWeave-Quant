@@ -271,17 +271,21 @@ class R237P2EventHandlers:
             logger.warning("[R237P2] 已 dispose, 跳过 subscribe_all")
             return 0
 
-        if getattr(self, '_subscribed', None):
-            return len(self._subscribed)  # 重复订阅不泄漏首套
-        self._event_bus = event_bus; self._subscribed=[]
-        success_count = 0
+        if getattr(self,'_event_bus',None) is not None and self._event_bus is not event_bus and getattr(self,'_subscribed',None):
+            logger.warning("[R237P2] 已订阅旧bus,换bus须先dispose,拒绝假报数"); return 0
+        self._event_bus = event_bus
+        if not hasattr(self,'_subscribed') or self._subscribed is None: self._subscribed=[]
+        _done={_n for _n,_h in self._subscribed}
+        success_count = len(self._subscribed)
         for event_name, handler_name in _SUBSCRIPTION_REGISTRY.items():
+            if event_name in _done: continue
             handler = getattr(self, handler_name, None)
             if handler is None:
                 logger.warning(f"[R237P2] handler 不存在: {handler_name}")
                 continue
             try:
-                event_bus.subscribe(event_name, handler)
+                if event_bus.subscribe(event_name, handler) is False:
+                    raise RuntimeError('subscribe返False')
                 self._subscribed.append((event_name,handler)); success_count += 1
             except Exception as e:
                 logger.error(f"[R237P2] 订阅 {event_name} 失败: {e}", exc_info=True)
@@ -297,7 +301,8 @@ class R237P2EventHandlers:
         for _name,_h in list(getattr(self,'_subscribed',[])):
             try:
                 if _bus is None: raise RuntimeError('event_bus缺失')
-                _bus.unsubscribe(_name,_h); self._subscribed.remove((_name,_h))
+                if _bus.unsubscribe(_name,_h) is False: raise RuntimeError('unsubscribe返False')
+                self._subscribed.remove((_name,_h))
             except Exception as e: _errors.append(f"{_name}:{e}")
         if _errors:
             logger.error(f"[R237P2] dispose未完成: {_errors}"); return False

@@ -40,6 +40,12 @@ def _parse_metadata(v):
         raise ValueError("metadata须为dict")
     return __import__('copy').deepcopy(v)
 
+_SENSITIVE_SUBSTR = ('password','passwd','pwd','secret','apikey','passphrase','authcode','softwarekey','token','credential','privatekey','authorization')
+def _redact_metadata(v):
+    if isinstance(v, dict):
+        return {k: ('' if any(x in str(k).lower().replace('_','').replace('-','') for x in _SENSITIVE_SUBSTR) else _redact_metadata(val)) for k,val in v.items()}
+    if isinstance(v, list): return [_redact_metadata(x) for x in v]
+    return v
 
 def _not_future(dt, name):
     if not isinstance(dt, datetime):
@@ -85,6 +91,14 @@ class TradingInterfaceType(Enum):
     BYBIT = "bybit"                      # Bybit
 
 
+def _decode_simulation(v):
+    if v is None: return None
+    if isinstance(v,bool): return v
+    if isinstance(v,int) and v in (0,1): return bool(v)
+    if isinstance(v,str) and v.strip().lower() in ('true','1','yes'): return True
+    if isinstance(v,str) and v.strip().lower() in ('false','0','no'): return False
+    return None
+
 class AccountStatus(Enum):
     """账户状态"""
     ACTIVE = "active"
@@ -120,7 +134,7 @@ class Account:
     risk_level: str = "normal"
     margin_ratio: float = 0.0
     maintenance_margin: float = 0.0
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=dict, repr=False)
     
     # 机构信息
     institution_name: str = ""              # 机构名称
@@ -132,20 +146,20 @@ class Account:
     # CTP交易接口配置（已废弃，建议使用 metadata）
     ctp_broker_id: str = ""
     ctp_investor_id: str = ""
-    ctp_password: str = ""
+    ctp_password: str = field(default="", repr=False)
     ctp_trade_front: str = ""
     ctp_quote_front: str = ""
     ctp_app_id: str = ""
-    ctp_auth_code: str = ""
+    ctp_auth_code: str = field(default="", repr=False)
     ctp_product_info: str = ""
     ctp_use_simulation: object = None  # None=未知,须按broker/front核实,不得默认模拟冒充
     
     # XTP交易接口配置（已废弃，建议使用 metadata）
     xtp_account_id: str = ""
-    xtp_password: str = ""
+    xtp_password: str = field(default="", repr=False)
     xtp_server_address: str = ""
     xtp_client_id: int = 0
-    xtp_software_key: str = ""
+    xtp_software_key: str = field(default="", repr=False)
     xtp_md_ip: str = ""
     xtp_md_port: int = 0
     xtp_protocol: str = "tcp"
@@ -154,59 +168,59 @@ class Account:
     xtp_td_port: int = 0
     
     # 币安（Binance）配置
-    binance_api_key: str = ""
-    binance_secret_key: str = ""
+    binance_api_key: str = field(default="", repr=False)
+    binance_secret_key: str = field(default="", repr=False)
     binance_rest_url: str = "https://api.binance.com"
     binance_ws_url: str = "wss://stream.binance.com:9443"
     
     # 币安合约配置
-    binance_futures_api_key: str = ""
-    binance_futures_secret_key: str = ""
+    binance_futures_api_key: str = field(default="", repr=False)
+    binance_futures_secret_key: str = field(default="", repr=False)
     binance_futures_rest_url: str = "https://fapi.binance.com"
     binance_futures_ws_url: str = "wss://fstream.binance.com"
     
     # OKX配置
-    okx_api_key: str = ""
-    okx_secret_key: str = ""
-    okx_passphrase: str = ""
+    okx_api_key: str = field(default="", repr=False)
+    okx_secret_key: str = field(default="", repr=False)
+    okx_passphrase: str = field(default="", repr=False)
     okx_rest_url: str = "https://www.okx.com"
     okx_ws_url: str = "wss://ws.okx.com:8443"
     
     # OKX合约配置
-    okx_futures_api_key: str = ""
-    okx_futures_secret_key: str = ""
-    okx_futures_passphrase: str = ""
+    okx_futures_api_key: str = field(default="", repr=False)
+    okx_futures_secret_key: str = field(default="", repr=False)
+    okx_futures_passphrase: str = field(default="", repr=False)
     okx_futures_rest_url: str = "https://www.okx.com"
     okx_futures_ws_url: str = "wss://ws.okx.com:8443"
     
     # 火币（Huobi/HTX）配置
-    huobi_api_key: str = ""
-    huobi_secret_key: str = ""
+    huobi_api_key: str = field(default="", repr=False)
+    huobi_secret_key: str = field(default="", repr=False)
     huobi_rest_url: str = "https://api.huobi.pro"
     huobi_ws_url: str = "wss://api.huobi.pro/ws"
     
     # 火币合约配置
-    huobi_futures_api_key: str = ""
-    huobi_futures_secret_key: str = ""
+    huobi_futures_api_key: str = field(default="", repr=False)
+    huobi_futures_secret_key: str = field(default="", repr=False)
     huobi_futures_rest_url: str = "https://api.hbdm.com"
     huobi_futures_ws_url: str = "wss://api.hbdm.com/ws"
     
     # Bitget配置
-    bitget_api_key: str = ""
-    bitget_secret_key: str = ""
-    bitget_passphrase: str = ""
+    bitget_api_key: str = field(default="", repr=False)
+    bitget_secret_key: str = field(default="", repr=False)
+    bitget_passphrase: str = field(default="", repr=False)
     bitget_rest_url: str = "https://api.bitget.com"
     bitget_ws_url: str = "wss://ws.bitget.com"
     
     # Bybit配置
-    bybit_api_key: str = ""
-    bybit_secret_key: str = ""
+    bybit_api_key: str = field(default="", repr=False)
+    bybit_secret_key: str = field(default="", repr=False)
     bybit_rest_url: str = "https://api.bybit.com"
     bybit_ws_url: str = "wss://stream.bybit.com"
     
     # miniQMT配置
     miniqmt_account_id: str = ""
-    miniqmt_password: str = ""
+    miniqmt_password: str = field(default="", repr=False)
     miniqmt_ip: str = "127.0.0.1"
     miniqmt_port: int = 58610
     miniqmt_userdata_path: str = ""
@@ -220,9 +234,54 @@ class Account:
         """总余额"""
         return self.balance + self.frozen_balance
 
-    def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
-        return {
+    _SECRET_FIELDS = frozenset({
+        'ctp_password','ctp_auth_code','xtp_password','xtp_software_key',
+        'binance_api_key','binance_secret_key','binance_futures_api_key',
+        'binance_futures_secret_key','okx_api_key','okx_secret_key',
+        'okx_passphrase','okx_futures_api_key','okx_futures_secret_key',
+        'okx_futures_passphrase','huobi_api_key','huobi_secret_key',
+        'huobi_futures_api_key','huobi_futures_secret_key','bitget_api_key',
+        'bitget_secret_key','bitget_passphrase','bybit_api_key',
+        'bybit_secret_key','miniqmt_password'})
+
+    def to_storage_dict(self) -> Dict[str, Any]:
+        return self.to_dict(include_secrets=True)
+
+    def __post_init__(self):
+        # 直构与 from_dict/Position/FundInfo 同一校验,不得绕过:
+        # 身份非空、金额有限非 bool、枚举类型、时间不未来、metadata 深拷贝。
+        for _k in ('account_id', 'account_name', 'account_type',
+                   'user_id', 'risk_level'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_k}须非空字符串')
+            setattr(self, _k, _v.strip())
+        if not isinstance(self.status, AccountStatus):
+            raise ValueError(f'status须AccountStatus: {self.status!r}')
+        if not isinstance(self.institution_type, InstitutionType):
+            raise ValueError(
+                f'institution_type须InstitutionType: {self.institution_type!r}')
+        if not isinstance(self.trading_interface_type, TradingInterfaceType):
+            raise ValueError(
+                f'trading_interface_type须TradingInterfaceType: '
+                f'{self.trading_interface_type!r}')
+        for _k in ('balance', 'available_balance', 'frozen_balance',
+                   'market_value', 'total_assets', 'maintenance_margin',
+                   'margin_ratio'):
+            _finite(getattr(self, _k), _k, 0)
+        for _k in ('profit_loss', 'profit_loss_ratio'):
+            _finite(getattr(self, _k), _k)
+        if float(self.available_balance) > float(self.total_assets) + 1e-6:
+            raise ValueError('available_balance超过total_assets,账目不一致拒绝')
+        _not_future(self.create_time, 'create_time')
+        _not_future(self.update_time, 'update_time')
+        self.metadata = _parse_metadata(self.metadata)
+        # 模拟身份统一规范化:字符串"false"不得被 bool() 翻成模拟
+        self.ctp_use_simulation = _decode_simulation(self.ctp_use_simulation)
+
+    def to_dict(self, include_secrets: bool = False) -> Dict[str, Any]:
+        """转换为字典;默认脱敏凭据,持久化须显式 to_storage_dict"""
+        _d = {
             'account_id': self.account_id,
             'account_name': self.account_name,
             'account_type': self.account_type,
@@ -305,8 +364,15 @@ class Account:
             'miniqmt_port': self.miniqmt_port,
             'miniqmt_userdata_path': self.miniqmt_userdata_path,
             'miniqmt_session_id': self.miniqmt_session_id,
-            'trading_interface': self.trading_interface
+            'trading_interface': self.trading_interface,
+            'ctp_use_simulation': _decode_simulation(self.ctp_use_simulation)
         }
+        from core.bool_parsing import strict_bool as _sb
+        if not _sb(include_secrets):
+            for _k in self._SECRET_FIELDS:
+                if _k in _d: _d[_k] = ''
+            if 'metadata' in _d: _d['metadata'] = _redact_metadata(_d['metadata'])
+        return _d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Account':
@@ -326,8 +392,10 @@ class Account:
         for _k in ('user_id', 'risk_level', 'trading_interface_type'):
             if not str(data.get(_k) or '').strip():
                 raise ValueError(f'{_k}缺失,拒绝编造默认归属/风险/接口')
+        if float(data['available_balance']) > float(data['total_assets']) + 1e-6:
+            raise ValueError('available_balance超过total_assets,账目不一致拒绝')
         return cls(
-            account_id=data['account_id'],
+            account_id=str(data['account_id']).strip(),
             account_name=data['account_name'],
             account_type=data['account_type'],
             status=AccountStatus(data['status']),
@@ -340,7 +408,7 @@ class Account:
             profit_loss_ratio=data['profit_loss_ratio'],
             create_time=datetime.fromisoformat(data['create_time']),
             update_time=datetime.fromisoformat(data['update_time']),
-            user_id=data['user_id'],
+            user_id=str(data['user_id']).strip(),
             trading_day=data.get('trading_day', ''),
             risk_level=data['risk_level'],
             margin_ratio=data.get('margin_ratio', 0.0),
@@ -409,6 +477,7 @@ class Account:
             miniqmt_port=data.get('miniqmt_port', 0),
             miniqmt_userdata_path=data.get('miniqmt_userdata_path', ''),
             miniqmt_session_id=data.get('miniqmt_session_id', 0) or 0,
+            ctp_use_simulation=_decode_simulation(data.get('ctp_use_simulation')),
             trading_interface=data.get('trading_interface', '')
         )
 
@@ -434,7 +503,41 @@ class Position:
     open_time: datetime
     update_time: datetime
     commission: float = 0.0
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        # 直构与 from_dict 同一校验,不得绕过
+        for _k in ('position_id', 'account_id', 'stock_code'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_k}须非空字符串')
+            setattr(self, _k, _v.strip())
+        if not isinstance(self.asset_type, AssetType):
+            raise ValueError(f'asset_type须AssetType: {self.asset_type!r}')
+        if not isinstance(self.side, PositionSide):
+            raise ValueError(f'side须PositionSide: {self.side!r}')
+        _q = _int_nonneg(self.quantity, 'quantity')
+        _aq = _int_nonneg(self.available_quantity, 'available_quantity')
+        if _aq > _q:
+            raise ValueError('available_quantity超过quantity')
+        for _k in ('open_price', 'current_price', 'market_value', 'cost_price', 'cost_value', 'commission'):
+            _finite(getattr(self, _k), _k, 0)
+        for _k in ('profit_loss', 'profit_loss_ratio'):
+            _finite(getattr(self, _k), _k)
+        if _q > 0 and float(self.cost_price) <= 0:
+            raise ValueError('有持仓但cost_price为0,盈亏不可信拒绝')
+        if _q > 0 and float(self.current_price) <= 0:
+            raise ValueError('有持仓但current_price为0,市值不可信拒绝')
+        self.metadata = _parse_metadata(self.metadata)
+        _mult = self.metadata.get('contract_multiplier', 1)
+        if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) or not _math.isfinite(_mult) or _mult <= 0:
+            raise ValueError(f'contract_multiplier非法: {_mult!r}')
+        for _mv, _exp, _nm in ((float(self.market_value), _q * float(_mult) * float(self.current_price), 'market_value'),
+                               (float(self.cost_value), _q * float(_mult) * float(self.cost_price), 'cost_value')):
+            if abs(_mv - _exp) > max(1.0, abs(_exp) * 0.02):
+                raise ValueError(f'{_nm}与量价不一致,账目不可信拒绝')
+        _not_future(self.open_time, 'open_time')
+        _not_future(self.update_time, 'update_time')
 
     @property
     def is_long(self) -> bool:
@@ -458,9 +561,22 @@ class Position:
         """已实现盈亏（当前记录值与浮动盈亏的差值）"""
         return self.profit_loss - self.unrealized_pnl
 
-    def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
-        return {
+    _SECRET_FIELDS = frozenset({
+        'ctp_password','ctp_auth_code','xtp_password','xtp_software_key',
+        'binance_api_key','binance_secret_key','binance_futures_api_key',
+        'binance_futures_secret_key','okx_api_key','okx_secret_key',
+        'okx_passphrase','okx_futures_api_key','okx_futures_secret_key',
+        'okx_futures_passphrase','huobi_api_key','huobi_secret_key',
+        'huobi_futures_api_key','huobi_futures_secret_key','bitget_api_key',
+        'bitget_secret_key','bitget_passphrase','bybit_api_key',
+        'bybit_secret_key','miniqmt_password'})
+
+    def to_storage_dict(self) -> Dict[str, Any]:
+        return self.to_dict(include_secrets=True)
+
+    def to_dict(self, include_secrets: bool = False) -> Dict[str, Any]:
+        """转换为字典;默认脱敏凭据,持久化须显式 to_storage_dict"""
+        _d = {
             'position_id': self.position_id,
             'account_id': self.account_id,
             'asset_type': self.asset_type.value,
@@ -481,6 +597,10 @@ class Position:
             'commission': self.commission,
             'metadata': __import__('copy').deepcopy(self.metadata or {})
         }
+        from core.bool_parsing import strict_bool as _sb
+        if not _sb(include_secrets):
+            _d['metadata'] = _redact_metadata(_d['metadata'])
+        return _d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Position':
@@ -502,6 +622,19 @@ class Position:
         _not_future(datetime.fromisoformat(data['update_time']), 'update_time')
         if not str(data.get('account_id') or '').strip():
             raise ValueError('account_id缺失')
+        for _k in ('position_id','stock_code'):
+            if not isinstance(data.get(_k), str) or not data[_k].strip():
+                raise ValueError(f'{_k}须非空字符串')
+        if _q > 0 and float(data['current_price']) <= 0:
+            raise ValueError('有持仓但current_price为0,市值不可信拒绝加载')
+        _md = _parse_metadata(data.get('metadata'))
+        _mult = _md.get('contract_multiplier', 1)
+        if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) or not _math.isfinite(_mult) or _mult <= 0:
+            raise ValueError(f'contract_multiplier非法: {_mult!r}')
+        for _mv,_exp,_nm in ((float(data['market_value']),_q*float(_mult)*float(data['current_price']),'market_value'),
+                             (float(data['cost_value']),_q*float(_mult)*float(data['cost_price']),'cost_value')):
+            if abs(_mv-_exp) > max(1.0, abs(_exp)*0.02):
+                raise ValueError(f'{_nm}与量价不一致,账目不可信拒绝加载')
         return cls(
             position_id=data['position_id'],
             account_id=data['account_id'],
@@ -521,7 +654,7 @@ class Position:
             open_time=datetime.fromisoformat(data['open_time']),
             update_time=datetime.fromisoformat(data['update_time']),
             commission=data.get('commission', 0.0),
-            metadata=_parse_metadata(data.get('metadata'))
+            metadata=_md
         )
 
 
@@ -540,7 +673,26 @@ class FundInfo:
     margin_available: float
     maintenance_margin: float
     update_time: datetime
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        # 直构与 from_dict 同一校验,不得绕过
+        if not isinstance(self.account_id, str) or not self.account_id.strip():
+            raise ValueError('account_id须非空字符串')
+        self.account_id = self.account_id.strip()
+        for _k in ('total_balance', 'available_balance', 'frozen_balance', 'market_value',
+                   'total_assets', 'margin_used', 'margin_available', 'maintenance_margin'):
+            _finite(getattr(self, _k), _k, 0)
+        for _k in ('profit_loss', 'profit_loss_ratio'):
+            _finite(getattr(self, _k), _k)
+        if float(self.available_balance) + float(self.frozen_balance) > float(self.total_balance) + 1e-6:
+            raise ValueError('available+frozen超过total_balance,账目不一致拒绝')
+        if float(self.available_balance) > float(self.total_assets) + 1e-6:
+            raise ValueError('available_balance超过total_assets,账目不一致拒绝')
+        if float(self.margin_used) > float(self.total_assets) + float(self.margin_available) + 1e-6:
+            raise ValueError('margin_used与资产/可用保证金不一致拒绝')
+        _not_future(self.update_time, 'update_time')
+        self.metadata = _parse_metadata(self.metadata)
 
     @property
     def margin_ratio(self):
@@ -552,9 +704,22 @@ class FundInfo:
             return self.margin_used / self.total_assets
         return None if self.margin_used>0 else 0.0
 
-    def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
-        return {
+    _SECRET_FIELDS = frozenset({
+        'ctp_password','ctp_auth_code','xtp_password','xtp_software_key',
+        'binance_api_key','binance_secret_key','binance_futures_api_key',
+        'binance_futures_secret_key','okx_api_key','okx_secret_key',
+        'okx_passphrase','okx_futures_api_key','okx_futures_secret_key',
+        'okx_futures_passphrase','huobi_api_key','huobi_secret_key',
+        'huobi_futures_api_key','huobi_futures_secret_key','bitget_api_key',
+        'bitget_secret_key','bitget_passphrase','bybit_api_key',
+        'bybit_secret_key','miniqmt_password'})
+
+    def to_storage_dict(self) -> Dict[str, Any]:
+        return self.to_dict(include_secrets=True)
+
+    def to_dict(self, include_secrets: bool = False) -> Dict[str, Any]:
+        """转换为字典;默认脱敏凭据,持久化须显式 to_storage_dict"""
+        _d = {
             'account_id': self.account_id,
             'total_balance': self.total_balance,
             'available_balance': self.available_balance,
@@ -569,6 +734,10 @@ class FundInfo:
             'update_time': self.update_time.isoformat(),
             'metadata': __import__('copy').deepcopy(self.metadata or {})
         }
+        from core.bool_parsing import strict_bool as _sb
+        if not _sb(include_secrets):
+            _d['metadata'] = _redact_metadata(_d['metadata'])
+        return _d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'FundInfo':
@@ -580,6 +749,12 @@ class FundInfo:
         _not_future(datetime.fromisoformat(data['update_time']), 'update_time')
         if not str(data.get('account_id') or '').strip():
             raise ValueError('account_id缺失')
+        if float(data['available_balance']) + float(data['frozen_balance']) > float(data['total_balance']) + 1e-6:
+            raise ValueError('available+frozen超过total_balance,账目不一致拒绝')
+        if float(data['available_balance']) > float(data['total_assets']) + 1e-6:
+            raise ValueError('available_balance超过total_assets,账目不一致拒绝')
+        if float(data['margin_used']) > float(data['total_assets']) + float(data['margin_available']) + 1e-6:
+            raise ValueError('margin_used与资产/可用保证金不一致拒绝')
         return cls(
             account_id=data['account_id'],
             total_balance=data['total_balance'],

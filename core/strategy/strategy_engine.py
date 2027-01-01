@@ -25,7 +25,7 @@ from loguru import logger
 from core.system_adapters import get_config, get_performance_monitor
 from .base_strategy import BaseStrategy, StrategySignal
 from .strategy_registry import get_strategy_registry, StrategyRegistry
-from .strategy_factory import get_strategy_factory
+from .strategy_factory import get_strategy_factory, StrategyFactory
 from core.performance import measure_performance
 
 class StrategyEngine:
@@ -49,6 +49,10 @@ class StrategyEngine:
             self.registry = get_strategy_registry()
         else:
             self.registry = registry
+        # 实例绑定的 factory:注入的 registry 必须真被 execute/可用列表/
+        # 实例获取/热更新使用,不得回落全局单例串绑其他注册表。
+        self._bound_factory = StrategyFactory(self.registry)
+        self._bound_factory_registry = self.registry
 
         self.database_service = None
         self._database_service_initialized = False
@@ -99,6 +103,13 @@ class StrategyEngine:
         self._strategy_name = engine_config.get('strategy_name', 'default')
 
         self.logger.info(f"策略执行引擎初始化完成: max_workers={self.max_workers}")
+
+    def _factory(self):
+        """实例绑定 factory;registry 被替换时重绑,不走全局单例。"""
+        if getattr(self, '_bound_factory_registry', None) is not self.registry:
+            self._bound_factory = StrategyFactory(self.registry)
+            self._bound_factory_registry = self.registry
+        return self._bound_factory
 
     def _get_unified_cache_adapter(self):
         """获取统一缓存适配器"""
@@ -163,7 +174,7 @@ class StrategyEngine:
             # 故实例创建（含热更新覆盖重放）提前到查缓存之前。
             data_hash = self._generate_data_hash(data)
             with self._strategy_update_lock:
-                factory = get_strategy_factory()
+                factory = self._factory()
                 strategy_instance = factory.create_strategy(strategy_name, register=False)
                 if strategy_instance is None:
                     raise ValueError(f"策略不存在或创建失败: {strategy_name}")
@@ -203,16 +214,26 @@ class StrategyEngine:
                 if missing_columns:
                     raise ValueError(f"缺少必需的数据列: {missing_columns}")
 
+                _st=str(getattr(getattr(strategy_instance,'status',None),'value',getattr(strategy_instance,'status',''))).lower()
+                if _st in ('inactive','active','paused'):
+                    if not strategy_instance._start_with_event():
+                        raise ValueError(f"策略启动失败: {strategy_name} status={_st}")
+                elif _st not in ('running',):
+                    raise ValueError(f"策略状态不允许执行: {strategy_name} status={_st}")
                 # 执行策略
                 with self.performance_monitor.measure_time(f"strategy_execution_{strategy_name}"):
-                    signals = strategy_instance.generate_signals(data)
+                    signals = strategy_instance.generate_signals(data.copy(deep=True))
 
             # 验证信号
             if not isinstance(signals, list):
                 raise ValueError("策略必须返回信号列表")
 
             # 缓存结果 - 传递策略名称用于分组管理
-            if use_cache:
+            _degraded=getattr(strategy_instance,'last_degraded',None)
+            if _degraded:
+                execution_info['degraded']=_degraded
+            if use_cache and signals and not _degraded:
+                # 空信号不入正缓存(degraded空与真无信号不可区分)
                 # 根据策略重要性设置优先级（可根据实际情况调整）
                 priority = 5  # 默认优先级
                 if strategy_name in ['default_momentum', 'default_reversion']:
@@ -221,7 +242,9 @@ class StrategyEngine:
                 self.cache.put(cache_key, __import__('copy').deepcopy(signals), strategy_name=strategy_name, priority=priority)
 
             # 更新执行信息
-            execution_info['success'] = True
+            execution_info['success'] = not bool(_degraded)
+            if _degraded:
+                execution_info['error_message']=str(_degraded)
             execution_info['signals_count'] = len(signals)
             execution_info['execution_time'] = time.time() - start_time
 
@@ -252,10 +275,8 @@ class StrategyEngine:
                                 'success': True,
                                 'performance_metrics': self._calculate_performance_metrics(signals)
                             }
-                            _saved = self.database_service.save_execution_result(execution_data)
-                            execution_info['persisted'] = bool(_saved)
-                            if not _saved:
-                                execution_info['persist_error'] = 'save_returned_false'
+                            # 落库延后到auto_submit结果确定后,降级不留DB假success
+                            execution_info['_pending_execution_data'] = execution_data
                         else:
                             execution_info.setdefault('persist_error', 'strategy_not_in_db')
                 except Exception as e:
@@ -296,9 +317,11 @@ class StrategyEngine:
                         # 新鲜度门:历史/断流旧bar与未来戳不得当实时信号下单
                         _max_age = self.__dict__.get('_auto_submit_max_age_seconds', 4 * 86400)
                         try:
+                            if isinstance(_max_age, bool): raise ValueError('bool')
                             _max_age = float(_max_age)
-                            if not (_max_age > 0) or _max_age != _max_age:
-                                _max_age = 4 * 86400
+                            import math as _mf
+                            if not _mf.isfinite(_max_age) or not (0 < _max_age <= 30 * 86400):
+                                _max_age = 4 * 86400  # inf不得绕过新鲜度门
                         except Exception:
                             _max_age = 4 * 86400
                         _stale = True
@@ -316,16 +339,37 @@ class StrategyEngine:
                         def _sig_ident(_s):
                             _m = getattr(_s, 'metadata', None) or {}
                             return (str(_m.get('stock_code') or _m.get('symbol') or ''),
-                                    str(_m.get('account_id') or ''))
+                                    str(_m.get('account_id') or ''),
+                                    str(_m.get('owner_id') or ''),
+                                    str(_m.get('user_id') or getattr(_s,'user_id','') or ''),
+                                    strategy_name)
                         _prev_type = {}
                         for _s in sorted(signals, key=lambda x: str(x.timestamp)):
                             if _norm_ts(_s.timestamp) != _latest_norm:
                                 _prev_type[_sig_ident(_s)] = _s.signal_type
                         _latest_by_ident = {}
+                        _conflict = False
                         for _s in signals:
                             if _norm_ts(_s.timestamp) == _latest_norm:
-                                _latest_by_ident[_sig_ident(_s)] = _s  # 同bar同标的只留最后一条,防多信号重复下单
+                                _k = _sig_ident(_s)
+                                _old = _latest_by_ident.get(_k)
+                                if _old is not None and (_old.signal_type != _s.signal_type
+                                        or getattr(_old,'quantity',None) != getattr(_s,'quantity',None)
+                                        or getattr(_old,'position_size',None) != getattr(_s,'position_size',None)
+                                        or getattr(_old,'stop_loss',None) != getattr(_s,'stop_loss',None)
+                                        or getattr(_old,'take_profit',None) != getattr(_s,'take_profit',None)
+                                        or getattr(_old,'price',None) != getattr(_s,'price',None)):
+                                    _conflict = True  # 同bar同标的冲突信号不静默丢弃报success
+                                _latest_by_ident[_k] = _s
+                        if _conflict:
+                            execution_info['order_submit_degraded'] = 'conflicting_latest_signals'
+                            execution_info['success'] = False
+                            raise RuntimeError('conflicting_latest_signals')
                         for signal in _latest_by_ident.values():
+                            if getattr(self, '_shutdown', False):
+                                execution_info['order_submit_degraded'] = 'engine_shutdown_during_submit'
+                                execution_info['success'] = False
+                                break
                             _matched_latest += 1
                             if signal.signal_type == _prev_type.get(_sig_ident(signal)):
                                 continue  # 同标的同账户与上一信号同向, 非状态跃迁
@@ -344,10 +388,14 @@ class StrategyEngine:
                                     str(_meta.get('stock_code') or _meta.get('symbol') or ''),
                                     str(_meta.get('account_id') or ''),
                                     str(getattr(signal, 'position_size', '') or ''),
-                                    str(_meta.get('owner_id') or ''))
+                                    str(_meta.get('owner_id') or ''),
+                                    str(_meta.get('user_id') or getattr(signal,'user_id','') or ''))
                             with self._submitted_keys_lock:
                                 if _key in self._submitted_signal_keys:
-                                    continue  # 重复执行不重复下单
+                                    if self._submitted_signal_keys[_key] == 'unknown':
+                                        execution_info['order_submit_degraded'] = 'create_unknown_pending_reconcile'
+                                        execution_info['success'] = False
+                                    continue  # 重复执行不重复下单;unknown不假报success
                                 # 迭代101: 此前满10000全清, 在途预留一起丢
                                 # 重执行旧信号重复下单。改LRU淘汰最旧。
                                 while len(self._submitted_signal_keys) >= 10000:
@@ -362,9 +410,16 @@ class StrategyEngine:
                             if signal.signal_type not in _valid_trade_types:
                                 _release_key()
                             if signal.signal_type in _valid_trade_types:
-                                order_request = SignalToOrderConverter.convert(signal, strategy_name)
+                                try:
+                                    order_request = SignalToOrderConverter.convert(signal, strategy_name)
+                                    _created = order_service.create_order(order_request) if order_request else None
+                                except Exception as _ce:
+                                    with self._submitted_keys_lock:
+                                        self._submitted_signal_keys[_key] = 'unknown'
+                                    execution_info['order_submit_degraded'] = f'create_unknown_pending_reconcile:{_ce}'
+                                    execution_info['success'] = False
+                                    continue
                                 if order_request:
-                                    _created = order_service.create_order(order_request)
                                     if _created is None:
                                         _release_key()
                                         execution_info['order_submit_degraded'] = 'create_order_failed'
@@ -411,6 +466,19 @@ class StrategyEngine:
                     execution_info['success'] = False
                     self.logger.error(f"信号→订单转换失败: {e}", exc_info=True)
 
+            _pend = execution_info.pop('_pending_execution_data', None)
+            if _pend is not None:
+                try:
+                    _pend['success'] = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(execution_info.get('success'))
+                    if execution_info.get('order_submit_degraded'):
+                        _pm = _pend.get('performance_metrics') or {}
+                        if isinstance(_pm, dict):
+                            _pm = dict(_pm); _pm['order_submit_degraded']=execution_info['order_submit_degraded']; _pend['performance_metrics']=_pm
+                    _saved = self.database_service.save_execution_result(_pend)
+                    execution_info['persisted'] = __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_saved)
+                    if not execution_info['persisted']: execution_info['persist_error']='save_returned_false'
+                except Exception as _pe:
+                    execution_info['persisted']=False; execution_info['persist_error']=str(_pe)
             self._update_stats('success' if execution_info.get('success') else 'failure', execution_info['execution_time'])
 
             self.logger.info(
@@ -462,8 +530,17 @@ class StrategyEngine:
         from concurrent.futures import TimeoutError as _FTimeout
         results = {}
         _names = [n for n, _ in items]
+        _keys = [n if _names.count(n) == 1 else f"{n}#{i}" for i, n in enumerate(_names)]
+        # iter169: 编码须单射, 如 ["a#1","a","a"] 两 key 同为 a#1 静默丢结果
+        _seen = {}
+        for _i, _k in enumerate(_keys):
+            if _k in _seen:
+                _keys[_i] = f"{_k}#{_i}"
+                while _keys[_i] in _seen:
+                    _keys[_i] += f"#{_i}"
+            _seen[_keys[_i]] = _i
         def _key(i, name):
-            return name if _names.count(name) == 1 else f"{name}#{i}"
+            return _keys[i]
         if getattr(self, '_shutdown', False):
             for _i, (name, _d) in enumerate(items):
                 results[_key(_i, name)] = ([], {'strategy_name': name, 'success': False,
@@ -472,8 +549,12 @@ class StrategyEngine:
         _window = max(1, self.max_workers * 4)
         _timeout = 3600
         try:
-            _timeout = float(self.config.get('strategy_engine', {}).get('batch_timeout_seconds', 3600))
-            if not (_timeout > 0):
+            import math as _m
+            _raw_t = self.config.get('strategy_engine', {}).get('batch_timeout_seconds', 3600)
+            if isinstance(_raw_t, bool) or not isinstance(_raw_t, (int, float)):
+                raise ValueError('batch_timeout_seconds须为数值')
+            _timeout = float(_raw_t)
+            if not _m.isfinite(_timeout) or not (0 < _timeout <= 86400):
                 _timeout = 3600
         except Exception:
             _timeout = 3600
@@ -564,28 +645,38 @@ class StrategyEngine:
             执行历史列表
         """
         try:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                self.last_history_error = 'invalid_limit'
+                return None
+            limit = min(limit, 5000)
             self._ensure_database_service()
             if not self.database_service:
                 self.last_history_error = 'database_service_unavailable'
                 return None
 
-            # 先根据策略名称查找策略ID
-            all_strategies = self.database_service.list_strategies()
-            if all_strategies is None:
+            # 按名精确查ID(全表扫描默认1000窗会漏查跌出窗口的策略)
+            try:
+                matched = self.database_service.list_strategies(name=strategy_name, limit=2)
+            except TypeError:
+                matched = [x for x in (self.database_service.list_strategies(limit=5000) or [])
+                           if x.get('name') == strategy_name]
+            if matched is None:
                 self.last_history_error = getattr(
                     self.database_service, 'last_list_strategies_error', 'db_error')
                 return None
-            strategy_id = None
-            for s in all_strategies:
-                if s['name'] == strategy_name:
-                    strategy_id = s['id']
-                    break
-
-            if not strategy_id:
+            if not matched:
                 self.logger.warning(f"未找到策略: {strategy_name}")
-                return []
-
-            return self.database_service.get_execution_history(strategy_id, limit)
+                self.last_history_error = 'strategy_not_found'
+                return None
+            if len(matched) > 1:
+                self.last_history_error = 'strategy_name_ambiguous'
+                return None
+            strategy_id = matched[0]['id']
+            # 服务按strategy_id查:传name恒空、数字名还会串到他策略记录
+            result = self.database_service.get_execution_history(strategy_id, limit)
+            self.last_history_error = getattr(
+                self.database_service, 'last_execution_history_error', None)
+            return result
         except Exception as e:
             self.logger.error(f"获取执行历史失败 {strategy_name}: {e}")
             self.last_history_error = str(e)
@@ -645,7 +736,7 @@ class StrategyEngine:
             List[Dict]: 策略列表，每个dict包含name和id
         """
         try:
-            factory = get_strategy_factory()
+            factory = self._factory()
             strategy_names = factory.get_available_strategies()
 
             # 转换为 {name, id} 格式
@@ -679,7 +770,7 @@ class StrategyEngine:
             BaseStrategy: 策略实例
         """
         try:
-            factory = get_strategy_factory()
+            factory = self._factory()
             strategy = factory.create_strategy(strategy_name, register=False)
             if strategy is None:
                 self.logger.warning(f"策略不存在或创建失败: {strategy_name}")
@@ -703,7 +794,7 @@ class StrategyEngine:
             return False
         with self._strategy_update_lock:
             try:
-                factory = get_strategy_factory()
+                factory = self._factory()
                 strategy = factory.create_strategy(strategy_name, register=False)
                 if strategy is None:
                     self.logger.warning(f"策略不存在，无法热更新参数: {strategy_name}")
@@ -802,11 +893,26 @@ class StrategyEngine:
         try:
             path = inspect.getfile(cls)
             st = os.stat(path)
-            cached = self._code_fingerprint_cache.get(path)
-            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                return cached[2]
+            _h = hashlib.sha256()
             with open(path, 'rb') as fh:
-                digest = hashlib.sha256(fh.read()).hexdigest()
+                _h.update(fh.read())  # 内容哈希为准,同尺寸同mtime改码不得陈旧命中
+            # 依赖一层:模块全局中函数/类所在文件变更也改指纹,防helper改动陈旧命中
+            _mod = __import__('sys').modules.get(getattr(cls, '__module__', ''), None)
+            _dep_paths = set()
+            for _v in list(vars(_mod).values()) if _mod else []:
+                try:
+                    _f = inspect.getfile(_v)
+                except Exception:
+                    continue
+                if _f and _f != path and _f.endswith('.py'):
+                    _dep_paths.add(_f)
+            for _f in sorted(_dep_paths)[:256]:
+                try:
+                    with open(_f, 'rb') as _fh2:
+                        _h.update(_f.encode()); _h.update(_fh2.read())
+                except Exception:
+                    _h.update(f"{_f}:missing".encode())
+            digest = _h.hexdigest()
             while len(self._code_fingerprint_cache) >= 1024 and path not in self._code_fingerprint_cache:
                 self._code_fingerprint_cache.pop(next(iter(self._code_fingerprint_cache)), None)
             self._code_fingerprint_cache[path] = (st.st_mtime_ns, st.st_size, digest)
@@ -831,34 +937,49 @@ class StrategyEngine:
     def _apply_params(strategy: Any, params: Dict[str, Any]) -> List[str]:
         """把参数写进实例, 返回被拒绝的参数名列表。
         旧版未知参数/校验失败静默丢弃, 热更新仍报成功 (假成功)。"""
+        from core.bool_parsing import receipt_ok as _receipt_ok
         rejected = []
         remaining = dict(params)
         if hasattr(strategy, 'set_parameter'):
             known = getattr(strategy, 'parameters', {}) or {}
             for key in list(remaining):
                 if key in known:
-                    if not strategy.set_parameter(key, remaining.pop(key)):
+                    try:
+                        _r = strategy.set_parameter(key, remaining.pop(key))
+                    except Exception:
                         rejected.append(key)
+                    else:
+                        # 'false'/error 回执不得因真值强转报成功
+                        if not _receipt_ok(_r):
+                            rejected.append(key)
         if remaining:
             if hasattr(strategy, 'update_params') or hasattr(strategy, 'set_params'):
                 _fn = getattr(strategy, 'update_params', None) or getattr(strategy, 'set_params')
                 try:
-                    _fn(remaining)
+                    _r = _fn(remaining)
                 except Exception:
                     rejected.extend(remaining)
                 else:
-                    # 回读核验:未知参数被静默忽略不得报成功
-                    _known = getattr(strategy, 'parameters', {}) or {}
-                    for _k, _v in remaining.items():
-                        _cur = _known.get(_k, getattr(strategy, _k, None)) if isinstance(_known, dict) else getattr(strategy, _k, None)
-                        if _k not in _known and not hasattr(strategy, _k):
-                            rejected.append(_k)
-                        elif _cur != _v:
-                            rejected.append(_k)
+                    if not _receipt_ok(_r, none_ok=True, payload_ok=True):
+                        # 显式失败回执整批拒绝,不被回读巧合洗白
+                        rejected.extend(remaining)
+                    else:
+                        # 回读核验:未知参数被静默忽略不得报成功
+                        _known = getattr(strategy, 'parameters', {}) or {}
+                        for _k, _v in remaining.items():
+                            if isinstance(_known, dict) and _k in _known:
+                                _cur = getattr(_known[_k], 'value', _known[_k])
+                            elif hasattr(strategy, _k):
+                                _cur = getattr(strategy, _k)
+                            else:
+                                rejected.append(_k)
+                                continue
+                            if _cur != _v:
+                                rejected.append(_k)
             else:
                 for key, value in remaining.items():
                     if (hasattr(strategy, key) and not key.startswith('_')
-                            and key not in ('parameters', 'metadata', 'logger', 'name', 'strategy_name')
+                            and key not in ('parameters', 'metadata', 'logger', 'name', 'strategy_name', 'status', 'created_at', 'updated_at', 'performance_metrics', 'database_id', 'strategy_id', 'id', 'is_active', 'enabled')
                             and not callable(getattr(strategy, key, None))):
                         setattr(strategy, key, value)
                     else:
@@ -890,9 +1011,11 @@ class StrategyEngine:
             }
 
         try:
-            buy_signals = [s for s in signals if s.signal_type.value in ('BUY','STRONG_BUY')]
-            sell_signals = [s for s in signals if s.signal_type.value in ('SELL','STRONG_SELL')]
-            hold_signals = [s for s in signals if s.signal_type.value not in ('BUY','SELL','STRONG_BUY','STRONG_SELL')]
+            # SignalType枚举值小写(buy/sell),旧大写匹配恒空致绩效假空
+            _sv = lambda s: str(getattr(s.signal_type, 'value', s.signal_type)).lower()
+            buy_signals = [s for s in signals if _sv(s) in ('buy','strong_buy')]
+            sell_signals = [s for s in signals if _sv(s) in ('sell','strong_sell')]
+            hold_signals = [s for s in signals if _sv(s) not in ('buy','sell','strong_buy','strong_sell')]
 
             # 信号数单列,total_trades只计配对完成笔数(见paired_trades)
             import math as _mf
@@ -914,9 +1037,9 @@ class StrategyEngine:
                 _md = s.metadata or {}
                 _key = (str(_md.get('symbol') or _md.get('stock_code') or ''),
                         str(_md.get('account_id') or ''))
-                if s.signal_type.value in ('BUY','STRONG_BUY') and _fin(s.price) and s.price > 0:
+                if _sv(s) in ('buy','strong_buy') and _fin(s.price) and s.price > 0:
                     buy_queues.setdefault(_key, []).append(s.price)
-                elif s.signal_type.value in ('SELL','STRONG_SELL') and _fin(s.price) and s.price > 0:
+                elif _sv(s) in ('sell','strong_sell') and _fin(s.price) and s.price > 0:
                     _q = buy_queues.get(_key) or []
                     if _q:
                         buy_price = _q.pop(0)
@@ -937,7 +1060,9 @@ class StrategyEngine:
             gross_loss = abs(sum(r for r in returns if r < 0)) if returns else 0.0
             profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
 
-            win_rate = winning_trades / len(returns) if returns else None
+            # 胜率分母=wins+losses(保本flat单列披露,不稀释);全flat未评估
+            _wl = winning_trades + losing_trades
+            win_rate = winning_trades / _wl if _wl else None
 
             peak = 0.0
             cumulative = 0.0

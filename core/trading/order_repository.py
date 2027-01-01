@@ -67,8 +67,9 @@ class OrderRepository:
         """业务已提交后的通知发布:异常只记标记,不翻转成败防重试双写/双下单。"""
         try:
             receipt = self.event_bus.publish(event_name, **kwargs)
-            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
-                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(receipt):
+                self.last_publish_error = f"{event_name}: receipt={receipt!r}"
             elif receipt is False:
                 self.last_publish_error = f"{event_name}: publish_rejected"
             else:
@@ -542,20 +543,23 @@ class OrderRepository:
             pool_name = self._get_database_pool_name(order.asset_type)
             _d = order.to_dict()
             _res = db_service.execute_query(
-                "UPDATE orders SET order_status='submitted', update_time=?,"
-                " metadata=?, tags=? WHERE order_id=?"
+                # claim 只迁状态,绝不整包覆盖 metadata/tags:
+                # 陈旧副本会抹掉并发写入的台账键(reserved_released等)
+                "UPDATE orders SET order_status='submitted',"
+                " update_time=MAX(COALESCE(update_time,''), ?)"
+                " WHERE order_id=?"
                 " AND order_status='pending'"
-                " AND account_id=? AND user_id=? AND stock_code=?"
-                " AND strategy_id=? AND asset_type=? AND order_type=?"
-                " AND order_category=? AND order_quantity=?"
+                " AND account_id IS ? AND user_id IS ? AND stock_code IS ?"
+                " AND strategy_id IS ? AND asset_type IS ? AND order_type IS ?"
+                " AND order_category IS ? AND order_quantity IS ?"
+                " AND COALESCE(filled_quantity,0) IS ? AND stop_price IS ?"
                 " AND ABS(order_price-?)<1e-9",
                 [_d['update_time'],
-                 json.dumps(_d['metadata'] or {}, allow_nan=False),
-                 json.dumps(_d['tags'] or [], allow_nan=False),
                  order.order_id, _d['account_id'], _d['user_id'],
                  _d['stock_code'], _d['strategy_id'], _d['asset_type'],
                  _d['order_type'], _d['order_category'],
-                 _d['order_quantity'], float(_d['order_price'])],
+                 _d['order_quantity'], int(_d.get('filled_quantity') or 0),
+                 _d.get('stop_price'), float(_d['order_price'])],
                 pool_name=pool_name)
             if self._affected_rows(_res) in (0, None):
                 logger.error(f"订单claim零行拒绝重复报单: {order.order_id}")
@@ -668,6 +672,7 @@ class OrderRepository:
             return False
 
     _LEDGER_KEYS = ('reserved_amount', 'reserved_released', 'reserved_settled',
+                    'sell_settled_qty',
                     'funds_reserved_verified', 'persist_pending',
                     'reconciliation_required')
 
@@ -680,6 +685,9 @@ class OrderRepository:
         不改状态/价量/身份字段,终态不可复活。
         """
         try:
+            if not getattr(order, 'account_id', None):
+                logger.error('台账账户未知拒绝,防串改同order_id他账户行')
+                self.last_query_error = 'ledger_no_account'; return False
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
             pool_name = self._get_database_pool_name(order.asset_type)
@@ -688,20 +696,21 @@ class OrderRepository:
             for _k in self._LEDGER_KEYS:
                 if _k not in _incoming: continue
                 _v=_incoming[_k]
-                if _k in ('reserved_amount','reserved_released','reserved_settled'):
+                if _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty'):
                     if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v<0:
                         logger.error(f'台账金额坏值拒绝: {_k}={_v!r}'); self.last_query_error='ledger_bad_value'; return False
                 elif not isinstance(_v,bool):
                     logger.error(f'台账布尔坏值拒绝: {_k}={_v!r}'); self.last_query_error='ledger_bad_value'; return False
             for _attempt in range(3):
                 rows = db_service.fetch_all(
-                    "SELECT metadata, account_id FROM orders WHERE order_id = ?",
-                    [order.order_id], pool_name=pool_name)
+                    "SELECT metadata, account_id FROM orders WHERE order_id = ? AND account_id = ?",
+                    [order.order_id, order.account_id], pool_name=pool_name)
                 if not rows:
                     logger.error(f"台账metadata订单不存在: {order.order_id}")
                     return False
-                if getattr(order,'account_id',None) and rows[0].get('account_id') not in (None,order.account_id):
-                    logger.error('台账账户串号拒绝'); return False
+                if len(rows) > 1:
+                    logger.error('台账同账户同order_id多行歧义拒绝待对账')
+                    self.last_query_error = 'ledger_ambiguous_rows'; return False
                 _raw = rows[0].get('metadata')
                 try:
                     _old = json.loads(_raw) if isinstance(_raw, str) else (_raw or {})
@@ -718,7 +727,7 @@ class OrderRepository:
                 for _k in self._LEDGER_KEYS:
                     if _k in _incoming:
                         _v = _incoming[_k]
-                        if _attempt and _k in ('reserved_released', 'reserved_settled'):
+                        if _attempt and _k in ('reserved_released', 'reserved_settled', 'sell_settled_qty'):
                             _ov=_old.get(_k) or 0
                             if isinstance(_ov,bool) or not isinstance(_ov,(int,float)):
                                 logger.error('台账存量金额坏值拒绝待对账'); return False
@@ -727,12 +736,12 @@ class OrderRepository:
                     elif _k == 'persist_pending':
                         _merged.pop(_k, None)
                 _res = db_service.execute_query(
-                    "UPDATE orders SET metadata = ? WHERE order_id = ?"
+                    "UPDATE orders SET metadata = ? WHERE order_id = ? AND account_id = ?"
                     " AND COALESCE(metadata,'{}') = ?",
-                    [json.dumps(_merged, allow_nan=False), order.order_id,
+                    [json.dumps(_merged, allow_nan=False), order.order_id, order.account_id,
                      _raw if isinstance(_raw, str) else json.dumps(_old, allow_nan=False)],
                     pool_name=pool_name)
-                if self._affected_rows(_res) not in (0, None):
+                if self._affected_rows(_res) == 1:
                     order.metadata = _merged
                     self.cache.update(order)
                     return True
@@ -1138,8 +1147,8 @@ class OrderRepository:
         # 快照上界:开始时每池最大键,分页期间新插入旧时间戳单不漏/不串入
         bounds={}
         for pool in pools:
-            _b=db_service.fetch_all(f"SELECT create_time,order_id,account_id FROM orders WHERE {where} ORDER BY COALESCE(create_time,'') DESC, order_id DESC, COALESCE(account_id,'') DESC LIMIT 1", parameters, pool_name=pool)
-            bounds[pool]=(str(_b[0].get('create_time') or ''),str(_b[0].get('order_id')),str(_b[0].get('account_id') or '')) if _b else None
+            _b=db_service.fetch_all(f"SELECT create_time,order_id,account_id,rowid AS _rid FROM orders WHERE {where} ORDER BY COALESCE(create_time,'') DESC, order_id DESC, COALESCE(account_id,'') DESC, _rid DESC LIMIT 1", parameters, pool_name=pool)
+            bounds[pool]=(str(_b[0].get('create_time') or ''),str(_b[0].get('order_id')),str(_b[0].get('account_id') or ''),int(_b[0].get('_rid') or 0)) if _b else None
         done = set(); out = []
         while len(done) < len(pools):
             page = max(1, min(1000, (max_total-len(out))//max(1,len(pools))+1))
@@ -1151,23 +1160,25 @@ class OrderRepository:
                 if bnd is None:
                     done.add(pool); continue
                 _bcond = (" AND (COALESCE(create_time,'') < ? OR (COALESCE(create_time,'') = ? AND order_id < ?) "
-                          "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') <= ?))")
-                _bparams = [bnd[0], bnd[0], bnd[1], bnd[0], bnd[1], bnd[2]]
+                          "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') < ?) "
+                          "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') = ? AND rowid <= ?))")
+                _bparams = [bnd[0], bnd[0], bnd[1], bnd[0], bnd[1], bnd[2], bnd[0], bnd[1], bnd[2], bnd[3]]
                 if cur is None:
-                    sql = f"SELECT * FROM orders WHERE {where}{_bcond} ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC LIMIT ?"
+                    sql = f"SELECT *, rowid AS _rid FROM orders WHERE {where}{_bcond} ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC, _rid ASC LIMIT ?"
                     params = parameters + _bparams + [page]
                 else:
-                    sql = (f"SELECT * FROM orders WHERE {where}{_bcond} AND "
+                    sql = (f"SELECT *, rowid AS _rid FROM orders WHERE {where}{_bcond} AND "
                            "(COALESCE(create_time,'') > ? OR (COALESCE(create_time,'') = ? AND order_id > ?) "
-                           "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') > ?)) "
-                           "ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC LIMIT ?")
-                    params = parameters + _bparams + [cur[0], cur[0], cur[1], cur[0], cur[1], cur[2], page]
+                           "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') > ?) "
+                           "OR (COALESCE(create_time,'') = ? AND order_id = ? AND COALESCE(account_id,'') = ? AND rowid > ?)) "
+                           "ORDER BY COALESCE(create_time,'') ASC, order_id ASC, COALESCE(account_id,'') ASC, _rid ASC LIMIT ?")
+                    params = parameters + _bparams + [cur[0], cur[0], cur[1], cur[0], cur[1], cur[2], cur[0], cur[1], cur[2], cur[3], page]
                 rows = db_service.fetch_all(sql, params, pool_name=pool)
                 if len(rows) < page:
                     done.add(pool)
                 if rows:
                     last = rows[-1]
-                    cursors[pool] = (str(last.get('create_time') or ''), str(last.get('order_id')), str(last.get('account_id') or ''))
+                    cursors[pool] = (str(last.get('create_time') or ''), str(last.get('order_id')), str(last.get('account_id') or ''), int(last.get('_rid') or 0))
                     batch.extend(Order.from_dict(r) for r in rows)
             if not batch:
                 break
@@ -1282,10 +1293,16 @@ class OrderRepository:
     def _same_order_identity(a, b) -> bool:
         def _v(o,f):
             v=getattr(o,f,None); return getattr(v,'value',v)
-        for f in ('account_id','stock_code','order_quantity','user_id','strategy_id'):
+        for f in ('account_id','stock_code','order_quantity','user_id','strategy_id',
+                  'order_type','asset_type','order_category','contract_code','exchange'):
             if str(_v(a,f)) != str(_v(b,f)): return False
         try:
-            return abs(float(_v(a,'order_price') or 0)-float(_v(b,'order_price') or 0)) < 1e-9
+            if abs(float(_v(a,'order_price') or 0)-float(_v(b,'order_price') or 0)) >= 1e-9:
+                return False
+            _sa, _sb = _v(a,'stop_price'), _v(b,'stop_price')
+            if (_sa is None) != (_sb is None):
+                return False
+            return _sa is None or abs(float(_sa)-float(_sb)) < 1e-9
         except Exception:
             return False
 

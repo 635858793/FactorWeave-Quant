@@ -230,6 +230,8 @@ class Order:
             raise ValueError('partially_filled成交量须介于0与委托量之间')
         if _st in ('pending','submitted','rejected') and _fq != 0:
             raise ValueError(f'{_st}状态成交量须为0')
+        if _st in ('failed','expired') and _fq >= _oq:
+            raise ValueError(f'{_st}满量成交状态不一致')
         if _st == 'cancelled' and _fq >= _oq:
             raise ValueError('cancelled满量成交状态不一致')
         if _fq > 0 and not (data.get('filled_price') or 0) > 0:
@@ -256,6 +258,9 @@ class Order:
                 raise ValueError('tags JSON解析失败')
         if not isinstance(_tags, list) or not all(isinstance(t, str) for t in _tags):
             raise ValueError('tags须字符串列表')
+        for _k in ('order_id','strategy_id','stock_code'):
+            if not isinstance(data.get(_k), str) or not data[_k].strip():
+                raise ValueError(f'{_k}须非空字符串')
         if not str(data.get('account_id') or '').strip():
             raise ValueError('account_id缺失,拒绝编造default归属')
         if not str(data.get('asset_type') or '').strip():
@@ -327,7 +332,9 @@ class OrderRequest:
 
     def validate(self) -> bool:
         """验证订单请求:NaN/Inf/bool不得穿透比较闸门"""
-        if not (self.stock_code or '').strip():
+        if not isinstance(self.stock_code, str) or not self.stock_code.strip():
+            return False
+        if not isinstance(self.asset_type, AssetType) or not isinstance(self.order_type, OrderType) or not isinstance(self.order_category, OrderCategory):
             return False
         if isinstance(self.order_quantity, bool) or not isinstance(self.order_quantity, int) or self.order_quantity <= 0:
             return False

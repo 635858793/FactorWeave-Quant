@@ -30,6 +30,8 @@ class AccountRepository:
         self.event_bus = event_bus
         self.crypto_utils = get_crypto_utils()
         self.last_query_truncated = False
+        self.last_query_partial = False
+        self.last_query_error = None
         self._init_database_tables()
         logger.info("账户仓储初始化完成")
 
@@ -59,8 +61,9 @@ class AccountRepository:
         """DB提交后的通知发布:异常只记标记,不翻转已落盘操作的成败。"""
         try:
             receipt = self.event_bus.publish(event_name, **kwargs)
-            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
-                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            from core.bool_parsing import receipt_delivered as _rd
+            if not _rd(receipt):
+                self.last_publish_error = f"{event_name}: receipt={receipt!r}"
             elif receipt is False:
                 self.last_publish_error = f"{event_name}: publish_rejected"
             else:
@@ -420,10 +423,19 @@ class AccountRepository:
     def save_account(self, account: Account) -> bool:
         """保存账户:与加载校验对称,保存成功必须可重载"""
         try:
-            Account.from_dict(account.to_dict())
+            Account.from_dict(account.to_storage_dict())
         except Exception as _e:
             logger.error(f"账户保存校验失败拒绝落盘: {_e}")
             return False
+        _ut = getattr(account, 'update_time', None)
+        if _ut is not None:
+            try:
+                from datetime import timezone as _tz, timedelta as _td2
+                _now = datetime.now(_ut.tzinfo) if getattr(_ut,'tzinfo',None) else datetime.now()
+                if _ut > _now + _td2(seconds=300):
+                    logger.error('账户update_time未来戳拒绝落盘防CAS永久冻结'); return False
+            except Exception:
+                logger.error('账户update_time不可解析拒绝落盘'); return False
         for _f in ('balance', 'available_balance', 'frozen_balance', 'market_value', 'total_assets'):
             _v = getattr(account, _f, None)
             if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(_v)):
@@ -446,7 +458,13 @@ class AccountRepository:
                     if _new < _old: logger.error('陈旧账户拒绝覆盖'); return False
                 except Exception:
                     logger.error('账户更新时间不可解析拒绝覆盖'); return False
-            account_data = account.to_dict()
+            account_data = account.to_storage_dict()
+            _sim = account_data.get('ctp_use_simulation')
+            account_data['ctp_use_simulation'] = None if _sim is None else (1 if _sim else 0)
+            try:
+                db_service.execute_query("ALTER TABLE accounts ADD COLUMN ctp_use_simulation INTEGER", {}, pool_name="tradeaccount_sqlite")
+            except Exception:
+                pass
 
             # 加密敏感字段
             account_data = self.crypto_utils.encrypt_account_data(account_data)
@@ -455,7 +473,7 @@ class AccountRepository:
             if 'metadata' in account_data and isinstance(account_data['metadata'], dict):
                 account_data['metadata'] = json.dumps(account_data['metadata'], ensure_ascii=False, allow_nan=False)
 
-            _cols = ['account_id', 'account_name', 'account_type', 'status', 'balance', 'available_balance', 'frozen_balance', 'market_value', 'total_assets', 'profit_loss', 'profit_loss_ratio', 'create_time', 'update_time', 'user_id', 'trading_day', 'risk_level', 'margin_ratio', 'maintenance_margin', 'metadata', 'institution_name', 'institution_type', 'trading_interface_type', 'ctp_broker_id', 'ctp_investor_id', 'ctp_password', 'ctp_trade_front', 'ctp_quote_front', 'ctp_app_id', 'ctp_auth_code', 'ctp_product_info', 'xtp_account_id', 'xtp_password', 'xtp_server_address', 'xtp_client_id', 'xtp_software_key', 'xtp_md_ip', 'xtp_md_port', 'xtp_protocol', 'xtp_buffer_size', 'xtp_td_ip', 'xtp_td_port', 'binance_api_key', 'binance_secret_key', 'binance_rest_url', 'binance_ws_url', 'binance_futures_api_key', 'binance_futures_secret_key', 'binance_futures_rest_url', 'binance_futures_ws_url', 'okx_api_key', 'okx_secret_key', 'okx_passphrase', 'okx_rest_url', 'okx_ws_url', 'okx_futures_api_key', 'okx_futures_secret_key', 'okx_futures_passphrase', 'okx_futures_rest_url', 'okx_futures_ws_url', 'huobi_api_key', 'huobi_secret_key', 'huobi_rest_url', 'huobi_ws_url', 'huobi_futures_api_key', 'huobi_futures_secret_key', 'huobi_futures_rest_url', 'huobi_futures_ws_url', 'bitget_api_key', 'bitget_secret_key', 'bitget_passphrase', 'bitget_rest_url', 'bitget_ws_url', 'bybit_api_key', 'bybit_secret_key', 'bybit_rest_url', 'bybit_ws_url', 'miniqmt_account_id', 'miniqmt_password', 'miniqmt_ip', 'miniqmt_port', 'trading_interface']
+            _cols = ['account_id', 'account_name', 'account_type', 'status', 'balance', 'available_balance', 'frozen_balance', 'market_value', 'total_assets', 'profit_loss', 'profit_loss_ratio', 'create_time', 'update_time', 'user_id', 'trading_day', 'risk_level', 'margin_ratio', 'maintenance_margin', 'metadata', 'institution_name', 'institution_type', 'trading_interface_type', 'ctp_broker_id', 'ctp_investor_id', 'ctp_password', 'ctp_trade_front', 'ctp_quote_front', 'ctp_app_id', 'ctp_auth_code', 'ctp_product_info', 'xtp_account_id', 'xtp_password', 'xtp_server_address', 'xtp_client_id', 'xtp_software_key', 'xtp_md_ip', 'xtp_md_port', 'xtp_protocol', 'xtp_buffer_size', 'xtp_td_ip', 'xtp_td_port', 'binance_api_key', 'binance_secret_key', 'binance_rest_url', 'binance_ws_url', 'binance_futures_api_key', 'binance_futures_secret_key', 'binance_futures_rest_url', 'binance_futures_ws_url', 'okx_api_key', 'okx_secret_key', 'okx_passphrase', 'okx_rest_url', 'okx_ws_url', 'okx_futures_api_key', 'okx_futures_secret_key', 'okx_futures_passphrase', 'okx_futures_rest_url', 'okx_futures_ws_url', 'huobi_api_key', 'huobi_secret_key', 'huobi_rest_url', 'huobi_ws_url', 'huobi_futures_api_key', 'huobi_futures_secret_key', 'huobi_futures_rest_url', 'huobi_futures_ws_url', 'bitget_api_key', 'bitget_secret_key', 'bitget_passphrase', 'bitget_rest_url', 'bitget_ws_url', 'bybit_api_key', 'bybit_secret_key', 'bybit_rest_url', 'bybit_ws_url', 'miniqmt_account_id', 'miniqmt_password', 'miniqmt_ip', 'miniqmt_port', 'trading_interface', 'ctp_use_simulation']
 
             if _existing and str(_existing.get('user_id')) != str(account_data.get('user_id')):
                 logger.error('账户归属改写拒绝'); return False
@@ -494,6 +512,9 @@ class AccountRepository:
 
     def get_accounts(self, query: AccountQuery = None, raise_on_error: bool = False) -> List[Account]:
         """获取账户列表"""
+        self.last_query_partial = False
+        self.last_query_truncated = False
+        self.last_query_error = None
         try:
             db_service = self._get_database_service()
 
@@ -535,6 +556,8 @@ class AccountRepository:
                     logger.debug(f"get_accounts: loaded account {account.account_id}")
                 except Exception as e:
                     logger.error(f"Failed to create account from dict (row {i}): {e}, data keys: {list(r.keys()) if isinstance(r, dict) else type(r)}")
+                    self.last_query_error = f'account_parse_failed_row_{i}: {e}'
+                    self.last_query_partial = True  # 部分解析失败不冒充全量
                     if raise_on_error:
                         raise  # 解析失败静默丢账户=部分成功冒充全量,刷新路径必须传播
             logger.debug(f"get_accounts: returning {len(accounts)} accounts, account_ids: {[a.account_id for a in accounts]}")
@@ -587,6 +610,12 @@ class AccountRepository:
             if isinstance(position.quantity, bool) or not isinstance(position.quantity, int):
                 logger.error(f"持仓量非法拒绝落盘: {position.quantity!r}")
                 return False
+            _put = getattr(position, 'update_time', None)
+            if _put is not None:
+                from datetime import timedelta as _td3
+                _pnow = datetime.now(_put.tzinfo) if getattr(_put,'tzinfo',None) else datetime.now()
+                if _put > _pnow + _td3(seconds=300):
+                    logger.error('持仓update_time未来戳拒绝落盘'); return False
             Position.from_dict(position.to_dict())  # 保存/加载校验对称
             db_service = self._get_database_service()
             self._ensure_row_version(db_service, 'positions')
@@ -627,6 +656,9 @@ class AccountRepository:
 
     def get_positions(self, query: PositionQuery = None, raise_on_error: bool = False) -> List[Position]:
         """获取持仓列表"""
+        self.last_query_partial = False
+        self.last_query_truncated = False
+        self.last_query_error = None
         try:
             db_service = self._get_database_service()
 
