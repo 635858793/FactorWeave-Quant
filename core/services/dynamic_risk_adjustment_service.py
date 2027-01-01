@@ -293,7 +293,8 @@ class DynamicRiskAdjustmentEngine:
         返回 (False, []) 只表示未触发, 不得解读为已评估低风险"""
         _required = ('risk_score', 'volatility', 'historical_volatility')
         _missing = [k for k in _required
-                    if not (isinstance(market_conditions.get(k), (int, float))
+                    if isinstance(market_conditions.get(k), bool)
+                    or not (isinstance(market_conditions.get(k), (int, float))
                             and math.isfinite(market_conditions.get(k)))]
         self.last_evaluation = {'assessed': not _missing, 'missing_fields': _missing, 'error': None}
         try:
@@ -307,7 +308,9 @@ class DynamicRiskAdjustmentEngine:
                 # 检查冷却时间
                 if rule.last_triggered:
                     time_since_last = (current_time - rule.last_triggered).total_seconds()
-                    if time_since_last < rule.cooldown_period:
+                    if time_since_last < 0:
+                        rule.last_triggered = None  # 未来戳毒化清除,不永久抑制
+                    elif time_since_last < rule.cooldown_period:
                         continue
                 
                 # 检查触发条件
@@ -563,7 +566,8 @@ class DynamicRiskAdjustmentEngine:
         try:
             _keys = ('risk_score', 'volatility', 'drawdown',
                      'correlation_breakdown', 'liquidity_risk')
-            if any(not (isinstance(market_conditions.get(k), (int, float))
+            if any(isinstance(market_conditions.get(k), bool)
+                   or not (isinstance(market_conditions.get(k), (int, float))
                         and math.isfinite(market_conditions.get(k))) for k in _keys):
                 return []  # 缺字段不以 0/0.2 先验喂模型冒充实测特征
             features = [

@@ -72,11 +72,18 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
             }
         )
 
+    @staticmethod
+    def _receipt_ok(result) -> bool:
+        from core.bool_parsing import strict_bool
+        if isinstance(result, dict):
+            return 'success' in result and strict_bool(result.get('success'))
+        return strict_bool(result)
+
     def connect(self, **kwargs) -> bool:
         """连接数据源"""
         try:
             if hasattr(self.legacy_source, 'connect'):
-                result = self.legacy_source.connect()
+                result = self._receipt_ok(self.legacy_source.connect())
                 if result:
                     logger.info(f"传统数据源 {self.source_id} 连接成功")
                 else:
@@ -93,8 +100,11 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         """断开连接"""
         try:
             if hasattr(self.legacy_source, 'disconnect'):
-                result = self.legacy_source.disconnect()
-                logger.info(f"传统数据源 {self.source_id} 断开连接")
+                result = self._receipt_ok(self.legacy_source.disconnect())
+                if result:
+                    logger.info(f"传统数据源 {self.source_id} 断开连接")
+                else:
+                    logger.warning(f"传统数据源 {self.source_id} 断开未确认")
                 return result
             else:
                 logger.warning(f"传统数据源 {self.source_id} 无disconnect方法,断开未验证")
@@ -107,9 +117,10 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         """检查连接状态"""
         try:
             if hasattr(self.legacy_source, 'is_connected'):
-                return self.legacy_source.is_connected()
+                _v = self.legacy_source.is_connected()
+                return self._receipt_ok(_v) if isinstance(_v, dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_v)
             elif hasattr(self.legacy_source, '_running'):
-                return self.legacy_source._running
+                return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.legacy_source._running)
             else:
                 # 无连接检查方法:未知不假设连接
                 return False
@@ -255,18 +266,13 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         return ["SH", "SZ"]
 
     def validate_symbol(self, symbol: str, asset_type: AssetType = None) -> bool:
-        """验证交易代码是否有效"""
-        # 简单的A股代码验证
-        if len(symbol) == 6 and symbol.isdigit():
-            return True
-        return False
+        from core.symbol_identity import a_share_market_code
+        return a_share_market_code(symbol)[0] is not None
 
     def normalize_symbol(self, symbol: str, asset_type: AssetType = None) -> str:
-        """标准化交易代码"""
-        # 移除可能的市场前缀
-        if '.' in symbol:
-            symbol = symbol.split('.')[0]
-        return symbol.zfill(6)  # 确保6位数字
+        """标准化:身份校验后返裸码;冲突/未知返''不补零造票。"""
+        from core.symbol_identity import a_share_market_code
+        return a_share_market_code(symbol)[1]
 
     def get_config_schema(self) -> Dict[str, Any]:
         """获取配置模式"""

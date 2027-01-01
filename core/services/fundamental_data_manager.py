@@ -262,7 +262,8 @@ class FundamentalDataManager:
             try:
                 import copy as _cp3; raw_anno=_cp3.deepcopy(raw_anno)  # 迭代129: 不改写插件缓存活引用
                 _rs = raw_anno.get('symbol') or raw_anno.get('code')
-                if _rs and str(_rs).strip().upper().split('.')[0]!=str(symbol).strip().upper().split('.')[0]:
+                from core.symbol_identity import symbols_match as _sm
+                if _rs and not _sm(_rs, symbol):
                     logger.warning(f"公告symbol不符丢弃: {_rs} != {symbol}"); continue
                 raw_anno['symbol'] = symbol
                 raw_anno['source'] = plugin_id
@@ -373,7 +374,8 @@ class FundamentalDataManager:
             try:
                 import copy as _cp4; raw_rating=_cp4.deepcopy(raw_rating)  # 迭代129: 不改写插件缓存活引用
                 _rs = raw_rating.get('symbol') or raw_rating.get('code')
-                if _rs and str(_rs).strip().upper().split('.')[0]!=str(symbol).strip().upper().split('.')[0]:
+                from core.symbol_identity import symbols_match as _sm
+                if _rs and not _sm(_rs, symbol):
                     logger.warning(f"评级symbol不符丢弃: {_rs} != {symbol}"); continue
                 raw_rating['symbol'] = symbol
                 raw_rating['source'] = plugin_id

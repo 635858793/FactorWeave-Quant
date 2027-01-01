@@ -117,9 +117,11 @@ class PerformanceDataBridge:
 
         while self._running:
             try:
-                self._collect_system_metrics()
-                self._collect_application_metrics()
-                self._last_collection_time = datetime.now()
+                _ok_sys = self._collect_system_metrics()
+                _ok_app = self._collect_application_metrics()
+                # 两路皆失败不更新新鲜戳;须真bool True才算采集成功
+                if _ok_sys is True or _ok_app is True:
+                    self._last_collection_time = datetime.now()
 
                 time.sleep(self.collection_interval)
 
@@ -148,11 +150,12 @@ class PerformanceDataBridge:
                 disk = psutil.disk_usage('/')
             disk_percent = (disk.used / disk.total) * 100
             self.deep_analysis_service.record_metric("disk_usage", disk_percent, "system")
+            return True
 
         except ImportError:
-            self.deep_analysis_service.record_metric("cpu_usage", 0.0, "system")
-            self.deep_analysis_service.record_metric("memory_usage", 0.0, "system")
-            self.deep_analysis_service.record_metric("disk_usage", 0.0, "system")
+            # iter169: 无 psutil 不编造 0.0 指标
+            logger.warning("psutil 不可用, 系统指标未评估不记录")
+            return False
 
         except Exception as e:
             try:
@@ -160,53 +163,48 @@ class PerformanceDataBridge:
             except Exception:
                 # 如果logger.error也失败，使用最基本的记录方式
                 logger.info("收集系统指标时发生错误")
+            return False
 
     def _collect_application_metrics(self):
-        """收集应用指标"""
+        """收集应用指标;任一路真采集到并记录才返True,两路皆无/失败返False"""
+        _collected = False
         try:
-            # 从统一性能监控器获取数据
             from core.performance.unified_monitor import get_performance_monitor
-
             monitor = get_performance_monitor()
             if monitor and hasattr(monitor, 'stats') and monitor.stats:
                 for name, stats in monitor.stats.items():
                     if hasattr(stats, 'avg_time') and stats.avg_time > 0:
                         self.deep_analysis_service.record_operation_timing(
-                            name,
-                            stats.avg_time
-                        )
-
-                logger.debug(f"应用指标收集完成: {len(monitor.stats)} 个操作")
-
+                            name, stats.avg_time)
+                        _collected = True
+                if _collected:
+                    logger.debug(f"应用指标收集完成: {len(monitor.stats)} 个操作")
         except Exception as e:
             logger.debug(f"收集应用指标时出现问题: {str(e)}")
-
         try:
-            # 从应用指标服务获取数据
             from core.containers import get_service_container
             from core.metrics.app_metrics_service import ApplicationMetricsService
-
             container = get_service_container()
             if container:
                 try:
                     app_metrics = container.resolve(ApplicationMetricsService)
                     metrics = app_metrics.get_metrics()
-
-                    for name, metric_data in metrics.items():
-                        avg_duration = metric_data.get('avg_duration', 0)
-                        if avg_duration > 0:
-                            self.deep_analysis_service.record_operation_timing(
-                                name,
-                                avg_duration
-                            )
-
-                    logger.debug(f"应用服务指标收集完成: {len(metrics)} 个操作")
-
+                    if isinstance(metrics, dict):
+                        for name, metric_data in metrics.items():
+                            if not isinstance(metric_data, dict):
+                                continue
+                            avg_duration = metric_data.get('avg_duration', 0)
+                            if isinstance(avg_duration, (int, float)) and not isinstance(avg_duration, bool) and avg_duration > 0:
+                                self.deep_analysis_service.record_operation_timing(
+                                    name, avg_duration)
+                                _collected = True
+                        if _collected:
+                            logger.debug(f"应用服务指标收集完成: {len(metrics)} 个操作")
                 except Exception as e:
                     logger.debug(f"应用指标服务不可用: {str(e)}")
-
         except Exception as e:
             logger.debug(f"收集应用服务指标时出现问题: {str(e)}")
+        return _collected is True
 
     def get_status(self) -> Dict[str, Any]:
         """获取桥接器状态"""
@@ -238,7 +236,8 @@ def initialize_performance_bridge(auto_start: bool = True) -> PerformanceDataBri
     """初始化性能数据桥接器"""
     bridge = get_performance_bridge()
 
-    if auto_start:
+    from core.bool_parsing import strict_bool as _sb_bridge
+    if _sb_bridge(auto_start):
         bridge.start_active_collection()
 
     logger.info("性能数据桥接器初始化完成")

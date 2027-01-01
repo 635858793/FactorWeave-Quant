@@ -626,10 +626,10 @@ class DatabaseService(BaseService):
         logger.info("DatabaseService initialized for architecture simplification")
 
     def initialize(self) -> None:
-        """
-        初始化数据库服务（公开方法，供服务容器调用）
-        """
+        if getattr(self,'_initialized',False) and not getattr(self,'_disposed',False):
+            return
         self._do_initialize()
+        self._initialized=True; self._disposed=False
 
     def _do_initialize(self) -> None:
         """执行具体的初始化逻辑"""
@@ -772,9 +772,10 @@ class DatabaseService(BaseService):
         """启动后台任务"""
         try:
             # 启动检查点任务
-            if not hasattr(self, '_data_executor') or self._data_executor is None:
+            if not hasattr(self, '_data_executor') or self._data_executor is None or getattr(self._data_executor,'_shutdown',False):
                 self._data_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='SvcBg')
-            if True:
+            if not getattr(self,'_bg_started',False):
+                self._bg_started=True
                 self._data_executor.submit(self._checkpoint_loop)
 
                 # 启动备份任务
@@ -786,7 +787,7 @@ class DatabaseService(BaseService):
             logger.info("✓ Background tasks started")
 
         except Exception as e:
-            logger.error(f"Failed to start background tasks: {e}")
+            self._bg_started=False; logger.error(f"Failed to start background tasks: {e}"); raise
 
     def _validate_database_connections(self) -> None:
         """验证数据库连接"""
@@ -1084,13 +1085,9 @@ class DatabaseService(BaseService):
 
                 with self._query_lock:
                     self._query_metrics[query_id] = query_metrics
-                while len(self._query_metrics) > 1000:
-                    self._query_metrics.pop(next(iter(self._query_metrics)))
                     while len(self._query_metrics) > 1000:
                         self._query_metrics.pop(next(iter(self._query_metrics)))
                     self._metrics.successful_queries += 1
-
-                    # 更新平均查询时间
                     total_time = (self._metrics.avg_query_time * (self._metrics.successful_queries - 1) +
                                   execution_time)
                     self._metrics.avg_query_time = total_time / self._metrics.successful_queries
@@ -1690,6 +1687,9 @@ class DatabaseService(BaseService):
         try:
             logger.info("Disposing DatabaseService resources...")
 
+            _ex=getattr(self,'_data_executor',None)
+            if _ex is not None: _ex.shutdown(wait=True)
+            self._bg_started=False
             _errors=[]
             for pool_name, pool in list(self._connection_pools.items()):
                 for connection in list(pool):
@@ -1707,6 +1707,7 @@ class DatabaseService(BaseService):
             self._active_transactions.clear()
             self._transaction_connections.clear()
 
+            self._bg_started=False
             logger.info("DatabaseService disposed successfully")
 
         except Exception as e:
@@ -2915,16 +2916,8 @@ class DatabaseService(BaseService):
             logger.debug(f"返回策略: {strategy['name']} (ID: {strategy['id']}, status: {strategy['status']}, is_active: {strategy['is_active']})")
             return strategy
         
-        # 如果找不到策略，且传入的是策略类型，则尝试创建默认策略
         if len(strategy_identifier) != 36:
-            logger.warning(f"未找到策略类型 '{strategy_identifier}' 的活跃策略，尝试创建默认策略")
-            try:
-                default_strategy = self._create_and_save_default_strategy(strategy_identifier)
-                if default_strategy:
-                    logger.info(f"成功创建默认策略: {default_strategy['name']} (ID: {default_strategy['id']})")
-                    return default_strategy
-            except Exception as e:
-                logger.error(f"创建默认策略失败: {e}")
+            logger.warning(f"未找到策略类型 '{strategy_identifier}' 的活跃策略(本服务不自动创建默认策略)")
         else:
             logger.warning(f"未找到策略ID '{strategy_identifier}'")
         
@@ -2993,21 +2986,24 @@ class DatabaseService(BaseService):
         logger.info(f"Updated AI strategy: {strategy_id}")
         return True
 
-    def get_all_ai_strategies(self) -> List[Dict[str, Any]]:
+    def get_all_ai_strategies(self, limit: int = 1000) -> List[Dict[str, Any]]:
         """
         获取所有AI选股策略
         
         Returns:
             策略列表
         """
+        from core.limit_validation import validate_limit as _vl
+        limit = _vl(limit, max_limit=10000)
         sql = """
-        SELECT * FROM ai_strategies 
+        SELECT * FROM ai_strategies
         WHERE is_active = TRUE
         ORDER BY created_at DESC
+        LIMIT ?
         """
-        
+
         with self.get_connection("analytics_duckdb") as conn:
-            results = conn.execute(sql)
+            results = conn.execute(sql, (limit,))
             
         strategies = []
         if results:
@@ -3911,7 +3907,8 @@ class DatabaseService(BaseService):
         Returns:
             连接池列表，如果连接池不存在则返回 None
         """
-        return self._connection_pools.get(pool_name)
+        _pool=self._connection_pools.get(pool_name)
+        return list(_pool) if _pool is not None else None
 
     def _create_orders_table(self, pool_name: str) -> None:
         """创建订单表"""
@@ -4075,7 +4072,7 @@ class DatabaseService(BaseService):
             logger.error(f"获取策略信息失败: {e}")
             return None
 
-    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None, limit: int = 1000) -> Optional[List[Dict[str, Any]]]:
+    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None, limit: int = 1000, name: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         """
         列出策略
 
@@ -4095,6 +4092,9 @@ class DatabaseService(BaseService):
             if strategy_type:
                 sql += " AND strategy_type = ?"
                 params.append(strategy_type)
+            if name is not None:
+                sql += " AND name = ?"
+                params.append(name)
 
             if is_active is not None:
                 sql += " AND is_active = ?"
@@ -4292,7 +4292,6 @@ class DatabaseService(BaseService):
             return False
 
     def get_execution_history(self, strategy_id: int, limit: int = 100) -> List[Dict[str, Any]]:
-        limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         """
         获取策略执行历史
 
@@ -4304,6 +4303,9 @@ class DatabaseService(BaseService):
             执行历史列表
         """
         try:
+            if isinstance(strategy_id, bool) or not isinstance(strategy_id, int):
+                raise ValueError('strategy_id须整数ID,传策略名恒空/数字名串号拒绝')
+            limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit, allow_zero=False, max_limit=5000)
             sql = """
             SELECT * FROM strategy_executions
             WHERE strategy_id = ?
@@ -4327,7 +4329,7 @@ class DatabaseService(BaseService):
                     'execution_duration': result[5],
                     'success': result[6],
                     'error_message': result[7],
-                    'performance_metrics': json.loads(result[8]) if result[8] else {}
+                    'performance_metrics': self._safe_json_parse(result[8]) if result[8] else {}
                 })
 
             self.last_execution_history_error = None

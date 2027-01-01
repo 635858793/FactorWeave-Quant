@@ -33,20 +33,55 @@ from ..strategy.lifecycle_manager import StrategyLifecycleManager, LifecycleStag
 
 
 def _inner_result_status(result):
-    """内层失败不得计COMPLETED满足依赖"""
-    if result is False:
+    """内层失败不得计COMPLETED:strict判定,生成器/协程未执行判failed。"""
+    import inspect as _inspect
+    from core.bool_parsing import strict_bool as _sb
+    if _inspect.isgenerator(result) or _inspect.iscoroutine(result) or _inspect.isasyncgen(result):
+        try:
+            result.close()
+        except Exception:
+            pass
+        return 'failed'  # 未await/未迭代的惰性对象不是完成回执
+    if result is False or result is None:
         return 'failed'
-    if result is None or result == "" or (result == 0 and not isinstance(result, bool)):
-        return 'failed'  # 空回执不得计COMPLETED满足依赖(与task_scheduler对齐)
+    if isinstance(result, bool):
+        return None if result else 'failed'
+    if isinstance(result, (int, float)):
+        return 'failed' if (result == 0 or result != result or abs(result) == float('inf')) else None
+    if isinstance(result, str):
+        return 'failed' if result.strip().lower() in ('', 'false', '0', 'failed', 'error', 'degraded', 'partial', 'cancelled') else None
+    if isinstance(result, (list, tuple, set, frozenset, bytes)):
+        return 'failed' if len(result) == 0 else None
     if isinstance(result, dict):
-        if result.get('success') is False:
+        if not result:
             return 'failed'
-        _st = str(result.get('status', '')).lower()
+        for _k in ('success', 'ok', 'succeeded', 'passed'):
+            if _k in result and not _sb(result.get(_k)):
+                return 'failed'
+        if result.get('error') or result.get('errors') or result.get('exception'):
+            return 'failed'
+        if _sb(result.get('degraded')) or _sb(result.get('partial')):
+            return 'failed'
+        _st = str(result.get('status', '')).strip().lower()
         if _st in ('failed', 'error', 'partial', 'degraded', 'not_implemented',
-                   'unknown', 'pending', 'running'):
+                   'unknown', 'pending', 'running', 'false'):
             return 'failed'
         if _st == 'cancelled':
             return 'cancelled'
+        return None
+    # 鸭子对象回执
+    for _k in ('success', 'ok'):
+        if hasattr(result, _k) and not _sb(getattr(result, _k)):
+            return 'failed'
+    if getattr(result, 'error', None) or getattr(result, 'errors', None):
+        return 'failed'
+    if _sb(getattr(result, 'degraded', False)):
+        return 'failed'
+    _st = str(getattr(result, 'status', '') or '').strip().lower()
+    if _st in ('failed', 'error', 'partial', 'degraded', 'unknown', 'pending', 'running'):
+        return 'failed'
+    if _st == 'cancelled':
+        return 'cancelled'
     return None
 
 
@@ -621,7 +656,8 @@ class LifecycleService(BaseService):
         managed_service.state = ServiceLifecycleState.ERROR
 
         # 自动重启（如果启用）
-        if (managed_service.auto_restart and
+        from core.bool_parsing import strict_bool as _sb2
+        if (_sb2(managed_service.auto_restart, default=False) and
                 managed_service.restart_attempts < managed_service.max_restart_attempts):
 
             self._restart_service(service_name)
@@ -681,6 +717,11 @@ class LifecycleService(BaseService):
             **metadata: 额外的元数据
         """
         service_name = service_type.__name__
+        from core.bool_parsing import strict_bool as _sb
+        auto_restart = _sb(auto_restart, default=False)
+        if getattr(self,'_disposed',False) or self._shutdown_event.is_set():
+            logger.error('LifecycleService已dispose,拒绝注册复活')
+            return False
 
         with self._services_lock:
             if service_name in self._managed_services:
@@ -721,6 +762,9 @@ class LifecycleService(BaseService):
 
     def _start_service(self, service_name: str) -> bool:
         """内部启动服务方法"""
+        if getattr(self,'_disposed',False) or self._shutdown_event.is_set():
+            logger.error(f'LifecycleService已dispose,拒绝启动复活: {service_name}')
+            return False
         managed_service = self._managed_services.get(service_name)
         if not managed_service:
             logger.error(f"Service {service_name} not registered")

@@ -123,12 +123,12 @@ class DividendDataService(BaseService):
                 oldest = min(self._memory_cache_time, key=self._memory_cache_time.get)
                 del self._memory_cache[oldest]
                 del self._memory_cache_time[oldest]
-            self._memory_cache[symbol] = list(events)
+            import copy as _c; self._memory_cache[symbol] = _c.deepcopy(list(events))
             self._memory_cache_time[symbol] = time.time()
         for _tbl in (self._errors, self._incomplete):
             while len(_tbl) > 2000:
                 _tbl.pop(next(iter(_tbl)))
-        return list(events)
+        import copy as _c; return _c.deepcopy(list(events))
     
     def _fetch_dividend_data(self, symbol: str) -> List[DividendEvent]:
         """按symbol记录错误/不完整,不用实例级last_error跨股清错"""
@@ -149,10 +149,9 @@ class DividendDataService(BaseService):
 
     @staticmethod
     def _normalize_symbol(symbol):
-        sym = str(symbol).strip().lower()
-        for _p in ('sh','sz','bj'):
-            if sym.startswith(_p) and sym[2:].isdigit(): sym=sym[2:]; break
-        return sym.split('.')[0]
+        from core.symbol_identity import a_share_market_code
+        _m,_c=a_share_market_code(symbol)
+        return _c  # 冲突/未知返'',不拿个股分红冒充指数
 
     def _symbol_error(self, symbol):
         sym = self._normalize_symbol(symbol)
@@ -162,7 +161,9 @@ class DividendDataService(BaseService):
         """返回(events, incomplete_reason);接口失败抛错不吞"""
         events = []; bad_rows = 0
         try:
-            symbol_clean = symbol.split('.')[0] if '.' in symbol else symbol
+            symbol_clean = self._normalize_symbol(symbol)
+            if not symbol_clean:
+                raise ValueError(f"分红标的身份冲突/未知拒绝: {symbol!r}")
             
             df = self._akshare.stock_dividend_cnftp(symbol=symbol_clean)
             
@@ -299,7 +300,9 @@ class DividendDataService(BaseService):
         Args:
             symbol: 股票代码，如果为None则清除所有缓存
         """
-        if symbol:
+        if symbol is not None and (not isinstance(symbol,str) or not symbol.strip()):
+            raise ValueError('symbol须非空字符串或None(全清)')
+        if symbol is not None:
             symbol = self._normalize_symbol(symbol)  # 与get同口径,否则sh600519删不掉600519
             self._memory_cache.pop(symbol, None)
             self._memory_cache_time.pop(symbol, None)

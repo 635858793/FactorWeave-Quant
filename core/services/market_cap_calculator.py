@@ -31,9 +31,12 @@ class MarketCapResult:
             alternative_value: 替代指标值
             unit: 单位（CNY/USD等）
         """
-        self.market_cap = market_cap
-        self.alternative_metric = alternative_metric
-        self.alternative_value = alternative_value
+        def _fin(_v):
+            return float(_v) if (isinstance(_v,(int,float)) and not isinstance(_v,bool)
+                                  and math.isfinite(float(_v)) and float(_v)>=0) else None
+        self.market_cap = _fin(market_cap)
+        self.alternative_value = _fin(alternative_value)
+        self.alternative_metric = alternative_metric if self.alternative_value is not None else None
         self.unit = unit
     
     def to_dict(self) -> Dict[str, Any]:
@@ -42,9 +45,11 @@ class MarketCapResult:
         if self.market_cap is not None:
             result['market_cap'] = self.market_cap
             result['metric_type'] = 'market_cap'
-        else:
+        elif self.alternative_metric:
             result['metric_type'] = self.alternative_metric
             result[self.alternative_metric] = self.alternative_value
+        else:
+            result['metric_type'] = None; result['assessed'] = False
         return result
     
     def __repr__(self) -> str:
@@ -396,7 +401,7 @@ class MarketCapCalculatorFactory:
         """
         asset_type_str = asset_type.value if isinstance(asset_type, AssetType) else str(asset_type)
         
-        if 'stock' in asset_type_str:
+        if asset_type_str in ('stock','stock_a','stock_b','stock_h','stock_us','stock_hk'):
             return self._calculators['stock']
         elif asset_type_str == 'crypto':
             return self._calculators['crypto']
@@ -412,7 +417,13 @@ class MarketCapCalculatorFactory:
             logger.warning(f"未知的资产类型: {asset_type_str}，使用默认计算器")
             return self._calculators['default']
     
-    def register_calculator(self, key: str, calculator: MarketCapCalculator):
+    def register_calculator(self, key: str, calculator: MarketCapCalculator, allow_replace: bool = False):
+        if not isinstance(calculator, MarketCapCalculator):
+            raise TypeError("calculator须为MarketCapCalculator")
+        if key in self._calculators and not allow_replace:
+            raise ValueError(f"计算器已存在拒绝静默覆盖: {key}")
+        if len(self._calculators) >= 128 and key not in self._calculators:
+            raise ValueError("计算器注册超上限")
         """
         注册自定义计算器
         

@@ -81,16 +81,23 @@ class GPUAccelerationConfig:
         _bool_fields = ('enabled','auto_detect','enable_profiling','auto_fallback_on_error')
         _kw = {}
         import math as _math
+        if config_dict is not None and not isinstance(config_dict,dict):
+            raise ValueError('GPU配置须dict')
         for k, v in (config_dict or {}).items():
-            if not hasattr(cls, k):
-                continue
+            if k not in ('enabled','auto_detect','preferred_backend','memory_limit_mb','enable_profiling','auto_fallback_on_error','cpu_threads'):
+                raise ValueError(f'未知GPU配置键拒绝假应用: {k}')
             if k in _bool_fields:
-                _kw[k] = _sb(v)
-            elif k in ('memory_limit_mb', 'cpu_threads', 'max_batch_size', 'timeout_seconds'):
-                if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v) or v <= 0:
-                    continue  # 非法数值不放行,保留默认
-                _kw[k] = int(v)
-            else:
+                from core.bool_parsing import is_valid_bool_value as _ivb
+                if not _ivb(v):
+                    raise ValueError(f'{k} 须合法 bool 值,拒绝歧义值: {v!r}')
+                _kw[k] = _sb(v)  # "false" strict 解析为 False,不真值复活
+            elif k in ('memory_limit_mb', 'cpu_threads'):
+                if isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v>1048576:
+                    raise ValueError(f'{k}须正整数,拒绝截断/静默默认')
+                _kw[k] = v
+            elif k=='preferred_backend':
+                if v not in ('auto','cuda','rocm','mps','cpu'):
+                    raise ValueError(f'preferred_backend非法: {v!r}')
                 _kw[k] = v
         return cls(**_kw)
     
@@ -438,15 +445,28 @@ class GPUAccelerationManager(BaseService):
                 raise
     
     def update_config(self, config: Union[Dict[str, Any], GPUAccelerationConfig]) -> None:
-        """更新配置"""
+        """更新配置:dict/配置对象/鸭子对象统一走 from_dict strict 校验,
+        enabled="false" 不得直赋真值;_config=None 时诚实报错不裸 TypeError。"""
         with self._lock:
+            from dataclasses import asdict as _asdict
+            _fields = ('enabled', 'auto_detect', 'preferred_backend', 'memory_limit_mb',
+                       'enable_profiling', 'auto_fallback_on_error', 'cpu_threads')
             if isinstance(config, dict):
-                # 迭代101: 合并现有配置, 且重初始化不得从文件重载覆盖刚更新值
-                from dataclasses import asdict as _asdict
+                if self._config is None:
+                    raise RuntimeError('GPU配置未初始化(_config=None),无法合并更新,请先 initialize/load')
+                # 合并现有配置, 且重初始化不得从文件重载覆盖刚更新值
                 _merged = {**_asdict(self._config), **config}
                 self._config = GPUAccelerationConfig.from_dict(_merged)
+            elif isinstance(config, GPUAccelerationConfig):
+                # 配置对象字段同样 strict 复核(enabled 可能被直赋 "false")
+                self._config = GPUAccelerationConfig.from_dict(_asdict(config))
+            elif config is not None and any(hasattr(config, _f) for _f in _fields):
+                _duck = {_f: getattr(config, _f) for _f in _fields if hasattr(config, _f)}
+                if self._config is not None:
+                    _duck = {**_asdict(self._config), **_duck}
+                self._config = GPUAccelerationConfig.from_dict(_duck)
             else:
-                self._config = config
+                raise ValueError(f'GPU配置须 dict/GPUAccelerationConfig/带配置字段对象: {type(config).__name__}')
             self._config_explicit = True
             if self._initialized:
                 self.dispose()

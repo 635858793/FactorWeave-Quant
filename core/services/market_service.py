@@ -376,15 +376,24 @@ class MarketService(BaseService):
                                 continue
                             
                             industry_code = stock_data.get('industry_code', None)
+                            _mkt_suffix = {'SHANGHAI':'SH','SHENZHEN':'SZ','BEIJING':'BJ'}.get(market.name, market.value)
+                            _canon = code if '.' in str(code) else f"{code}.{_mkt_suffix}"
+                            from core.bool_parsing import strict_bool as _sb_act
+                            _act_raw = stock_data.get('is_active', stock_data.get('active', None))
+                            if _act_raw is None and stock_data.get('status') is not None:
+                                _act_raw = str(stock_data.get('status')).lower() in ('active','trading','listed','1','true')
+                            if _act_raw is None and stock_data.get('delisting_date'):
+                                _act_raw = False
                             stock = StockInfo(
-                                symbol=code,
+                                symbol=_canon,
+                                is_active=_sb_act(_act_raw) if _act_raw is not None else False,
                                 name=name,
                                 market=market,
                                 stock_type=StockType.STOCK,
                                 industry_code=industry_code,
                                 industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
                             )
-                            _new_stocks[code] = stock
+                            _new_stocks[_canon] = stock
                             
                             pass  # 行业映射在整表替换时统一重建,防幽灵键
                         
@@ -395,7 +404,7 @@ class MarketService(BaseService):
                                 if _s.industry_code:
                                     self._industry_stocks[_s.industry_code].add(_c)
                             self._market_metrics.total_stocks = len(self._stocks)
-                            self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
+                            self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', False) is True)
                         logger.info(f"真实数据路径: 加载 {len(_new_stocks)} 只股票成功")
                         return
                 
@@ -422,10 +431,22 @@ class MarketService(BaseService):
 
     # 股票信息接口
 
+    def _resolve_key(self, symbol):
+        """规范键解析:精确命中优先;裸码仅唯一匹配才解析,同码多市场歧义返回None。"""
+        if not isinstance(symbol, str) or not symbol.strip():
+            return None
+        s = symbol.strip().upper()
+        if s in self._stocks:
+            return s
+        from core.symbol_identity import symbols_match as _sm
+        _hits = [k for k in self._stocks if _sm(k, s)]
+        return _hits[0] if len(_hits) == 1 else None
+
     def get_stock_info(self, symbol: str) -> Optional[StockInfo]:
         """获取股票信息"""
         with self._stock_lock:
-            stock = self._stocks.get(symbol)
+            _k = self._resolve_key(symbol)
+            stock = self._stocks.get(_k) if _k else None
             if stock:
                 self._market_metrics.cache_hits += 1
             else:
@@ -480,13 +501,16 @@ class MarketService(BaseService):
             import copy as _c; stock=_c.deepcopy(stock)
             from core.bool_parsing import strict_bool as _sb
             stock.is_active=_sb(stock.is_active); stock.is_favorite=_sb(stock.is_favorite)
+            if '.' not in str(stock.symbol) and getattr(stock,'market',None) is not None:
+                _suf={'SHANGHAI':'SH','SHENZHEN':'SZ','BEIJING':'BJ'}.get(stock.market.name, getattr(stock.market,'value',''))
+                if _suf: stock.symbol=f"{stock.symbol}.{_suf}"
             with self._stock_lock:
                 _old=self._stocks.get(stock.symbol)
                 if _old is not None and _old.industry_code:
                     self._industry_stocks[_old.industry_code].discard(stock.symbol)
                 self._stocks[stock.symbol] = stock
                 self._market_metrics.total_stocks = len(self._stocks)
-                self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
+                self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', False) is True)
 
                 # 更新行业股票映射
                 if stock.industry_code:
@@ -503,9 +527,9 @@ class MarketService(BaseService):
         """更新股票信息"""
         try:
             with self._stock_lock:
-                if symbol not in self._stocks:
+                symbol = self._resolve_key(symbol)
+                if symbol is None:
                     return False
-
                 stock = self._stocks[symbol]
                 _allowed={'name','industry_code','industry_name','sector','listing_date','delisting_date','is_active','is_favorite','market_cap','circulating_shares','total_shares','pe_ratio','pb_ratio','dividend_yield','metadata'}
                 _unknown=set(kwargs)-_allowed
@@ -621,20 +645,26 @@ class MarketService(BaseService):
     def update_quote(self, quote: MarketQuote) -> bool:
         """更新实时行情"""
         try:
-            # 非有限价/旧盖新拒绝
+            # 非有限价/旧盖新拒绝;bool/空身份/无时间戳/NaN涨跌幅拒绝
+            if not isinstance(getattr(quote,'symbol',None), str) or not quote.symbol.strip():
+                return False
+            if isinstance(quote.current_price, bool) or quote.timestamp is None:
+                return False
             try:
                 _p = float(quote.current_price)
+                _cp = float(quote.change_percent) if quote.change_percent is not None else None
             except (TypeError, ValueError):
                 return False
             import math as _m
-            if not _m.isfinite(_p) or _p <= 0:
+            if isinstance(quote.change_percent, bool) or not _m.isfinite(_p) or _p <= 0 \
+                    or (_cp is not None and not _m.isfinite(_cp)):
                 return False
             from datetime import timedelta as _td
             if quote.timestamp and quote.timestamp > datetime.now(quote.timestamp.tzinfo) + _td(seconds=60):
                 return False  # 未来行情拒绝
             with self._quote_lock:
                 _old = self._quotes.get(quote.symbol)
-                if _old is not None and quote.timestamp and _old.timestamp and quote.timestamp < _old.timestamp:
+                if _old is not None and _old.timestamp and quote.timestamp < _old.timestamp:
                     return False
                 import copy as _copy
                 self._quotes[quote.symbol] = _copy.deepcopy(quote)  # 活引用毒化隔离
@@ -863,18 +893,27 @@ class MarketService(BaseService):
                                 continue
                             
                             industry_code = stock_data.get('industry_code', None)
+                            _mkt_suffix = {'SHANGHAI':'SH','SHENZHEN':'SZ','BEIJING':'BJ'}.get(market.name, market.value)
+                            _canon = code if '.' in str(code) else f"{code}.{_mkt_suffix}"
+                            from core.bool_parsing import strict_bool as _sb_act
+                            _act_raw = stock_data.get('is_active', stock_data.get('active', None))
+                            if _act_raw is None and stock_data.get('status') is not None:
+                                _act_raw = str(stock_data.get('status')).lower() in ('active','trading','listed','1','true')
+                            if _act_raw is None and stock_data.get('delisting_date'):
+                                _act_raw = False
                             stock = StockInfo(
-                                symbol=code,
+                                symbol=_canon,
+                                is_active=_sb_act(_act_raw) if _act_raw is not None else False,
                                 name=name,
                                 market=market,
                                 stock_type=StockType.STOCK,
                                 industry_code=industry_code,
                                 industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
                             )
-                            _new_stocks[code] = stock
+                            _new_stocks[_canon] = stock
                             
                             if industry_code:
-                                _new_industry.setdefault(industry_code, set()).add(code)
+                                _new_industry.setdefault(industry_code, set()).add(_canon)
                     
                     if not _new_stocks:
                         return False
@@ -884,7 +923,7 @@ class MarketService(BaseService):
                     self._market_metrics.last_update = datetime.now()
                     self._market_metrics.data_refresh_count += 1
                     self._market_metrics.total_stocks = len(self._stocks)
-                    self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
+                    self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', False) is True)
                     logger.info(f"真实数据路径: 市场数据刷新完成, 共 {len(self._stocks)} 只股票")
                     return True
                 

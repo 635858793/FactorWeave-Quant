@@ -412,8 +412,11 @@ class EnhancedDataQualityMonitor:
             if pd.isna(latest_time):
                 return 0.0
 
+            _ts_all = pd.to_datetime(data[timestamp_col], errors='coerce')
+            if _ts_all.isna().any():
+                return None
             delay_minutes = (current_time - latest_time).total_seconds() / 60
-            if delay_minutes < -1:  # 未来时间戳=陈旧/时钟异常未知,不给满分
+            if delay_minutes < 0:  # 未来时间戳未知,不给满分
                 return None
 
             # 根据数据类型设置不同的延迟容忍度
@@ -424,8 +427,9 @@ class EnhancedDataQualityMonitor:
             else:
                 max_delay = 1440  # 其他数据最多延迟1天
 
-            timeliness = max(0.0, 1.0 - (delay_minutes / max_delay))
-            return min(1.0, timeliness)
+            _delays = (current_time - _ts_all).dt.total_seconds() / 60.0
+            _per_row = (1.0 - (_delays / max_delay)).clip(lower=0.0, upper=1.0)
+            return float(_per_row.mean())  # 批量陈旧不被最新一行掩盖
 
         except Exception as e:
             logger.error(f"计算及时性分数失败: {e}")
@@ -524,11 +528,10 @@ class EnhancedDataQualityMonitor:
                     ).sum()
                     invalid_count += invalid_ohlc
 
-            _known_type = data_type in ['stock_list', 'realtime_quote', 'kline_data']
-            _has_cols = any(c in data.columns for c in
-                            ['symbol', 'price', 'open', 'high', 'low', 'close', 'volume'])
-            if not _known_type or not _has_cols:
-                return None  # 未知类型/无可查列,有效性未知
+            _req={'stock_list':{'symbol','price'},'realtime_quote':{'symbol','price'},
+                  'kline_data':{'open','high','low','close','volume'}}.get(data_type)
+            if _req is None or not _req.issubset(set(data.columns)):
+                return None  # 缺必需列有效性未知,不给满分
             validity_score = 1.0 - (invalid_count / total_count) if total_count > 0 else 0.0
             return max(0.0, min(1.0, validity_score))
 
@@ -585,7 +588,7 @@ class EnhancedDataQualityMonitor:
             weighted_sum = sum(v * weights[d] for d, v in known.items()) / coverage
             if weighted_sum!=weighted_sum or abs(weighted_sum)==float('inf'):
                 return 0.0
-            return max(0.0, min(1.0, weighted_sum))
+            return max(0.0, min(1.0, weighted_sum * coverage))  # 未知维度封顶不冒充满分
 
         except Exception as e:
             logger.error(f"计算综合质量分数失败: {e}")
@@ -802,12 +805,13 @@ class EnhancedDataQualityMonitor:
     def get_quality_trends(self, data_source: str, days: int = 7) -> Dict[str, List[float]]:
         """获取质量趋势"""
         try:
-            cutoff_time = datetime.now() - timedelta(days=days)
-
-            # 过滤指定时间范围和数据源的历史数据
+            if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=366):
+                return {'error':f'days须1..366正整数:{days!r}','degraded':True}
+            _now=datetime.now(); cutoff_time = _now - timedelta(days=days)
+            _future=sum(1 for m in self._quality_history if m.data_source==data_source and m.measurement_time>_now)
             filtered_history = [
                 metrics for metrics in self._quality_history
-                if metrics.data_source == data_source and metrics.measurement_time > cutoff_time
+                if metrics.data_source == data_source and cutoff_time < metrics.measurement_time <= _now
             ]
 
             # 按时间排序
@@ -819,7 +823,9 @@ class EnhancedDataQualityMonitor:
                 'overall_scores': [m.overall_score for m in filtered_history],
                 'completeness_scores': [m.completeness_score for m in filtered_history],
                 'accuracy_scores': [m.accuracy_score for m in filtered_history],
-                'timeliness_scores': [m.timeliness_score for m in filtered_history]
+                'timeliness_scores': [m.timeliness_score for m in filtered_history],
+                'future_points_dropped': _future,
+                'degraded': bool(_future)
             }
 
             return trends

@@ -258,9 +258,13 @@ class IndustryService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
+        if source != 'eastmoney':
+            self.last_query_error=f'unsupported_source:{source}'
+            return False
         try:
             if self._industry_manager:
-                success = self._industry_manager.update_industry_data(force=False)
+                from core.bool_parsing import receipt_ok as _rok
+                success = _rok(self._industry_manager.update_industry_data(force=False))
 
                 if success:
                     # 清除缓存
@@ -383,11 +387,9 @@ class IndustryService(CacheableService, ConfigurableService):
             是否刷新成功
         """
         try:
-            # 清除缓存
-            self.clear_cache()
-
-            # 更新数据
-            success = self.update_industry_data()
+            # 先更新:失败不清缓存(保留旧数据),成功时update内已清缓存+发事件
+            from core.bool_parsing import receipt_ok as _rok
+            success = _rok(self.update_industry_data())
 
             if success:
                 logger.info("Industry data refreshed successfully")

@@ -95,6 +95,12 @@ class ModelExplainer:
             logger.warning("LIME 库未安装，LIME 解释功能不可用")
             return False
     
+    def _fallback(self, X, requested, reason):
+        _r = self.explain_with_feature_importance(X)
+        _r.metadata = dict(_r.metadata or {})
+        _r.metadata.update({"requested_method": requested, "fallback_reason": str(reason), "status": "degraded"})
+        return _r
+
     @staticmethod
     def _fv(X, name):
         try:
@@ -133,8 +139,14 @@ class ModelExplainer:
             if hasattr(self._model, 'feature_importances_'):
                 feature_importance = self._model.feature_importances_
             elif hasattr(self._model, 'coef_'):
-                signed_coef = np.asarray(self._model.coef_, dtype=float).flatten()
-                feature_importance = np.abs(signed_coef)
+                _coef = np.asarray(self._model.coef_, dtype=float)
+                if _coef.ndim == 2 and _coef.shape[0] > 1:
+                    # iter169: 多分类按类聚合 mean|coef|, 不只取第一类
+                    signed_coef = _coef.mean(axis=0)
+                    feature_importance = np.abs(_coef).mean(axis=0)
+                else:
+                    signed_coef = _coef.flatten()
+                    feature_importance = np.abs(signed_coef)
             elif hasattr(self._model, 'get_feature_importance'):
                 feature_importance = self._model.get_feature_importance()
             
@@ -150,6 +162,13 @@ class ModelExplainer:
                     metadata={"status": "degraded", "reason": "no_importance"}
                 )
             
+            feature_importance = np.asarray(feature_importance, dtype=float).flatten()
+            if len(feature_importance) != len(self._feature_names) or not np.all(np.isfinite(feature_importance)):
+                return ModelExplanation(
+                    method=ExplainabilityMethod.FEATURE_IMPORTANCE.value,
+                    prediction=None, base_value=None, feature_explanations=[],
+                    top_features=[], summary="特征重要性长度不一致或含非有限值, 未评估",
+                    metadata={"status": "degraded", "reason": "importance_length_or_nonfinite"})
             # 创建特征解释
             feature_explanations = []
             for i, (name, importance) in enumerate(zip(self._feature_names, feature_importance)):
@@ -210,7 +229,7 @@ class ModelExplainer:
         """
         if not self._shap_available:
             logger.warning("SHAP 不可用，回退到特征重要性")
-            return self.explain_with_feature_importance(X)
+            return self._fallback(X, "shap", "shap_unavailable")
         
         try:
             import shap
@@ -242,6 +261,14 @@ class ModelExplainer:
             mean_shap_values = np.mean(np.abs(shap_values), axis=0)
             signed_shap_values = np.mean(shap_values, axis=0)
             
+            feature_importance = np.asarray(mean_shap_values, dtype=float).flatten()
+            _signed_arr = np.asarray(signed_shap_values, dtype=float).flatten()
+            if len(feature_importance) != len(self._feature_names) or len(_signed_arr) != len(self._feature_names) or not np.all(np.isfinite(feature_importance)) or not np.all(np.isfinite(_signed_arr)):
+                return ModelExplanation(
+                    method=ExplainabilityMethod.SHAP.value,
+                    prediction=None, base_value=None, feature_explanations=[],
+                    top_features=[], summary="SHAP长度不一致或含非有限值, 未评估",
+                    metadata={"status": "degraded", "reason": "importance_length_or_nonfinite", "requested_method": "shap"})
             # 创建特征解释
             feature_explanations = []
             for i, (name, shap_value) in enumerate(zip(self._feature_names, mean_shap_values)):
@@ -275,7 +302,7 @@ class ModelExplainer:
             
         except Exception as e:
             logger.error(f"SHAP 解释失败: {e}")
-            return self.explain_with_feature_importance(X)
+            return self._fallback(X, "shap", e)
     
     def explain_with_lime(
         self,
@@ -295,7 +322,7 @@ class ModelExplainer:
         """
         if not self._lime_available:
             logger.warning("LIME 不可用，回退到特征重要性")
-            return self.explain_with_feature_importance(X)
+            return self._fallback(X, "lime", "lime_unavailable")
         
         try:
             from lime.lime_tabular import LimeTabularExplainer
@@ -324,9 +351,17 @@ class ModelExplainer:
                 num_features=num_features
             )
             
+            _lime_list = exp.as_list()
+            _lime_w = [float(w) for _f, w in _lime_list]
+            if not _lime_w or not np.all(np.isfinite(_lime_w)):
+                return ModelExplanation(
+                    method=ExplainabilityMethod.LIME.value,
+                    prediction=None, base_value=None, feature_explanations=[],
+                    top_features=[], summary="LIME权重为空或含非有限值, 未评估",
+                    metadata={"status": "degraded", "reason": "importance_length_or_nonfinite", "requested_method": "lime"})
             # 创建特征解释
             feature_explanations = []
-            for feature, importance in exp.as_list():
+            for feature, importance in _lime_list:
                 direction = self._dir(importance)
                 feature_explanations.append(FeatureExplanation(
                     feature_name=feature,
@@ -356,7 +391,7 @@ class ModelExplainer:
             
         except Exception as e:
             logger.error(f"LIME 解释失败: {e}")
-            return self.explain_with_feature_importance(X)
+            return self._fallback(X, "lime", e)
     
     def explain_with_permutation(
         self,
@@ -384,6 +419,13 @@ class ModelExplainer:
                 random_state=42
             )
             
+            feature_importance = np.asarray(result.importances_mean, dtype=float).flatten()
+            if len(feature_importance) != len(self._feature_names) or not np.all(np.isfinite(feature_importance)):
+                return ModelExplanation(
+                    method=ExplainabilityMethod.PERMUTATION.value,
+                    prediction=None, base_value=None, feature_explanations=[],
+                    top_features=[], summary="置换重要性长度不一致或含非有限值, 未评估",
+                    metadata={"status": "degraded", "reason": "importance_length_or_nonfinite", "requested_method": "permutation"})
             # 创建特征解释
             feature_explanations = []
             for i, name in enumerate(self._feature_names):
@@ -421,7 +463,7 @@ class ModelExplainer:
             
         except Exception as e:
             logger.error(f"置换重要性解释失败: {e}")
-            return self.explain_with_feature_importance(X)
+            return self._fallback(X, "permutation", e)
     
     def explain_instance(
         self,

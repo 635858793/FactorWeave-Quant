@@ -1,124 +1,83 @@
 """
 Metrics基类 - 统一Metrics接口
 
-为所有服务的Metrics类提供统一的接口，支持：
-1. 字典式访问 (metrics['key'])
-2. 属性访问 (metrics.key)
-3. 转换为字典 (metrics.to_dict())
-
-解决测试中"Metrics对象不可下标"的问题。
+字典接口只认 dataclass 字段表(非 dataclass 认实例 __dict__):
+未知键/拼写错误抛 KeyError,不静默建字段;get 不返回方法对象。
 """
 
 from typing import Any, Dict
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields as _dc_fields, is_dataclass
 import copy as _copy
 
 
-@dataclass
-class MetricsBase:
-    """
-    Metrics基类
+def _field_names(obj):
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return [f.name for f in _dc_fields(obj)]
+    return [k for k in vars(obj) if not k.startswith('_')]
 
-    所有服务的Metrics类应该继承此类或使用dataclass+__getitem__方法。
-    """
+
+def _check_key(obj, key):
+    if not isinstance(key, str) or key not in _field_names(obj):
+        raise KeyError(f"Metric '{key}' not found")
+    return key
+
+
+class _DictInterface:
+    """共享字典接口实现,基类与装饰器版同型。"""
 
     def __getitem__(self, key: str) -> Any:
-        """支持字典式访问"""
-        try:
-            return getattr(self, key)
-        except AttributeError:
-            raise KeyError(f"Metric '{key}' not found")
+        return _copy.deepcopy(getattr(self, _check_key(self, key)))
 
     def __setitem__(self, key: str, value: Any):
-        """支持字典式设置"""
-        setattr(self, key, value)
+        setattr(self, _check_key(self, key), value)
 
     def get(self, key: str, default: Any = None) -> Any:
-        """字典式get方法"""
-        try:
-            return getattr(self, key, default)
-        except AttributeError:
-            return default
+        if not isinstance(key, str) or key not in _field_names(self):
+            return _copy.deepcopy(default)
+        return _copy.deepcopy(getattr(self, key, default))
 
     def keys(self):
-        """返回所有指标名称"""
-        return [k for k in self.__dict__.keys() if not k.startswith('_')]
+        return _field_names(self)
 
     def values(self):
-        """返回所有指标值"""
-        return [_copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [_copy.deepcopy(getattr(self, k)) for k in _field_names(self)]
 
     def items(self):
-        """返回所有指标项"""
-        return [(k, _copy.deepcopy(v)) for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [(k, _copy.deepcopy(getattr(self, k))) for k in _field_names(self)]
 
     def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
         try:
-            # 如果是dataclass，使用asdict
             return asdict(self)
         except TypeError:
-            # 否则手动转换
-            return {k: _copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')}
+            return {k: _copy.deepcopy(getattr(self, k))
+                    for k in _field_names(self)}
 
-    def update(self, **kwargs):
-        """批量更新指标"""
-        for key, value in kwargs.items():
+    def update(self, _mapping=None, **kwargs):
+        """批量更新:全键先校验,任一未知整批拒绝不落半成品。"""
+        _items = {}
+        if _mapping is not None:
+            if not isinstance(_mapping, dict):
+                raise TypeError("update 参数须 dict 或 kwargs")
+            _items.update(_mapping)
+        _items.update(kwargs)
+        for key in _items:
+            _check_key(self, key)
+        for key, value in _items.items():
             setattr(self, key, value)
 
     def __repr__(self) -> str:
-        """字符串表示"""
         metrics_str = ', '.join(f"{k}={v}" for k, v in self.items())
         return f"{self.__class__.__name__}({metrics_str})"
 
 
-# 便捷函数：为现有Metrics类添加字典接口
+@dataclass
+class MetricsBase(_DictInterface):
+    """Metrics基类:子类以 dataclass 字段声明指标。"""
+
+
 def add_dict_interface(metrics_class):
-    """
-    装饰器：为Metrics类添加字典接口
-
-    用法:
-    @add_dict_interface
-    @dataclass
-    class MyMetrics:
-        counter: int = 0
-        value: float = 0.0
-    """
-
-    def __getitem__(self, key: str) -> Any:
-        try:
-            return getattr(self, key)
-        except AttributeError:
-            raise KeyError(f"Metric '{key}' not found")
-
-    def __setitem__(self, key: str, value: Any):
-        setattr(self, key, value)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return getattr(self, key, default)
-
-    def to_dict(self) -> Dict[str, Any]:
-        try:
-            return asdict(self)
-        except TypeError:
-            return {k: _copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')}
-
-    def keys(self):
-        return [k for k in self.__dict__.keys() if not k.startswith('_')]
-
-    def values(self):
-        return [_copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')]
-
-    def items(self):
-        return [(k, _copy.deepcopy(v)) for k, v in self.__dict__.items() if not k.startswith('_')]
-
-    # 添加方法到类
-    metrics_class.__getitem__ = __getitem__
-    metrics_class.__setitem__ = __setitem__
-    metrics_class.get = get
-    metrics_class.to_dict = to_dict
-    metrics_class.keys = keys
-    metrics_class.values = values
-    metrics_class.items = items
-
+    """装饰器:为 Metrics 类添加与基类同型的字典接口。"""
+    for _name in ('__getitem__', '__setitem__', 'get', 'to_dict',
+                  'keys', 'values', 'items', 'update'):
+        setattr(metrics_class, _name, getattr(_DictInterface, _name))
     return metrics_class

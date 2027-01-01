@@ -44,6 +44,8 @@ class FundService(CacheableService, ConfigurableService):
             logger.warning(f"FundService 初始化失败: {e}")
     
     def _ensure_initialized(self):
+        if getattr(self,'_disposed',False):
+            raise RuntimeError(f'{type(self).__name__}已dispose,普通读取不得隐式复活')
         if not self._initialized:
             self.initialize()
     
@@ -51,7 +53,7 @@ class FundService(CacheableService, ConfigurableService):
                      market: str = 'all') -> List[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"fund_list_{fund_type}_{market}"
+        cache_key = "|".join(["fund_list_", f"{len(str(fund_type))}:{fund_type}", f"{len(str(market))}:{market}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -89,9 +91,10 @@ class FundService(CacheableService, ConfigurableService):
     
     def get_kline_data(self, fund_code: str, period: str = 'D', 
                        count: int = 365) -> pd.DataFrame:
+        count = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(count, allow_zero=False)  # iter178
         self._ensure_initialized()
         
-        cache_key = f"fund_kline_{fund_code}_{period}_{count}"
+        cache_key = "|".join(["fund_kline_", f"{len(str(fund_code))}:{fund_code}", f"{len(str(period))}:{period}", f"{len(str(count))}:{count}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             cached_result = cached_result.copy()
@@ -115,7 +118,8 @@ class FundService(CacheableService, ConfigurableService):
                     asset_type='fund'
                 )
                 if df is not None and not df.empty:
-                    _deg = bool(df.attrs.get('error') or df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('is_degraded') or df.attrs.get('stale'))
+                    from core.bool_parsing import strict_bool as _sb_deg
+                    _deg = bool(df.attrs.get('error')) or _sb_deg(df.attrs.get('partial')) or _sb_deg(df.attrs.get('degraded')) or _sb_deg(df.attrs.get('is_degraded')) or _sb_deg(df.attrs.get('stale'))
                     if not _deg:
                         self.set_to_cache(cache_key, df)
                     self.last_error = 'degraded_kline' if _deg else None
@@ -143,7 +147,7 @@ class FundService(CacheableService, ConfigurableService):
     def get_fund_info(self, fund_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"fund_info_{fund_code}"
+        cache_key = "|".join(["fund_info_", f"{len(str(fund_code))}:{fund_code}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -153,12 +157,12 @@ class FundService(CacheableService, ConfigurableService):
             for fund in fund_list:
                 if fund.get('code') == fund_code:
                     self.set_to_cache(cache_key, fund)
-                    return fund
+                    return __import__('copy').deepcopy(fund)
             
             for fund in self._get_default_fund_list(None):
                 if fund.get('code') == fund_code:
                     self.set_to_cache(cache_key, fund)
-                    return fund
+                    return __import__('copy').deepcopy(fund)
             
             return None
         except Exception as e:
@@ -175,10 +179,10 @@ class FundService(CacheableService, ConfigurableService):
         keyword = keyword.lower()
         fund_list = self.get_fund_list()
         
-        results = [
+        results = __import__('copy').deepcopy([
             fund for fund in fund_list
             if keyword in str(fund.get('name') or '').lower() or keyword in str(fund.get('code') or '').lower()
-        ]
+        ])
         
         return results
     
@@ -187,7 +191,7 @@ class FundService(CacheableService, ConfigurableService):
                              end_date: Optional[str] = None) -> pd.DataFrame:
         self._ensure_initialized()
         
-        cache_key = f"fund_nav_{fund_code}_{start_date}_{end_date}"
+        cache_key = "|".join(["fund_nav_", f"{len(str(fund_code))}:{fund_code}", f"{len(str(start_date))}:{start_date}", f"{len(str(end_date))}:{end_date}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -218,7 +222,7 @@ class FundService(CacheableService, ConfigurableService):
                          date: Optional[str] = None) -> List[Dict[str, Any]]:
         self._ensure_initialized()
         
-        cache_key = f"fund_holdings_{fund_code}_{date}"
+        cache_key = "|".join(["fund_holdings_", f"{len(str(fund_code))}:{fund_code}", f"{len(str(date))}:{date}"])  # iter178 结构化键防拼接碰撞
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
@@ -227,9 +231,19 @@ class FundService(CacheableService, ConfigurableService):
             if self._unified_data_manager:
                 holdings = self._unified_data_manager.get_fund_holdings(fund_code, date) if hasattr(self._unified_data_manager, 'get_fund_holdings') else None
                 if holdings:
+                    import math as _m
+                    _rows = holdings if isinstance(holdings, list) else []
+                    _bad = (not _rows or any(not isinstance(r, dict) for r in _rows)
+                        or any(not (r.get('fund_code') or r.get('code')) or str(r.get('fund_code') or r.get('code')) != str(fund_code) for r in _rows)
+                        or any(r.get('degraded') or r.get('partial') or r.get('error') or r.get('stale') for r in _rows)
+                        or (date and any(not r.get('date') or str(r.get('date'))[:10] != str(date)[:10] for r in _rows)))
+                    if _bad:
+                        self.last_error='holdings_identity_or_degraded'
+                        logger.warning(f"基金 {fund_code} 持仓身份/降级校验失败,拒绝缓存")
+                        return []
                     self.set_to_cache(cache_key, holdings)
                     logger.info(f"真实数据路径: 获取基金 {fund_code} 持仓数据成功")
-                    return holdings
+                    return __import__('copy').deepcopy(holdings)
             
             self.last_error = 'holdings_unavailable'
             logger.warning(f"降级路径: 基金 {fund_code} 无真实持仓数据")
@@ -254,7 +268,12 @@ class FundService(CacheableService, ConfigurableService):
             start_price = oldest.get('close', 0)
             end_price = latest.get('close', 0)
             
-            if start_price == 0:
+            import math as _m
+            if isinstance(start_price,bool) or isinstance(end_price,bool):
+                return None
+            try: start_price=float(start_price); end_price=float(end_price)
+            except (TypeError,ValueError): return None
+            if not (_m.isfinite(start_price) and _m.isfinite(end_price)) or start_price<=0 or end_price<=0:
                 return None
             
             total_return = (end_price - start_price) / start_price * 100
@@ -262,7 +281,7 @@ class FundService(CacheableService, ConfigurableService):
             daily_return = total_return / _span
             
             return {
-                'stale': bool(df.attrs.get('stale')),
+                'stale': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(df.attrs.get('stale')),
                 'as_of': df.attrs.get('as_of'),
                 'actual_bars': len(df),
                 'fund_code': fund_code,
@@ -287,6 +306,11 @@ class FundService(CacheableService, ConfigurableService):
             if kline_df is not None and not kline_df.empty:
                 latest = kline_df.iloc[-1]
                 _open = latest.get('open'); _close = latest.get('close')
+                import math as _m
+                try: _open=float(_open); _close=float(_close)
+                except (TypeError,ValueError): return None
+                if isinstance(latest.get('open'),bool) or isinstance(latest.get('close'),bool) or not (_m.isfinite(_open) and _m.isfinite(_close)) or _open<=0 or _close<=0:
+                    return None
                 return {
                     'code': fund_code,
                     'name': self.get_fund_info(fund_code).get('name', fund_code) if self.get_fund_info(fund_code) else fund_code,
@@ -295,7 +319,7 @@ class FundService(CacheableService, ConfigurableService):
                     'pct_change': ((_close - _open) / _open * 100) if _open else None,
                     'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
                     'is_realtime': False,
-                    'stale': bool(kline_df.attrs.get('stale')),
+                    'stale': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:

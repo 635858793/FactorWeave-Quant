@@ -147,6 +147,7 @@ class EnvironmentService(BaseService):
 
         # 监控和健康检查
         self._health_checks: Dict[str, Callable] = {}
+        self._health_check_results: Dict[str, bool] = {}
         self._monitoring_enabled = True
         self._monitor_thread: Optional[threading.Thread] = None
 
@@ -212,6 +213,8 @@ class EnvironmentService(BaseService):
 
             # 清理集成模块
             self._integrated_modules.clear()
+            if hasattr(self,'_integration_status'): self._integration_status.clear()
+            if hasattr(self,'_health_checks'): self._health_checks.clear()
 
             logger.info("EnvironmentService disposed successfully")
 
@@ -220,16 +223,17 @@ class EnvironmentService(BaseService):
             raise  # 释放失败上抛,基类不置终态可重试
 
     def detect_environment(self) -> Dict[str, Any]:
-        """公共方法：检测环境信息"""
-        # 返回已检测的环境信息
+        _info = getattr(self, '_environment_info', None)
+        if _info is None:
+            return {}
         return {
-            'environment': self._environment_type,
-            'os': self._os_info.get('system', 'unknown'),
-            'platform': self._os_info.get('platform', 'unknown'),
-            'python_version': self._os_info.get('python_version', 'unknown'),
-            'memory_gb': self._os_info.get('total_memory_gb', 0),
-            'cpu_count': self._os_info.get('cpu_count', 0),
-        } if hasattr(self, '_os_info') and self._os_info else {}
+            'environment': getattr(self._current_environment, 'value', self._current_environment),
+            'os': getattr(_info, 'operating_system', 'unknown'),
+            'platform': getattr(_info, 'platform', 'unknown'),
+            'python_version': getattr(_info, 'python_version', 'unknown'),
+            'memory_gb': getattr(_info, 'memory_gb', 0),
+            'cpu_count': getattr(_info, 'cpu_count', 0),
+        }
 
     def _detect_environment(self) -> None:
         """检测环境信息"""
@@ -394,7 +398,8 @@ class EnvironmentService(BaseService):
             # 标记敏感变量
             sensitive_patterns = [
                 'PASSWORD', 'SECRET', 'KEY', 'TOKEN', 'AUTH',
-                'CREDENTIAL', 'PRIVATE', 'SECURE'
+                'CREDENTIAL', 'PRIVATE', 'SECURE', 'DATABASE_URL', 'DSN',
+                'COOKIE', 'SESSION', 'CERT', '_URL', 'CONNECTION_STRING'
             ]
 
             for var_name in self._env_vars.keys():
@@ -642,22 +647,36 @@ class EnvironmentService(BaseService):
     def _check_integration_status(self) -> None:
         """检查集成模块状态"""
         with self._integration_lock:
-            for module_name, module_info in self._integrated_modules.items():
+            for module_name, module_info in list(self._integrated_modules.items()):
                 try:
-                    # 检查模块是否仍然活跃
-                    # 这里可以添加具体的模块健康检查逻辑
-                    pass
+                    import importlib.util as _iu
+                    _ok=_iu.find_spec(module_name) is not None
+                    if hasattr(self,'_integration_status'):
+                        self._integration_status[module_name]=_ok
+                    if isinstance(module_info,dict):
+                        module_info['importable']=_ok
+                        module_info['checked_at']=datetime.now().isoformat()
                 except Exception as e:
+                    if hasattr(self,'_integration_status'):
+                        self._integration_status[module_name]=False
                     logger.error(f"Integration check failed for {module_name}: {e}")
 
     def _perform_health_checks(self) -> None:
-        """执行健康检查"""
-        for check_name, check_func in self._health_checks.items():
+        """执行健康检查:回执 strict 判定并记录结果,假回执记失败状态。"""
+        from core.bool_parsing import receipt_ok as _receipt_ok
+        if not hasattr(self, '_health_check_results') or not isinstance(
+                getattr(self, '_health_check_results', None), dict):
+            self._health_check_results = {}
+        for check_name, check_func in list(self._health_checks.items()):
             try:
                 result = check_func()
-                if not result:
-                    logger.warning(f"Health check failed: {check_name}")
+                # 生成器/协程/"false"/{"success":False} 真值判断会假通过,strict 否决
+                _ok = _receipt_ok(result, payload_ok=True)
+                self._health_check_results[check_name] = bool(_ok)
+                if not _ok:
+                    logger.warning(f"Health check failed: {check_name}: {result!r}")
             except Exception as e:
+                self._health_check_results[check_name] = False
                 logger.error(f"Error in health check {check_name}: {e}")
 
     # 公共接口方法
@@ -672,6 +691,8 @@ class EnvironmentService(BaseService):
 
     def set_environment(self, env_type: EnvironmentType) -> None:
         """设置环境类型"""
+        if not isinstance(env_type, EnvironmentType):
+            raise ValueError(f'env_type须EnvironmentType: {env_type!r}')
         old_env = self._current_environment
         self._current_environment = env_type
 
@@ -730,30 +751,59 @@ class EnvironmentService(BaseService):
             return self._env_vars.get(name, default)
 
     def set_environment_variable(self, name: str, value: str, persist: bool = False) -> bool:
-        """设置环境变量"""
+        """设置环境变量:先全校验后应用,失败不部分应用。"""
         try:
-            with self._env_lock:
-                self._env_vars[name] = value
-                os.environ[name] = value
-
-            if persist:
-                # 持久化未实现:不假报已落盘
+            from core.bool_parsing import strict_bool as _sb_env, is_valid_bool_value as _ivb_env
+            if not isinstance(name, str) or not name.strip() or '=' in name or '\x00' in name:
+                logger.error(f"环境变量名非法拒绝: {name!r}")
+                return False
+            if not isinstance(value, str) or '\x00' in value:
+                logger.error(f"环境变量值须字符串拒绝: {name}")
+                return False
+            if not _ivb_env(persist):
+                logger.error(f"persist须bool拒绝: {persist!r}")
+                return False
+            if _sb_env(persist):
+                # 持久化未实现:整请求拒绝,不先应用再报失败
                 logger.warning(f"Environment variable {name} persist requested but not implemented")
                 return False
-
+            with self._env_lock:
+                _old_internal = self._env_vars.get(name, None)
+                _had_internal = name in self._env_vars
+                _old_environ = os.environ.get(name, None)
+                _had_environ = name in os.environ
+                try:
+                    os.environ[name] = value
+                    self._env_vars[name] = value
+                    if self._is_sensitive_name(name): self._sensitive_vars.add(name)
+                except Exception:
+                    # 回滚内部与 environ,不留部分应用
+                    if _had_internal: self._env_vars[name] = _old_internal
+                    else: self._env_vars.pop(name, None)
+                    if _had_environ: os.environ[name] = _old_environ
+                    else: os.environ.pop(name, None)
+                    raise
             return True
         except Exception as e:
             logger.error(f"Failed to set environment variable {name}: {e}")
             return False
 
+    @staticmethod
+    def _is_sensitive_name(name) -> bool:
+        _p=('PASSWORD','SECRET','KEY','TOKEN','AUTH','CREDENTIAL','PRIVATE','SECURE',
+            'DATABASE_URL','DSN','COOKIE','SESSION','CERT','_URL','CONNECTION_STRING')
+        return any(x in str(name).upper() for x in _p)
+
     def get_all_environment_variables(self, include_sensitive: bool = False) -> Dict[str, str]:
         """获取所有环境变量"""
+        from core.bool_parsing import strict_bool as _sb
         with self._env_lock:
-            if include_sensitive:
+            if _sb(include_sensitive, default=False):
                 return self._env_vars.copy()
             else:
+                # 导出时按名复判,新设变量不漏标
                 return {k: v for k, v in self._env_vars.items()
-                        if k not in self._sensitive_vars}
+                        if k not in self._sensitive_vars and not self._is_sensitive_name(k)}
 
     def get_integration_status(self) -> Dict[str, bool]:
         """获取集成状态"""
@@ -810,7 +860,7 @@ class EnvironmentService(BaseService):
         """导出环境信息"""
         try:
             export_data = {
-                "environment_info": self._environment_info.__dict__ if self._environment_info else None,
+                "environment_info": __import__('copy').deepcopy(self._environment_info.__dict__) if self._environment_info else None,
                 "current_environment": self._current_environment.value,
                 "system_requirements": {
                     name: {
@@ -823,7 +873,7 @@ class EnvironmentService(BaseService):
                     }
                     for name, req in self._system_requirements.items()
                 },
-                "integration_status": self._integration_status,
+                "integration_status": __import__('copy').deepcopy(self._integration_status),
                 "installed_packages": dict(list(self._installed_packages.items())[:50]),
                 "installed_packages_total": len(self._installed_packages),
                 "installed_packages_truncated": len(self._installed_packages) > 50,
@@ -862,7 +912,11 @@ class EnvironmentService(BaseService):
                 "installed_packages_count": len(self._installed_packages),
                 "environment_variables_count": len(self._env_vars),
                 "sensitive_variables_count": len(self._sensitive_vars),
-                "health_checks_count": len(self._health_checks)
+                "health_checks_count": len(self._health_checks),
+                "health_check_results": dict(getattr(self, '_health_check_results', {}) or {}),
+                "health_checks_failed": sorted(
+                    _n for _n, _ok in (getattr(self, '_health_check_results', {}) or {}).items()
+                    if not _ok)
             }
 
             if self._environment_info:

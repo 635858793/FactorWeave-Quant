@@ -359,7 +359,7 @@ class ModelTrainingService(BaseService):
         try:
             metadata_path = self._get_metadata_file(task_id)
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
-            _tmp = metadata_path.with_suffix('.tmp')
+            _tmp = metadata_path.with_name(metadata_path.name+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp')
             with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, ensure_ascii=False, indent=2)
             _tmp.replace(metadata_path)
@@ -686,7 +686,7 @@ class ModelTrainingService(BaseService):
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
                     cursor.execute("""
-                        INSERT OR REPLACE INTO model_versions 
+                        INSERT INTO model_versions 
                         (version_id, version_number, model_type, model_file_path,
                          training_task_id, performance_metrics_json, config_json,
                          is_current, created_at, created_by, description)
@@ -755,8 +755,10 @@ class ModelTrainingService(BaseService):
                 if not self._activate_model_file(version_id):
                     raise RuntimeError(f"模型文件激活失败，未切换当前版本: {version_id}")
                 _prev = {k: v.get('is_current') for k, v in self._model_versions.items()}
+                _mt = self._model_versions[version_id].get('model_type')
                 for v in self._model_versions.values():
-                    v['is_current'] = False
+                    if v.get('model_type') == _mt:
+                        v['is_current'] = False
                 self._model_versions[version_id]['is_current'] = True
                 try:
                     self._update_version_current_flag(version_id, True)
@@ -780,7 +782,11 @@ class ModelTrainingService(BaseService):
                 raise RuntimeError("无DB服务,当前版本标记无法落盘(仅本次运行)")
             with self._database_service.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
-                cursor.execute("UPDATE model_versions SET is_current = 0")
+                _mt = (self._model_versions.get(version_id) or {}).get('model_type')
+                if _mt is None:
+                    _r = cursor.execute("SELECT model_type FROM model_versions WHERE version_id=?", (version_id,)).fetchone()
+                    _mt = _r[0] if _r else None
+                cursor.execute("UPDATE model_versions SET is_current = 0 WHERE model_type = ?", (_mt,))
                 cursor.execute("UPDATE model_versions SET is_current = ? WHERE version_id = ?",
                                (1 if is_current else 0, version_id))
                 if cursor.rowcount == 0:
@@ -2098,7 +2104,7 @@ class ModelTrainingService(BaseService):
                 'saved_at': datetime.now().isoformat()
             }
 
-            _tmp_path=str(model_path)+'.tmp'
+            _tmp_path=str(model_path)+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp'
             with open(_tmp_path, 'wb') as f:
                 pickle.dump({
                     'model': model,

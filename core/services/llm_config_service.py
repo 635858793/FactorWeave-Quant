@@ -290,7 +290,7 @@ class LLMConfigService(ConfigurableService):
         """设置提供商配置"""
         config_dict = config.to_dict()
         
-        if self._config_manager.save_config(config_dict):
+        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_manager.save_config(config_dict)):
             self._configs[config.provider] = __import__('copy').deepcopy(config)
             logger.info(f"已更新 {config.provider.value} 配置")
         else:
@@ -298,7 +298,7 @@ class LLMConfigService(ConfigurableService):
 
     def remove_config(self, provider: LLMProvider) -> None:
         """删除提供商配置"""
-        if self._config_manager.delete_config(provider.value):
+        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_manager.delete_config(provider.value)):
             if provider in self._configs:
                 del self._configs[provider]
             if self._current_provider == provider:
@@ -318,7 +318,7 @@ class LLMConfigService(ConfigurableService):
         if self._configs[provider].enabled is not True:
             raise ValueError(f"提供商 {provider.value} 已禁用,拒绝设为当前(禁用开关不得是死开关)")
         
-        if self._config_manager.set_current_provider(provider.value):
+        if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_manager.set_current_provider(provider.value)):
             self._current_provider = provider
             logger.info(f"已切换到 {provider.value}")
         else:
@@ -510,8 +510,10 @@ class LLMConfigService(ConfigurableService):
             历史记录列表
         """
         try:
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                return []
             provider_str = provider.value if provider else None
-            return self._config_manager.get_config_history(provider_str, limit)
+            return self._config_manager.get_config_history(provider_str, min(limit,500))
         except Exception as e:
             logger.error(f"获取配置历史失败: {e}")
             return []
@@ -529,7 +531,7 @@ class LLMConfigService(ConfigurableService):
         """
         try:
             return self._config_manager.export_config(
-                file_path, include_secrets=include_secrets)
+                file_path, include_secrets=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(include_secrets))
         except Exception as e:
             logger.error(f"导出配置失败: {e}")
             return False

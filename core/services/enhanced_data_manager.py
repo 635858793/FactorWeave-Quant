@@ -53,8 +53,26 @@ class EnhancedStandardQuery(StandardQuery):
 
     def __post_init__(self):
         super().__post_init__()
+        import math as _m
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        for _f in ('enable_cache','enable_validation','include_metadata'):
+            _v=getattr(self,_f)
+            if not is_valid_bool_value(_v): raise ValueError(f'{_f}须布尔: {_v!r}')
+            setattr(self,_f,strict_bool(_v))
+        if isinstance(self.data_quality_threshold,bool) or not isinstance(self.data_quality_threshold,(int,float)) or not _m.isfinite(self.data_quality_threshold) or not (0<=self.data_quality_threshold<=1):
+            raise ValueError(f'data_quality_threshold须[0,1]有限: {self.data_quality_threshold!r}')
+        if isinstance(self.cache_ttl_minutes,bool) or not isinstance(self.cache_ttl_minutes,int) or not (1<=self.cache_ttl_minutes<=10080):
+            raise ValueError(f'cache_ttl_minutes须1..10080整数: {self.cache_ttl_minutes!r}')
+        if self.limit is not None and (isinstance(self.limit,bool) or not isinstance(self.limit,int) or not (1<=self.limit<=1000000)):
+            raise ValueError(f'limit须正整数有界: {self.limit!r}')
+        if self.output_format not in ('pandas','dict','json','csv'):
+            raise ValueError(f'output_format非法: {self.output_format!r}')
         if self.filters is None:
             self.filters = {}
+        elif not isinstance(self.filters,dict):
+            raise ValueError('filters须dict')
+        else:
+            import copy as _cp; self.filters=_cp.deepcopy(self.filters)
 
 
 class PluginTableManager:
@@ -686,6 +704,21 @@ class DataQualityMonitor:
             # 必需列缺失直接扣分:缺OHLC的垃圾列不得近满分
             _missing = [c for c in ('open','high','low','close','volume') if c not in data.columns]
             accuracy_score -= 0.18 * len(_missing)
+            # 坏行封顶:NaN/Inf/负价/负量/bool 行比例直接封顶分数
+            try:
+                import numpy as _np170
+                _bad170=pd.Series(False,index=data.index)
+                for _c170 in ('open','high','low','close'):
+                    if _c170 in data.columns:
+                        _v170=pd.to_numeric(data[_c170],errors='coerce')
+                        _bad170=_bad170|~_np170.isfinite(_v170.astype(float))|(_v170<=0)|data[_c170].map(lambda x:isinstance(x,(bool,_np170.bool_)))
+                if 'volume' in data.columns:
+                    _v170=pd.to_numeric(data['volume'],errors='coerce')
+                    _bad170=_bad170|~_np170.isfinite(_v170.astype(float))|(_v170<0)|data['volume'].map(lambda x:isinstance(x,(bool,_np170.bool_)))
+                if len(data):
+                    accuracy_score=min(accuracy_score, 1.0-float(_bad170.mean()))
+            except Exception:
+                accuracy_score=min(accuracy_score,0.5)
             # ============ 原有检查项 ============
             
             # 1. K线数据准确性检查
@@ -779,8 +812,12 @@ class DataQualityMonitor:
 
         # 检查时间序列连续性
         if 'datetime' in data.columns and len(data) > 1:
-            data_sorted = data.sort_values('datetime')
-            time_diffs = pd.to_datetime(data_sorted['datetime']).diff()
+            _dt170=pd.to_datetime(data['datetime'],errors='coerce')
+            _bad170=float(_dt170.isna().mean()) if len(data) else 0.0
+            if _bad170:
+                consistency_score-=min(1.0,_bad170)
+            data_sorted = data.assign(_dt170=_dt170).dropna(subset=['_dt170']).sort_values('_dt170')
+            time_diffs = data_sorted['_dt170'].diff()
 
             # 检查是否有异常的时间跳跃
             if len(time_diffs) > 1:
@@ -798,7 +835,7 @@ class DataQualityMonitor:
         """检查数据及时性;无datetime/解析失败返回None(未知不冒充满分)"""
         if 'datetime' in data.columns and not data.empty:
             try:
-                latest_time = pd.to_datetime(data['datetime']).max()
+                latest_time = pd.to_datetime(data['datetime'], errors='coerce').max()
                 current_time = pd.Timestamp.now()
 
                 # 计算数据延迟（分钟）

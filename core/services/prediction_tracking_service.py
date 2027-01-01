@@ -179,7 +179,8 @@ class PredictionTrackingService(BaseService):
 
     def _make_stat_key(self, model_version_id: str, prediction_type: str, time_period: str) -> str:
         """生成统计缓存的唯一键"""
-        return f"{model_version_id or ''}_{prediction_type or ''}_{time_period or ''}"
+        _parts=[str(model_version_id or ''),str(prediction_type or ''),str(time_period or '')]
+        return '|'.join(f"{len(x)}:{x}" for x in _parts)  # 长度前缀防下划线拼接串号
 
     def _load_existing_statistics(self) -> None:
         """加载现有的准确性统计"""
@@ -187,8 +188,10 @@ class PredictionTrackingService(BaseService):
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM accuracy_statistics")
+                    cursor.execute("SELECT * FROM accuracy_statistics LIMIT 10001")
                     rows = cursor.fetchall()
+                    self._statistics_truncated=len(rows)>10000
+                    rows=rows[:10000]
 
                     for row in rows:
                         stat_id = row[0]
@@ -196,15 +199,20 @@ class PredictionTrackingService(BaseService):
                         prediction_type = row[2]
                         time_period = row[3]
                         stat_key = self._make_stat_key(model_version_id, prediction_type, time_period)
+                        if stat_key in self._accuracy_statistics:
+                            logger.warning(f"准确性统计重复键保留首行: {stat_key}"); continue
+                        import math as _m
+                        def _fin(v):
+                            return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else None
                         self._accuracy_statistics[stat_key] = {
                             'stat_id': stat_id,
                             'model_version_id': model_version_id,
                             'prediction_type': prediction_type,
                             'time_period': time_period,
-                            'total_predictions': row[4] or 0,
-                            'correct_predictions': row[5] or 0,
-                            'accuracy_rate': row[6] or 0.0,
-                            'avg_confidence': row[7] or 0.0,
+                            'total_predictions': row[4] if isinstance(row[4],int) and not isinstance(row[4],bool) and row[4]>=0 else None,
+                            'correct_predictions': row[5] if isinstance(row[5],int) and not isinstance(row[5],bool) and row[5]>=0 else None,
+                            'accuracy_rate': _fin(row[6]),
+                            'avg_confidence': _fin(row[7]),
                             'calculated_at': row[8]
                         }
             else:
@@ -268,6 +276,11 @@ class PredictionTrackingService(BaseService):
         Returns:
             记录ID
         """
+        import math as _m
+        if not str(model_version_id or '').strip() or not str(prediction_type or '').strip() or not isinstance(prediction_result,dict):
+            raise ValueError('model/type/result非法')
+        if isinstance(confidence,bool) or not isinstance(confidence,(int,float)) or not _m.isfinite(confidence) or not (0<=confidence<=1):
+            raise ValueError('confidence须有限[0,1]')
         try:
             import uuid
             record_id = str(uuid.uuid4())
@@ -289,7 +302,11 @@ class PredictionTrackingService(BaseService):
             with self._record_lock:
                 self._prediction_records[record_id] = record_data
                 while len(self._prediction_records) > 5000:
-                    self._prediction_records.pop(next(iter(self._prediction_records)))
+                    _old=next((k for k,v in self._prediction_records.items() if v.get('actual_result') is not None), None)
+                    if _old is None:
+                        _old=next(iter(self._prediction_records))  # 未结算也硬上限防无界增长
+                        self._unsettled_evicted=getattr(self,'_unsettled_evicted',0)+1
+                    self._prediction_records.pop(_old)
 
             # 发布事件
             self._event_bus.publish("prediction.recorded",
@@ -351,8 +368,8 @@ class PredictionTrackingService(BaseService):
                     raise ValueError(f"预测记录不存在: {record_id}")
 
                 record = self._prediction_records[record_id]
-                if record.get('accuracy') is not None and record.get('actual_result') is not None:
-                    return record['accuracy']  # 已结算幂等,防重复计数刷准确率
+                if record.get('actual_result') is not None:
+                    return record.get('accuracy')  # 已结算(含未评估)幂等,防换actual刷准确率
                 record['actual_result'] = actual_result
 
                 # 计算准确性
@@ -364,14 +381,14 @@ class PredictionTrackingService(BaseService):
                 record['accuracy'] = accuracy
                 record['calculated_at'] = datetime.now().isoformat()
 
-            try:
-                self._update_prediction_accuracy_in_database(record_id, actual_result, accuracy)
-                if getattr(self,'_statistics_load_failed',False): raise RuntimeError('统计加载失败禁止回写覆盖')
-                self._update_statistics(record)
-            except Exception:
-                with self._record_lock:
-                    record['actual_result']=None; record['accuracy']=None; record['calculated_at']=None
-                raise
+                try:
+                    self._update_prediction_accuracy_in_database(record_id, actual_result, accuracy)
+                    if getattr(self,'_statistics_load_failed',False): raise RuntimeError('统计加载失败禁止回写覆盖')
+                    self._update_statistics(record)
+                except Exception:
+                    with self._record_lock:
+                        record['actual_result']=None; record['accuracy']=None; record['calculated_at']=None
+                    raise
 
             # 发布事件
             self._event_bus.publish("prediction.accuracy_updated",
@@ -418,7 +435,11 @@ class PredictionTrackingService(BaseService):
                 # 价格预测：计算价格误差
                 pred_price = prediction_result.get('price')
                 actual_price = actual_result.get('price')
-                if not isinstance(pred_price,(int,float)) or not isinstance(actual_price,(int,float)) or actual_price == 0:
+                import math as _m
+                if (isinstance(pred_price,bool) or isinstance(actual_price,bool)
+                    or not isinstance(pred_price,(int,float)) or not isinstance(actual_price,(int,float))
+                    or not _m.isfinite(pred_price) or not _m.isfinite(actual_price)
+                    or pred_price <= 0 or actual_price <= 0):
                     return None
                 error = abs(pred_price - actual_price) / actual_price
                 # 误差越小，准确性越高（误差5%以内算准确）
@@ -444,13 +465,15 @@ class PredictionTrackingService(BaseService):
                     cursor.execute("""
                         UPDATE prediction_records 
                         SET actual_result_json = ?, accuracy = ?, calculated_at = ?
-                        WHERE record_id = ?
+                        WHERE record_id = ? AND actual_result_json IS NULL
                     """, (
                         json.dumps(actual_result),
                         accuracy,
                         datetime.now().isoformat(),
                         record_id
                     ))
+                    if cursor.rowcount != 1:
+                        conn.rollback(); raise ValueError(f"预测记录不存在或已结算: {record_id}")
                     conn.commit()
             else:
                 logger.error("DatabaseService不可用，无法更新预测准确性")
@@ -461,6 +484,10 @@ class PredictionTrackingService(BaseService):
 
     def _update_statistics(self, record: Dict[str, Any]) -> None:
         if record.get('accuracy') is None: return  # 未评估不入分母
+        import math as _m
+        _c=record.get('confidence'); _a=record.get('accuracy')
+        if isinstance(_c,bool) or not isinstance(_c,(int,float)) or not _m.isfinite(_c) or not (0<=_c<=1) or isinstance(_a,bool) or not _m.isfinite(_a):
+            raise ValueError('confidence/accuracy非法,统计不计数')
         """更新准确性统计"""
         try:
             model_version_id = record['model_version_id']
@@ -471,6 +498,7 @@ class PredictionTrackingService(BaseService):
             time_period = prediction_time.strftime('%Y-%m-%d')  # 按日统计
             
             stat_key = self._make_stat_key(model_version_id, prediction_type, time_period)
+            import copy as _cp; _snap=_cp.deepcopy(self._accuracy_statistics.get(stat_key))
             
             with self._statistics_lock:
                 if stat_key not in self._accuracy_statistics:
@@ -505,7 +533,10 @@ class PredictionTrackingService(BaseService):
             self._save_statistics_to_database(self._accuracy_statistics[stat_key])
 
         except Exception as e:
-            logger.error(f"更新统计失败: {e}")
+            with self._statistics_lock:
+                if '_snap' in locals() and _snap is not None: self._accuracy_statistics[stat_key]=_snap
+                elif 'stat_key' in locals(): self._accuracy_statistics.pop(stat_key,None)
+            logger.error(f"更新统计失败: {e}"); raise
 
     def _save_statistics_to_database(self, stat_data: Dict[str, Any]) -> None:
         """保存统计到数据库"""
@@ -563,7 +594,7 @@ class PredictionTrackingService(BaseService):
             if time_period:
                 stats = [s for s in stats if s['time_period'] == time_period]
             
-            return stats
+            import copy as _cp; return _cp.deepcopy(stats)
 
     def get_accuracy_trend(self, model_version_id: str, prediction_type: str,
                           days: int = 30) -> List[Dict[str, Any]]:

@@ -55,6 +55,17 @@ class FundingRateAnalysisService(BaseService):
         """初始化服务"""
         logger.info("资金费率分析服务初始化完成")
 
+    @staticmethod
+    def _stale_of(df) -> bool:
+        from core.bool_parsing import strict_bool as _sb
+        _attrs = getattr(df, 'attrs', {}) or {}
+        return _sb(_attrs.get('stale')) or _sb(_attrs.get('degraded'))
+
+    @staticmethod
+    def _as_of_of(df, fallback=None):
+        _attrs = getattr(df, 'attrs', {}) or {}
+        return _attrs.get('as_of') or fallback
+
     def get_funding_rate(self, symbol: str, interval: str = '1h', count: int = 100) -> pd.DataFrame:
         """
         获取资金费率数据
@@ -127,7 +138,8 @@ class FundingRateAnalysisService(BaseService):
                     'trend': 'unknown',
                     'value': None,
                     'change': None,
-                    'timestamp': None,
+                    'timestamp': datetime.now().isoformat(),
+                    'as_of': self._as_of_of(df),
                     'stale': True,
                     'error': self._metrics.get('last_error') or 'no_data',
                 }
@@ -139,7 +151,9 @@ class FundingRateAnalysisService(BaseService):
                     'trend': 'insufficient_data',
                     'value': float(recent_values.iloc[-1]['close']) if not recent_values.empty else None,
                     'change': None,
-                    'timestamp': str(recent_values.index[-1]) if not recent_values.empty else None
+                    'timestamp': datetime.now().isoformat(),
+                    'as_of': self._as_of_of(df, str(recent_values.index[-1]) if not recent_values.empty else None),
+                    'stale': self._stale_of(df),
                 }
 
             first_value = recent_values.iloc[0]['close']
@@ -160,8 +174,9 @@ class FundingRateAnalysisService(BaseService):
                 'change': float(change),
                 'change_percent': float(change / first_value * 100) if first_value != 0 else 0,
                 'period': period,
-                'timestamp': str(recent_values.index[-1]),
-                'stale': bool(df.attrs.get('stale')) if hasattr(df, 'attrs') else False,
+                'timestamp': datetime.now().isoformat(),
+                'as_of': self._as_of_of(df, str(recent_values.index[-1])),
+                'stale': self._stale_of(df),
             }
 
             self._event_bus.publish(
@@ -181,7 +196,9 @@ class FundingRateAnalysisService(BaseService):
                 'value': None,
                 'change': None,
                 'error': str(e),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': datetime.now().isoformat(),
+                'as_of': None,
+                'stale': True,
             }
 
     def check_funding_alert(self, symbol: str, threshold: float = 0.05) -> Dict:
@@ -206,7 +223,9 @@ class FundingRateAnalysisService(BaseService):
                     'symbol': symbol,
                     'alert': None,
                     'reason': 'no_data',
-                    'timestamp': None,
+                    'timestamp': datetime.now().isoformat(),
+                    'as_of': self._as_of_of(df),
+                    'stale': True,
                 }
 
             current_value = df.iloc[-1]['close']
@@ -217,8 +236,9 @@ class FundingRateAnalysisService(BaseService):
                 'alert': alert,
                 'value': float(current_value),
                 'threshold': threshold,
-                'timestamp': str(df.index[-1]),
-                'stale': bool(df.attrs.get('stale')) if hasattr(df, 'attrs') else False,
+                'timestamp': datetime.now().isoformat(),
+                'as_of': self._as_of_of(df, str(df.index[-1])),
+                'stale': self._stale_of(df),
             }
 
             if alert:
@@ -242,7 +262,9 @@ class FundingRateAnalysisService(BaseService):
                 'alert': None,
                 'reason': 'error',
                 'error': str(e),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': datetime.now().isoformat(),
+                'as_of': None,
+                'stale': True,
             }
 
     def batch_analyze_trends(self, symbols: List[str], period: int = 24) -> Dict[str, Dict]:

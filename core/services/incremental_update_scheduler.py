@@ -122,6 +122,18 @@ class IncrementalUpdateScheduler(QObject):
                              enabled: bool = True) -> str:
         """创建定时任务"""
         try:
+            from core.bool_parsing import strict_bool as _sb
+            enabled=_sb(enabled, default=False)
+            if isinstance(symbols,(str,bytes)) or not isinstance(symbols,(list,tuple)) or not symbols or len(symbols)>10000 or any(not isinstance(s,str) or not s.strip() or len(s)>32 for s in symbols):
+                raise ValueError('symbols须非空字符串列表')
+            symbols=list(dict.fromkeys(s.strip() for s in symbols))
+            if schedule_days is not None:
+                if isinstance(schedule_days,(str,bytes)) or not isinstance(schedule_days,(list,tuple)) or len(schedule_days)>7:
+                    raise ValueError('schedule_days须列表')
+                schedule_days=list(schedule_days)
+            for _k,_v,_hi in (('incremental_days',incremental_days,3650),('gap_threshold',gap_threshold,3650)):
+                if isinstance(_v,bool) or not isinstance(_v,int) or not (0<=_v<=_hi):
+                    raise ValueError(f'{_k}须整数[0,{_hi}]')
             if schedule_days is None:
                 schedule_days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
             # 无效时间/星期拒绝建任务,不编造成09:30/周一至周五
@@ -477,6 +489,7 @@ class IncrementalUpdateScheduler(QObject):
                     task.enabled = False
                     task.next_run = prev_next
                     return False
+                self.__dict__.setdefault('_cancelled_inflight', set()).discard(task_id)
                 self.task_enabled.emit(task_id, True)
                 logger.info(f"任务已启用: {task_id}")
                 return True

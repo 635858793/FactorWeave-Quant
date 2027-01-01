@@ -12,13 +12,15 @@ class NegativeCache:
     def __init__(self, default_ttl: float = 60.0, max_entries: int = 5000):
         self._expiry = {}
         self._reasons = {}
-        self.default_ttl = default_ttl if isinstance(default_ttl,(int,float)) and not isinstance(default_ttl,bool) and math.isfinite(default_ttl) and default_ttl>0 else 60.0
-        self.max_entries = max_entries if isinstance(max_entries,int) and not isinstance(max_entries,bool) and max_entries>0 else 5000
+        # default_ttl超86400钳到上限:此前add静默拒绝致永不缓存
+        self.default_ttl = min(float(default_ttl), 86400.0) if isinstance(default_ttl,(int,float)) and not isinstance(default_ttl,bool) and math.isfinite(default_ttl) and default_ttl>0 else 60.0
+        # 域校验封顶:无上限 max_entries 可被塞爆内存
+        self.max_entries = min(max_entries, 50000) if isinstance(max_entries,int) and not isinstance(max_entries,bool) and max_entries>0 else 5000
         self._lock = threading.Lock()
 
     def add(self, key, ttl: float = None, reason: str = "empty_or_error"):
         _ttl=self.default_ttl if ttl is None else ttl
-        if isinstance(_ttl,bool) or not isinstance(_ttl,(int,float)) or not math.isfinite(_ttl) or _ttl<=0: return
+        if isinstance(_ttl,bool) or not isinstance(_ttl,(int,float)) or not math.isfinite(_ttl) or _ttl<=0 or _ttl>86400: return  # 上限防溢出inf永不过期
         with self._lock:
             if key not in self._expiry and len(self._expiry) >= self.max_entries:
                 now = time.monotonic()
@@ -46,9 +48,11 @@ class NegativeCache:
     def discard(self, key):
         with self._lock:
             self._expiry.pop(key, None); self._reasons.pop(key, None)
-            for k in [k for k in self._expiry if isinstance(k, str)
-                      and k.startswith(f"{key}|")]:
-                del self._expiry[k]; self._reasons.pop(k, None)
+            # 前缀连带删除仅限非空字符串键:discard(1)不得删'1|evil'
+            if isinstance(key, str) and key:
+                for k in [k for k in self._expiry if isinstance(k, str)
+                          and k.startswith(f"{key}|")]:
+                    del self._expiry[k]; self._reasons.pop(k, None)
 
     def clear(self):
         with self._lock:

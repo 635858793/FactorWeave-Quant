@@ -316,9 +316,9 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
                 except Exception as e:
                     logger.warning(f" AssetService注入失败: {e}")
                     # 创建默认实例
-                    self.asset_service = AssetService()
+                    self.asset_service = AssetService(self.unified_data_manager, getattr(self,'stock_service',None), container if 'container' in locals() else None)
             else:
-                self.asset_service = AssetService()
+                self.asset_service = AssetService(self.unified_data_manager, getattr(self,'stock_service',None), container if 'container' in locals() else None)
 
             # 初始化TET数据提供器
             self.tet_data_provider = TETDataProvider(

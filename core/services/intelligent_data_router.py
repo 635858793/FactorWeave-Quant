@@ -78,6 +78,8 @@ class DataSourceMetrics:
             response_time = None
         if quality_score is not None and (isinstance(quality_score,bool) or not isinstance(quality_score,(int,float)) or not _m.isfinite(quality_score) or not 0<=quality_score<=1):
             quality_score = None
+        from core.bool_parsing import strict_bool as _sb
+        success = _sb(success)
         self.total_requests += 1
         self.last_request_time = datetime.now()
 
@@ -95,11 +97,11 @@ class DataSourceMetrics:
 
             # 更新数据质量分数
             if quality_score is not None:
-                self.quality_measured = True
-                if self.total_requests <= 1:
-                    self.data_quality_score = quality_score
+                if not self.quality_measured:
+                    self.data_quality_score = quality_score  # 首测直赋,不被先行失败稀释
                 else:
                     self.data_quality_score = alpha * quality_score + (1 - alpha) * self.data_quality_score
+                self.quality_measured = True
         else:
             self.failed_requests += 1
             self.last_failure_time = datetime.now()

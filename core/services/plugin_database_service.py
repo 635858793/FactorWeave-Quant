@@ -488,7 +488,9 @@ def get_plugin_database_service(db_path: str = None) -> PluginDatabaseService:
     """获取插件数据库服务单例"""
     global _plugin_db_service
 
-    if _plugin_db_service is None:
-        _plugin_db_service = PluginDatabaseService(db_path)
-
+    if _plugin_db_service is not None:
+        if db_path is not None and os.path.abspath(db_path) != _plugin_db_service.db_path:
+            raise RuntimeError('PluginDatabaseService单例已绑其他db_path,拒绝静默串绑旧库')
+        return _plugin_db_service
+    _plugin_db_service = PluginDatabaseService(db_path)
     return _plugin_db_service
