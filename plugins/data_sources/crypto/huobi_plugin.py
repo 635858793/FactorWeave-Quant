@@ -182,6 +182,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 # 时间差应小于5秒
                 if time_diff > 5000:
                     self.logger.warning(f"服务器时间差异较大: {time_diff}ms")
+                    return False
 
                 self.logger.info(f"火币API连接成功，服务器时间: {server_time}")
                 return True
@@ -386,6 +387,10 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             if end_date:
                 df = df[df.index <= end_date]
 
+            from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
+            df = _vk(df, start_date, end_date, limit)
+            if df.empty:
+                self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
             return df
 
@@ -461,6 +466,8 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 实时价格数据
         """
         try:
+            from plugins.data_sources.crypto._kline_validation import validate_symbols_arg as _vsa, clean_ticker_df as _ct
+            symbols = _vsa(symbols)
             if symbols and len(symbols) == 1:
                 # 单个交易对
                 endpoint = self.config['api_endpoints']['ticker']
@@ -473,18 +480,13 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                         'symbol': symbols[0],
                         'price': tick.get('close')
                     }])
-                    df['price'] = pd.to_numeric(df['price'], errors='coerce')
-                    df=df[df['price'].notna() & (df['price']>0)]
-                    return df
+                    return _ct(df, symbols)
 
                 return _empty_error_df(self)
             else:
                 # 多个交易对，使用24hr ticker
                 df = self.get_24hr_ticker()
-                if symbols and not df.empty:
-                    lower_symbols = [s.lower() for s in symbols]
-                    df = df[df['symbol'].str.lower().isin(lower_symbols)]
-                return df
+                return _ct(df, symbols) if symbols else df
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
@@ -549,6 +551,8 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 成交数据
         """
         try:
+            if isinstance(size,bool) or not isinstance(size,int) or size<=0:
+                return _empty_error_df(self)
             endpoint = self.config['api_endpoints']['trades']
             params = {
                 'symbol': symbol.lower(),
@@ -584,6 +588,17 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             if 'amount' in df.columns:
                 df['qty'] = pd.to_numeric(df['amount'], errors='coerce')
 
+            import numpy as _np
+            _before=len(df)
+            _good = pd.Series(True, index=df.index)
+            if 'price' in df.columns:
+                _good &= ~df['price'].map(lambda x: isinstance(x,bool)) & _np.isfinite(df['price']) & (df['price']>0)
+            if 'qty' in df.columns:
+                _good &= ~df['qty'].map(lambda x: isinstance(x,bool)) & _np.isfinite(df['qty']) & (df['qty']>=0)
+            df = df[_good].copy()
+            if df.empty:
+                return _empty_error_df(self)
+            if len(df)<_before: df.attrs['partial']=True; df.attrs['degraded']=True
             self.logger.info(f"获取 {symbol} 最近成交成功，共 {len(df)} 条")
             return df
 

@@ -10,6 +10,131 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 
+
+def _parse_time_value(_v):
+    """严格解析单个时间值:numeric/str YYYYMMDD 按 %Y%m%d 校验合法日历
+    (与 core.data_schemas/unified_data_manager 同口径),裸 to_datetime
+    会把 20240102 当纳秒变 1970 绕未来门,20991301 亦须拒绝。"""
+    import datetime as _dt
+    if isinstance(_v, bool) or _v is None:
+        raise ValueError(f'非法日期: {_v!r}')
+    if isinstance(_v, pd.Timestamp):
+        if pd.isna(_v):
+            raise ValueError('NaT日期拒绝')
+        return _v
+    if isinstance(_v, _dt.datetime):
+        return pd.Timestamp(_v)
+    if isinstance(_v, _dt.date):
+        return pd.Timestamp(_v)
+    if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+        _f = float(_v)
+        if not np.isfinite(_f) or _f != int(_f):
+            raise ValueError(f'非法numeric日期: {_v!r}')
+        _s = str(int(_f))
+        if len(_s) == 8:
+            return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d'))
+        if len(_s) == 14:
+            return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S'))
+        raise ValueError(f'numeric日期须YYYYMMDD: {_v!r}')
+    _s = str(_v).strip()
+    if not _s or _s.lower() in ('nan', 'none', 'nat', '<na>'):
+        raise ValueError(f'非法日期: {_v!r}')
+    if _s.isdigit() and len(_s) == 8:
+        return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d'))
+    if _s.isdigit() and len(_s) == 14:
+        return pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S'))
+    _ts = pd.to_datetime(_s, errors='coerce')
+    if pd.isna(_ts):
+        raise ValueError(f'不可解析日期: {_v!r}')
+    return pd.Timestamp(_ts)
+
+
+def _parse_time_series(_series, _col):
+    try:
+        return pd.DatetimeIndex([_parse_time_value(_v) for _v in _series])
+    except ValueError:
+        raise
+    except Exception as _e:
+        raise ValueError(f'{_col} 含非法日期拒绝: {_e}') from _e
+
+
+def _check_time_axis(_vals, _col):
+    if _vals.duplicated().any():
+        raise ValueError(f'{_col} 日期重复拒绝')
+    if not _vals.is_monotonic_increasing:
+        raise ValueError(f'{_col} 日期非单调递增拒绝')
+    _now = pd.Timestamp.now(tz=_vals.tz) if _vals.tz is not None else pd.Timestamp.now()
+    if (_vals > _now + pd.Timedelta(days=1)).any():
+        raise ValueError(f'{_col} 未来日期拒绝')
+
+
+def _axes_conflict(_a, _b):
+    """多时间轴互核:日期粒度轴与日内轴同日一致即可,双日内轴须同刻。"""
+    if len(_a) != len(_b):
+        return True
+    try:
+        return _axes_conflict_inner(_a, _b)
+    except Exception:
+        return True  # 时区/形态不可比=冲突,fail-closed
+
+
+def _axes_conflict_inner(_a, _b):
+    _a_day = _a.normalize(); _b_day = _b.normalize()
+    if (_a_day != _b_day).any():
+        return True
+    _a_date_only = bool((_a == _a_day).all()); _b_date_only = bool((_b == _b_day).all())
+    if _a_date_only or _b_date_only:
+        return False
+    return bool((np.abs((_a - _b).total_seconds()) > 1).any())
+
+
+def _guard_time_axis(df):
+    # 多时间列逐轴严格解析互核:陈旧/未来轴不得被首轴掩盖;
+    # numeric YYYYMMDD 严格 %Y%m%d,非法日历/未来拒绝
+    _axes = []
+    for _c in ('date', 'datetime', 'trade_date', 'timestamp', 'time'):
+        if _c in df.columns:
+            _vals = _parse_time_series(df[_c], _c)
+            _check_time_axis(_vals, _c)
+            _axes.append((_c, _vals))
+    if isinstance(df.index, pd.DatetimeIndex):
+        if df.index.isna().any():
+            raise ValueError('时间索引含NaT拒绝')
+        _check_time_axis(df.index, 'index')
+        _axes.append(('index', df.index))
+    elif not _axes:
+        # 无时间列时仅当索引名为时间名或全为 YYYYMMDD 才按时间轴校验,
+        # 普通 RangeIndex 保持既有无时间轴契约
+        _iname = str(df.index.name or '').strip().lower()
+        _raw = list(df.index)
+        _looks_ymd = bool(_raw) and all(
+            (isinstance(_v, (int, float)) and not isinstance(_v, bool)
+             and float(_v) == int(float(_v)) and len(str(int(float(_v)))) in (8, 14))
+            or (isinstance(_v, str) and _v.strip().isdigit()
+                and len(_v.strip()) in (8, 14)) for _v in _raw)
+        if _iname in ('date', 'datetime', 'trade_date', 'timestamp', 'time') or _looks_ymd:
+            _vals = _parse_time_series(_raw, 'index')
+            _check_time_axis(_vals, 'index')
+            _axes.append(('index', _vals))
+        else:
+            return
+    for _i in range(len(_axes)):
+        for _j in range(_i + 1, len(_axes)):
+            if _axes_conflict(_axes[_i][1], _axes[_j][1]):
+                raise ValueError(
+                    f'时间轴冲突拒绝: {_axes[_i][0]} 与 {_axes[_j][0]} 不一致')
+
+def _guard_identity_price(df, price_col):
+    # 身份列全互核(空身份/跨列冲突拒绝)+价格全行有限正数,坏历史价不进指标
+    if any(c in df.columns for c in ('symbol','stock_code','code','ts_code')):
+        from core.symbol_identity import validate_identity_columns
+        validate_identity_columns(df)
+    if price_col not in df.columns:
+        raise ValueError(f'缺价格列 {price_col}')
+    _px = pd.to_numeric(df[price_col], errors='coerce')
+    if _px.isna().any() or not np.isfinite(_px).all() or (_px <= 0).any():
+        raise ValueError('价格须全行有限正数,坏历史价拒绝计算市场状态')
+
 def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regime_window=20):
     """
     检测市场状态（牛市、熊市或震荡市）
@@ -24,10 +149,16 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
     返回:
         DataFrame: 包含市场状态的DataFrame
     """
-    # 复制数据，避免修改原始数据
+    for _w in (window, regime_window):
+        if isinstance(_w,bool) or not isinstance(_w,int) or _w<=0:
+            raise ValueError("window/regime_window 须正整数")
+    if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not np.isfinite(threshold) or threshold<0:
+        raise ValueError("threshold 须有限非负,NaN不落横盘")
+    _guard_time_axis(df)
     result_df = df.copy()
-
-    # 计算移动平均线
+    _guard_identity_price(result_df, price_col)
+    if result_df[price_col].dtype == bool or result_df[price_col].map(lambda v: isinstance(v,bool)).any():
+        raise ValueError('bool价格拒绝')
     result_df['ma_long'] = result_df[price_col].rolling(window=window).mean()
 
     # 计算价格相对于长期均线的偏离程度
@@ -47,18 +178,19 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
 
     # 确定原始市场状态
     # 1: 牛市, -1: 熊市, 0: 震荡市, NaN: warmup/数据不足未知(不判横盘)
+    _px=pd.to_numeric(result_df[price_col],errors='coerce')
     _known = (result_df['ma_long'].notna() & result_df['price_dev'].notna()
               & result_df['slope'].notna()
-              & np.isfinite(result_df[price_col].astype(float)))
+              & np.isfinite(_px) & (_px>0) & (result_df['ma_long']>0))
     result_df['raw_market_state'] = np.where(_known, 0.0, np.nan)
 
     # 牛市条件：价格高于长期均线且斜率为正
-    bull_condition = (result_df['price_dev'] > threshold) & (
+    bull_condition = _known & (result_df['price_dev'] > threshold) & (
         result_df['slope'] > 0)
     result_df.loc[bull_condition, 'raw_market_state'] = 1
 
     # 熊市条件：价格低于长期均线且斜率为负
-    bear_condition = (result_df['price_dev'] < -
+    bear_condition = _known & (result_df['price_dev'] < -
                       threshold) & (result_df['slope'] < 0)
     result_df.loc[bear_condition, 'raw_market_state'] = -1
 
@@ -88,9 +220,15 @@ def detect_market_volatility(df, price_col='close', window=20, high_vol_percenti
     返回:
         DataFrame: 包含波动率状态的DataFrame
     """
-    # 复制数据
+    if isinstance(window,bool) or not isinstance(window,int) or window<=0:
+        raise ValueError("window 须正整数")
+    if isinstance(high_vol_percentile,bool) or not isinstance(high_vol_percentile,(int,float)) or not np.isfinite(high_vol_percentile) or not (0<high_vol_percentile<1):
+        raise ValueError("high_vol_percentile 须∈(0,1),NaN不判正常")
+    _guard_time_axis(df)
     result_df = df.copy()
-
+    _guard_identity_price(result_df, price_col)
+    if result_df[price_col].dtype == bool or result_df[price_col].map(lambda v: isinstance(v,bool)).any():
+        raise ValueError('bool价格拒绝')
     # 计算日收益率
     result_df['returns'] = result_df[price_col].pct_change()
 
@@ -133,8 +271,20 @@ def identify_trend_reversal(df, price_col='close', short_window=20, long_window=
     返回:
         DataFrame: 包含趋势反转信号的DataFrame
     """
-    # 复制数据
+    for _w in (short_window,long_window):
+        if isinstance(_w,bool) or not isinstance(_w,int) or _w<=0:
+            raise ValueError("short/long_window 须正整数")
+    if not (0<short_window<long_window):
+        raise ValueError("须 0<short_window<long_window")
+    if isinstance(signal_threshold,bool) or not isinstance(signal_threshold,(int,float)) or not np.isfinite(signal_threshold) or signal_threshold<0:
+        raise ValueError("signal_threshold 须有限非负")
+    _guard_time_axis(df)
     result_df = df.copy()
+    _guard_identity_price(result_df, price_col)
+    if result_df[price_col].dtype == bool or result_df[price_col].map(lambda v: isinstance(v,bool)).any():
+        raise ValueError('bool价格拒绝')
+    _px=pd.to_numeric(result_df[price_col],errors='coerce')
+    result_df[price_col]=_px.where((_px>0)&np.isfinite(_px))
 
     # 计算短期和长期移动平均线
     result_df['short_ma'] = result_df[price_col].rolling(
@@ -176,8 +326,10 @@ def identify_trend_reversal(df, price_col='close', short_window=20, long_window=
                        (price_series.shift(1) < price_series.shift(2)) & \
                        (price_series.shift(2) < price_series.shift(3))
 
-    result_df.loc[(ma_cross_bull | rsi_bull) & price_higher_low, 'trend_reversal'] = 1
-    result_df.loc[(ma_cross_bear | rsi_bear) & price_lower_high, 'trend_reversal'] = -1
+    _sep=(result_df['short_ma']-result_df['long_ma']).abs()/result_df['long_ma'].abs()
+    _confirm=_sep>=signal_threshold
+    result_df.loc[(ma_cross_bull | rsi_bull) & price_higher_low & _confirm, 'trend_reversal'] = 1
+    result_df.loc[(ma_cross_bear | rsi_bear) & price_lower_high & _confirm, 'trend_reversal'] = -1
 
     # Causal only: do NOT cancel signals using future returns (lookahead).
     # Confirmation, if needed, must use trailing data available at signal time.
@@ -196,7 +348,7 @@ def plot_market_regimes(df, price_col='close', figsize=(15, 10)):
     if 'market_state' not in df.columns:
         logger.info("DataFrame中缺少'market_state'列，请先运行detect_market_regime函数")
         return
-
+    import matplotlib.pyplot as plt
     plt.figure(figsize=figsize)
 
     # 创建三个子图

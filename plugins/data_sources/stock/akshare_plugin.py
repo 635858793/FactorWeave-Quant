@@ -369,21 +369,33 @@ class AKSharePlugin(IDataSourcePlugin):
                     'small_net_inflow_pct': self._safe_float(row.get(f'{indicator}小单净流入-净占比')),
                     'top_stock': str(row.get(f'{indicator}主力净流入最大股', '')),
                     'period': indicator,
-                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'timestamp': None, 'as_of': None, 'fetched_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     'data_source': 'akshare'
                 }, axis=1
             ).tolist()
 
+            _raw_n=len(standardized_data)
+            standardized_data=[r for r in standardized_data if str(r.get('sector_name') or '').strip() not in ('','None','nan','-')
+                               and any(isinstance(r.get(k),(int,float)) and r[k]==r[k] and abs(r[k])!=float('inf') for k in ('change_percent','main_net_inflow'))]
+            _seen=set(); _dedup=[]
+            for r in standardized_data:
+                if r['sector_name'] in _seen: continue
+                _seen.add(r['sector_name']); _dedup.append(r)
+            standardized_data=_dedup
             if not standardized_data:
                 self.logger.warning("没有有效的板块数据")
+                self.last_error='akshare_sector_garbage_rows'
                 return _empty_marked()
 
             df = pd.DataFrame(standardized_data)
+            if len(df)<_raw_n:
+                df.attrs['degraded']=True; df.attrs['dropped_rows']=_raw_n-len(df)
 
-            # 更新缓存
-            self.cached_data = df
-            self.last_cache_time = datetime.now()
-            self._sector_cache[indicator] = (df, self.last_cache_time)
+            # 更新缓存:降级垃圾表不入正缓存
+            if not df.attrs.get('degraded'):
+                self.cached_data = df
+                self.last_cache_time = datetime.now()
+                self._sector_cache[indicator] = (df, self.last_cache_time)
 
             self.logger.info(f"成功获取AKShare板块资金流数据: {len(df)} 条记录")
             return df.head(limit).copy()  # 视图改动不毒化缓存
@@ -403,7 +415,7 @@ class AKSharePlugin(IDataSourcePlugin):
     def _safe_float(self, value):
         """安全转换为浮点数;缺失/不可解析=NaN不编造0中性资金流"""
         try:
-            if value is None or value == '':
+            if value is None or value == '' or isinstance(value,bool):
                 return float('nan')
             if isinstance(value, str) and '%' in value:
                 value = value.replace('%', '')
@@ -504,8 +516,11 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.logger.warning("AKShare库未可用，无法获取K线数据")
                 return _empty_marked()
 
-            # 移除后缀（如'.SZ'、'.SH'）
-            symbol_clean = symbol.split('.')[0] if '.' in symbol else symbol
+            from core.symbol_identity import a_share_market_code as _amc
+            _mkt, symbol_clean = _amc(symbol)
+            if _mkt is None:
+                self.last_error='unknown_market'
+                _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
 
             # 转换频率参数
             # 分钟线映射到AKShare分钟接口的period参数（'1'/'5'/'15'/'30'/'60'）
@@ -674,7 +689,7 @@ class AKSharePlugin(IDataSourcePlugin):
                 df['volume'] = df['volume'] * 100  # akshare 成交量为手 -> 股
 
             # 限制数据条数（如果指定了count）
-            if count and len(df) > count:
+            if isinstance(count,int) and not isinstance(count,bool) and 0 < count <= 200000 and len(df) > count:
                 df = df.tail(count)
             
             # 添加复权类型标识
@@ -747,6 +762,11 @@ class AKSharePlugin(IDataSourcePlugin):
                         df['value'].values,
                         index=df['item'].astype(str).str.strip()
                     ).to_dict()
+                    _rc=info_dict.get('股票代码') or info_dict.get('代码')
+                    if _rc is not None and str(_rc).strip() not in ('','None','nan'):
+                        from core.symbol_identity import symbols_match as _sm
+                        if not _sm(str(_rc), symbol):
+                            raise ValueError(f'akshare基本面错票: {_rc} vs {symbol}')
 
                     # 提取总股本
                     if '总股本' in info_dict:
@@ -779,8 +799,8 @@ class AKSharePlugin(IDataSourcePlugin):
                             fundamental_data['circulating_market_cap'] = None
 
                     # 提取行业信息
-                    if '行业' in info_dict:
-                        fundamental_data['industry'] = str(info_dict['行业'])
+                    _ind=info_dict.get('行业')
+                    fundamental_data['industry'] = str(_ind).strip() if _ind is not None and str(_ind).strip() not in ('','None','-','nan') else None
 
                     # 提取上市日期
                     if '上市时间' in info_dict:
@@ -797,6 +817,11 @@ class AKSharePlugin(IDataSourcePlugin):
                 financial_abstract_df = ak.stock_financial_abstract(symbol=symbol)
 
                 if financial_abstract_df is not None and not financial_abstract_df.empty:
+                    _today=datetime.now().strftime('%Y%m%d')
+                    _periods=sorted([str(c) for c in financial_abstract_df.columns if str(c).isdigit() and len(str(c))==8 and str(c)<=_today], reverse=True)
+                    _period=_periods[0] if _periods else None
+                    if _period: fundamental_data['report_period']=_period
+                    else: fundamental_data['degraded']='report_period_unknown_or_future'
                     # 查找净资产收益率指标 - 注意指标名称是"净资产收益率(ROE)"
                     roe_row = financial_abstract_df[financial_abstract_df['指标'] == '净资产收益率(ROE)']
                     if roe_row.empty:
@@ -805,22 +830,21 @@ class AKSharePlugin(IDataSourcePlugin):
                     
                     if not roe_row.empty:
                         try:
-                            roe_value = roe_row.iloc[0][max([c for c in roe_row.columns if str(c).isdigit()], default='20250930')]
+                            roe_value = roe_row.iloc[0][_period] if _period else None
                             if pd.notna(roe_value) and roe_value != '-':
                                 fundamental_data['roe'] = float(roe_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取净资产收益率: {roe_value}")
-                        except (ValueError, TypeError):
-                            self.logger.debug(f"字段解析失败: 净资产收益率={roe_value}")
+                        except (ValueError, TypeError, KeyError):
+                            self.logger.debug(f"字段解析失败: 净资产收益率")
 
                     # 查找总资产收益率指标 - 尝试多个可能的名称
                     roa_row = financial_abstract_df[financial_abstract_df['指标'].str.contains('总资产报酬率|总资产收益率', na=False)]
                     if not roa_row.empty:
                         try:
                             # 获取最新的数据列（排除'指标'列）
-                            data_columns = [col for col in roa_row.columns if col != '指标']
-                            if data_columns:
-                                latest_column = data_columns[0]  # 通常第一列是最新的
-                                roa_value = roa_row.iloc[0][latest_column]
+                            _col=next((c for c in roa_row.columns if str(c)==_period), None) if _period else None
+                            if _col is not None:
+                                roa_value = roa_row.iloc[0][_col]
                                 if pd.notna(roa_value) and roa_value != '-':
                                     fundamental_data['roa'] = float(roa_value) / 100  # 转换为小数
                                     self.logger.debug(f"成功获取总资产收益率: {roa_value}")
@@ -831,12 +855,12 @@ class AKSharePlugin(IDataSourcePlugin):
                     debt_ratio_row = financial_abstract_df[financial_abstract_df['指标'].str.contains('资产负债率', na=False)]
                     if not debt_ratio_row.empty:
                         try:
-                            debt_ratio_value = debt_ratio_row.iloc[0][max([c for c in debt_ratio_row.columns if str(c).isdigit()], default='20250930')]
+                            debt_ratio_value = debt_ratio_row.iloc[0][_period] if _period else None
                             if pd.notna(debt_ratio_value) and debt_ratio_value != '-':
                                 fundamental_data['debt_ratio'] = float(debt_ratio_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取资产负债率: {debt_ratio_value}")
-                        except (ValueError, TypeError):
-                            self.logger.debug(f"字段解析失败: 资产负债率={debt_ratio_value}")
+                        except (ValueError, TypeError, KeyError):
+                            self.logger.debug(f"字段解析失败: 资产负债率")
 
                     self.logger.info(f"成功从财务摘要获取部分财务指标数据")
             except Exception as e:
@@ -845,11 +869,21 @@ class AKSharePlugin(IDataSourcePlugin):
             # 尝试获取PE、PB等估值指标
             try:
                 time.sleep(0.5)
-                a_stock_df = ak.stock_zh_a_spot_em()
+                _sc=getattr(self,'_spot_cache',None)
+                _age=(datetime.now()-_sc[1]).total_seconds() if _sc else None
+                if _sc and _age is not None and 0<=_age<60 and _sc[0] is not None and not _sc[0].empty:
+                    a_stock_df=_sc[0]
+                else:
+                    a_stock_df = ak.stock_zh_a_spot_em()
+                    if a_stock_df is not None and not a_stock_df.empty and len(a_stock_df)<=10000:
+                        self._spot_cache=(a_stock_df,datetime.now())
                 
                 if a_stock_df is not None and not a_stock_df.empty:
                     # 查找对应股票的估值数据
-                    stock_row = a_stock_df[a_stock_df['代码'] == symbol]
+                    from core.symbol_identity import symbols_match as _sm3
+                    stock_row = a_stock_df[a_stock_df['代码'].astype(str).map(lambda _v: _sm3(_v, symbol))]
+                    if len(stock_row)>1:
+                        stock_row=stock_row.iloc[0:0]; fundamental_data['degraded']='spot_identity_duplicate'
                     
                     if not stock_row.empty:
                         # 提取PE、PB等估值指标
@@ -876,11 +910,22 @@ class AKSharePlugin(IDataSourcePlugin):
             # 注意：PE、PB等估值指标需要实时行情数据，不在此处获取
             # 这些指标通常由实时行情数据源提供
 
+            import math as _m
+            for _k, _v in list(fundamental_data.items()):
+                if isinstance(_v, bool):
+                    fundamental_data[_k] = None
+                elif isinstance(_v, (int, float)) and not _m.isfinite(_v):
+                    fundamental_data[_k] = None
+            for _k in ('total_shares','total_market_cap','float_shares','float_market_cap','circulating_shares','circulating_market_cap'):
+                _v = fundamental_data.get(_k)
+                if isinstance(_v, (int, float)) and _v <= 0:
+                    fundamental_data[_k] = None; fundamental_data['degraded']='nonpositive_shares_or_cap'
             def _core_ok(v):
                 if isinstance(v, str):
                     return bool(v.strip())
+                if isinstance(v, bool):
+                    return False
                 try:
-                    import math as _m
                     return v is not None and _m.isfinite(float(v))
                 except (TypeError, ValueError):
                     return False
@@ -891,6 +936,11 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.last_error = 'fundamental_all_failed'
                 return {'error': 'fundamental_all_failed', 'degraded': True}
             fundamental_data['data_source'] = 'akshare'
+            fundamental_data['symbol'] = symbol
+            try:
+                from core.symbol_identity import a_share_market_code as _amc
+                _m,_b=_amc(symbol); fundamental_data['code']=_b; fundamental_data['market']=_m
+            except Exception: pass
             # 抓取时刻不是财务报告期: 改名 fetched_at 防冒充数据日期
             fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             if len(_core) < 3:

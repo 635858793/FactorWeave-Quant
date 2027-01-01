@@ -43,6 +43,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
     def __init__(self):
         """初始化策略插件"""
         self._strategy_info = self._create_strategy_info()
+        self._disposed=True
         self._parameters = {}
         self._context = None
         self._positions = {}
@@ -121,10 +122,12 @@ class AdjMomentumPlugin(IStrategyPlugin):
             is_valid, error_msg = self.validate_parameters(parameters)
             if not is_valid:
                 logger.error(f"参数验证失败: {error_msg}")
+                self._disposed = True
                 return False
             
             # 设置参数
-            self._parameters = parameters
+            self._parameters = __import__('copy').deepcopy(parameters)
+            self._disposed=False
             self._context = context
             self._positions = {}
             self._trade_results = []
@@ -140,8 +143,22 @@ class AdjMomentumPlugin(IStrategyPlugin):
         self.last_signal_error = None
         try:
             signals = []
-            
-            symbol = getattr(self, '_current_symbol', getattr(data, 'symbol', 'UNKNOWN') if hasattr(data, 'symbol') else 'UNKNOWN')
+            if getattr(self,'_disposed',False) or not getattr(self,'_parameters',None):
+                self.last_signal_error='disposed_or_uninitialized'; return []
+            # 全身份列逐行互核(含 ts_code):任一行未知/冲突整批拒绝,
+            # 不只查首列、不 dropna 放行半数 NaN 身份行
+            from core.symbol_identity import validate_identity_columns as _vic
+            _cur = getattr(self, '_current_symbol', None)
+            try:
+                _canon = _vic(data, expected=_cur or None)
+            except Exception:
+                self.last_signal_error='identity_missing_or_conflict'; return []
+            _id_cols = [c for c in ('symbol','code','stock_code','ts_code')
+                        if c in data.columns]
+            _dsym = str(data[_id_cols[0]].iloc[0]).strip() if _id_cols and len(data) else None
+            symbol = _cur or _dsym
+            if not symbol or str(symbol).strip().upper()=='UNKNOWN' or _canon is None and not _cur:
+                self.last_signal_error='symbol_unknown_or_mismatch'; return []
             
             # 检查数据是否包含复权价格列，如果没有，使用close列作为替代
             price_column = 'adj_close'
@@ -251,7 +268,11 @@ class AdjMomentumPlugin(IStrategyPlugin):
     
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
+        _action = TradeAction.ADJUST
         try:
+            from plugins.strategies._trade_guard import map_signal_action as _map, validate_trade_inputs as _vti
+            _cap, _rate = _vti(signal, context)
+            _action = _map(signal.signal_type, SignalType, TradeAction)
             # 数量按资金10%整手算,买不起一手拒绝成交不强凑100股
             import math as _m
             if not (_m.isfinite(signal.price) and signal.price > 0):
@@ -263,11 +284,11 @@ class AdjMomentumPlugin(IStrategyPlugin):
             trade_result = TradeResult(
                 trade_id=f"trade_{datetime.now().timestamp()}_{signal.symbol}",
                 symbol=signal.symbol,
-                action=TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG,
+                action=_action,
                 quantity=quantity,
                 price=signal.price,
                 timestamp=signal.timestamp,
-                commission=signal.price * quantity * context.commission_rate,
+                commission=signal.price * quantity * _rate,
                 status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_strength': signal.strength,
@@ -283,7 +304,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             return TradeResult(
                 trade_id=f"trade_{datetime.now().timestamp()}_{signal.symbol}",
                 symbol=signal.symbol,
-                action=TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG,
+                action=_action,
                 quantity=0,
                 price=signal.price,
                 timestamp=signal.timestamp,
@@ -294,6 +315,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
     
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
         book = getattr(self, '_positions', None)
         if book is None:
             book = self._positions = {}
@@ -345,39 +368,13 @@ class AdjMomentumPlugin(IStrategyPlugin):
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
         trades = list(self._trade_results or [])
-        from collections import defaultdict, deque
-        queues = defaultdict(deque)
-        profits = []
-        for tr in trades:
-            act = getattr(tr, 'action', None)
-            sym = getattr(tr, 'symbol', None)
-            qty = getattr(tr, 'quantity', 0) or 0
-            price = getattr(tr, 'price', 0) or 0
-            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
-                queues[(sym, act)].append([qty, price])
-            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
-                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
-                q = queues[(sym, open_act)]
-                remaining = qty
-                while remaining > 0 and q:
-                    lot = q[0]
-                    take = min(remaining, lot[0])
-                    if act == TradeAction.CLOSE_LONG:
-                        profits.append((price - lot[1]) * take)
-                    else:
-                        profits.append((lot[1] - price) * take)
-                    lot[0] -= take; remaining -= take
-                    if lot[0] <= 0:
-                        q.popleft()
-                if remaining > 0:
-                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
-            else:
-                raise ValueError(f"未知交易动作: {act!r}")
+        from plugins.strategies._trade_guard import fifo_profits as _fifo
+        profits, _fifo_meta = _fifo(trades, TradeAction, TradeStatus)
         wins = [p for p in profits if p > 0]
         losses = [p for p in profits if p < 0]
         flats = [p for p in profits if p == 0]
         capital = getattr(context, 'initial_capital', None)
-        assessed = bool(profits)
+        assessed = bool(profits) and not _fifo_meta['partial']
         return TradingPerformanceMetrics(
             total_return=(sum(profits) / capital) if (assessed and capital) else None,
             annual_return=None, sharpe_ratio=None, max_drawdown=None,
@@ -390,7 +387,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             start_date=context.start_date, end_date=context.end_date,
             metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
                       'recorded_trades': len(trades), 'flat_trades': len(flats),
-                      'realized_pnl': sum(profits) if assessed else None})
+                      'realized_pnl': sum(profits) if profits else None, **_fifo_meta})
 
     def cleanup(self) -> None:
         """清理资源"""
@@ -411,12 +408,12 @@ class AdjMomentumPlugin(IStrategyPlugin):
             # 自定义验证逻辑
             if 'lookback_period' in parameters:
                 value = parameters['lookback_period']
-                if not isinstance(value, int) or value < 1 or value > 200:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 200:
                     return False, "lookback_period必须是1-200之间的整数"
             
             if 'top_n' in parameters:
                 value = parameters['top_n']
-                if not isinstance(value, int) or value < 1 or value > 100:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 100:
                     return False, "top_n必须是1-100之间的整数"
             
             return True, "参数验证通过"

@@ -27,15 +27,16 @@ def evaluate_ml_model(model, X_test, y_test, predictions=None):
     accuracy = accuracy_score(y_test, predictions)
 
     # 多分类使用average参数
-    precision = precision_score(y_test, predictions, average='weighted')
-    recall = recall_score(y_test, predictions, average='weighted')
-    f1 = f1_score(y_test, predictions, average='weighted')
+    precision = precision_score(y_test, predictions, average='weighted', zero_division=0)
+    recall = recall_score(y_test, predictions, average='weighted', zero_division=0)
+    f1 = f1_score(y_test, predictions, average='weighted', zero_division=0)
 
     # 计算混淆矩阵
     cm = confusion_matrix(y_test, predictions)
 
     # 归一化混淆矩阵
-    cm_normalized = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
+    _rowsum=cm.sum(axis=1,keepdims=True).astype(float)
+    cm_normalized = np.where(_rowsum>0, cm.astype(float)/np.where(_rowsum>0,_rowsum,1), np.nan)
 
     # 保存基本指标到字典
     metrics_dict = {
@@ -87,7 +88,7 @@ def evaluate_ml_model(model, X_test, y_test, predictions=None):
     # 返回指标字典
     return metrics_dict
 
-def analyze_feature_importance(model, feature_names, top_n=20):
+def analyze_feature_importance(model, feature_names, top_n=20, plot_path=None):
     """
     分析特征重要性
 
@@ -99,11 +100,13 @@ def analyze_feature_importance(model, feature_names, top_n=20):
     返回:
         feature_importance_df: 包含特征重要性的DataFrame
     """
-    # 检查模型是否具有特征重要性属性
+    if isinstance(top_n,bool) or not isinstance(top_n,int) or top_n<=0:
+        raise ValueError("top_n 须正整数")
     if hasattr(model, 'feature_importances_'):
-        importances = model.feature_importances_
+        importances = np.asarray(model.feature_importances_,dtype=float)
     elif hasattr(model, 'coef_'):
-        importances = np.abs(model.coef_[0])  # 对于线性模型，使用系数的绝对值
+        _coef=np.asarray(model.coef_,dtype=float)
+        importances = np.mean(np.abs(_coef),axis=0) if _coef.ndim>1 else np.abs(_coef)
     else:
         logger.info("该模型不支持直接提取特征重要性")
         return None
@@ -125,15 +128,10 @@ def analyze_feature_importance(model, feature_names, top_n=20):
     for i, (index, row) in enumerate(top_features.iterrows()):
         logger.info(f"{i+1}. {row['feature']}: {row['importance']:.4f}")
 
-    # 绘制特征重要性图
-    plt.figure(figsize=(10, 8))
-    plt.barh(top_features['feature'], top_features['importance'])
-    plt.xlabel('重要性')
-    plt.ylabel('特征名称')
-    plt.title('特征重要性排名')
-    plt.tight_layout()
-
-    # 保存图像（可选）
-    plt.savefig('feature_importance.png', dpi=300, bbox_inches='tight')
+    if plot_path:  # 绘图可选,不无条件写CWD覆盖同名文件
+        plt.figure(figsize=(10, 8))
+        plt.barh(top_features['feature'], top_features['importance'])
+        plt.xlabel('重要性'); plt.ylabel('特征名称'); plt.title('特征重要性排名')
+        plt.tight_layout(); plt.savefig(plot_path, dpi=300, bbox_inches='tight'); plt.close()
 
     return feature_importance

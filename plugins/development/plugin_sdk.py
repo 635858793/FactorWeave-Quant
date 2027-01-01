@@ -20,6 +20,19 @@ import tempfile
 
 from ..plugin_interface import PluginType, PluginCategory, PluginMetadata
 
+_MAX_PLUGIN_JSON_BYTES = 1 * 1024 * 1024
+_MAX_PLUGIN_PY_BYTES = 5 * 1024 * 1024
+
+def _read_text_bounded(path, max_bytes):
+    _p = Path(path)
+    if _p.stat().st_size > max_bytes:
+        raise ValueError(f"文件超过大小上限{max_bytes}: {_p} ({_p.stat().st_size})")
+    with open(_p, 'rb') as _f:
+        _raw = _f.read(max_bytes + 1)
+    if len(_raw) > max_bytes:
+        raise ValueError(f"文件超过大小上限{max_bytes}: {_p}")
+    return _raw.decode('utf-8')
+
 
 class PluginTemplate:
     """插件模板"""
@@ -437,7 +450,7 @@ class PluginSDK:
                 PluginType.DATA_SOURCE:'IDataSourcePlugin',PluginType.ANALYSIS:'IAnalysisPlugin',
                 PluginType.UI_COMPONENT:'IUIComponentPlugin',PluginType.EXPORT:'IExportPlugin',
                 PluginType.NOTIFICATION:'INotificationPlugin',PluginType.CHART_TOOL:'IChartToolPlugin'}.get(plugin_type,'IPlugin'),
-            'specific_methods': PluginTemplate.SPECIFIC_METHODS.get(plugin_type, "").replace('{name}',name)
+            'specific_methods': PluginTemplate.SPECIFIC_METHODS.get(plugin_type, "").replace('{name}', re.sub(r'[^\w \-]', '_', str(name)))
         }
 
         # 生成主模块文件
@@ -445,7 +458,7 @@ class PluginSDK:
         with open(main_file, 'w', encoding='utf-8') as f:
             content=PluginTemplate.INDICATOR_TEMPLATE
             for _k,_v in template_vars.items():
-                _v=str(_v).replace('\\','\\\\').replace('"','\\"').replace('\n',' ') if _k in ('name','description','author','email','website','license') else str(_v)
+                _v=re.sub(r'[\\"\'\r\n]', ' ', str(_v)) if _k in ('name','description','author','email','website','license') else str(_v)
                 content=content.replace('{'+_k+'}',_v)
             f.write(content)
 
@@ -523,35 +536,51 @@ class PluginSDK:
         plugin_json_path = project_path / "plugin.json"
         if plugin_json_path.exists():
             try:
-                with open(plugin_json_path, 'r', encoding='utf-8') as f:
-                    plugin_config = json.load(f)
+                plugin_config = json.loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
 
-                # 检查必要字段
+                if not isinstance(plugin_config, dict):
+                    result['valid'] = False
+                    result['errors'].append("plugin.json须为JSON对象")
+                    plugin_config = {}
+                # 检查必要字段(非空字符串)
                 required_fields = ['name', 'version',
                                    'main_module', 'main_class']
                 for field in required_fields:
-                    if field not in plugin_config:
+                    _fv = plugin_config.get(field)
+                    if not isinstance(_fv, str) or not _fv.strip():
                         result['valid'] = False
-                        result['errors'].append(f"plugin.json缺少必要字段: {field}")
-
+                        result['errors'].append(f"plugin.json必要字段须非空字符串: {field}")
+                _mm = plugin_config.get('main_module')
+                if isinstance(_mm,str) and _mm.strip() and not _mm.strip().isidentifier():
+                    result['valid'] = False
+                    result['errors'].append("main_module须合法标识符(点分/路径拒绝)")
+                _mc = plugin_config.get('main_class')
+                if isinstance(_mc,str) and _mc.strip() and not _mc.isidentifier():
+                    result['valid'] = False
+                    result['errors'].append("main_class须合法标识符")
                 # 检查主模块文件
                 main_module = plugin_config.get('main_module')
-                if main_module:
+                if main_module and isinstance(main_module,str) and main_module.strip().isidentifier():
                     main_file = project_path / f"{main_module}.py"
                     if not main_file.exists():
                         result['valid'] = False
                         result['errors'].append(f"主模块文件不存在: {main_module}.py")
 
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
                 result['valid'] = False
                 result['errors'].append(f"plugin.json格式错误: {e}")
 
         # 主类存在性(AST, 不执行插件代码)
         try:
-            cfg=json.loads((project_path/'plugin.json').read_text(encoding='utf-8'))
-            mf=project_path/f"{cfg.get('main_module','')}.py"
+            cfg=json.loads(_read_text_bounded(project_path/'plugin.json', _MAX_PLUGIN_JSON_BYTES))
+            if not isinstance(cfg, dict):
+                raise ValueError('plugin.json须为JSON对象')
+            _mm2 = cfg.get('main_module','')
+            if not (isinstance(_mm2, str) and _mm2.strip().isidentifier()):
+                raise ValueError('main_module须合法标识符')
+            mf=project_path/f"{_mm2.strip()}.py"
             if mf.exists():
-                tree=ast.parse(mf.read_text(encoding='utf-8'))
+                tree=ast.parse(_read_text_bounded(mf, _MAX_PLUGIN_PY_BYTES))
                 classes={n.name for n in tree.body if isinstance(n,ast.ClassDef)}
                 if cfg.get('main_class') not in classes:
                     result['valid']=False;result['errors'].append(f"主类不存在: {cfg.get('main_class')}")
@@ -589,9 +618,10 @@ class PluginSDK:
         if not validation_result['valid']:
             raise ValueError(f"项目验证失败: {validation_result['errors']}")
 
-        # 读取插件配置
-        with open(project_path / "plugin.json", 'r', encoding='utf-8') as f:
-            plugin_config = json.load(f)
+        # 读取插件配置(大小上限)
+        plugin_config = json.loads(_read_text_bounded(project_path / "plugin.json", _MAX_PLUGIN_JSON_BYTES))
+        if not isinstance(plugin_config, dict):
+            raise ValueError('plugin.json须为JSON对象')
 
         plugin_name = plugin_config['name']
         plugin_version = plugin_config['version']
@@ -674,40 +704,40 @@ class PluginSDK:
         return result
 
     def list_projects(self) -> List[Dict[str, Any]]:
-        """
-        列出所有项目
-
-        Returns:
-            项目列表
-        """
+        """列出所有项目:非dict/坏JSON逐项隔离跳过并计数,不整表崩。"""
         projects = []
-
-        for project_dir in self.projects_dir.iterdir():
-            if project_dir.is_dir():
+        skipped = 0
+        try:
+            _dirs = list(self.projects_dir.iterdir())
+        except Exception:
+            self.last_list_projects_skipped = 0
+            return []
+        for project_dir in _dirs:
+            try:
+                if not project_dir.is_dir():
+                    continue
                 plugin_json_path = project_dir / "plugin.json"
-                if plugin_json_path.exists():
-                    try:
-                        with open(plugin_json_path, 'r', encoding='utf-8') as f:
-                            plugin_config = json.load(f)
-
-                        project_info = {
-                            'name': plugin_config.get('name', project_dir.name),
-                            'version': plugin_config.get('version', '1.0.0'),
-                            'description': plugin_config.get('description', ''),
-                            'author': plugin_config.get('author', ''),
-                            'plugin_type': plugin_config.get('plugin_type', ''),
-                            'path': str(project_dir),
-                            'last_modified': datetime.fromtimestamp(
-                                plugin_json_path.stat().st_mtime
-                            ).isoformat()
-                        }
-
-                        projects.append(project_info)
-
-                    except json.JSONDecodeError:
-                        continue
-
-        return sorted(projects, key=lambda x: x['last_modified'], reverse=True)
+                if not plugin_json_path.exists():
+                    continue
+                plugin_config = json.loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
+                if not isinstance(plugin_config, dict):
+                    skipped += 1
+                    continue
+                projects.append({
+                    'name': plugin_config.get('name', project_dir.name),
+                    'version': plugin_config.get('version', '1.0.0'),
+                    'description': plugin_config.get('description', ''),
+                    'author': plugin_config.get('author', ''),
+                    'plugin_type': plugin_config.get('plugin_type', ''),
+                    'path': str(project_dir),
+                    'last_modified': datetime.fromtimestamp(
+                        plugin_json_path.stat().st_mtime).isoformat()
+                })
+            except Exception:
+                skipped += 1
+                continue
+        self.last_list_projects_skipped = skipped
+        return sorted(projects, key=lambda x: str(x['last_modified']), reverse=True)
 
     def _generate_class_name(self, name: str, plugin_type: PluginType) -> str:
         """
@@ -810,9 +840,7 @@ if __name__ == '__main__':
             语法是否正确
         """
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                source = f.read()
-
+            source = _read_text_bounded(file_path, _MAX_PLUGIN_PY_BYTES)
             compile(source, str(file_path), 'exec')
             return True
 

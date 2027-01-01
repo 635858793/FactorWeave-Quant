@@ -131,9 +131,18 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
 
     def validate_parameters(self, parameters: Dict[str, Any]) -> Tuple[bool, str]:
         try:
-            fast_period = int(parameters.get('fast_period', 5))
-            slow_period = int(parameters.get('slow_period', 20))
-            ma_type = str(parameters.get('ma_type', 'SMA'))
+            if not isinstance(parameters, dict):
+                return False, f"parameters须为dict: {type(parameters).__name__}"
+            _unknown = set(parameters) - {'fast_period', 'slow_period', 'ma_type',
+                                          'stop_loss_pct', 'take_profit_pct'}
+            if _unknown:
+                return False, f"未知参数拒绝静默忽略: {sorted(map(str, _unknown))}"
+            fast_period = parameters.get('fast_period', 5)
+            slow_period = parameters.get('slow_period', 20)
+            for _n, _v in (('fast_period', fast_period), ('slow_period', slow_period)):
+                if isinstance(_v, bool) or not isinstance(_v, int):
+                    return False, f"{_n}须严格整数(不截断/bool不允许): {_v!r}"
+            ma_type = parameters.get('ma_type', 'SMA')
             
             if not (1 <= fast_period <= 50):
                 return False, f"快速周期必须在1-50之间，当前值: {fast_period}"
@@ -143,10 +152,10 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
                 return False, f"快速周期必须小于慢速周期，当前: {fast_period} >= {slow_period}"
             if ma_type not in ['SMA', 'EMA']:
                 return False, f"均线类型必须是SMA或EMA，当前值: {ma_type}"
-            for _k, _d in (('stop_loss_pct', 0.05), ('take_profit_pct', 0.10)):
+            for _k, _d, _hi in (('stop_loss_pct', 0.05, 0.5), ('take_profit_pct', 0.10, 1.0)):
                 _v = parameters.get(_k, _d)
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v != _v or abs(_v) == float('inf') or not (0 <= _v <= 1):
-                    return False, f"{_k}必须是0-1有限数，当前值: {_v!r}"  # NaN静默无止损拒绝
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v != _v or abs(_v) == float('inf') or not (0 <= _v <= _hi):
+                    return False, f"{_k}必须是0-{_hi}有限数，当前值: {_v!r}"  # NaN静默无止损拒绝
 
             return True, ""
         except Exception as e:
@@ -155,19 +164,21 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         valid, error_msg = self.validate_parameters(parameters)
         if not valid:
+            self._initialized = False
             return False
         
         try:
             self._config = MAStrategyConfig(
-                fast_period=int(parameters.get('fast_period', 5)),
-                slow_period=int(parameters.get('slow_period', 20)),
-                ma_type=str(parameters.get('ma_type', 'SMA')),
+                fast_period=parameters.get('fast_period', 5),
+                slow_period=parameters.get('slow_period', 20),
+                ma_type=parameters.get('ma_type', 'SMA'),
                 stop_loss_pct=float(parameters.get('stop_loss_pct', 0.05)),
                 take_profit_pct=float(parameters.get('take_profit_pct', 0.10))
             )
             self._initialized = True
             return True
         except Exception:
+            self._initialized = False
             return False
 
     def _generate_signals_vectorized(
@@ -304,11 +315,20 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
         return signals
 
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
-        trade_action = TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG
+        from plugins.strategies._trade_guard import map_signal_action as _map, validate_trade_inputs as _vti
+        _cap, _rate = _vti(signal, context)
+        trade_action = _map(signal.signal_type, SignalType, TradeAction)
         
         import math as _m
-        if not (_m.isfinite(signal.price) and signal.price > 0):
+        if trade_action is None:
+            raise ValueError(f"信号类型不执行: {signal.signal_type}")
+        if isinstance(signal.price,bool) or not isinstance(signal.price,(int,float)) or not (_m.isfinite(signal.price) and signal.price > 0):
             raise ValueError(f"信号价格非法: {signal.price!r}")
+        for _v,_n in ((context.initial_capital,'initial_capital'),(context.commission_rate,'commission_rate')):
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v):
+                raise ValueError(f"{_n}非法: {_v!r}")
+        if context.initial_capital<=0 or not (0<=context.commission_rate<1):
+            raise ValueError("资金须正/佣金率须[0,1),负佣金不倒贴赚钱")
         quantity = int(context.initial_capital * 0.1 / signal.price // 100) * 100
         if quantity < 100:
             raise ValueError("资金不足一手,拒绝强凑100股成交")
@@ -333,6 +353,8 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
 
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
         book = getattr(self, '_positions', None)
         if book is None:
             book = self._positions = {}
@@ -384,39 +406,13 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
         trades = list(self._trade_results or [])
-        from collections import defaultdict, deque
-        queues = defaultdict(deque)
-        profits = []
-        for tr in trades:
-            act = getattr(tr, 'action', None)
-            sym = getattr(tr, 'symbol', None)
-            qty = getattr(tr, 'quantity', 0) or 0
-            price = getattr(tr, 'price', 0) or 0
-            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
-                queues[(sym, act)].append([qty, price])
-            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
-                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
-                q = queues[(sym, open_act)]
-                remaining = qty
-                while remaining > 0 and q:
-                    lot = q[0]
-                    take = min(remaining, lot[0])
-                    if act == TradeAction.CLOSE_LONG:
-                        profits.append((price - lot[1]) * take)
-                    else:
-                        profits.append((lot[1] - price) * take)
-                    lot[0] -= take; remaining -= take
-                    if lot[0] <= 0:
-                        q.popleft()
-                if remaining > 0:
-                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
-            else:
-                raise ValueError(f"未知交易动作: {act!r}")
+        from plugins.strategies._trade_guard import fifo_profits as _fifo
+        profits, _fifo_meta = _fifo(trades, TradeAction, TradeStatus)
         wins = [p for p in profits if p > 0]
         losses = [p for p in profits if p < 0]
         flats = [p for p in profits if p == 0]
         capital = getattr(context, 'initial_capital', None)
-        assessed = bool(profits)
+        assessed = bool(profits) and not _fifo_meta['partial']
         return TradingPerformanceMetrics(
             total_return=(sum(profits) / capital) if (assessed and capital) else None,
             annual_return=None, sharpe_ratio=None, max_drawdown=None,
@@ -429,7 +425,7 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
             start_date=context.start_date, end_date=context.end_date,
             metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
                       'recorded_trades': len(trades), 'flat_trades': len(flats),
-                      'realized_pnl': sum(profits) if assessed else None})
+                      'realized_pnl': sum(profits) if profits else None, **_fifo_meta})
 
     def cleanup(self) -> None:
         self._initialized = False

@@ -65,9 +65,13 @@ class ConfigurablePlugin(ABC):
             with open(self._config_file, 'r', encoding='utf-8') as f:
                 file_config = json.load(f)
 
-            # 合并默认配置和文件配置
             default_config = self.get_default_config()
-            default_config.update(file_config)
+            _unknown=set(file_config)-set(default_config)-{'enabled','load_error','_last_updated'}
+            if _unknown:
+                raise ValueError(f'未知配置键拒绝假应用: {sorted(_unknown)}')
+            if '_last_updated' in file_config and not isinstance(file_config['_last_updated'], str):
+                raise ValueError('_last_updated须字符串')
+            default_config.update({k:v for k,v in file_config.items() if k!='_last_updated'})
             self._config = default_config
 
             is_valid, error_msg = self.validate_config(self._config)
@@ -90,8 +94,14 @@ class ConfigurablePlugin(ABC):
 
     def save_config(self, config: Dict[str, Any] = None) -> bool:
         """保存配置(落盘失败回滚内存,不假应用)"""
+        if getattr(self,'_config',None) is None:
+            self._config = self.get_default_config()
         _prev=__import__('copy').deepcopy(self._config)
         if config is not None:
+            _unknown=set(config)-set(self.get_default_config())-{'enabled','load_error','_last_updated'}
+            if _unknown:
+                self._safe_log("error", f"未知配置键拒绝假应用: {sorted(_unknown)}")
+                return False
             # 验证配置
             is_valid, error_msg = self.validate_config(config)
             if not is_valid:
@@ -149,7 +159,10 @@ class ConfigurablePlugin(ABC):
         return __import__('copy').deepcopy(_v)
 
     def set_config(self, key: str, value: Any) -> bool:
-        """设置配置值"""
+        """设置配置值:未知键当场拒绝不落盘,拼写不自毒禁用"""
+        if key not in set(self.get_default_config()) | {'enabled'}:
+            self._safe_log("error", f"未知配置键拒绝假应用: {key}")
+            return False
         if self._config is None:
             self.load_config()
 

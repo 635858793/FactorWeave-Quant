@@ -20,7 +20,10 @@ class GlobalRateLimiter:
     """
 
     def __init__(self, min_interval: float = 0.3):
-        self.min_interval = min_interval
+        import math as _m
+        if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not _m.isfinite(min_interval) or min_interval < 0:
+            raise ValueError(f'min_interval 须有限非负: {min_interval!r}')
+        self.min_interval = float(min_interval)
         self.last_request_time = 0
         self.lock = threading.Lock()
 
@@ -193,6 +196,8 @@ def retry_on_connection_error(
         def fetch_data(symbol):
             return ak.stock_zh_a_hist(symbol=symbol)
     """
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+        raise ValueError(f'max_retries 须 >=1 整数: {max_retries!r}')
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
@@ -311,7 +316,10 @@ def batch_retry_wrapper(
         for item in retry_queue:
             try:
                 result = func(item)
-                if result is not None:  # 假设None表示失败
+                # 回执 strict 判定:None/False/"false"/失败dict/生成器/协程进 failed,
+                # 无失败标记的数据载荷计成功
+                from core.bool_parsing import receipt_ok as _receipt_ok
+                if _receipt_ok(result, payload_ok=True):
                     success_items.append((item, result))
                 else:
                     current_failed.append(item)
@@ -357,15 +365,17 @@ def with_timeout(timeout_seconds: float = 30):
             def timeout_handler(signum, frame):
                 raise TimeoutError(f"函数执行超时 (>{timeout_seconds}秒)")
 
-            # 设置超时信号
+            import math as _m
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not _m.isfinite(timeout_seconds) or timeout_seconds <= 0:
+                raise ValueError(f'timeout_seconds 须有限正数: {timeout_seconds!r}')
+            # 设置超时信号(iter169: setitimer 支持亚秒, alarm 截断<1s为禁用)
             old_handler = signal.signal(signal.SIGALRM, timeout_handler)
-            signal.alarm(int(timeout_seconds))
+            signal.setitimer(signal.ITIMER_REAL, float(timeout_seconds))
 
             try:
                 result = func(*args, **kwargs)
             finally:
-                # 取消超时
-                signal.alarm(0)
+                signal.setitimer(signal.ITIMER_REAL, 0)
                 signal.signal(signal.SIGALRM, old_handler)
 
             return result

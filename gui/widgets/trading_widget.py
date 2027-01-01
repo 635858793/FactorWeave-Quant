@@ -486,10 +486,10 @@ class TradingWidget(QWidget):
 
                 if self._trading_confirmation_service:
                     try:
-                        confirmation_result = self._trading_confirmation_service.confirm_order(order)
+                        _approved, _msg = self._trading_confirmation_service.confirm_order(order)
 
-                        if not confirmation_result.get('approved', False):
-                            error_msg = confirmation_result.get('error', '订单验证失败')
+                        if _approved is not True:
+                            error_msg = _msg or '订单验证失败'
                             QMessageBox.warning(self, "买入失败", f"订单验证失败: {error_msg}")
                             return
                     except Exception as e:
@@ -665,10 +665,10 @@ class TradingWidget(QWidget):
 
                 if self._trading_confirmation_service:
                     try:
-                        confirmation_result = self._trading_confirmation_service.confirm_order(order)
+                        _approved, _msg = self._trading_confirmation_service.confirm_order(order)
 
-                        if not confirmation_result.get('approved', False):
-                            error_msg = confirmation_result.get('error', '订单验证失败')
+                        if _approved is not True:
+                            error_msg = _msg or '订单验证失败'
                             QMessageBox.warning(self, "卖出失败", f"订单验证失败: {error_msg}")
                             return
                     except Exception as e:
@@ -1745,9 +1745,10 @@ class TradingWidget(QWidget):
                                 if _ed:
                                     _mask = [m and (d <= _pd.to_datetime(_ed)) for m, d in zip(_mask, _dates)]
                                 data = data[_mask]
+                            _a={}
                             if data is not None and not data.empty:
                                 _a=getattr(data,'attrs',{}) or {}
-                            if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                            if data is not None and not data.empty and not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
                                 _a=getattr(data,'attrs',{}) or {}
                                 if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
                                     self._kdata_cache[cache_key] = (data.copy(), _time.time())

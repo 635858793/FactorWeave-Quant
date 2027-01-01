@@ -176,9 +176,11 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             time_endpoint = self.config['api_endpoints']['time']
             time_response = self._request('GET', time_endpoint, use_cache=False)
 
-            if time_response and 'iso' in time_response:
-                server_time_str = time_response.get('iso', '')
-                self.logger.info(f"Coinbase API连接成功，服务器时间: {server_time_str}")
+            if time_response and time_response.get('iso'):
+                from datetime import datetime as _dt, timezone as _tz
+                _st=_dt.fromisoformat(str(time_response['iso']).replace('Z','+00:00'))
+                if abs((_dt.now(_tz.utc)-_st).total_seconds())>30:
+                    self.logger.warning("Coinbase服务器时间偏差过大"); return False
                 return True
 
             return False
@@ -283,9 +285,11 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                     'base_increment': float(product.get('base_increment', 0)),
                 }
                 for product in products_info
-                if product.get('status') == 'online' and not product.get('trading_disabled', False)
+                if product.get('status') == 'online' and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(product.get('trading_disabled', False))
             ]
 
+            if not symbols_data:
+                return _empty_error_df(self)
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取Coinbase交易对列表成功，共 {len(df)} 个交易对")
             return df
@@ -369,6 +373,10 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             elif len(df) > limit:
                 df = df.tail(limit)
 
+            from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
+            df = _vk(df, start_date, end_date, limit)
+            if df.empty:
+                self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
             return df
 
@@ -412,24 +420,29 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         try:
             if not symbols:
                 symbols = self.major_symbols
-
-            prices_data = []
-
+            if isinstance(symbols,(str,bytes)) or not isinstance(symbols,(list,tuple)):
+                self.last_error='symbols须列表拒绝逐字拆分'; return _empty_error_df(self)
+            prices_data = []; _failed=[]
             for symbol in symbols:
+              try:
+                if not isinstance(symbol,str) or not symbol.strip(): _failed.append(repr(symbol)); continue
                 endpoint = self.config['api_endpoints']['ticker'].format(product_id=symbol.upper())
                 response = self._request('GET', endpoint)
-
                 if response and 'price' in response:
-                    prices_data.append({
-                        'symbol': symbol,
-                        'price': float(response['price']),
-                        'volume_24h': float(response.get('volume', 0)),
-                        'bid': float(response.get('bid', 0)),
-                        'ask': float(response.get('ask', 0)),
-                        'size': float(response.get('size', 0)),
-                    })
-
+                    def _f(k):
+                        v=response.get(k)
+                        if v is None: return None
+                        fv=float(v)
+                        import math as _m
+                        return fv if _m.isfinite(fv) and fv>=0 else None
+                    _price=_f('price')
+                    if _price is None or _price<=0: _failed.append(symbol); continue
+                    prices_data.append({'symbol':symbol,'price':_price,'volume_24h':_f('volume'),'bid':_f('bid'),'ask':_f('ask'),'size':_f('size')})
+                else: _failed.append(symbol)
+              except Exception as _e:
+                _failed.append(symbol); self.logger.warning(f"Coinbase单标的失败隔离 {symbol}: {_e}")
             df = pd.DataFrame(prices_data)
+            if _failed: df.attrs['degraded']=True; df.attrs['failed_symbols']=_failed; df.attrs['partial']=bool(prices_data)
 
             if not df.empty:
                 self.logger.info(f"获取实时价格成功，共 {len(df)} 个交易对")
@@ -501,10 +514,14 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if not response or not isinstance(response, list):
                 return _empty_error_df(self)
 
-            df = pd.DataFrame(response[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)])
-
+            _rows=[r for r in response if isinstance(r,dict) and r.get('product_id') and str(r.get('product_id')).upper()==str(symbol).upper()]
+            if len(_rows)!=len(response):
+                self.last_error='product_id_mismatch'; return _empty_error_df(self)
+            if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0:
+                self.last_error='invalid_limit'; return _empty_error_df(self)
+            df = pd.DataFrame(_rows[:limit])
             if df.empty:
-                return df
+                return _empty_error_df(self)
 
             # 数据类型转换
             if 'time' in df.columns:
@@ -514,6 +531,13 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if 'size' in df.columns:
                 df['qty'] = pd.to_numeric(df['size'], errors='coerce')
 
+            _bad=pd.Series(False,index=df.index)
+            for _c in ('price','qty'):
+                if _c in df.columns: _bad=_bad|~df[_c].map(lambda x: x==x and abs(x)!=float('inf') and x>0)
+            if _bad.any():
+                df=df[~_bad].copy(); df.attrs['partial']=True; df.attrs['dropped_bad_rows']=int(_bad.sum())
+            if df.empty:
+                return _empty_error_df(self)
             self.logger.info(f"获取 {symbol} 最近成交成功，共 {len(df)} 条")
             return df
 

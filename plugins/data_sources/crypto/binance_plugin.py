@@ -194,6 +194,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                 # 时间差应小于5秒
                 if time_diff > 5000:
                     self.logger.warning(f"服务器时间差异较大: {time_diff}ms")
+                    return False
 
                 self.logger.info(f"币安API连接成功，服务器时间: {server_time}")
                 return True
@@ -391,6 +392,10 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             # 选择主要列
             df = df[['open', 'high', 'low', 'close', 'volume', 'quote_volume', 'count']]
 
+            from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
+            df = _vk(df, start_date, end_date, limit)
+            if df.empty:
+                self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
             return df
 
@@ -454,6 +459,8 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
 
+            from plugins.data_sources.crypto._kline_validation import clean_ticker_df as _ct
+            df = _ct(df, [symbol] if symbol else None)
             self.logger.info(f"获取24小时统计数据成功，共 {len(df)} 个交易对")
             return df
 
@@ -472,15 +479,16 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 实时价格数据
         """
         try:
+            from plugins.data_sources.crypto._kline_validation import validate_symbols_arg as _vsa, clean_ticker_df as _ct2
+            symbols = _vsa(symbols)
             endpoint = self.config['api_endpoints']['ticker_price']
             params = {}
-
             if symbols:
                 if len(symbols) == 1:
                     params['symbol'] = symbols[0].upper()
                 else:
-                    # 对于多个交易对，使用24hr ticker
-                    return self.get_24hr_ticker()
+                    df = self.get_24hr_ticker()
+                    return _ct2(df, symbols)
 
             response = self._request('GET', endpoint, params=params)
 
@@ -500,10 +508,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             if 'price' in df.columns:
                 df['price'] = pd.to_numeric(df['price'], errors='coerce')
 
-            # 如果指定了交易对，进行筛选
-            if symbols and len(symbols) > 1:
-                upper_symbols = [s.upper() for s in symbols]
-                df = df[df['symbol'].isin(upper_symbols)]
+            df = _ct2(df, symbols)
 
             self.logger.info(f"获取实时价格成功，共 {len(df)} 个交易对")
             return df

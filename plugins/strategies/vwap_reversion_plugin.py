@@ -37,6 +37,44 @@ from core.strategy_extensions import (
 from core.plugin_types import AssetType
 
 
+def _check_df_identity_time(df, *symbol_candidates):
+    """身份/时间门:身份列与声明标的互核;时间索引单调/无重复/不未来(300s)。"""
+    from core.symbol_identity import symbols_match, validate_identity_columns
+    _declared = [str(c).strip() for c in symbol_candidates
+                 if c is not None and str(c).strip()
+                 and str(c).strip().upper() != 'UNKNOWN']
+    for _c in _declared[1:]:
+        if not symbols_match(_c, _declared[0]):
+            return None, 'symbol_mismatch'
+    _expected = _declared[0] if _declared else None
+    try:
+        validate_identity_columns(df, expected=_expected)
+    except Exception:
+        return None, 'identity_missing_or_conflict'
+    _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code') if c in df.columns]
+    _df_symbol = str(df[_id_cols[0]].iloc[0]).strip() if _id_cols and len(df) else None
+    symbol = _expected or _df_symbol
+    if not symbol:
+        return None, 'symbol_unknown'
+    _idx = df.index
+    _times = None
+    if isinstance(_idx, pd.DatetimeIndex):
+        _times = _idx
+    elif len(_idx) and (_idx.dtype == object or str(getattr(_idx, 'dtype', '')) in ('str', 'string')):
+        _parsed = pd.to_datetime(pd.Series(list(_idx)), errors='coerce')
+        if _parsed.notna().all():
+            _times = pd.DatetimeIndex(_parsed)
+        elif _parsed.notna().any():
+            return None, 'time_index_unparseable'
+    if _times is not None:
+        if _times.hasnans or _times.duplicated().any() or not _times.is_monotonic_increasing:
+            return None, 'time_index_invalid'
+        _now = pd.Timestamp.now(tz=_times.tz) if _times.tz is not None else pd.Timestamp.now()
+        if len(_times) and _times.max() > _now + pd.Timedelta(seconds=300):
+            return None, 'future_time_index'
+    return symbol, None
+
+
 class VWAPReversionPlugin(IStrategyPlugin):
     """VWAP均值回归策略插件"""
     
@@ -47,7 +85,9 @@ class VWAPReversionPlugin(IStrategyPlugin):
         self._context = None
         self._positions = {}
         self._trade_results = []
-    
+        self._initialized = False
+        self._disposed = True
+
     @property
     def plugin_info(self) -> Dict[str, Any]:
         """获取插件基本信息"""
@@ -116,37 +156,54 @@ class VWAPReversionPlugin(IStrategyPlugin):
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
         try:
-            # 验证参数
-            is_valid, error_msg = self.validate_parameters(parameters)
+            if not isinstance(parameters, dict):
+                logger.error(f"参数须为dict: {type(parameters).__name__}")
+                self._initialized = False; self._disposed = True
+                return False
+            # 深拷贝后验证(validate 会清洗回写),不持有调用方活引用/不改调用方
+            _params = __import__('copy').deepcopy(parameters)
+            is_valid, error_msg = self.validate_parameters(_params)
             if not is_valid:
                 logger.error(f"参数验证失败: {error_msg}")
+                self._initialized = False; self._disposed = True
                 return False
-            
-            # 设置参数
-            self._parameters = parameters
+
+            self._parameters = _params
             self._context = context
             self._positions = {}
             self._trade_results = []
-            
+            self._initialized = True
+            self._disposed = False
+
             logger.info(f"VWAP均值回归策略初始化成功，参数: {self._parameters}")
             return True
         except Exception as e:
+            self._initialized = False; self._disposed = True
             logger.error(f"策略初始化失败: {e}")
             return False
     
     def generate_signals(self, market_data: Union[StandardMarketData, pd.DataFrame], context: StrategyContext) -> List[Signal]:
         """生成交易信号"""
         self.last_signal_error = None
+        if getattr(self, '_disposed', False) or (
+                '_initialized' in self.__dict__ and not self._initialized):
+            self.last_signal_error = 'disposed_or_uninitialized'
+            return []
         try:
             signals = []
-            
-            # 处理不同类型的输入
+
+            # 处理不同类型的输入(df 深拷贝,不改调用方数据)
             if isinstance(market_data, pd.DataFrame):
-                df = market_data
-                symbol = context.symbol if hasattr(context, 'symbol') else "unknown"
+                df = market_data.copy(deep=True)
+                _declared = (getattr(context, 'symbol', None),)
             else:
-                df = market_data.to_dataframe()
-                symbol = market_data.symbol
+                df = market_data.to_dataframe().copy(deep=True)
+                _declared = (getattr(market_data, 'symbol', None),
+                             getattr(context, 'symbol', None))
+            symbol, _gate_err = _check_df_identity_time(df, *_declared)
+            if _gate_err:
+                self.last_signal_error = _gate_err
+                return []
             
             logger.info(f"开始生成VWAP信号，数据长度: {len(df)}, 股票: {symbol}")
             
@@ -198,6 +255,10 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 deviation = d_vals[i]
                 current_price = c_vals[i]
                 is_liquid = l_vals[i]
+                if isinstance(deviation, bool) or isinstance(current_price, bool) \
+                        or not np.isfinite(deviation) or not np.isfinite(current_price) \
+                        or current_price <= 0:
+                    continue
 
                 signal_type = SignalType.HOLD
                 strength = 0.0
@@ -271,7 +332,11 @@ class VWAPReversionPlugin(IStrategyPlugin):
     
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
+        _action = TradeAction.ADJUST
         try:
+            from plugins.strategies._trade_guard import map_signal_action as _map, validate_trade_inputs as _vti
+            _cap, _rate = _vti(signal, context)
+            _action = _map(signal.signal_type, SignalType, TradeAction)
             # 数量按资金10%整手算,买不起一手拒绝成交不强凑100股
             import math as _m
             if not (_m.isfinite(signal.price) and signal.price > 0):
@@ -283,11 +348,11 @@ class VWAPReversionPlugin(IStrategyPlugin):
             trade_result = TradeResult(
                 trade_id=f"trade_{datetime.now().timestamp()}_{signal.symbol}",
                 symbol=signal.symbol,
-                action=TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG,
+                action=_action,
                 quantity=quantity,
                 price=signal.price,
                 timestamp=signal.timestamp,
-                commission=signal.price * quantity * context.commission_rate,
+                commission=signal.price * quantity * _rate,
                 status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_strength': signal.strength,
@@ -304,7 +369,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
             return TradeResult(
                 trade_id=f"trade_{datetime.now().timestamp()}_{signal.symbol}",
                 symbol=signal.symbol,
-                action=TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG,
+                action=_action,
                 quantity=0,
                 price=signal.price,
                 timestamp=signal.timestamp,
@@ -315,6 +380,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
     
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
         book = getattr(self, '_positions', None)
         if book is None:
             book = self._positions = {}
@@ -366,39 +433,13 @@ class VWAPReversionPlugin(IStrategyPlugin):
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
         trades = list(self._trade_results or [])
-        from collections import defaultdict, deque
-        queues = defaultdict(deque)
-        profits = []
-        for tr in trades:
-            act = getattr(tr, 'action', None)
-            sym = getattr(tr, 'symbol', None)
-            qty = getattr(tr, 'quantity', 0) or 0
-            price = getattr(tr, 'price', 0) or 0
-            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
-                queues[(sym, act)].append([qty, price])
-            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
-                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
-                q = queues[(sym, open_act)]
-                remaining = qty
-                while remaining > 0 and q:
-                    lot = q[0]
-                    take = min(remaining, lot[0])
-                    if act == TradeAction.CLOSE_LONG:
-                        profits.append((price - lot[1]) * take)
-                    else:
-                        profits.append((lot[1] - price) * take)
-                    lot[0] -= take; remaining -= take
-                    if lot[0] <= 0:
-                        q.popleft()
-                if remaining > 0:
-                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
-            else:
-                raise ValueError(f"未知交易动作: {act!r}")
+        from plugins.strategies._trade_guard import fifo_profits as _fifo
+        profits, _fifo_meta = _fifo(trades, TradeAction, TradeStatus)
         wins = [p for p in profits if p > 0]
         losses = [p for p in profits if p < 0]
         flats = [p for p in profits if p == 0]
         capital = getattr(context, 'initial_capital', None)
-        assessed = bool(profits)
+        assessed = bool(profits) and not _fifo_meta['partial']
         return TradingPerformanceMetrics(
             total_return=(sum(profits) / capital) if (assessed and capital) else None,
             annual_return=None, sharpe_ratio=None, max_drawdown=None,
@@ -411,20 +452,24 @@ class VWAPReversionPlugin(IStrategyPlugin):
             start_date=context.start_date, end_date=context.end_date,
             metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
                       'recorded_trades': len(trades), 'flat_trades': len(flats),
-                      'realized_pnl': sum(profits) if assessed else None})
+                      'realized_pnl': sum(profits) if profits else None, **_fifo_meta})
 
     def cleanup(self) -> None:
-        """清理资源"""
+        """清理资源(终态:cleanup 后 generate_signals 不得复活出信号)"""
         self._parameters = {}
         self._context = None
         self._positions = {}
         self._trade_results = []
+        self._initialized = False
+        self._disposed = True
         logger.info("策略资源清理完成")
     
     def validate_parameters(self, parameters: Dict[str, Any]) -> Tuple[bool, str]:
         """验证策略参数"""
         try:
-            # 调用父类的验证方法
+            if not isinstance(parameters, dict):
+                return False, f"parameters须为dict: {type(parameters).__name__}"
+            # 调用父类的验证方法(未知键/bool/截断/域外由父类 strict 校验)
             result = super().validate_parameters(parameters)
             if not result[0]:
                 return result

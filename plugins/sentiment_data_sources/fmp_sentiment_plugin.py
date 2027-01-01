@@ -213,9 +213,9 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         """获取可用的情绪指标列表"""
         symbols = self.get_config("symbols", ["AAPL", "MSFT", "GOOGL"])
         max_symbols = self.get_config("max_symbols", 3)
-
-        # 限制返回的指标数量
-        limited_symbols = symbols[:max_symbols]
+        if not isinstance(symbols,(list,tuple)) or not all(isinstance(s,str) and s for s in symbols): return []
+        if isinstance(max_symbols,bool) or not isinstance(max_symbols,int) or not (1<=max_symbols<=10): return []
+        limited_symbols = list(symbols)[:max_symbols]
         return [f"{symbol}社交情绪" for symbol in limited_symbols]
 
     def is_properly_configured(self) -> bool:
@@ -249,6 +249,8 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             api_key = self.get_config("api_key", "").strip()
             symbols = self.get_config("symbols", ["AAPL", "MSFT", "GOOGL"])
             max_symbols = self.get_config("max_symbols", 3)
+            if not isinstance(symbols,(list,tuple)) or not all(isinstance(s,str) and s for s in symbols): raise ValueError('symbols须list[str]')
+            if isinstance(max_symbols,bool) or not isinstance(max_symbols,int) or not (1<=max_symbols<=10): raise ValueError('max_symbols须1..10整数')
             use_free_tier = self.get_config("use_free_tier", True)
 
             # 限制股票数量
@@ -271,13 +273,17 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
             if sentiment_data:
                 composite_score = self._calculate_fmp_composite_score(sentiment_data)
-                self._safe_log("info", f"成功获取 {len(sentiment_data)} 项FMP情绪数据")
-
+                _requested = limited_symbols
+                _got = {getattr(d, 'metadata', {}).get('symbol') for d in sentiment_data}
+                _failed = [x for x in _requested if x not in _got]
+                _partial = bool(_failed)
+                self.last_failed_symbols = _failed
                 return SentimentResponse(
-                    success=True,
+                    success=not _partial,
                     data=sentiment_data,
                     composite_score=composite_score,
-                    data_quality="real",
+                    data_quality="partial" if _partial else "real",
+                    error_message=(f"部分标的失败: {_failed}" if _partial else None),
                     update_time=datetime.now()
                 )
             else:
@@ -306,23 +312,33 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         sentiment_data = []
         timeout = self.get_config("request_timeout", 10)
         retry_times = self.get_config("retry_times", 3)
+        if isinstance(timeout,bool) or not isinstance(timeout,(int,float)) or not (0<timeout<=60):
+            timeout = 10
+        if isinstance(retry_times,bool) or not isinstance(retry_times,int) or not (0<=retry_times<=5):
+            retry_times = 3
 
         for symbol in symbols:
             for attempt in range(retry_times + 1):
                 try:
                     # 调用真实的FMP API - 社交情绪数据
-                    url = f"https://financialmodelingprep.com/api/v4/historical/social-sentiment?symbol={symbol}&apikey={api_key}"
-                    response = requests.get(url, timeout=timeout)
+                    response = requests.get("https://financialmodelingprep.com/api/v4/historical/social-sentiment", params={"symbol": symbol, "apikey": api_key}, timeout=timeout)
 
                     if response.status_code == 200:
                         data = response.json()
                         if data and isinstance(data, list) and len(data) > 0:
                             # 处理真实API响应
-                            latest_data = data[0]  # 获取最新数据
+                            _rows = [r for r in data if isinstance(r, dict)
+                                     and str(r.get('symbol', symbol)).upper() == str(symbol).upper()]
+                            if not _rows:
+                                break
+                            latest_data = max(_rows, key=lambda r: str(r.get('date', '')))
 
                             sentiment_score = latest_data.get('stocktwitsBullishPercent')
                             if sentiment_score is not None and (not isinstance(sentiment_score,(int,float)) or isinstance(sentiment_score,bool) or sentiment_score!=sentiment_score or abs(sentiment_score)==float('inf')):
                                 self._safe_log("warning", f"FMP情绪分非有限,跳过 {symbol}: {sentiment_score!r}")
+                                break
+                            if sentiment_score is not None and not (0 <= sentiment_score <= 100):
+                                self._safe_log("warning", f"FMP情绪分越界跳过 {symbol}: {sentiment_score!r}")
                                 break
                             if sentiment_score is None:
                                 # 缺字段不填50冒充中性实测,跳过该symbol

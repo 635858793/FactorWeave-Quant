@@ -359,6 +359,11 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: K线数据
         """
         try:
+            # iter178: limit先验,非法不透传
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0 or limit>100000:
+                return _empty_error_df(self)
+            if not isinstance(symbol,str) or not symbol.strip():
+                return _empty_error_df(self)
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
             wenhua_interval = interval_mapping.get(interval)
@@ -411,8 +416,31 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
 
+            # iter178: 身份互核+整批校验,错票/未来/NaN/OHLC不一致拒绝假成功
+            for _idc in ('symbol','code','contract'):
+                if _idc in df.columns:
+                    _vals={str(x).strip().upper() for x in df[_idc].dropna().unique()}
+                    if _vals and _vals != {symbol.strip().upper()}:
+                        self.logger.warning(f"文华K线身份冲突拒绝 {symbol}: {_vals}")
+                        return _empty_error_df(self)
+            if 'volume' not in df.columns:
+                self.logger.warning(f"文华K线缺volume拒绝残缺成功 {symbol}")
+                return _empty_error_df(self)
+            for _c in ('open','high','low','close','volume'):
+                if df[_c].map(lambda x: isinstance(x,bool)).any():
+                    return _empty_error_df(self)
             # 设置索引
             df = df.set_index('datetime')
+            try:
+                from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
+            except Exception:
+                _vk=None
+            if _vk is not None:
+                _checked=_vk(df[['open','high','low','close','volume']].copy(), limit=limit)
+                if _checked.empty or _checked.attrs.get('error'):
+                    self.logger.warning(f"文华K线整批校验拒绝 {symbol}: {_checked.attrs.get('error')}")
+                    return _empty_error_df(self)
+                df=df.loc[_checked.index]
 
             # 选择主要列
             main_cols = ['open', 'high', 'low', 'close', 'volume']
@@ -438,6 +466,8 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             pd.DataFrame: 实时行情数据
         """
         try:
+            if isinstance(symbols,(str,bytes)) or (symbols is not None and (not isinstance(symbols,(list,tuple)) or any(not isinstance(x,str) or not x.strip() for x in symbols))):
+                return _empty_error_df(self)
             if not symbols:
                 symbols = self.major_symbols
 
@@ -482,6 +512,16 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 df['pct_change'] = ((df['last_price'] - _pc) / _pc * 100)
                 df['change'] = df['last_price'] - _pc
 
+            if 'symbol' not in df.columns:
+                return _empty_error_df(self)
+            _want={str(x).strip().upper() for x in symbols}
+            _before=len(df)
+            df=df[df['symbol'].astype(str).str.strip().str.upper().isin(_want)].copy()
+            if df.empty:
+                return _empty_error_df(self)
+            _missing=sorted(_want-{str(x).strip().upper() for x in df['symbol']})
+            if len(df)<_before or _missing:
+                df.attrs['partial']=True; df.attrs['degraded']=True; df.attrs['missing_symbols']=_missing
             self.logger.info(f"获取实时行情成功，共 {len(df)} 个合约")
             return df
 
@@ -501,10 +541,12 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             Dict: 市场深度数据
         """
         try:
+            if isinstance(level,bool) or not isinstance(level,int) or not (1<=level<=5):
+                self.last_error='invalid_level'; return {'error': self.last_error, 'degraded': True}
             endpoint = self.config['api_endpoints']['depth']
             params = {
                 'symbol': symbol.upper(),
-                'level': min(level, 5)
+                'level': level
             }
 
             response = self._request('GET', endpoint, params=params)
@@ -533,6 +575,15 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                         raise ValueError('nonfinite level')
                     out.append([fp, int(fv)])
                 return out
+            _rsym = data.get('symbol')
+            if _rsym is not None and str(_rsym).strip().upper() != str(symbol).strip().upper():
+                self.last_error='depth_symbol_mismatch'; return {'error': self.last_error, 'degraded': True}
+            import pandas as _pd
+            _ts_parsed = (_pd.to_datetime(_ts, unit='ms', errors='coerce', utc=True)
+                          if isinstance(_ts,(int,float)) and not isinstance(_ts,bool) and abs(_ts)>1e11
+                          else _pd.to_datetime(_ts, errors='coerce', utc=True))
+            if pd.isna(_ts_parsed) or _ts_parsed > _pd.Timestamp.now(tz='UTC') + _pd.Timedelta(hours=1):
+                self.last_error='depth_timestamp_invalid_or_future'; return {'error': self.last_error, 'degraded': True}
             depth_data = {
                 'symbol': symbol,
                 'bids': _levels(data.get('bids', [])),
@@ -540,6 +591,8 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 'timestamp': _ts,
                 'received_at': int(time.time() * 1000),
             }
+            if depth_data['bids'] and depth_data['asks'] and depth_data['bids'][0][0] >= depth_data['asks'][0][0]:
+                self.last_error='crossed_book'; return {'error': self.last_error, 'degraded': True}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

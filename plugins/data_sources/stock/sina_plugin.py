@@ -369,18 +369,25 @@ class SinaPlugin(StandardDataSourcePlugin):
             if not symbols:
                 return []
 
-            # 限制单次请求的符号数量
+            # 超单批上限分批请求,不静默截断冒充完整覆盖
             max_symbols = self.get_capabilities()["max_symbols_per_request"]
             if len(symbols) > max_symbols:
-                self.logger.warning(f"请求符号数量({len(symbols)})超过限制({max_symbols})，将截取前{max_symbols}个")
-                symbols = symbols[:max_symbols]
+                _all, _seen = [], set()
+                for _i in range(0, len(symbols), max_symbols):
+                    for _q in self._internal_get_real_time_quotes(symbols[_i:_i + max_symbols]):
+                        _k = _q.get('symbol')
+                        if _k not in _seen:
+                            _seen.add(_k); _all.append(_q)
+                return _all
 
             # 转换符号格式
             sina_symbols = []
+            _sina_to_original = {}
             for symbol in symbols:
                 sina_symbol = self._convert_to_sina_symbol(symbol)
-                if sina_symbol:
+                if sina_symbol and sina_symbol not in _sina_to_original:
                     sina_symbols.append(sina_symbol)
+                    _sina_to_original[sina_symbol] = symbol
 
             if not sina_symbols:
                 raise ValueError("没有有效的股票代码")
@@ -397,7 +404,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
             # 解析响应
             content = response.text
-            quotes = self._parse_sina_quotes(content, symbols)
+            quotes = self._parse_sina_quotes(content, _sina_to_original)
 
             self.logger.debug(f"获取实时行情成功，数量: {len(quotes)}")
             return quotes
@@ -443,6 +450,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 self.logger.warning(f"新浪count非法拒绝: {count!r}")
                 return _empty_marked()
             datalen = min(count or 500, 1023)
+            _truncated = bool(count and count>1023)
             url = ("https://quotes.sina.cn/cn/api/jsonp_v2.php/"
                    "var%20_data=/CN_MarketDataService.getKLineData")
             params = {'symbol': sina_symbol, 'scale': scale, 'ma': 'no', 'datalen': datalen}
@@ -465,13 +473,28 @@ class SinaPlugin(StandardDataSourcePlugin):
                 return _empty_marked()
 
             df = pd.DataFrame(rows)
-            df['datetime'] = pd.to_datetime(df['day'])
+            if not {'day','open','high','low','close','volume'} <= set(df.columns):
+                return _empty_marked()
+            df['datetime'] = pd.to_datetime(df['day'], errors='coerce')
             for col in ['open', 'high', 'low', 'close', 'volume']:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
-            df = df.dropna(subset=['close'])
+            _n0=len(df)
+            import numpy as _np
+            _bad=(df['datetime'].isna() | (df['datetime']>pd.Timestamp.now()+pd.Timedelta(hours=1))
+                  | ~_np.isfinite(df[['open','high','low','close','volume']].astype(float)).all(axis=1)
+                  | (df[['open','high','low','close']]<=0).any(axis=1)
+                  | (df['volume']<0) | (df['high']<df[['open','close']].max(axis=1))
+                  | (df['low']>df[['open','close']].min(axis=1))
+                  | df.duplicated(subset=['datetime'],keep=False))
+            df=df.loc[~_bad].sort_values('datetime')
             df = df.set_index('datetime')
             df = df[['open', 'high', 'low', 'close', 'volume']]
-
+            if _truncated or len(df)<_n0:
+                df.attrs['partial']=True; df.attrs['degraded']=True
+                if _truncated: df.attrs['truncated']=True
+                df.attrs['bad_rows']=int(_n0-len(df))
+            if df.empty:
+                df.attrs['error']='no_valid_klines'; df.attrs['degraded']=True
             self.logger.debug(f"新浪历史K线获取成功: {sina_symbol} scale={scale} rows={len(df)}")
             return df
 
@@ -482,23 +505,12 @@ class SinaPlugin(StandardDataSourcePlugin):
     def _convert_to_sina_symbol(self, symbol: str) -> str:
         """将标准股票代码转换为新浪格式"""
         try:
-            if '.' in symbol:
-                code, market = symbol.split('.')
-                market = market.upper()
-
-                if market in self.config.market_prefix_map:
-                    prefix = self.config.market_prefix_map[market]
-                    return f"{prefix}{code}"
-            else:
-                # 1000轮2批次2: 市场推断单源 infer_market
-                # (900=沪市B股非北交所, 未知代码 fail-closed 不默认上海)
-                from core.quant_rules import infer_market
-                _mkt = infer_market(symbol)
-                if _mkt in ('SH', 'SZ', 'BJ'):
-                    return f"{_mkt.lower()}{symbol}"
+            from core.symbol_identity import a_share_market_code
+            _mkt, _code = a_share_market_code(symbol)
+            if _mkt is None:
                 return None
-
-            return None
+            prefix = self.config.market_prefix_map.get(_mkt, _mkt.lower())
+            return f"{prefix}{_code}"
 
         except Exception as e:
             self.logger.error(f"转换股票代码失败: {symbol} - {e}")
@@ -532,8 +544,15 @@ class SinaPlugin(StandardDataSourcePlugin):
                 if len(fields) < 30:  # A股数据至少30个字段
                     continue
 
-                # 获取原始symbol
-                original_symbol = original_symbols[i] if i < len(original_symbols) else self._convert_from_sina_symbol(sina_symbol)
+                # 身份以响应 sina_symbol 反查请求映射,行序不可信;映射外丢弃防串号
+                if isinstance(original_symbols, dict):
+                    original_symbol = original_symbols.get(sina_symbol)
+                    if original_symbol is None:
+                        continue
+                else:
+                    original_symbol = self._convert_from_sina_symbol(sina_symbol)
+                    if original_symbol is None:
+                        continue
 
                 # 构建行情数据
                 quote = self._build_quote_from_fields(fields, original_symbol, sina_symbol)
@@ -552,22 +571,36 @@ class SinaPlugin(StandardDataSourcePlugin):
             if len(fields) < 30:
                 return None
 
-            # A股数据格式;缺失字段保持None不填0价,无源时间不盖now冒充新鲜
             _src_ts = f"{fields[30]} {fields[31]}" if len(fields) > 31 and fields[30] and fields[31] else None
+            _stale_unknown=True
+            if _src_ts:
+                try:
+                    _ts=datetime.strptime(_src_ts,'%Y-%m-%d %H:%M:%S')
+                    if _ts>datetime.now()+timedelta(hours=1):
+                        return None
+                    _stale_unknown=False
+                except ValueError:
+                    _src_ts=None
+            import math as _m
+            def _f(i):
+                if not fields[i]: return None
+                _v=float(fields[i])
+                return _v if _m.isfinite(_v) else None
+            _o,_pc,_pr,_h,_l=_f(1),_f(2),_f(3),_f(4),_f(5)
+            _vol=_f(8); _amt=_f(9)
+            if any(v is not None and v<0 for v in (_o,_pc,_h,_l,_vol,_amt)):
+                return None
+            if _pr is not None and _pr<=0: _pr=None
             quote = {
                 'symbol': original_symbol,
                 'code': self._extract_code_from_symbol(original_symbol),
                 'name': fields[0],
-                'open': float(fields[1]) if fields[1] else None,
-                'pre_close': float(fields[2]) if fields[2] else None,
-                'price': float(fields[3]) if fields[3] else None,
-                'high': float(fields[4]) if fields[4] else None,
-                'low': float(fields[5]) if fields[5] else None,
-                'volume': int(fields[8]) if fields[8] else None,
-                'amount': float(fields[9]) if fields[9] else None,
+                'open': _o, 'pre_close': _pc, 'price': _pr, 'high': _h, 'low': _l,
+                'volume': (int(_vol) if _vol is not None else None),
+                'amount': _amt,
                 'timestamp': _src_ts,
                 'received_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'stale_unknown': _src_ts is None,
+                'stale_unknown': _stale_unknown,
                 'market': self._get_market_from_sina_symbol(sina_symbol)
             }
 
@@ -596,11 +629,13 @@ class SinaPlugin(StandardDataSourcePlugin):
                 return f"{sina_symbol[5:]}.HK"
             elif sina_symbol.startswith('gb_'):
                 return f"{sina_symbol[3:]}.US"
+            elif sina_symbol.startswith('bj'):
+                return f"{sina_symbol[2:]}.BJ"
             else:
-                return sina_symbol
+                return None
 
         except Exception:
-            return sina_symbol
+            return None
 
     def _extract_code_from_symbol(self, symbol: str) -> str:
         """从symbol中提取代码"""
@@ -618,12 +653,14 @@ class SinaPlugin(StandardDataSourcePlugin):
             return 'HK'
         elif sina_symbol.startswith('gb_'):
             return 'US'
+        elif sina_symbol.startswith('bj'):
+            return 'BJ'
         else:
-            return 'SH'  # 默认
+            return None
 
     def _get_stock_list(self, market: str = None) -> List[Dict[str, Any]]:
         """获取股票列表（使用真实API，支持分页获取所有股票）"""
-        stocks = []
+        stocks = []; self.last_error=None; self.last_partial=False
 
         try:
             # 使用新浪真实的股票列表API
@@ -647,6 +684,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 try:
                     response = self._session.get(url, params=params, timeout=self.config.timeout)
                     if response.status_code != 200:
+                        self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.error(f"获取股票列表第{page}页失败: HTTP {response.status_code}")
                         break
 
@@ -654,6 +692,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                     data = json.loads(response.text)
 
                     if not isinstance(data, list):
+                        self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
                         self.logger.error(f"第{page}页股票列表数据格式异常")
                         break
 
@@ -672,22 +711,37 @@ class SinaPlugin(StandardDataSourcePlugin):
                         code = item.get('code', '')
                         name = item.get('name', '')
 
-                        # 确定市场
-                        stock_market = 'SH' if symbol.startswith('sh') else 'SZ'
-
-                        # 市场过滤
+                        from core.symbol_identity import a_share_market_code as _amc, identity_conflict as _idc
+                        # symbol/code 全身份互核:冲突整行剔除标 partial,不静默改标
+                        _id_vals=[v for v in (symbol, code) if v is not None and str(v).strip()!='']
+                        if not _id_vals or _idc(_id_vals):
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='identity_conflict_rows_dropped'
+                            continue
+                        _cand = symbol[2:] if symbol[:2] in ('sh','sz','bj') else code
+                        stock_market, _bare = _amc(f"{_cand}.{symbol[:2].upper()}") if symbol[:2] in ('sh','sz','bj') else _amc(code)
+                        if stock_market is None:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='invalid_identity_rows_dropped'
+                            continue
+                        code=_bare
                         if market and stock_market != market:
                             continue
-
+                        def _num(v):
+                            if isinstance(v,bool): return None
+                            try:
+                                import math as _mm; _f=float(v)
+                                return _f if _mm.isfinite(_f) else None
+                            except (TypeError,ValueError): return None
                         stocks.append({
                             'symbol': f"{code}.{stock_market}",
                             'code': code,
                             'name': name,
                             'market': stock_market,
                             'asset_type': 'STOCK',
-                            'trade': item.get('trade', 0),  # 当前价格
-                            'changepercent': item.get('changepercent', 0),  # 涨跌幅
-                            'volume': item.get('volume', 0)  # 成交量
+                            'trade': _num(item.get('trade')),
+                            'changepercent': _num(item.get('changepercent')),
+                            'volume': _num(item.get('volume'))
                         })
                         page_stocks += 1
 
@@ -697,10 +751,16 @@ class SinaPlugin(StandardDataSourcePlugin):
                     page += 1
 
                 except Exception as page_error:
-                    self.last_error = f'partial_page_{page}: {page_error}'
+                    self.last_error = f'partial_page_{page}: {page_error}'; self.last_partial=True
                     self.logger.error(f"获取第{page}页股票列表失败: {page_error}")
                     break
 
+            if page > max_pages and not getattr(self,'last_partial',False):
+                # 100页上限截断:未见空页证明取完,不得冒充完整列表
+                self.last_partial=True
+                self.last_error=f'truncated_at_max_pages_{max_pages}'
+            if getattr(self,'last_partial',False):
+                for _r in stocks: _r['partial']=True; _r['degraded']=True
             elapsed_time = time.time() - start_time
             self.logger.info(f"股票列表获取完成: 总计 {len(stocks)} 个股票（共获取 {page-1} 页，耗时 {elapsed_time:.2f}秒）")
             return stocks
@@ -712,7 +772,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
     def _get_index_list(self, market: str = None) -> List[Dict[str, Any]]:
         """获取指数列表（使用真实API，支持分页获取所有指数）"""
-        indices = []
+        indices = []; self.last_error=None; self.last_partial=False
 
         try:
             # 新浪指数列表API
@@ -735,6 +795,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 try:
                     response = self._session.get(url, params=params, timeout=self.config.timeout)
                     if response.status_code != 200:
+                        self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.warning(f"获取指数列表第{page}页失败: HTTP {response.status_code}")
                         break
 
@@ -742,6 +803,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                     data = json.loads(response.text)
 
                     if not isinstance(data, list):
+                        self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
                         self.logger.warning(f"第{page}页指数列表数据格式异常")
                         break
 
@@ -760,21 +822,36 @@ class SinaPlugin(StandardDataSourcePlugin):
                         code = item.get('code', '')
                         name = item.get('name', '')
 
-                        # 确定市场
-                        index_market = 'SH' if symbol.startswith('sh') else 'SZ'
+                        # 未知市场不猜 SZ:前缀须 sh/sz/bj 且与 code 互核,冲突/未知剔除标 partial
+                        # 指数代码段与个股市场推导不同(000001.SH),只核前缀/裸码一致
+                        from core.symbol_identity import symbols_match as _sm2, parse_symbol as _ps2
+                        _pfx = symbol[:2] if isinstance(symbol,str) else ''
+                        _cm, _cbare = _ps2(code) if code else (None, '')
+                        if _pfx not in ('sh','sz','bj') or len(_cbare)!=6 or not _cbare.isdigit() \
+                                or not _sm2(symbol, code) or (_cm not in (None, _pfx.upper())):
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='index_identity_or_market_unknown_rows_dropped'
+                            continue
+                        index_market = _pfx.upper(); code = _cbare
 
                         # 市场过滤
                         if market and index_market != market:
                             continue
 
+                        def _num2(v):
+                            if isinstance(v,bool): return None
+                            try:
+                                import math as _mm2; _f=float(v)
+                                return _f if _mm2.isfinite(_f) else None
+                            except (TypeError,ValueError): return None
                         indices.append({
                             'symbol': f"{code}.{index_market}",
                             'code': code,
                             'name': name,
                             'market': index_market,
                             'asset_type': 'INDEX',
-                            'trade': item.get('trade', 0),
-                            'changepercent': item.get('changepercent', 0)
+                            'trade': _num2(item.get('trade')),
+                            'changepercent': _num2(item.get('changepercent'))
                         })
                         page_indices += 1
 
@@ -782,14 +859,20 @@ class SinaPlugin(StandardDataSourcePlugin):
                     page += 1
 
                 except Exception as page_error:
+                    self.last_error=f'partial_page_{page}: {page_error}'; self.last_partial=True
                     self.logger.error(f"获取第{page}页指数列表失败: {page_error}")
                     break
 
+            if page > max_pages and not getattr(self,'last_partial',False):
+                self.last_partial=True
+                self.last_error=f'truncated_at_max_pages_{max_pages}'
             # 如果没有获取到数据，使用主要指数
             if not indices:
                 self.logger.info("未获取到指数数据，使用主要指数")
                 return self._get_major_indices(market)
 
+            if getattr(self,'last_partial',False):
+                for _r in indices: _r['partial']=True; _r['degraded']=True
             self.logger.info(f"指数列表获取完成: 总计 {len(indices)} 个指数（共获取 {page-1} 页）")
             return indices
 
@@ -798,7 +881,9 @@ class SinaPlugin(StandardDataSourcePlugin):
             return self._get_major_indices(market)
 
     def _get_major_indices(self, market: str = None) -> List[Dict[str, Any]]:
-        """获取主要指数（备用方案）"""
+        """获取主要指数（备用方案,显式降级标记）"""
+        self.last_partial=True
+        if not getattr(self,'last_error',None): self.last_error='index_list_fallback_major_only'
         major_indices = [
             {'code': '000001', 'name': '上证指数', 'market': 'SH'},
             {'code': '399001', 'name': '深证成指', 'market': 'SZ'},
@@ -815,7 +900,8 @@ class SinaPlugin(StandardDataSourcePlugin):
                     'code': idx['code'],
                     'name': idx['name'],
                     'market': idx['market'],
-                    'asset_type': 'INDEX'
+                    'asset_type': 'INDEX',
+                    'partial': True, 'degraded': True, 'source': 'hardcoded_major_indices_fallback'
                 })
         return indices
 
@@ -865,9 +951,12 @@ class SinaPlugin(StandardDataSourcePlugin):
 
             # 资金流数据API
             url = "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs"
+            _days=params.get('days', 20)
+            if isinstance(_days,bool) or not isinstance(_days,int) or not (1<=_days<=365):
+                self.last_error=f'invalid_days:{_days!r}'; return _empty_marked(self.last_error)
             params_dict = {
                 'daima': sina_symbol,
-                'num': params.get('days', 20)
+                'num': _days
             }
 
             response = self._session.get(url, params=params_dict, timeout=self.config.timeout)
@@ -891,7 +980,10 @@ class SinaPlugin(StandardDataSourcePlugin):
                         if isinstance(item, dict):
                             try:
                                 # 新的数据格式：字典类型
+                                from core.symbol_identity import a_share_market_code as _amc2
+                                _fm,_fc=_amc2(symbol)
                                 fund_flow_data.append({
+                                    'symbol': f'{_fc}.{_fm}' if _fm else str(symbol),
                                     'date': item.get('opendate', ''),
                                     'close_price': (float(item['trade']) if item.get('trade') not in (None,'') else None),
                                     'change_ratio': (float(item['changeratio']) if item.get('changeratio') not in (None,'') else None),
@@ -899,7 +991,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                                     'net_amount': (float(item['netamount']) if item.get('netamount') not in (None,'') else None),
                                     'ratio_amount': (float(item['ratioamount']) if item.get('ratioamount') not in (None,'') else None),
                                     'main_net_inflow': (float(item['r0_net']) if item.get('r0_net') not in (None,'') else None),
-                                    'main_ratio': float(item.get('r0_ratio', 0)) if item.get('r0_ratio') else 0
+                                    'main_ratio': (float(item['r0_ratio']) if item.get('r0_ratio') not in (None,'') else None)
                                 })
                             except (ValueError, TypeError) as e:
                                 self.logger.warning(f"解析资金流数据行失败: {item} - {e}")
@@ -907,7 +999,17 @@ class SinaPlugin(StandardDataSourcePlugin):
 
                     if fund_flow_data:
                         df = pd.DataFrame(fund_flow_data)
-                        df['date'] = pd.to_datetime(df['date'])
+                        df['date'] = pd.to_datetime(df['date'], errors='coerce')
+                        import numpy as _np
+                        _n0=len(df)
+                        _num_cols=[c for c in df.columns if c not in ('date','symbol')]
+                        for _c in _num_cols: df[_c]=pd.to_numeric(df[_c],errors='coerce')
+                        _bad=df['date'].isna() | (df['date']>pd.Timestamp.now()+pd.Timedelta(hours=1)) | df.duplicated(subset=['date'],keep=False)
+                        if 'close_price' in df: _bad=_bad | ~_np.isfinite(df['close_price'].astype(float)) | (df['close_price']<=0)
+                        if 'turnover' in df: _bad=_bad | (df['turnover']<0)
+                        df=df.loc[~_bad].sort_values('date')
+                        if len(df)<_n0:
+                            df.attrs['partial']=True; df.attrs['degraded']=True; df.attrs['bad_rows']=int(_n0-len(df))
                         df.set_index('date', inplace=True)
 
                         self.logger.info(f"获取资金流数据成功: {symbol}, 数量: {len(df)}")

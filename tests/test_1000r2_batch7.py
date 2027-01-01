@@ -47,9 +47,10 @@ def test_heartbeat_rejects_bad_port_host():
     s._lock = threading.Lock()
     s.nodes = {"n1": NodeInfo(node_id="n1", ip_address="10.0.0.2",
                               port=8889, status="active")}
+    # 坏host/port整包拒绝(原子校验),节点记录不被部分改写
     assert s.node_heartbeat(
         {"node_id": "n1", "host": "evil.com/x", "port": 99999,
-         "capabilities": ["ok"]})
+         "capabilities": ["ok"]}) is False
     assert s.nodes["n1"].ip_address == "10.0.0.2"
     assert s.nodes["n1"].port == 8889
-    assert s.nodes["n1"].capabilities == ["ok"]
+    assert s.nodes["n1"].capabilities != ["ok"]

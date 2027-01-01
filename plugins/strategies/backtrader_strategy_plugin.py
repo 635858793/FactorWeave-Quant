@@ -309,8 +309,25 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
             # 创建Cerebro引擎
             self.cerebro = bt.Cerebro()
 
+            import math as _m
+            _known={'strategy_type','short_period','long_period','rsi_period','oversold','overbought','position_size','initial_cash'}
+            if not isinstance(parameters,dict) or set(parameters)-_known:
+                logger.error(f"未知参数拒绝假应用: {sorted(set(parameters)-_known) if isinstance(parameters,dict) else parameters}")
+                return False
+            for _k,_lo,_hi in (('short_period',1,50),('long_period',10,200),('rsi_period',5,50),('position_size',1,10000)):
+                if _k in parameters and (isinstance(parameters[_k],bool) or not isinstance(parameters[_k],int) or not (_lo<=parameters[_k]<=_hi)):
+                    logger.error(f"{_k}须整数[{_lo},{_hi}]"); return False
+            for _k,_lo,_hi in (('oversold',10,40),('overbought',60,90),('initial_cash',10000,1000000)):
+                if _k in parameters and (isinstance(parameters[_k],bool) or not isinstance(parameters[_k],(int,float)) or not _m.isfinite(parameters[_k]) or not (_lo<=parameters[_k]<=_hi)):
+                    logger.error(f"{_k}须有限[{_lo},{_hi}]"); return False
+            if parameters.get('strategy_type','SMA') not in ('SMA','MACD','RSI','BollingerBands'):
+                logger.error("strategy_type不在choices"); return False
+            if isinstance(context.commission_rate,bool) or not isinstance(context.commission_rate,(int,float)) or not _m.isfinite(context.commission_rate) or not (0<=context.commission_rate<1):
+                logger.error("commission_rate非法"); return False
             # 设置初始资金
             initial_cash = parameters.get('initial_cash', context.initial_capital)
+            if isinstance(initial_cash,bool) or not isinstance(initial_cash,(int,float)) or not _m.isfinite(initial_cash) or initial_cash<=0:
+                logger.error("initial_cash非法"); return False
             self._initial_cash = initial_cash
             self._commission_rate = context.commission_rate
             self.cerebro.broker.setcash(initial_cash)
@@ -449,22 +466,25 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
         try:
+            from plugins.strategies._trade_guard import validate_trade_inputs as _vti, validate_quantity_total as _vqt
+            _cap, _rate = _vti(signal, context)
             # 生成交易ID
             trade_id = f"backtrader_{signal.symbol}_{int(signal.timestamp.timestamp())}"
 
             # 确定交易动作
-            if signal.signal_type == SignalType.BUY:
-                action = TradeAction.OPEN_LONG
-            elif signal.signal_type == SignalType.SELL:
-                action = TradeAction.CLOSE_LONG
-            else:
-                action = TradeAction.ADJUST
+            from plugins.strategies._trade_guard import map_signal_action as _map
+            action = _map(signal.signal_type, SignalType, TradeAction)
 
-            # 计算交易数量
             quantity = self.strategy_params.get('position_size', 100)
-
-            # 计算手续费
-            commission = signal.price * quantity * context.commission_rate
+            import math as _m
+            _cap=getattr(context,'initial_capital',None)
+            if action is None or isinstance(quantity,bool) or not isinstance(quantity,int) or not (1<=quantity<=10000) \
+               or isinstance(signal.price,bool) or not isinstance(signal.price,(int,float)) or not _m.isfinite(signal.price) or signal.price<=0 \
+               or isinstance(context.commission_rate,bool) or not isinstance(context.commission_rate,(int,float)) or not _m.isfinite(context.commission_rate) or not (0<=context.commission_rate<1) \
+               or (_cap is not None and (isinstance(_cap,bool) or not isinstance(_cap,(int,float)) or not _m.isfinite(_cap) or _cap<=0)):
+                return TradeResult(trade_id=f"error_{int(datetime.now().timestamp())}",symbol=signal.symbol,action=action or TradeAction.OPEN_LONG,quantity=0,price=signal.price if isinstance(signal.price,(int,float)) and _m.isfinite(signal.price) else 0,timestamp=signal.timestamp,commission=0,status=TradeStatus.ERROR,error_message='数量/价格/佣金/资金非法拒绝模拟成交')
+            _vqt(quantity, signal.price, _cap)  # 显式数量总额不得超资金
+            commission = signal.price * quantity * _rate
 
             # 创建交易结果
             trade_result = TradeResult(
@@ -490,7 +510,7 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
         except Exception as e:
             logger.error(f"Backtrader交易执行失败: {e}")
             return TradeResult(
-                trade_id=f"error_{int(signal.timestamp.timestamp())}",
+                trade_id=f"error_{int(datetime.now().timestamp())}",
                 symbol=signal.symbol,
                 action=TradeAction.OPEN_LONG,
                 quantity=0,
@@ -503,10 +523,15 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
 
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """更新持仓"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
+        if trade_result.action not in (TradeAction.OPEN_LONG, TradeAction.CLOSE_LONG):
+            raise ValueError(f"不支持的持仓动作拒绝静默吞单: {trade_result.action!r}")
         symbol = trade_result.symbol
 
         # 获取当前持仓
         current_position = self.current_positions.get(symbol)
+        _realized = float(getattr(current_position, 'realized_pnl', 0) or 0) if current_position else 0.0
 
         if current_position is None:
             # 新建持仓
@@ -514,8 +539,7 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
                 quantity = trade_result.quantity
                 avg_price = trade_result.price
             else:
-                quantity = 0
-                avg_price = 0
+                raise ValueError('无持仓平仓拒绝静默建零仓')
         else:
             # 更新现有持仓
             if trade_result.action == TradeAction.OPEN_LONG:
@@ -525,8 +549,10 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
                 quantity = current_position.quantity + trade_result.quantity
                 avg_price = total_cost / quantity if quantity > 0 else 0
             elif trade_result.action == TradeAction.CLOSE_LONG:
-                # 减仓
-                quantity = max(0, current_position.quantity - trade_result.quantity)
+                if trade_result.quantity > current_position.quantity:
+                    raise ValueError('平多超持仓,拒绝钳零掩盖超卖')
+                _realized += (trade_result.price - current_position.avg_price) * trade_result.quantity
+                quantity = current_position.quantity - trade_result.quantity
                 avg_price = current_position.avg_price
             else:
                 quantity = current_position.quantity
@@ -545,9 +571,9 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
             current_price=current_price,
             market_value=market_value,
             unrealized_pnl=unrealized_pnl,
-            realized_pnl=0.0,
+            realized_pnl=_realized,
             timestamp=trade_result.timestamp,
-            metadata={'backtrader_strategy': True}
+            metadata={'backtrader_strategy': True, 'assessed': True}
         )
 
         # 更新持仓记录
@@ -675,7 +701,7 @@ def get_available_strategies() -> Dict[str, callable]:
     """获取可用的Backtrader策略"""
     if not BACKTRADER_AVAILABLE:
         return {}
-    return AVAILABLE_STRATEGIES
+    return __import__('copy').deepcopy(AVAILABLE_STRATEGIES)
 
 
 def create_strategy(strategy_name: str) -> Optional[BacktraderStrategyPlugin]:

@@ -53,6 +53,28 @@ class CustomIndicatorFunction:
                 result_df = pd.DataFrame({'value': result_data}, index=kline_data.datetime_index)
             else:
                 raise ValueError(f"不支持的指标返回类型: {type(result_data)}")
+            # 身份/长度/日期对齐:未来/错标结果不得冒充目标标的
+            _expected = kline_data.datetime_index
+            if len(result_df) != len(_expected) or not result_df.index.equals(_expected):
+                raise ValueError(f"自定义指标结果与输入K线不对齐: len {len(result_df)} vs {len(_expected)}, index不一致拒绝")
+            if not isinstance(context.symbol, str) or not context.symbol.strip():
+                raise ValueError(f"context.symbol无效拒绝错票标注: {context.symbol!r}")
+            for _idc in ('symbol', 'code', 'stock_code', 'ts_code'):
+                if _idc in result_df.columns:
+                    _vals = {str(v).strip() for v in result_df[_idc].dropna().unique()}
+                    from core.symbol_identity import symbols_match
+                    if len(_vals) != 1 or not symbols_match(next(iter(_vals)), context.symbol):
+                        raise ValueError(f"自定义指标结果身份冲突: {_vals!r} vs {context.symbol!r}")
+            _num = result_df.select_dtypes(include=[np.number])
+            for _c in _num.columns:
+                if _num[_c].dtype == bool:
+                    raise ValueError(f"自定义指标结果{_c} bool非法")
+            if len(_num.columns):
+                _arr = _num.to_numpy(dtype=float)
+                if np.isinf(_arr).any():
+                    raise ValueError("自定义指标结果含inf拒绝")
+                if not np.isfinite(_arr).any():
+                    raise ValueError("自定义指标结果全非有限拒绝冒充成功")
 
             calculation_time = (time.time() - start_time) * 1000
             self.total_time += calculation_time
@@ -179,6 +201,17 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
     def register_indicator(self, name: str, func: Callable, metadata: IndicatorMetadata) -> bool:
         """注册自定义指标"""
         try:
+            if not isinstance(name,str) or not name.strip() or len(name.strip()) > 64:
+                logger.error(f"指标名无效拒绝注册: {name!r}"); return False
+            if not callable(func):
+                logger.error(f"指标func不可调用拒绝注册: {func!r}"); return False
+            if not isinstance(metadata, IndicatorMetadata):
+                logger.error(f"指标metadata类型无效拒绝注册: {type(metadata).__name__}"); return False
+            if len(self._custom_indicators) >= 512:
+                logger.error("自定义指标数超上限512拒绝注册"); return False
+            if name.strip().upper() in self._builtin_indicators or name.strip().upper() in self._custom_indicators:
+                logger.error(f"指标重名/劫持内置拒绝注册: {name!r}"); return False
+            name = name.strip()
             custom_indicator = CustomIndicatorFunction(name.upper(), func, metadata)
             self._custom_indicators[name.upper()] = custom_indicator
             logger.info(f"成功注册自定义指标: {name}")
@@ -264,8 +297,8 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
                     # 获取指标元数据
                     metadata = self._extract_indicator_metadata(attr, indicator_name)
                     if metadata:
-                        self.register_indicator(indicator_name, attr, metadata)
-                        count += 1
+                        if self.register_indicator(indicator_name, attr, metadata):
+                            count += 1  # 只计成功注册,被拒不报成功不清旧表
 
             return count
         except Exception as e:
@@ -323,6 +356,7 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
                               context: IndicatorCalculationContext) -> pd.Series:
             """简单移动平均线示例"""
             period = params.get('period', 20)
+            if isinstance(period,bool) or not isinstance(period,int) or not (1<=period<=200): raise ValueError('period须1..200整数')
             return kline_data.close.rolling(window=period).mean()
 
         simple_ma_metadata = IndicatorMetadata(
@@ -347,6 +381,7 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
                                    context: IndicatorCalculationContext) -> pd.Series:
             """价格动量示例"""
             period = params.get('period', 10)
+            if isinstance(period,bool) or not isinstance(period,int) or not (1<=period<=100): raise ValueError('period须1..100整数,负数未来函数拒绝')
             return kline_data.close.pct_change(periods=period) * 100
 
         momentum_metadata = IndicatorMetadata(
@@ -371,6 +406,7 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
                          context: IndicatorCalculationContext) -> pd.Series:
             """成交量加权价格示例"""
             period = params.get('period', 20)
+            if isinstance(period,bool) or not isinstance(period,int) or not (1<=period<=200): raise ValueError('period须1..200整数')
             typical_price = (kline_data.high + kline_data.low + kline_data.close) / 3
             return (typical_price * kline_data.volume).rolling(window=period).sum() / kline_data.volume.rolling(window=period).sum()
 
@@ -393,6 +429,9 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
 
     def create_indicator_template(self, indicator_name: str, category: IndicatorCategory = IndicatorCategory.CUSTOM) -> str:
         """创建指标开发模板"""
+        import re as _re
+        if not isinstance(indicator_name,str) or not _re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', indicator_name):
+            raise ValueError(f'指标名非法拒绝注入: {indicator_name!r}')
         template = f'''"""
 自定义指标: {indicator_name}
 
@@ -443,14 +482,22 @@ indicator_{indicator_name.lower()}.metadata = IndicatorMetadata(
 '''
         return template
 
-    def save_indicator_template(self, indicator_name: str, category: IndicatorCategory = IndicatorCategory.CUSTOM) -> bool:
-        """保存指标模板到文件"""
+    def save_indicator_template(self, indicator_name: str, category: IndicatorCategory = IndicatorCategory.CUSTOM, overwrite: bool = False) -> bool:
+        """保存指标模板到文件(默认不覆盖用户已有文件)"""
+        import re as _re
+        if not isinstance(indicator_name,str) or not _re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', indicator_name):
+            logger.error(f"指标名非法拒绝路径穿越/注入: {indicator_name!r}"); return False
         try:
             template = self.create_indicator_template(indicator_name, category)
             file_path = self.custom_indicators_dir / f"{indicator_name.lower()}.py"
-
-            with open(file_path, 'w', encoding='utf-8') as f:
+            if file_path.exists() and not overwrite:
+                logger.error(f"模板文件已存在拒绝静默覆盖用户代码: {file_path}")
+                self.last_template_error = 'exists_not_overwritten'
+                return False
+            _tmp = file_path.with_name(file_path.name+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp')
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 f.write(template)
+            _tmp.replace(file_path)
 
             logger.info(f"指标模板已保存到: {file_path}")
             return True

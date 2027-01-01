@@ -58,10 +58,30 @@ class SentimentData:
     metadata: Dict[str, Any] = field(default_factory=dict)  # 额外元数据
 
     def __post_init__(self):
+        import math as _m
+        for _f in ('value','change','score'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)):
+                raise ValueError(f'SentimentData.{_f}须有限非bool数值')
         if self.confidence is not None:
+            if isinstance(self.confidence,bool) or not isinstance(self.confidence,(int,float)) or not _m.isfinite(float(self.confidence)):
+                raise ValueError('confidence须有限非bool数值')
             if not self.score:
                 self.score = float(self.confidence)
             self.confidence = None
+        if not (0.0 <= float(self.score) <= 1.0):
+            raise ValueError('score须0..1规则权重')
+        from datetime import datetime as _dt181, timedelta as _td181
+        if not isinstance(self.timestamp, _dt181):
+            raise ValueError('timestamp须datetime')
+        _now = _dt181.now(self.timestamp.tzinfo) if self.timestamp.tzinfo else _dt181.now()
+        if self.timestamp > _now + _td181(minutes=5):
+            raise ValueError('timestamp在未来')
+        if not isinstance(self.confidence_calibrated, bool):
+            raise ValueError('confidence_calibrated须真bool')
+        if not isinstance(self.metadata, dict) or len(self.metadata) > 100:
+            raise ValueError('metadata须限容dict')
+        self.metadata = __import__('copy').deepcopy(self.metadata)
 
 @dataclass
 class SentimentResponse:
@@ -75,6 +95,12 @@ class SentimentResponse:
     cache_used: bool = False  # 是否使用了缓存
     has_real_data: bool = False  # 是否包含真实数据（非模拟/假数据）
     quality_score: float = None  # 质量分数(与data_quality来源标签分离)
+
+    def __post_init__(self):
+        if not isinstance(self.success, bool):
+            raise ValueError('success须真bool,字符串false不启用')
+        if not isinstance(self.cache_used, bool) or not isinstance(self.has_real_data, bool):
+            raise ValueError('cache_used/has_real_data须真bool')
 
 class ISentimentDataSource(ABC):
     """情绪数据源插件接口"""
@@ -150,6 +176,8 @@ class ISentimentDataSource(ABC):
                 continue  # 非有限分量剔除,不钳成极端情绪
             indicator_name = sentiment.indicator_name
             weight = weights.get(indicator_name, 0.1)  # 默认权重
+            if isinstance(weight,bool) or not isinstance(weight,(int,float)) or not math.isfinite(weight) or weight<0:
+                continue  # 负/坏权重剔除不翻转复合分
 
             # 标准化情绪值到-1到1范围
             normalized_value = self._normalize_sentiment_value(sentiment.value, indicator_name)
@@ -157,7 +185,10 @@ class ISentimentDataSource(ABC):
                 continue
 
             # 考虑置信度
-            confidence_factor = max(0.1, sentiment.score or 0.0)  # 未校准评分权重
+            _sc = sentiment.score
+            if isinstance(_sc,bool) or not isinstance(_sc,(int,float)) or not math.isfinite(_sc) or _sc<0:
+                continue
+            confidence_factor = max(0.1, min(1.0, _sc))  # 未校准评分权重
             weighted_score = normalized_value * weight * confidence_factor
 
             total_score += weighted_score
@@ -209,11 +240,12 @@ class ISentimentDataSource(ABC):
                 return 0.0   # 中性
 
         elif '情绪' in indicator_name:
-            # 情绪指标：通常已经在0-100范围
-            return (value - 50) / 50  # 转换到-1到1范围
-
+            if not (0 <= value <= 100):
+                return None  # 量程外剔除不钳极端
+            return (value - 50) / 50
         else:
-            # 默认处理：假设值在0-100范围
+            if not (0 <= value <= 100):
+                return None
             return (value - 50) / 50
 
     def get_sentiment_status(self, composite_score: float) -> str:
@@ -293,12 +325,23 @@ class BaseSentimentPlugin(ISentimentDataSource):
 
     def initialize(self, config: dict = None) -> bool:
         from core.bool_parsing import strict_bool
-        self._enabled = strict_bool((config or {}).get('enabled', True), default=True) if config else True
-        return self._enabled
+        if config and 'enabled' in config:
+            self._enabled = strict_bool(config.get('enabled'), default=False)
+            self._explicitly_disabled = not self._enabled
+        elif getattr(self, '_explicitly_disabled', False) or getattr(self, '_cleaned_up', False):
+            # 无参重初始化不得复活显式禁用/cleanup 终态
+            self._enabled = False
+        else:
+            self._enabled = True
+        self._cleaned_up = False if self._enabled else getattr(self, '_cleaned_up', False)
+        return True  # 初始化成功(含成功禁用),禁用状态看 _enabled
 
     def cleanup(self) -> None:
-        """清理插件资源"""
+        """清理插件资源:进入终态,无参 initialize 不复活。"""
         self._cache.clear()
+        self._last_fetch_time = None
+        self._enabled = False
+        self._cleaned_up = True
 
     def fetch_sentiment_data(self) -> SentimentResponse:
         """
@@ -323,18 +366,18 @@ class BaseSentimentPlugin(ISentimentDataSource):
             # 获取新数据
             response = self._fetch_raw_sentiment_data()
 
-            # 计算综合评分
-            if response.success and response.data:
+            # 计算综合评分(success须真bool,字符串'false'不启用)
+            if response.success is True and response.data:
                 response.composite_score = self.calculate_composite_sentiment(response.data)
                 # 质量分另设字段, 不覆写子类来源标签(real/simulated/...)
                 try:
                     _q = self.validate_data_quality(response.data)
-                    response.quality_score = float(_q) if isinstance(_q, (int, float)) else None
+                    response.quality_score = (float(_q) if isinstance(_q, (int, float)) and not isinstance(_q, bool) and _q == _q and abs(_q) != float('inf') else None)
                 except Exception:
                     response.quality_score = None
                 response.has_real_data = (response.data_quality == 'real')
 
-            if response.success and response.data:
+            if response.success is True and response.data:
                 import copy as _copy
                 self._cache['sentiment_data'] = _copy.deepcopy(response)
                 self._last_fetch_time = datetime.now()
@@ -378,8 +421,9 @@ class BaseSentimentPlugin(ISentimentDataSource):
 
     def validate_config(self, config: Dict[str, Any]) -> bool:
         """验证配置有效性"""
-        required_keys = ['enabled']
-        for key in required_keys:
-            if key not in config:
-                return False
-        return True
+        if not isinstance(config, dict) or 'enabled' not in config:
+            return False
+        from core.bool_parsing import strict_bool
+        # 字符串 "false" 是合法禁用配置;无法解析的值拒绝
+        return isinstance(config['enabled'], bool) or str(config['enabled']).strip().lower() in (
+            'true','false','1','0','yes','no','on','off')

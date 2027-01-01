@@ -34,13 +34,30 @@ from core.data_source_extensions import PluginInfo, HealthCheckResult
 
 
 def _pos(v):
-    """正价或None:缺失/零价是填充,不得以0.000冒充真实报价。"""
+    """正价或None:缺失/零价/bool是填充,不得冒充真实报价。"""
+    if isinstance(v,bool): return None
     try:
         v = float(v)
     except (TypeError, ValueError):
         return None
     import math as _m
     return v if _m.isfinite(v) and v > 0 else None
+
+def _nonneg(v):
+    """量/额有限非负或None:bool/NaN/Inf/负数不原样交付,缺失不整条丢。"""
+    if isinstance(v,bool) or v is None: return None
+    try: v=float(v)
+    except (TypeError,ValueError): return None
+    import math as _m
+    return v if _m.isfinite(v) and v>=0 else None
+
+def _stale_unknown(ts):
+    if ts is None: return True
+    try:
+        from datetime import timedelta as _td
+        return ts > datetime.now()+_td(hours=1)  # 未来戳不冒充新鲜
+    except Exception:
+        return True
 
 
 def _src_ts(obj, *keys):
@@ -164,6 +181,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         # 线程管理
         self._executor = ThreadPoolExecutor(max_workers=5)
         self._running = False
+        self._generation = 0
         self._lock = threading.RLock()
 
         logger.info("Level-2实时数据源插件初始化完成")
@@ -266,7 +284,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                 if not self.disconnect():
                     logger.error("重复初始化前断开旧连接未确认,中止")
                     return False
-                self._executor = ThreadPoolExecutor(max_workers=5)  # disconnect已关线程池
+            if getattr(self._executor,'_shutdown',False):
+                self._executor = ThreadPoolExecutor(max_workers=5)
+            self._generation = getattr(self,'_generation',0)+1
             self.config.data_sources = new_sources
             for source_id in self.config.data_sources:
                 self._connection_status[source_id] = False
@@ -380,7 +400,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                 logger.error(f"Level-2断开未确认保留连接: {_failed}"); return False
             self._running = False
             self._is_connected = False
-            self._quote_cache.clear()  # 断线后陈旧报价不得冒充实时
+            self._generation = getattr(self,'_generation',0)+1
+            self._quote_cache.clear(); self._tick_cache.clear(); self._order_book_cache.clear()
 
             # 关闭线程池
             self._executor.shutdown(wait=True)
@@ -395,14 +416,19 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
     def _connect_websocket(self, source_id: str, config: Dict) -> bool:
         """连接WebSocket"""
         try:
+            _gen = getattr(self,'_generation',0)
             def on_message(ws, message):
+                if _gen != getattr(self,'_generation',0) or self._connections.get(source_id) is not ws:
+                    return
                 self._handle_websocket_message(source_id, message)
 
             def on_error(ws, error):
+                if self._connections.get(source_id) is not ws: return
                 logger.error(f"WebSocket错误 {source_id}: {error}")
                 self._connection_status[source_id] = False
 
             def on_close(ws, close_status_code, close_msg):
+                if self._connections.get(source_id) is not ws: return
                 logger.warning(f"WebSocket连接关闭 {source_id}: {close_status_code}")
                 self._connection_status[source_id] = False
                 for _sym in [k for k, v in self._quote_cache.items() if v.get('source') == source_id]:
@@ -413,6 +439,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     self._schedule_reconnect(source_id, config)
 
             def on_open(ws):
+                if self._connections.get(source_id) is not ws: return
                 logger.info(f"WebSocket连接已建立: {source_id}")
                 self._connection_status[source_id] = True
 
@@ -442,7 +469,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             return False
 
     def _handle_websocket_message(self, source_id: str, message: str):
-        """处理WebSocket消息"""
+        """处理WebSocket消息:断开/清理后迟到回调拒绝复活"""
+        if not getattr(self,'_running',False) or not self._connection_status.get(source_id):
+            return
         try:
             # 解析JSON消息
             data = json.loads(message) if isinstance(message, str) else message
@@ -465,13 +494,36 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                        getattr(self, '_subscriptions', {}).values()))
 
     def _cache_quote(self, symbol, quote) -> bool:
+        import math as _m
+        _lp=quote.get('last_price')
+        if isinstance(_lp,bool) or not isinstance(_lp,(int,float)) or not _m.isfinite(_lp) or _lp<=0:
+            return False
+        for _f in ('volume','turnover'):
+            _v=quote.get(_f)
+            if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v<0):
+                return False
+        _ts=quote.get('timestamp')
+        if _ts is not None:
+            try:
+                _age=(datetime.now()-_ts).total_seconds()
+            except Exception:
+                return False
+            if _age < -5:
+                logger.warning(f"Level2未来戳报价拒绝毒化缓存: {symbol}"); return False
         if not self._is_subscribed(symbol):
             logger.warning(f"Level2未订阅symbol拒绝注入缓存: {symbol}")
             return False
+        _old=self._quote_cache.get(symbol)
+        if _old is not None:
+            _new_ts=quote.get('timestamp'); _old_ts=_old.get('timestamp')
+            if _new_ts is not None and _old_ts is not None and _new_ts<=_old_ts:
+                return False
+            if _new_ts is None and _old_ts is not None:
+                return False
         if symbol not in self._quote_cache and len(self._quote_cache) >= 5000:
             logger.error("Level2 quote缓存symbol超上限拒绝新symbol")
             return False
-        self._quote_cache[symbol] = quote
+        self._quote_cache[symbol] = __import__('copy').deepcopy(quote)
         return True
 
     def _handle_sina_message(self, data: Dict):
@@ -486,12 +538,12 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     return
                 _q = {
                     'symbol': symbol, 'source': 'sina',
-                    'timestamp': _src_ts(data,'trade_time','time','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(data,'trade_time','time','timestamp','datetime') is None,
+                    'timestamp': _src_ts(data,'trade_time','time','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(data,'trade_time','time','timestamp','datetime')),
                     'last_price': _pos(data.get('price')),
                     'bid_price': _pos(data.get('bid1')),
                     'ask_price': _pos(data.get('ask1')),
                     'volume': int(data.get('volume', 0)),
-                    'turnover': float(data.get('amount', 0))
+                    'turnover': _nonneg(data.get('amount', 0))
                 }
                 if not self._cache_quote(symbol, _q):
                     return
@@ -515,8 +567,11 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     self._tick_cache[symbol].append(tick_data)
 
                     # 限制缓存大小
-                    if len(self._tick_cache[symbol]) > self.config.data_buffer_size:
-                        self._tick_cache[symbol] = self._tick_cache[symbol][-self.config.data_buffer_size:]
+                    _bs=self.config.data_buffer_size
+                    if isinstance(_bs,bool) or not isinstance(_bs,int) or _bs<=0: _bs=10000
+                    _bs=min(_bs,100000)
+                    if len(self._tick_cache[symbol]) > _bs:
+                        self._tick_cache[symbol] = self._tick_cache[symbol][-_bs:]
 
                 # 通知回调函数
                 self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
@@ -530,19 +585,33 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             # 东方财富数据格式处理
             if 'data' in data and 'diff' in data['data']:
                 for item in data['data']['diff']:
-                    symbol = item.get('f12', '')  # 股票代码
-                    if symbol and self._is_subscribed(symbol):
+                  try:
+                    _bare=str(item.get('f12','') or '').strip()
+                    _f13=item.get('f13')
+                    _mkt={1:'SH',0:'SZ','1':'SH','0':'SZ'}.get(_f13)
+                    if not _bare or _mkt is None: continue
+                    from core.symbol_identity import a_share_market_code as _amc
+                    _im,_ic=_amc(f"{_bare}.{_mkt}")
+                    if _im is None: continue
+                    symbol=_bare if self._is_subscribed(_bare) and _im==_mkt else (f"{_bare}.{_mkt}" if self._is_subscribed(f"{_bare}.{_mkt}") else None)
+                    # 裸码订阅须与代码段市场一致(000001裸码=深市,f13=1沪市拒绝)
+                    if symbol==_bare:
+                        _bm,_bc=_amc(_bare)
+                        if _bm!=_mkt: continue
+                    if symbol:
                         _q = {
                             'symbol': symbol, 'source': 'eastmoney',
-                            'timestamp': _src_ts(item,'f124','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(item,'f124','time','timestamp') is None,
+                            'timestamp': _src_ts(item,'f124','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(item,'f124','time','timestamp')),
                             'last_price': _pos(item.get('f2')),  # 最新价
                             'bid_price': _pos(item.get('f31')),  # 买一价
                             'ask_price': _pos(item.get('f32')),  # 卖一价
                             'volume': int(item.get('f5', 0)),        # 成交量
-                            'turnover': float(item.get('f6', 0))     # 成交额
+                            'turnover': _nonneg(item.get('f6', 0))     # 成交额
                         }
                         if self._cache_quote(symbol, _q):
                             self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
+                  except Exception as _ie:
+                    logger.warning(f"东财Level2单条坏数据隔离: {_ie}"); continue
 
         except Exception as e:
             logger.error(f"处理东方财富数据失败: {e}")
@@ -557,12 +626,12 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                         continue
                     _q = {
                         'symbol': symbol, 'source': 'tencent',
-                        'timestamp': _src_ts(quote_data,'30','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(quote_data,'30','time','timestamp') is None,
+                        'timestamp': _src_ts(quote_data,'30','time','timestamp'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(quote_data,'30','time','timestamp')),
                         'last_price': _pos(quote_data.get('3')),   # 最新价
                         'bid_price': _pos(quote_data.get('10')),   # 买一价
                         'ask_price': _pos(quote_data.get('20')),   # 卖一价
                         'volume': int(quote_data.get('6', 0)),         # 成交量
-                        'turnover': float(quote_data.get('37', 0))     # 成交额
+                        'turnover': _nonneg(quote_data.get('37', 0))     # 成交额
                     }
                     if self._cache_quote(symbol, _q):
                         self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
@@ -611,9 +680,10 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
     def subscribe_realtime_data(self, symbols: List[str], callback: Callable) -> bool:
         """订阅实时数据:无已连接源或发送全失败不报成功、不登记callback。"""
         try:
+            if isinstance(symbols,(str,bytes)) or not isinstance(symbols,(list,tuple)) or not symbols or len(symbols)>5000 or any(not isinstance(s,str) or not s.strip() for s in symbols):
+                self.last_error='symbols须非空字符串列表'; return False
+            symbols=list(dict.fromkeys(s.strip() for s in symbols))
             logger.info(f"订阅实时数据: {symbols}")
-            if not symbols:
-                return False
             connected = [sid for sid in self._connections
                          if self._connection_status.get(sid, False)]
             if not connected:
@@ -655,8 +725,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
     def unsubscribe_realtime_data(self, symbols: List[str]) -> bool:
         """取消订阅: 逐symbol回执;未知/发送失败/断连保留状态待对账,不清假成功。"""
         try:
-            if not symbols:
+            if isinstance(symbols,(str,bytes)) or not isinstance(symbols,(list,tuple)) or not symbols or any(not isinstance(s,str) or not s.strip() for s in symbols):
                 return False
+            symbols=list(dict.fromkeys(s.strip() for s in symbols))
             known = [s for s in symbols
                      if s in self._callbacks
                      or any(s in v for v in self._subscriptions.values())]
@@ -785,7 +856,13 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         """获取订单簿数据"""
         try:
             v = self._order_book_cache.get(symbol)
-            return copy.deepcopy(v) if v is not None else None
+            if v is None: return None
+            if not isinstance(v,dict) or str(v.get('symbol') or '')!=str(symbol): return None
+            _ts=v.get('timestamp') or v.get('source_timestamp')
+            if not isinstance(_ts,datetime): return None
+            _age=(datetime.now(_ts.tzinfo) if _ts.tzinfo else datetime.now())-_ts
+            if _age.total_seconds()>60 or _age.total_seconds()<-5: return None
+            return copy.deepcopy(v)
         except Exception as e:
             logger.error(f"获取订单簿数据失败: {symbol}, {e}")
             return None
@@ -835,7 +912,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             self._quote_cache.clear()
             self._tick_cache.clear()
             self._order_book_cache.clear()
-            self._callbacks.clear()
+            self._callbacks.clear(); self._subscriptions.clear()
+            self._generation = getattr(self,'_generation',0)+1
+            self._running=False; self._is_connected=False
             logger.info("Level-2插件资源清理完成")
         except Exception as e:
             logger.error(f"Level-2插件资源清理失败: {e}")

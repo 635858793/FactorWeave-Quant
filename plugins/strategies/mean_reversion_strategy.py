@@ -8,11 +8,92 @@ import numpy as np
 
 from core.strategy_extensions import (
     IStrategyPlugin, StrategyInfo, StrategyContext, Signal, SignalType,
-    TradeResult, TradeAction, Position, TradingPerformanceMetrics, StrategyType,
+    TradeResult, TradeAction, TradeStatus, Position, TradingPerformanceMetrics, StrategyType,
     ParameterDef, RiskLevel, TimeFrame
 )
 from core.trading.trading_mode import ModeAwareMixin
 from core.events import SignalGeneratedEvent, get_event_bus
+
+
+_MEAN_PARAM_SPEC = {
+    # name: (kind, default, min, max)
+    'lookback_period': ('int', 20, 5, 200),
+    'entry_threshold': ('float', 2.0, 0.5, 5.0),
+    'exit_threshold': ('float', 0.5, 0.0, 2.0),
+    'stop_loss_pct': ('float', 0.05, 0.01, 0.2),
+    'take_profit_pct': ('float', 0.10, 0.02, 0.3),
+    'position_size_pct': ('float', 0.1, 0.05, 0.5),
+    'min_periods': ('int', 30, 1, 10000),
+}
+
+
+def _validate_mean_parameters(parameters):
+    """严格校验:未知键/bool/NaN/Inf/截断/域外一律拒绝,返回清洗后 dict。"""
+    import math as _m
+    if parameters is None:
+        parameters = {}
+    if not isinstance(parameters, dict):
+        raise ValueError(f"parameters须为dict: {type(parameters).__name__}")
+    _unknown = set(parameters) - set(_MEAN_PARAM_SPEC)
+    if _unknown:
+        raise ValueError(f"未知参数拒绝静默忽略: {sorted(map(str, _unknown))}")
+    cleaned = {}
+    for _name, (_kind, _default, _lo, _hi) in _MEAN_PARAM_SPEC.items():
+        _v = parameters.get(_name, _default)
+        if isinstance(_v, bool):
+            raise ValueError(f"{_name} bool不允许: {_v!r}")
+        if _kind == 'int':
+            if not isinstance(_v, int):
+                raise ValueError(f"{_name}须严格整数(不截断): {_v!r}")
+        else:
+            if not isinstance(_v, (int, float)) or not _m.isfinite(float(_v)):
+                raise ValueError(f"{_name}须有限数: {_v!r}")
+            _v = float(_v)
+        if not (_lo <= _v <= _hi):
+            raise ValueError(f"{_name}域外[{_lo},{_hi}]: {_v!r}")
+        cleaned[_name] = _v
+    if cleaned['exit_threshold'] >= cleaned['entry_threshold']:
+        raise ValueError("exit_threshold须<entry_threshold")
+    return cleaned
+
+
+def _check_df_identity_time(df, *symbol_candidates):
+    """身份/时间门:返回 (symbol, error)。身份列与声明标的互核;
+    时间索引须可解析/单调/无重复/不未来(容忍300s时钟偏差,与仓内口径一致)。"""
+    from core.symbol_identity import symbols_match, validate_identity_columns
+    _declared = [str(c).strip() for c in symbol_candidates
+                 if c is not None and str(c).strip()
+                 and str(c).strip().upper() != 'UNKNOWN']
+    for _c in _declared[1:]:
+        if not symbols_match(_c, _declared[0]):
+            return None, 'symbol_mismatch'
+    _expected = _declared[0] if _declared else None
+    try:
+        _canon = validate_identity_columns(df, expected=_expected)
+    except Exception:
+        return None, 'identity_missing_or_conflict'
+    _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code') if c in df.columns]
+    _df_symbol = str(df[_id_cols[0]].iloc[0]).strip() if _id_cols and len(df) else None
+    symbol = _expected or _df_symbol
+    if not symbol:
+        return None, 'symbol_unknown'
+    _idx = df.index
+    _times = None
+    if isinstance(_idx, pd.DatetimeIndex):
+        _times = _idx
+    elif len(_idx) and (_idx.dtype == object or str(getattr(_idx, 'dtype', '')) in ('str', 'string')):
+        _parsed = pd.to_datetime(pd.Series(list(_idx)), errors='coerce')
+        if _parsed.notna().all():
+            _times = pd.DatetimeIndex(_parsed)
+        elif _parsed.notna().any():
+            return None, 'time_index_unparseable'
+    if _times is not None:
+        if _times.hasnans or _times.duplicated().any() or not _times.is_monotonic_increasing:
+            return None, 'time_index_invalid'
+        _now = pd.Timestamp.now(tz=_times.tz) if _times.tz is not None else pd.Timestamp.now()
+        if len(_times) and _times.max() > _now + pd.Timedelta(seconds=300):
+            return None, 'future_time_index'
+    return symbol, None
 
 
 class MeanReversionConfig:
@@ -28,13 +109,22 @@ class MeanReversionConfig:
         position_size_pct: float = 0.1,
         min_periods: int = 30
     ):
-        self.lookback_period = lookback_period
-        self.entry_threshold = entry_threshold
-        self.exit_threshold = exit_threshold
-        self.stop_loss_pct = stop_loss_pct
-        self.take_profit_pct = take_profit_pct
-        self.position_size_pct = position_size_pct
-        self.min_periods = min_periods
+        _c = _validate_mean_parameters({
+            'lookback_period': lookback_period,
+            'entry_threshold': entry_threshold,
+            'exit_threshold': exit_threshold,
+            'stop_loss_pct': stop_loss_pct,
+            'take_profit_pct': take_profit_pct,
+            'position_size_pct': position_size_pct,
+            'min_periods': min_periods,
+        })
+        self.lookback_period = _c['lookback_period']
+        self.entry_threshold = _c['entry_threshold']
+        self.exit_threshold = _c['exit_threshold']
+        self.stop_loss_pct = _c['stop_loss_pct']
+        self.take_profit_pct = _c['take_profit_pct']
+        self.position_size_pct = _c['position_size_pct']
+        self.min_periods = _c['min_periods']
 
 
 class MeanReversionStrategyPlugin(IStrategyPlugin):
@@ -136,21 +226,24 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             tags=["均值回归", "震荡市场", "技术分析"]
         )
     
+    def validate_parameters(self, parameters: Dict[str, Any]):
+        try:
+            _validate_mean_parameters(parameters)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         try:
-            self._config = MeanReversionConfig(
-                lookback_period=parameters.get('lookback_period', 20),
-                entry_threshold=parameters.get('entry_threshold', 2.0),
-                exit_threshold=parameters.get('exit_threshold', 0.5),
-                stop_loss_pct=parameters.get('stop_loss_pct', 0.05),
-                take_profit_pct=parameters.get('take_profit_pct', 0.10),
-                position_size_pct=parameters.get('position_size_pct', 0.1)
-            )
+            _cleaned = _validate_mean_parameters(parameters)
+            self._config = MeanReversionConfig(**_cleaned)
             self._initialized = True
             self.logger.info(f"均值回归策略初始化成功: lookback={self._config.lookback_period}, "
                            f"entry={self._config.entry_threshold}σ")
             return True
         except Exception as e:
+            self._initialized = False
+            self._config = None
             self.logger.error(f"均值回归策略初始化失败: {e}")
             return False
     
@@ -166,12 +259,25 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             else:
                 df = market_data.to_dataframe()
             
-            if len(df) < self._config.min_periods:
-                self.logger.warning(f"数据不足，需要至少 {self._config.min_periods} 个周期")
+            # DataFrame.symbol 是列 Series 不是标的属性,勿误作声明身份
+            _declared = ((getattr(context, 'symbol', None),)
+                         if isinstance(market_data, pd.DataFrame)
+                         else (getattr(market_data, 'symbol', None),
+                               getattr(context, 'symbol', None)))
+            _symbol, _gate_err = _check_df_identity_time(df, *_declared)
+            if _gate_err:
+                self.last_signal_error = _gate_err
+                return []
+            if 'close' not in df.columns or str(df['close'].dtype) == 'bool':
+                self.last_signal_error = 'missing_or_bool_close'
+                return []
+            _need = max(self._config.min_periods, self._config.lookback_period + 1)
+            if len(df) < _need:
+                self.logger.warning(f"数据不足，需要至少 {_need} 个周期")
                 self.last_signal_error = 'insufficient_data'
                 return []
-            
-            signals = self._generate_signals_vectorized(df, market_data)
+
+            signals = self._generate_signals_vectorized(df, market_data, _symbol)
             self.last_signal_error = None
             return signals
             
@@ -181,7 +287,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             return []
 
     def _generate_signals_vectorized(
-        self, df: pd.DataFrame, market_data
+        self, df: pd.DataFrame, market_data, symbol=None
     ) -> List[Signal]:
         """向量化信号生成（性能优化）"""
         close = df['close']
@@ -246,7 +352,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
                 confidence = min(abs(z) / entry_threshold, 1.0)
 
                 signal = Signal(
-                    symbol=market_data.symbol,
+                    symbol=symbol or getattr(market_data, 'symbol', None),
                     signal_type=signal_type,
                     strength=confidence,
                     timestamp=timestamp,
@@ -266,7 +372,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             try:
                 event = SignalGeneratedEvent(
                     strategy_id=self._plugin_info["name"],
-                    strategy_name=self._plugin_info["display_name"],
+                    strategy_name=self._plugin_info.get("display_name", self._plugin_info["name"]),
                     signals=[{
                         'signal_type': s.signal_type.value,
                         'symbol': s.symbol,
@@ -275,7 +381,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
                         'price': s.price,
                         'reason': s.reason
                     } for s in signals],
-                    symbol=market_data.symbol,
+                    symbol=symbol or getattr(market_data, 'symbol', None),
                     priority=1,
                     timestamp=datetime.now(),
                     source="mean_reversion_strategy",
@@ -294,23 +400,26 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
         try:
             if not self._config:
                 raise ValueError("策略未配置position_size_pct,拒绝编造数量")
+            from plugins.strategies._trade_guard import validate_trade_inputs as _vti, validate_quantity_total as _vqt
+            _cap, _rate = _vti(signal, context)
             import math as _m
             if not (_m.isfinite(signal.price) and signal.price > 0):
                 raise ValueError(f"信号价格非法: {signal.price!r}")
-            quantity = int(context.initial_capital * self._config.position_size_pct / signal.price // 100) * 100
+            _pct = self._config.position_size_pct
+            if isinstance(_pct, bool) or not isinstance(_pct, (int, float)) or not _m.isfinite(_pct) or _pct <= 0:
+                raise ValueError(f"position_size_pct非法: {_pct!r}")
+            quantity = int(_cap * _pct / signal.price // 100) * 100
             if quantity < 100:
                 raise ValueError("资金不足一手,拒绝强凑100股成交")
+            _vqt(quantity, signal.price, _cap)
             
-            trade_id = f"mean_reversion_{signal.symbol}_{int(signal.timestamp.timestamp())}"
+            import uuid as _u
+            trade_id = f"mean_reversion_{signal.symbol}_{int(signal.timestamp.timestamp())}_{_u.uuid4().hex[:8]}"
             
-            if signal.signal_type == SignalType.BUY:
-                action = TradeAction.OPEN_LONG
-            elif signal.signal_type == SignalType.SELL:
-                action = TradeAction.CLOSE_LONG
-            else:
-                action = TradeAction.ADJUST
+            from plugins.strategies._trade_guard import map_signal_action as _map
+            action = _map(signal.signal_type, SignalType, TradeAction)
             
-            commission = signal.price * quantity * context.commission_rate
+            commission = signal.price * quantity * _rate
             
             trade_result = TradeResult(
                 trade_id=trade_id,
@@ -320,7 +429,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
                 price=signal.price,
                 timestamp=signal.timestamp,
                 commission=commission,
-                status=None,
+                status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_reason': signal.reason,
                     'stop_loss': signal.stop_loss,
@@ -342,12 +451,14 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
                 price=signal.price,
                 timestamp=signal.timestamp,
                 commission=0,
-                status=None,
+                status=TradeStatus.ERROR,
                 error_message=str(e)
             )
     
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
         """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        from plugins.strategies._trade_guard import validate_filled as _vf
+        _vf(trade_result, TradeStatus)
         book = getattr(self, '_positions', None)
         if book is None:
             book = self._positions = {}
@@ -399,39 +510,13 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
         trades = list(self._trade_history or [])
-        from collections import defaultdict, deque
-        queues = defaultdict(deque)
-        profits = []
-        for tr in trades:
-            act = getattr(tr, 'action', None)
-            sym = getattr(tr, 'symbol', None)
-            qty = getattr(tr, 'quantity', 0) or 0
-            price = getattr(tr, 'price', 0) or 0
-            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
-                queues[(sym, act)].append([qty, price])
-            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
-                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
-                q = queues[(sym, open_act)]
-                remaining = qty
-                while remaining > 0 and q:
-                    lot = q[0]
-                    take = min(remaining, lot[0])
-                    if act == TradeAction.CLOSE_LONG:
-                        profits.append((price - lot[1]) * take)
-                    else:
-                        profits.append((lot[1] - price) * take)
-                    lot[0] -= take; remaining -= take
-                    if lot[0] <= 0:
-                        q.popleft()
-                if remaining > 0:
-                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
-            else:
-                raise ValueError(f"未知交易动作: {act!r}")
+        from plugins.strategies._trade_guard import fifo_profits as _fifo
+        profits, _fifo_meta = _fifo(trades, TradeAction, TradeStatus)
         wins = [p for p in profits if p > 0]
         losses = [p for p in profits if p < 0]
         flats = [p for p in profits if p == 0]
         capital = getattr(context, 'initial_capital', None)
-        assessed = bool(profits)
+        assessed = bool(profits) and not _fifo_meta['partial']
         return TradingPerformanceMetrics(
             total_return=(sum(profits) / capital) if (assessed and capital) else None,
             annual_return=None, sharpe_ratio=None, max_drawdown=None,
@@ -444,7 +529,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             start_date=self._trade_history[0].timestamp if self._trade_history else context.start_date, end_date=self._trade_history[-1].timestamp if self._trade_history else context.end_date,
             metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
                       'recorded_trades': len(trades), 'flat_trades': len(flats),
-                      'realized_pnl': sum(profits) if assessed else None})
+                      'realized_pnl': sum(profits) if profits else None, **_fifo_meta})
 
     def cleanup(self) -> None:
         self._initialized = False

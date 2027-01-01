@@ -128,6 +128,10 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         except Exception: pass
 
 
+    def _require_init(self):
+        if not getattr(self, 'initialized', False):
+            raise RuntimeError('Yahoo插件未初始化/已关停,拒绝数据路径复活')
+
     @staticmethod
     def _payload_ok(response) -> bool:
         """HTTP200不等于可用:同意页HTML/空result/error payload均判不可用。"""
@@ -143,6 +147,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
 
     def health_check(self) -> HealthCheckResult:
         """健康检查"""
+        if not getattr(self,'initialized',False):
+            return HealthCheckResult(is_healthy=False, message="插件未初始化/已关闭", response_time=None)
         try:
             # 轻量探测：获取服务器时间或简单行情
             url = f"{self.base_url}/v1/finance/trending/US"
@@ -189,6 +195,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             股票数据DataFrame
         """
         try:
+            self._require_init()
             # 检查缓存
             cache_key = f"{symbol}_{data_type}_{start_date}_{end_date}_{str(params)}"  # 日期须入键防串缓存
             if self._config['cache_enabled'] and cache_key in self._cache:
@@ -240,6 +247,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
     def get_real_time_data(self, symbols: List[str]) -> Dict[str, Any]:
         """简单的实时数据实现（返回最近收盘价模拟）"""
         try:
+            self._require_init()
             result: Dict[str, Any] = {}
             for sym in symbols:
               try:
@@ -354,9 +362,9 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 'symbol': symbol,
                 'name': info.get('shortName', info.get('longName', symbol)),
                 'sector': info.get('sector', ''),
-                'market_cap': info.get('marketCap', 0),
-                'pe_ratio': info.get('trailingPE', 0),
-                'dividend_yield': info.get('dividendYield', 0)
+                'market_cap': info.get('marketCap'),
+                'pe_ratio': info.get('trailingPE'),
+                'dividend_yield': info.get('dividendYield')
             }])
             data.set_index('symbol', inplace=True)
             self.has_real_data = True
@@ -455,10 +463,10 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             timeout = config.get('api_timeout', 30)
             retry_count = config.get('retry_count', 3)
 
-            if not isinstance(timeout, int) or timeout < 5 or timeout > 120:
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 5 or timeout > 120:
                 return False
 
-            if not isinstance(retry_count, int) or retry_count < 0 or retry_count > 10:
+            if isinstance(retry_count, bool) or not isinstance(retry_count, int) or retry_count < 0 or retry_count > 10:
                 return False
 
             return True
@@ -623,6 +631,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 self.session.close()
             self.connection_time = None
             self._connected_ok = False
+            self.initialized = False
+            self.session = None
             self._cache.clear()
             logger.info(f"{self.__class__.__name__} 断开连接")
             return True
@@ -681,10 +691,17 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                   end_date: str = None, count: int = None) -> pd.DataFrame:
         """获取K线数据"""
         try:
+            self._require_init()
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError('symbol须非空字符串')
+            if count is not None and (isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=100000):
+                raise ValueError('count须1..100000整数')
             import yfinance as yf
             _FREQ = {'D':'1d','d':'1d','1D':'1d','W':'1wk','M':'1mo','60':'60m','1H':'60m','30':'30m','15':'15m','5':'5m','1':'1m'}
+            if str(freq) not in _FREQ:
+                raise ValueError(f'未知freq拒绝直通: {freq!r}')
             ticker = yf.Ticker(symbol)
-            params = {'interval': _FREQ.get(str(freq), str(freq))}
+            params = {'interval': _FREQ[str(freq)]}
             if start_date or end_date:
                 if start_date: params['start'] = start_date
                 if end_date: params['end'] = end_date
@@ -698,12 +715,25 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             _cols = [c for c in ['date','open','high','low','close','volume'] if c in df.columns]
             df = df[_cols]
             if count is not None:
-                if isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=100000:
-                    raise ValueError('count须1..100000整数')
                 df = df.tail(count).reset_index(drop=True)
             _num = [c for c in ('open','high','low','close') if c in df.columns]
-            if _num and df[_num].isna().any().any():
-                self.last_error = f"Yahoo K线含NaN OHLC拒绝交付: {symbol}"
+            import math as _m2
+            _bad = len(_num) < 4
+            if not _bad:
+                for _c in _num + (['volume'] if 'volume' in df.columns else []):
+                    if df[_c].dtype == bool or (df[_c].dtype == object and df[_c].map(lambda v: isinstance(v,bool)).any()):
+                        _bad = True; break
+                    _v = pd.to_numeric(df[_c], errors='coerce')
+                    if _v.isna().any() or not _v.map(_m2.isfinite).all() or (_v < 0).any() or (_c != 'volume' and (_v <= 0).any()):
+                        _bad = True; break
+            if not _bad and 'date' in df.columns:
+                _dts = pd.to_datetime(df['date'], errors='coerce')
+                _mx = _dts.max()
+                _now = pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else pd.Timestamp.now()
+                if _dts.isna().any() or _dts.duplicated().any() or not _dts.is_monotonic_increasing or (_dts > _now + pd.Timedelta(hours=1)).any():
+                    _bad = True
+            if _bad:
+                self.last_error = f"Yahoo K线缺列/坏值/日期非法拒绝交付: {symbol}"
                 _df = pd.DataFrame(); _df.attrs['error'] = self.last_error; return _df
             self.last_error = None
             return df
@@ -715,30 +745,47 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
     def get_real_time_quotes(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """获取实时行情"""
         try:
-            import yfinance as yf
-            symbols = list(dict.fromkeys(str(s) for s in (symbols or []) if s))[:500]
+            self._require_init()
+            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, (list, tuple)):
+                raise TypeError('symbols须列表')
+            _raw = [s for s in symbols if isinstance(s, str) and s.strip()]
+            symbols = list(dict.fromkeys(_raw))
+            _truncated = len(symbols) > 500
+            symbols = symbols[:500]
+            if _truncated:
+                self.last_error = 'Yahoo实时报价超500截断,partial'
             result = []
             tickers = yf.Tickers(' '.join(symbols))
             for symbol in symbols:
                 try:
                     ticker = tickers.tickers.get(symbol)
+                    if not ticker:
+                        result.append({'symbol': symbol, 'price': None, 'stale': True, 'partial': True, 'error': 'Yahoo缺失ticker'})
                     if ticker:
                         info = ticker.info
                         _price = info.get('currentPrice') or info.get('regularMarketPrice')
                         import math as _m
                         if not (isinstance(_price,(int,float)) and not isinstance(_price,bool) and _m.isfinite(_price) and _price>0):
                             _price = None  # NaN/Inf/非正不冒充现价 (迭代112)
+                        def _fin(_v):
+                            return float(_v) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _m.isfinite(_v) else None
+                        _ts = info.get('regularMarketTime')
+                        _age = None
+                        if isinstance(_ts,(int,float)) and not isinstance(_ts,bool) and _m.isfinite(_ts):
+                            _age = datetime.now().timestamp() - float(_ts)
+                        _stale = (not _price) or _age is None or _age < -300 or _age > 900
                         result.append({
                             'symbol': symbol,
-                            'price': float(_price) if _price else None,  # 缺价不以0冒充现价
-                            'change': info.get('regularMarketChange'),
-                            'change_pct': info.get('regularMarketChangePercent'),
-                            'volume': info.get('volume'),
-                            'timestamp': info.get('regularMarketTime'),
+                            'price': float(_price) if _price else None,
+                            'change': _fin(info.get('regularMarketChange')),
+                            'change_pct': _fin(info.get('regularMarketChangePercent')),
+                            'volume': _fin(info.get('volume')),
+                            'timestamp': _ts if _age is not None else None,
                             'received_at': datetime.now(),
-                            'stale_unknown': info.get('regularMarketTime') is None,
-                            'stale': not bool(_price),
-                            'error': None if _price else 'Yahoo无现价',
+                            'stale_unknown': _age is None,
+                            'stale': _stale,
+                            'partial': _truncated,
+                            'error': None if (_price and not _stale) else ('Yahoo报价陈旧/时间未知' if _price else 'Yahoo无现价'),
                         })
                 except Exception as e:
                     self.last_error = str(e)
