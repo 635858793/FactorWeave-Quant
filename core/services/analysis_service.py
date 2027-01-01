@@ -391,17 +391,19 @@ class AnalysisService(BaseService):
                 _params = getattr(config, 'parameters', None) or getattr(config, 'params', None) or {}
                 cache_key = (f"{indicator_id}_{symbol}_{timeframe.value}_"
                              f"{start_date}_{end_date}_{sorted(_params.items()) if isinstance(_params, dict) else _params}")
-                self._put_to_cache(cache_key, values, cache_type='indicator')
+                self._put_to_cache(cache_key, __import__('copy').deepcopy(values), cache_type='indicator')
             _bucket = self._indicator_values[indicator_id]
             for value in values:
-                _bucket[f"{symbol}_{timeframe.value}_{value.timestamp}"] = value
+                # deepcopy入桶:调用方改返回对象不得毒化指标桶/信号源
+                _bucket[f"{symbol}_{timeframe.value}_{value.timestamp}"] = \
+                    __import__('copy').deepcopy(value)
             while len(_bucket) > 10000:  # 迭代127: 指标值容量上限
                 _bucket.pop(next(iter(_bucket)), None)
 
             self._analysis_metrics.calculated_indicators += 1
             self.last_calculate_error = None if values else f"no_indicator_values:{indicator_id}:{symbol}"
             logger.info(f"Calculated indicator {indicator_id} for {symbol}")
-            return values
+            return __import__('copy').deepcopy(values)
 
         except Exception as e:
             logger.error(f"Failed to calculate indicator {indicator_id}: {e}")
@@ -667,49 +669,89 @@ class AnalysisService(BaseService):
 
     # 信号生成接口
 
+    # 指标新鲜窗口:按周期给数根K线容忍(日线覆盖周末/短假期),
+    # 超窗=陈旧不得生成新鲜 active signal;未来戳除60s时钟偏差外拒绝。
+    _SIGNAL_MAX_AGE = {
+        TimeFrame.MINUTE_1: timedelta(minutes=30),
+        TimeFrame.MINUTE_5: timedelta(hours=2),
+        TimeFrame.MINUTE_15: timedelta(hours=4),
+        TimeFrame.MINUTE_30: timedelta(hours=8),
+        TimeFrame.HOUR_1: timedelta(hours=24),
+        TimeFrame.HOUR_4: timedelta(hours=72),
+        TimeFrame.DAILY: timedelta(days=7),
+        TimeFrame.WEEKLY: timedelta(days=21),
+        TimeFrame.MONTHLY: timedelta(days=62),
+    }
+
     def generate_signals(self, symbol: str, timeframe: TimeFrame = TimeFrame.DAILY) -> List[TechnicalSignal]:
         """生成技术信号"""
         try:
             signals = []
+            if isinstance(timeframe, str):
+                timeframe = TimeFrame(timeframe)
+            if not isinstance(symbol, str) or not symbol.strip():
+                self.last_signal_error = f"indicator_invalid_symbol:{symbol!r}"
+                self.last_signal_degraded = True
+                return []
 
             # 获取指标值
             rsi_values = self.get_indicator_values("rsi", symbol, timeframe)
             ma_values = self.get_indicator_values("ma_20", symbol, timeframe)
             # 未预计算/无指标值=未评估,与真实评估后无信号区分
-            _rsi_ok = bool(rsi_values) and isinstance(
-                getattr(rsi_values[-1], 'value', None), (int, float)) and \
-                not isinstance(rsi_values[-1].value, bool) and \
-                rsi_values[-1].value == rsi_values[-1].value and \
-                abs(rsi_values[-1].value) != float('inf')
-            self.last_signal_error = None if _rsi_ok else f"indicator_missing:rsi:{symbol}"
+            _reject = None
+            latest_rsi = rsi_values[-1] if rsi_values else None
+            if latest_rsi is None:
+                _reject = f"indicator_missing:rsi:{symbol}"
+            else:
+                import math as _math
+                from core.symbol_identity import symbols_match as _symbols_match
+                _v = getattr(latest_rsi, 'value', None)
+                _ts = getattr(latest_rsi, 'timestamp', None)
+                if getattr(latest_rsi, 'indicator_id', None) != 'rsi' or \
+                        not _symbols_match(getattr(latest_rsi, 'symbol', None), symbol):
+                    _reject = f"indicator_symbol_mismatch:rsi:{symbol}"
+                elif isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _math.isfinite(float(_v)) or not (0.0 <= float(_v) <= 100.0):
+                    _reject = f"indicator_invalid_value:rsi:{symbol}"
+                elif not isinstance(_ts, datetime):
+                    _reject = f"indicator_invalid_timestamp:rsi:{symbol}"
+                else:
+                    from core.cache_freshness import is_fresh_dt as _is_fresh_dt
+                    _max_age = self._SIGNAL_MAX_AGE.get(timeframe, timedelta(days=7))
+                    if not _is_fresh_dt(_ts, _max_age):
+                        _now = datetime.now(_ts.tzinfo) if _ts.tzinfo else datetime.now()
+                        _age_s = (_now - _ts).total_seconds()
+                        _reject = (f"indicator_future:rsi:{symbol}" if _age_s < -60
+                                   else f"indicator_stale:rsi:{symbol}")
+            self.last_signal_error = _reject
+            self.last_signal_degraded = _reject is not None
 
-            if rsi_values:
-                latest_rsi = rsi_values[-1]
-
+            if latest_rsi is not None and _reject is None:
+                _rsi_v = float(latest_rsi.value)
+                _meta = {"rsi_value": _rsi_v,
+                         "rsi_timestamp": latest_rsi.timestamp.isoformat(),
+                         "stale": False, "degraded": False}
                 # RSI超买超卖信号
-                if isinstance(latest_rsi.value, (int, float)):
-                    if latest_rsi.value > 70:
-                        signal = TechnicalSignal(
-                            signal_id=str(uuid.uuid4()),
-                            symbol=symbol,
-                            signal_type=SignalType.SELL,
-                            strength=min((latest_rsi.value - 70) / 30, 1.0),
-                            score=0.7,  # RSI规则先验未校准
-                            source_indicator="rsi",
-                            metadata={"rsi_value": latest_rsi.value}
-                        )
-                        signals.append(signal)
-                    elif latest_rsi.value < 30:
-                        signal = TechnicalSignal(
-                            signal_id=str(uuid.uuid4()),
-                            symbol=symbol,
-                            signal_type=SignalType.BUY,
-                            strength=min((30 - latest_rsi.value) / 30, 1.0),
-                            score=0.7,  # RSI规则先验未校准
-                            source_indicator="rsi",
-                            metadata={"rsi_value": latest_rsi.value}
-                        )
-                        signals.append(signal)
+                if _rsi_v > 70:
+                    signals.append(TechnicalSignal(
+                        signal_id=str(uuid.uuid4()),
+                        symbol=symbol,
+                        signal_type=SignalType.SELL,
+                        strength=min((_rsi_v - 70) / 30, 1.0),
+                        score=0.7,  # RSI规则先验未校准
+                        source_indicator="rsi",
+                        metadata=dict(_meta)
+                    ))
+                elif _rsi_v < 30:
+                    signals.append(TechnicalSignal(
+                        signal_id=str(uuid.uuid4()),
+                        symbol=symbol,
+                        signal_type=SignalType.BUY,
+                        strength=min((30 - _rsi_v) / 30, 1.0),
+                        score=0.7,  # RSI规则先验未校准
+                        source_indicator="rsi",
+                        metadata=dict(_meta)
+                    ))
 
             # 存储信号
             with self._signal_lock:
@@ -736,28 +778,90 @@ class AnalysisService(BaseService):
         except Exception as e:
             logger.error(f"Failed to generate signals for {symbol}: {e}")
             self.last_signal_error = str(e)
+            self.last_signal_degraded = True
             return []
 
     # 数据管理接口
 
-    def add_market_data(self, data: MarketData, timeframe: TimeFrame = TimeFrame.DAILY):
-        """添加市场数据"""
-        try:
-            with self._market_data_lock:
-                self._market_data[data.symbol][timeframe].append(data)
+    def add_market_data(self, data: MarketData, timeframe: TimeFrame = TimeFrame.DAILY) -> bool:
+        """添加市场数据:校验 symbol/时间/有限正价后 deepcopy 入桶。
 
+        活引用入桶会让调用方事后改价/改 symbol 毒化内部数据;
+        无效数据拒绝入桶并记 last_market_data_error,返回 False 不假成功。
+        """
+        try:
+            import math as _math
+            if isinstance(timeframe, str):
+                timeframe = TimeFrame(timeframe)
+            if not isinstance(timeframe, TimeFrame):
+                raise ValueError(f"invalid timeframe: {timeframe!r}")
+            _symbol = getattr(data, 'symbol', None)
+            if not isinstance(_symbol, str) or not _symbol.strip():
+                raise ValueError(f"invalid symbol: {_symbol!r}")
+            _ts = getattr(data, 'timestamp', None)
+            if not isinstance(_ts, datetime):
+                raise ValueError(f"invalid timestamp: {_ts!r}")
+            _now = datetime.now(_ts.tzinfo) if _ts.tzinfo else datetime.now()
+            if (_ts - _now).total_seconds() > 60:
+                raise ValueError(f"future timestamp: {_ts!r}")
+
+            def _pos_price(_name):
+                _v = getattr(data, _name, None)
+                if isinstance(_v, bool) or _v is None:
+                    raise ValueError(f"invalid {_name}: {_v!r}")
+                try:
+                    _f = float(_v)
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError(f"invalid {_name}: {_v!r}")
+                # Decimal NaN/Infinity 经 float 同样非有限;字符串价格拒绝
+                if isinstance(_v, str) or not _math.isfinite(_f) or _f <= 0:
+                    raise ValueError(f"invalid {_name}: {_v!r}")
+                return _f
+
+            _o, _h = _pos_price('open_price'), _pos_price('high_price')
+            _l, _c = _pos_price('low_price'), _pos_price('close_price')
+            if _h < _l:
+                raise ValueError(f"high<low: {_h}<{_l}")
+            _vol = getattr(data, 'volume', None)
+            if isinstance(_vol, bool) or _vol is None or isinstance(_vol, str):
+                raise ValueError(f"invalid volume: {_vol!r}")
+            try:
+                _vol_f = float(_vol)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"invalid volume: {_vol!r}")
+            if not _math.isfinite(_vol_f) or _vol_f < 0:
+                raise ValueError(f"invalid volume: {_vol!r}")
+            _amt = getattr(data, 'amount', None)
+            if _amt is not None:
+                if isinstance(_amt, bool) or isinstance(_amt, str):
+                    raise ValueError(f"invalid amount: {_amt!r}")
+                try:
+                    _amt_f = float(_amt)
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError(f"invalid amount: {_amt!r}")
+                if not _math.isfinite(_amt_f) or _amt_f < 0:
+                    raise ValueError(f"invalid amount: {_amt!r}")
+
+            _stored = __import__('copy').deepcopy(data)
+            _stored.symbol = _symbol.strip()
+            with self._market_data_lock:
+                _bucket = self._market_data[_stored.symbol][timeframe]
+                _bucket.append(_stored)
                 # 保持数据量限制
                 max_records = 1000
-                if len(self._market_data[data.symbol][timeframe]) > max_records:
-                    self._market_data[data.symbol][timeframe] = self._market_data[data.symbol][timeframe][-max_records:]
-
+                if len(_bucket) > max_records:
+                    self._market_data[_stored.symbol][timeframe] = _bucket[-max_records:]
+            self.last_market_data_error = None
+            return True
         except Exception as e:
             logger.error(f"Failed to add market data: {e}")
+            self.last_market_data_error = str(e)
+            return False
 
     def _get_market_data(self, symbol: str, timeframe: TimeFrame,
                          start_date: Optional[datetime] = None,
                          end_date: Optional[datetime] = None) -> List[MarketData]:
-        """获取市场数据"""
+        """获取市场数据(所有返回分支 deepcopy,调用方改动不毒化内部桶)"""
         with self._market_data_lock:
             data = self._market_data.get(symbol, {}).get(timeframe, [])
 
@@ -769,7 +873,7 @@ class AnalysisService(BaseService):
                     if end_date and d.timestamp > end_date:
                         continue
                     filtered_data.append(d)
-                return filtered_data
+                return __import__('copy').deepcopy(filtered_data)
 
             return __import__('copy').deepcopy(list(data))  # 迭代127: 不直返内部list
 

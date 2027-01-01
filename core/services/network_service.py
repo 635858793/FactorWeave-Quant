@@ -228,41 +228,39 @@ class RateLimiter:
         self.lock = threading.RLock()
 
     def can_proceed(self) -> bool:
-        """检查是否可以继续请求"""
+        """检查是否可以继续请求(单调时钟窗口:墙钟回拨不清空窗,
+        未来墙钟戳不锁死;单调未来/坏戳条目直接剔除)。"""
         with self.lock:
-            now = time.time()
-
-            # 清理过期的请求记录
-            while self.requests and now - self.requests[0] > 60:  # 清理1分钟前的记录
-                self.requests.popleft()
-
-            # 检查每秒限制
-            recent_requests = sum(1 for req_time in self.requests if is_fresh_ts(req_time, 1.0, now=now))
+            now = time.monotonic()
+            import math as _m
+            self.requests = deque(
+                t for t in self.requests
+                if isinstance(t, (int, float)) and not isinstance(t, bool)
+                and _m.isfinite(float(t)) and 0 <= now - float(t) <= 60)
+            recent_requests = sum(
+                1 for req_time in self.requests
+                if is_fresh_ts(req_time, 1.0, now=now, skew_seconds=0))
             if recent_requests >= self.config.requests_per_second:
                 return False
-
-            # 检查每分钟限制
             if len(self.requests) >= self.config.requests_per_minute:
                 return False
-
-            # 检查突发大小
-            very_recent = sum(1 for req_time in self.requests if now - req_time <= 0.1)
+            very_recent = sum(1 for req_time in self.requests
+                              if 0 <= now - req_time <= 0.1)
             if very_recent >= self.config.burst_size:
                 return False
-
             return True
 
     def record_request(self):
         """记录请求"""
         with self.lock:
-            self.requests.append(time.time())
+            self.requests.append(time.monotonic())
 
     def try_acquire(self) -> bool:
         """原子检查+记账,防can_proceed/record分锁TOCTOU超发"""
         with self.lock:
             if not self.can_proceed():
                 return False
-            self.requests.append(time.time())
+            self.requests.append(time.monotonic())
             return True
 
 
@@ -356,7 +354,8 @@ class NetworkService(BaseService):
             "enable_ssl_verification": True,
             "user_agent": "NetworkService/1.0",
             "enable_compression": True,
-            "enable_keep_alive": True
+            "enable_keep_alive": True,
+            "allow_private_network": False  # SSRF:内网默认拦截,显式开启才放行
         }
 
         # 线程和锁
@@ -526,6 +525,61 @@ class NetworkService(BaseService):
         except Exception as e:
             logger.warning(f"Network connectivity validation error: {e}")
 
+    def _validate_request_url(self, url):
+        """scheme 白名单 + 内网拦截:仅 http/https、无 userinfo、
+        host 解析结果任一为非公网 IP 即拒绝(allow_private_network 除外)。
+        注:DNS 解析与实际连接间仍有 rebinding 窗口,无法在此层完全消除。"""
+        if not isinstance(url, str) or not url.strip() or url != url.strip():
+            raise ValueError('url须非空字符串无首尾空白')
+        if any(c.isspace() or ord(c) < 32 for c in url) or '\\' in url:
+            raise ValueError('url含空白/反斜杠拒绝')
+        _u = urlparse(url)
+        if _u.scheme not in ('http', 'https'):
+            raise ValueError(f'url scheme不在白名单: {_u.scheme!r}')
+        if _u.username or _u.password or '@' in _u.netloc:
+            raise ValueError('url不得带userinfo')
+        if not _u.hostname:
+            raise ValueError('url须带host')
+        try:
+            _port = _u.port
+        except ValueError:
+            raise ValueError('url端口非法')
+        from core.bool_parsing import strict_bool as _sb
+        if _sb((getattr(self, '_config', {}) or {}).get('allow_private_network', False), default=False):
+            return _u
+        _host = _u.hostname.lower().rstrip('.')
+        if _host == 'localhost' or _host.endswith('.localhost') or _host.endswith('.local'):
+            raise ValueError(f'内网host拦截: {_host}')
+        import ipaddress
+        _ips = []
+        try:
+            _ips = [ipaddress.ip_address(_host)]
+        except ValueError:
+            try:
+                _infos = socket.getaddrinfo(_host, _port or (443 if _u.scheme == 'https' else 80),
+                                            proto=socket.IPPROTO_TCP)
+            except Exception:
+                # 解析失败时传输层同样会失败;放行至传输层报错,
+                # 不因离线/mock 环境误杀(rebinding 窗口见 docstring)
+                return _u
+            for _info in _infos:
+                try:
+                    _ips.append(ipaddress.ip_address(_info[4][0]))
+                except Exception:
+                    raise ValueError(f'host解析结果非法拒绝: {_host}')
+        # 内网拦截清单:私网/回环/链路本地/CGNAT/ULA/组播/未指定;
+        # 198.18/15 等 fake-IP 代理段不误杀公网域名
+        _blocked = [ipaddress.ip_network(n) for n in (
+            '0.0.0.0/8', '10.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16',
+            '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10',
+            '::1/128', '::/128', 'fe80::/10', 'fc00::/7')]
+        def _is_blocked(_ip):
+            return _ip.is_multicast or _ip.is_unspecified or any(
+                _ip.version == _net.version and _ip in _net for _net in _blocked)
+        if not _ips or any(_is_blocked(_ip) for _ip in _ips):
+            raise ValueError(f'内网地址拦截: {_host} -> {_ips}')
+        return _u
+
     def make_request(self, method: RequestMethod, url: str, **kwargs) -> NetworkResponse:
         """
         发起网络请求 - 主要接口方法
@@ -556,6 +610,7 @@ class NetworkService(BaseService):
                 self._network_metrics.total_requests += 1
                 self._active_requests[request_id] = request
 
+            self._validate_request_url(url)
             _has_cookie = any(str(k).lower()=='cookie' for k in (kwargs.get('headers') or {})) or bool(getattr(getattr(self,'_session',None),'cookies',None) and len(self._session.cookies))
             if _has_cookie: _bypass_cache=True
             if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('enable_cache',True),default=True) and method == RequestMethod.GET and not _bypass_cache:
@@ -690,29 +745,51 @@ class NetworkService(BaseService):
             if isinstance(_to, bool) or not isinstance(_to, (int, float)) or not _m.isfinite(float(_to)) or not (0 < float(_to) <= 300):
                 return NetworkResponse(request_id=request.request_id,
                                        error=f"timeout须有限(0,300]秒: {request.timeout!r}")
-            # 准备请求参数
-            kwargs = {
-                'timeout': float(_to),
-                'stream': True,
-                'headers': request.headers,
-                'verify': self._config["enable_ssl_verification"]
-            }
-
-            if request.params:
-                kwargs['params'] = request.params
-
-            if request.data:
-                kwargs['data'] = request.data
-
-            if request.json_data:
-                kwargs['json'] = request.json_data
-
-            # 执行请求
-            response = self._session.request(
-                method=request.method.value,
-                url=request.url,
-                **kwargs
-            )
+            self._validate_request_url(request.url)
+            _method = request.method.value
+            _url = request.url
+            _headers = dict(request.headers or {})
+            _data, _json = request.data, request.json_data
+            response = None
+            for _hop in range(6):
+                kwargs = {
+                    'timeout': float(_to),
+                    'stream': True,
+                    'headers': _headers,
+                    'verify': self._config["enable_ssl_verification"],
+                    'allow_redirects': False,
+                }
+                if request.params and _hop == 0:
+                    kwargs['params'] = request.params
+                if _data:
+                    kwargs['data'] = _data
+                if _json:
+                    kwargs['json'] = _json
+                response = self._session.request(method=_method, url=_url, **kwargs)
+                _status = getattr(response, 'status_code', None)
+                if _status not in (301, 302, 303, 307, 308):
+                    break
+                _loc = (response.headers or {}).get('Location') or (response.headers or {}).get('location')
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                if not _loc:
+                    return NetworkResponse(request_id=request.request_id,
+                                           error=f"HTTP {_status} redirect without Location")
+                if _hop == 5:
+                    return NetworkResponse(request_id=request.request_id,
+                                           error="redirect次数超限(>5)")
+                _next = urljoin(_url, _loc)
+                self._validate_request_url(_next)  # 重定向复核 scheme/内网
+                if urlparse(_next).hostname != urlparse(_url).hostname:
+                    _headers = {k: v for k, v in _headers.items()
+                                if str(k).lower() not in ('authorization', 'cookie')}
+                if _status == 303 or (_status in (301, 302) and _method == 'POST'):
+                    _method, _data, _json = 'GET', None, None
+                    _headers = {k: v for k, v in _headers.items()
+                                if str(k).lower() not in ('content-type', 'content-length')}
+                _url = _next
 
             # 流式读取封顶10MiB,防响应体无上限物化
             _cap = 10 * 1024 * 1024

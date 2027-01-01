@@ -82,7 +82,8 @@ def test_signal_weights_validation():
     s.signal_aggregator = Agg()
     assert s.set_signal_weights({'a': float('nan')}) is False
     assert s.signal_aggregator.signal_weights == {'a': 1.0}
-    assert s.set_signal_weights({'b': 0.5}) is True
+    assert s.set_signal_weights({'b': 0.5}) is False  # iter203 未知键拒绝
+    assert s.set_signal_weights({'a': 0.5}) is True
 
 def test_queue_put_only_and_bounded():
     from backtest.real_time_backtest_monitor import RealTimeBacktestMonitor

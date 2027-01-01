@@ -402,59 +402,70 @@ class ConfigImpactAnalyzer:
             return self._create_fallback_analysis(original_config, target_config)
 
     def _identify_config_changes(self, original: ImportTaskConfig, target: ImportTaskConfig) -> List[ConfigChange]:
-        """识别配置变更"""
+        """识别配置变更:全字段 diff(created/updated 元数据除外),
+        symbols 按集合互核(同数换票不漏),安全字段关闭/危险开关打开不漏。"""
         changes = []
-        change_counter = 0
-        
         try:
-            # 比较关键配置参数
-            config_params = {
-                'max_workers': (original.max_workers, target.max_workers),
-                'batch_size': (original.batch_size, target.batch_size),
-                'data_source': (original.data_source, target.data_source),
-                'asset_type': (original.asset_type, target.asset_type),
-                'frequency': (original.frequency.value, target.frequency.value),
-                'symbols_count': (len(original.symbols), len(target.symbols)),
-                'mode': (original.mode.value, target.mode.value)
-            }
-            
-            for param_name, (old_val, new_val) in config_params.items():
-                if old_val != new_val:
-                    change_counter += 1
-                    
-                    # 确定变更类型
-                    if isinstance(old_val, (int, float)) and isinstance(new_val, (int, float)):
-                        if new_val > old_val:
-                            change_type = ChangeType.PARAMETER_INCREASE
-                            change_ratio = (new_val - old_val) / old_val if old_val != 0 else 1.0
-                        else:
-                            change_type = ChangeType.PARAMETER_DECREASE
-                            change_ratio = (old_val - new_val) / old_val if old_val != 0 else 1.0
-                    else:
-                        change_type = ChangeType.STRATEGY_CHANGE
-                        change_ratio = 1.0  # 策略变更视为100%变更
-                    
-                    # 生成变更描述
-                    description = f"{param_name}从{old_val}变更为{new_val}"
-                    
-                    change = ConfigChange(
-                        change_id=f"change_{change_counter:03d}",
-                        change_type=change_type,
-                        parameter_name=param_name,
-                        old_value=old_val,
-                        new_value=new_val,
+            def _dump(cfg):
+                try:
+                    d = dict(cfg.to_dict())
+                except Exception:
+                    import dataclasses as _dc
+                    d = {f.name: getattr(cfg, f.name, None) for f in _dc.fields(cfg)} \
+                        if _dc.is_dataclass(cfg) else dict(vars(cfg))
+                for k in ('created_at', 'updated_at'):
+                    d.pop(k, None)
+                return d
+            _old, _new = _dump(original), _dump(target)
+            for param_name in sorted(set(_old) | set(_new)):
+                old_val, new_val = _old.get(param_name), _new.get(param_name)
+                if param_name == 'symbols':
+                    _os = [str(x) for x in (old_val or [])]
+                    _ns = [str(x) for x in (new_val or [])]
+                    from collections import Counter as _Counter
+                    if _Counter(_os) == _Counter(_ns):
+                        continue
+                    _added = sorted((set(_ns) - set(_os)))
+                    _removed = sorted((set(_os) - set(_ns)))
+                    _union = set(_os) | set(_ns)
+                    change_ratio = (len(set(_os) ^ set(_ns)) / len(_union)) if _union else 1.0
+                    change_type = (ChangeType.PARAMETER_INCREASE if len(_ns) > len(_os)
+                                   else ChangeType.PARAMETER_DECREASE if len(_ns) < len(_os)
+                                   else ChangeType.STRATEGY_CHANGE)
+                    changes.append(ConfigChange(
+                        change_id=f"change_{len(changes) + 1:03d}",
+                        change_type=change_type, parameter_name='symbols',
+                        old_value=sorted(_os), new_value=sorted(_ns),
                         change_ratio=change_ratio,
-                        description=description
-                    )
-                    
-                    changes.append(change)
-            
+                        description=f"symbols集合变更: 新增{_added[:20]} 移除{_removed[:20]} "
+                                    f"({len(_os)}->{len(_ns)})"))
+                    continue
+                if old_val == new_val and type(old_val) is type(new_val):
+                    continue
+                if isinstance(old_val, bool) or isinstance(new_val, bool) \
+                        or not isinstance(old_val, (int, float)) \
+                        or not isinstance(new_val, (int, float)):
+                    change_type = ChangeType.STRATEGY_CHANGE
+                    change_ratio = 1.0
+                elif new_val > old_val:
+                    change_type = ChangeType.PARAMETER_INCREASE
+                    change_ratio = (new_val - old_val) / old_val if old_val != 0 else 1.0
+                else:
+                    change_type = ChangeType.PARAMETER_DECREASE
+                    change_ratio = (old_val - new_val) / old_val if old_val != 0 else 1.0
+                if not math.isfinite(change_ratio):
+                    change_ratio = 1.0
+                changes.append(ConfigChange(
+                    change_id=f"change_{len(changes) + 1:03d}",
+                    change_type=change_type, parameter_name=param_name,
+                    old_value=old_val, new_value=new_val,
+                    change_ratio=float(change_ratio),
+                    description=f"{param_name}从{old_val}变更为{new_val}"))
             logger.info(f"识别配置变更: {len(changes)}项")
             return changes
-            
         except Exception as e:
             logger.error(f"识别配置变更失败: {e}")
-            raise  # 空变更冒充无风险,上抛走最高风险回退
+            raise
 
     def _predict_impacts(self,
                         original: ImportTaskConfig,
@@ -618,7 +629,7 @@ class ConfigImpactAnalyzer:
                     return self.impact_models['performance']['max_workers_coefficient']
                 elif param_name == 'batch_size':
                     return self.impact_models['performance']['batch_size_coefficient']
-                elif param_name == 'symbols_count':
+                elif param_name in ('symbols', 'symbols_count'):
                     return 0.1  # 数据量对执行时间的影响
             
             elif metric == 'success_rate':
@@ -1046,8 +1057,59 @@ class ConfigImpactAnalyzer:
                 )
                 risks.append(risk)
             
+            # 安全字段:校验/完整性/质量监控关闭、强制全量/分布式/自动调优
+            # 打开、任务禁用、换票集合,均须显式风险不被性能预测淹没
+            _safety = {
+                'validate_data': (True, False, RiskCategory.DATA_QUALITY, ImpactSeverity.HIGH,
+                                  '关闭数据验证可能让坏数据直接落库'),
+                'check_completeness': (True, False, RiskCategory.DATA_QUALITY, ImpactSeverity.HIGH,
+                                       '关闭完整性检查可能漏数据不自知'),
+                'quality_monitoring': (True, False, RiskCategory.DATA_QUALITY, ImpactSeverity.MEDIUM,
+                                       '关闭质量监控后数据劣化无告警'),
+                'enable_incremental': (True, False, RiskCategory.OPERATIONAL, ImpactSeverity.MEDIUM,
+                                       '关闭增量更新将全量重跑'),
+                'force_full_update': (False, True, RiskCategory.RESOURCE, ImpactSeverity.HIGH,
+                                      '强制全量更新资源与时长大幅增加'),
+                'enabled': (True, False, RiskCategory.OPERATIONAL, ImpactSeverity.HIGH,
+                            '任务被禁用将停止数据更新'),
+                'distributed': (False, True, RiskCategory.SECURITY, ImpactSeverity.MEDIUM,
+                                '开启分布式执行扩大数据外发面'),
+                'auto_tuning': (False, True, RiskCategory.STABILITY, ImpactSeverity.MEDIUM,
+                                '开启自动调优可能自动改参数'),
+                'ai_optimization': (False, True, RiskCategory.STABILITY, ImpactSeverity.MEDIUM,
+                                    '开启AI优化可能自动改配置'),
+                'enable_fundamental_download': (False, True, RiskCategory.RESOURCE, ImpactSeverity.LOW,
+                                                '开启基本面下载增加请求量'),
+            }
+            for _c in changes:
+                _spec = _safety.get(_c.parameter_name)
+                if _spec and _c.old_value is _spec[0] and _c.new_value is _spec[1]:
+                    risk_counter += 1
+                    risks.append(RiskAssessment(
+                        risk_id=f"risk_{risk_counter:03d}",
+                        risk_category=_spec[2], risk_description=_spec[4],
+                        probability=0.6, impact_score=0.7, risk_level=_spec[3],
+                        mitigation_strategies=["变更前确认必要性", "变更后核对数据完整性与质量", "保留回滚配置"]))
+                elif _c.parameter_name == 'symbols':
+                    risk_counter += 1
+                    risks.append(RiskAssessment(
+                        risk_id=f"risk_{risk_counter:03d}",
+                        risk_category=RiskCategory.OPERATIONAL,
+                        risk_description=f"标的集合变更: {_c.description}",
+                        probability=0.5, impact_score=0.6,
+                        risk_level=ImpactSeverity.MEDIUM,
+                        mitigation_strategies=["核对新增/移除标的清单", "确认新标的数据源覆盖"]))
+                elif _c.parameter_name in ('data_source', 'plugin_id', 'data_type', 'asset_type'):
+                    risk_counter += 1
+                    risks.append(RiskAssessment(
+                        risk_id=f"risk_{risk_counter:03d}",
+                        risk_category=RiskCategory.DATA_QUALITY,
+                        risk_description=f"{_c.parameter_name}变更可能改变数据口径: {_c.description}",
+                        probability=0.5, impact_score=0.7,
+                        risk_level=ImpactSeverity.HIGH,
+                        mitigation_strategies=["新旧源同标的对拍", "核对字段口径与复权方式"]))
             return risks
-            
+
         except Exception as e:
             logger.error(f"评估配置特定风险失败: {e}")
             raise  # 不得返回空列表冒充零风险,由上层回退为最高风险分析

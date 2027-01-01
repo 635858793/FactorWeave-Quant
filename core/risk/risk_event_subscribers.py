@@ -86,7 +86,10 @@ class RiskEventSubscriber:
         for event_name, handler in risk_events:
             if (event_name, handler) in self._subscriptions:
                 continue
-            self._event_bus.subscribe(event_name, handler)
+            _receipt = self._event_bus.subscribe(event_name, handler)
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    _receipt, none_ok=True):
+                raise RuntimeError(f'订阅回执失败: {event_name}={_receipt!r}')
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅风险事件: {event_name}")
 
@@ -107,7 +110,10 @@ class RiskEventSubscriber:
         for event_name, handler in order_events:
             if (event_name, handler) in self._subscriptions:
                 continue
-            self._event_bus.subscribe(event_name, handler)
+            _receipt = self._event_bus.subscribe(event_name, handler)
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    _receipt, none_ok=True):
+                raise RuntimeError(f'订阅回执失败: {event_name}={_receipt!r}')
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅订单事件: {event_name}")
 
@@ -119,7 +125,10 @@ class RiskEventSubscriber:
         for event_name, handler in trading_events:
             if (event_name, handler) in self._subscriptions:
                 continue
-            self._event_bus.subscribe(event_name, handler)
+            _receipt = self._event_bus.subscribe(event_name, handler)
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    _receipt, none_ok=True):
+                raise RuntimeError(f'订阅回执失败: {event_name}={_receipt!r}')
             self._subscriptions.append((event_name, handler))
             logger.debug(f"RiskEventSubscriber订阅交易事件: {event_name}")
 
@@ -416,8 +425,9 @@ class RiskEventSubscriber:
         for event_name, handler in self._subscriptions:
             try:
                 _r = self._event_bus.unsubscribe(event_name, handler)
-                if _r is False:
-                    raise RuntimeError('unsubscribe returned False')
+                if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                        _r, none_ok=True):
+                    raise RuntimeError('unsubscribe回执未确认')
                 logger.debug(f"RiskEventSubscriber取消订阅: {event_name}")
             except Exception as e:
                 logger.warning(f"RiskEventSubscriber取消订阅失败 {event_name}: {e}")

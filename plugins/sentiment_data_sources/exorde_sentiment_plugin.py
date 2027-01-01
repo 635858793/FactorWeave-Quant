@@ -18,6 +18,7 @@ from core.plugin_types import PluginType, PluginCategory
 from plugins.sentiment_data_sources.base_sentiment_plugin import BaseSentimentPlugin
 from plugins.sentiment_data_sources.config_base import ConfigurablePlugin, PluginConfigField, create_config_file_path, validate_api_key, validate_number_range
 from plugins.sentiment_data_source_interface import SentimentData, SentimentResponse
+from plugins.http_response_cap import response_json_capped
 
 class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     """Exorde情绪数据源插件"""
@@ -266,7 +267,9 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 sentiment_data = self._fetch_simulated_exorde_data()
 
             if sentiment_data:
-                composite_score = self._calculate_exorde_composite_score(sentiment_data)
+                _raw_score = self._calculate_exorde_composite_score(sentiment_data)
+                # interface契约composite_score∈[-1,1]:0..100分映射score/50-1
+                composite_score = (_raw_score / 50.0 - 1.0) if _raw_score is not None else None
                 self._safe_log("info", f"成功获取 {len(sentiment_data)} 项Exorde情绪数据")
 
                 return SentimentResponse(
@@ -320,10 +323,14 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'Authorization': f'Bearer {api_key}'
                 }
 
-                response = requests.get(url, params=params, headers=headers, timeout=timeout)
+                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True)
+
+                if response.status_code != 200:
+
+                    response.close()  # 非200不读体,关流防连接泄漏
 
                 if response.status_code == 200:
-                    data = response.json()
+                    data = response_json_capped(response)  # 流式封顶10MiB
                     if data and 'sentiment_data' in data:
                         for item in data['sentiment_data']:
                             _keys=('joy','anger','fear','sadness','surprise','disgust','trust','anticipation')

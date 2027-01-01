@@ -81,7 +81,8 @@ class IncrementalUpdateScheduler(QObject):
         self.running = False
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="IncrementalScheduler")
         self.check_timer = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._save_lock = threading.RLock()  # 快照->落盘与变更->保存全程串行,旧快照不复活已删任务
         self._tasks_file = Path(self.TASKS_FILE)
         self._load_incomplete = False
         self.last_save_error = None
@@ -108,7 +109,15 @@ class IncrementalUpdateScheduler(QObject):
         except Exception as e:
             logger.error(f"调度器初始化失败: {e}")
 
-    def create_scheduled_task(self,
+    def _get_save_lock(self):
+        # __new__ 构造(测试)无 __init__ 时懒建;dict.setdefault 原子,竞态只胜一个
+        return self.__dict__.setdefault('_save_lock', threading.RLock())
+
+    def create_scheduled_task(self, *args, **kwargs):
+        with self._get_save_lock():
+            return self._create_scheduled_task_impl(*args, **kwargs)
+
+    def _create_scheduled_task_impl(self,
                              name: str,
                              symbols: List[str],
                              data_type: str = "K线数据",
@@ -473,6 +482,10 @@ class IncrementalUpdateScheduler(QObject):
             logger.error(f"检查定时任务失败: {e}")
 
     def enable_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._enable_task_impl(task_id)
+
+    def _enable_task_impl(self, task_id: str) -> bool:
         """启用任务"""
         try:
             if task_id in self.tasks:
@@ -499,6 +512,10 @@ class IncrementalUpdateScheduler(QObject):
             return False
 
     def disable_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._disable_task_impl(task_id)
+
+    def _disable_task_impl(self, task_id: str) -> bool:
         """禁用任务"""
         try:
             if task_id in self.tasks:
@@ -516,6 +533,10 @@ class IncrementalUpdateScheduler(QObject):
             return False
 
     def delete_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._delete_task_impl(task_id)
+
+    def _delete_task_impl(self, task_id: str) -> bool:
         """删除任务"""
         try:
             if task_id in self.tasks:
@@ -614,6 +635,10 @@ class IncrementalUpdateScheduler(QObject):
             return False
     
     def _save_tasks(self) -> bool:
+        with self._get_save_lock():
+            return self._save_tasks_locked()
+
+    def _save_tasks_locked(self) -> bool:
         """保存任务到文件,返回是否真落盘"""
         try:
             self._tasks_file.parent.mkdir(parents=True, exist_ok=True)
@@ -648,7 +673,7 @@ class IncrementalUpdateScheduler(QObject):
             fd, tmp = tempfile.mkstemp(dir=str(self._tasks_file.parent), prefix='.sched-', suffix='.tmp')
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump(tasks_data, f, ensure_ascii=False, indent=2)
+                    json.dump(tasks_data, f, ensure_ascii=False, indent=2, allow_nan=False)
                     f.flush(); os.fsync(f.fileno())
                 os.replace(tmp, self._tasks_file)
             except BaseException:

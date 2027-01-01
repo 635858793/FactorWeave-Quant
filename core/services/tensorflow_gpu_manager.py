@@ -76,9 +76,18 @@ class CudaVerificationResult:
     platform: str = ""
     
     def __post_init__(self):
-        """初始化默认值"""
-        if self.gpu_devices is None:
+        """初始化默认值;success须strict且有CUDA+cuDNN+GPU证据"""
+        from core.bool_parsing import strict_bool as _sb
+        self.success = _sb(self.success)
+        self.cuda_available = _sb(self.cuda_available)
+        self.cudnn_available = _sb(self.cudnn_available)
+        if not isinstance(self.gpu_devices, (list, tuple)):
             self.gpu_devices = []
+        else:
+            self.gpu_devices = list(self.gpu_devices)
+        if self.success and not (self.cuda_available and self.cudnn_available
+                                 and len(self.gpu_devices) > 0):
+            self.success = False
         if self.loaded_libraries is None:
             self.loaded_libraries = []
         if self.warnings is None:
@@ -93,10 +102,10 @@ class CudaVerificationResult:
             "=" * 60,
             "CUDA环境验证结果",
             "=" * 60,
-            f"验证状态: {'成功' if self.success else '失败'}",
+            f"验证状态: {'成功' if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self.success) else '失败'}",
             f"🖥️  操作系统: {self.platform}",
-            f"📦 CUDA可用: {'是' if self.cuda_available else '否'}",
-            f"📦 cuDNN可用: {'是' if self.cudnn_available else '否'}",
+            f"📦 CUDA可用: {'是' if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self.cuda_available) else '否'}",
+            f"📦 cuDNN可用: {'是' if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self.cudnn_available) else '否'}",
         ]
         
         if self.cuda_version:
@@ -313,8 +322,8 @@ class TensorFlowGPUManager:
             result.warnings.append("TensorFlow未安装")
             logger.warning("⚠️ TensorFlow未安装")
         
-        # 3. 检查GPU设备（如果detailed=True）
-        if detailed and TENSORFLOW_AVAILABLE:
+        # 3. 检查GPU设备(success须有GPU证据,detailed=False也不能跳过)
+        if TENSORFLOW_AVAILABLE:
             logger.info("[步骤 3/3] 检查GPU设备...")
             result.gpu_devices = self._get_gpu_devices()
             
@@ -439,17 +448,25 @@ class TensorFlowGPUManager:
         Returns:
             bool: 是否成功
         """
-        # 至少需要CUDA库可用
-        if not result.cuda_available:
+        from core.bool_parsing import strict_bool as _sb
+        if not TENSORFLOW_AVAILABLE:
+            logger.debug("验证失败：TensorFlow未安装")
+            return False
+        if not _sb(result.cuda_available):
             logger.debug("验证失败：CUDA库不可用")
             return False
-        
-        # 如果TensorFlow可用，需要有版本信息
-        if TENSORFLOW_AVAILABLE:
-            if not result.cuda_version or result.cuda_version == "unknown":
-                logger.debug("验证失败：TensorFlow未检测到CUDA版本，可能安装的是CPU版本")
-                return False
-        
+        _cudnn_ok = _sb(result.cudnn_available) or (
+            isinstance(result.cudnn_version, str)
+            and result.cudnn_version.strip().lower() not in ('', 'unknown', 'none'))
+        if not _cudnn_ok:
+            logger.debug("验证失败：cuDNN不可用")
+            return False
+        if not result.cuda_version or str(result.cuda_version).strip().lower() in ('unknown', 'none', ''):
+            logger.debug("验证失败：TensorFlow未检测到CUDA版本，可能安装的是CPU版本")
+            return False
+        if not isinstance(result.gpu_devices, (list, tuple)) or len(result.gpu_devices) == 0:
+            logger.debug("验证失败：未检测到GPU设备")
+            return False
         return True
     
     def _check_version_compatibility(self, cuda_version: str, cudnn_version: str) -> Dict[str, Any]:
@@ -692,7 +709,7 @@ class TensorFlowGPUManager:
             # 2. 验证CUDA环境
             logger.info("🔧 [步骤 2/4] 正在验证CUDA环境...")
             cuda_result = self.verify_cuda_environment()
-            cuda_ok = cuda_result.success
+            cuda_ok = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(getattr(cuda_result, 'success', None))
             
             if not cuda_ok:
                 logger.error("❌ [CUDA验证] CUDA环境验证失败")

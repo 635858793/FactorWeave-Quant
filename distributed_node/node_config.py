@@ -6,6 +6,7 @@
 
 import os
 import json
+import threading
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -38,6 +39,69 @@ def is_strong_api_key(key) -> bool:
     return True
 
 
+
+def _is_loopback_host(host) -> bool:
+    h = str(host or '').strip().lower().strip('[]')
+    if h == 'localhost' or h.endswith('.localhost'):
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_master_host(host) -> str:
+    """master_host 白名单:仅主机名/IPv4/IPv6,拒 userinfo(@)/片段(#)/
+    查询(?)/路径/空白/协议头/反斜杠,防 URL 注入改道。返回规范值。"""
+    if not isinstance(host, str):
+        raise ValueError('master_host须字符串')
+    h = host.strip()
+    if h != host or not h or len(h) > 255:
+        raise ValueError('master_host须非空<=255且无首尾空白')
+    if any(c.isspace() or ord(c) < 32 for c in h) or any(c in h for c in '@#?/\\[]%_'):
+        raise ValueError(f'master_host含非法字符拒绝: {host!r}')
+    if '://' in h:
+        raise ValueError('master_host不得带协议头')
+    import ipaddress, re as _re
+    try:
+        return str(ipaddress.ip_address(h))  # IPv4/IPv6 规范化
+    except ValueError:
+        pass
+    if ':' in h:
+        raise ValueError(f'master_host非法IPv6/带端口拒绝: {host!r}')
+    if all(c.isdigit() or c == '.' for c in h):
+        raise ValueError(f'master_host非法IPv4拒绝: {host!r}')
+    labels = h.rstrip('.').split('.')
+    if h.endswith('.') or any(
+            not _re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', lb)
+            for lb in labels):
+        raise ValueError(f'master_host主机名非法拒绝: {host!r}')
+    return h.lower()
+
+
+def validate_master_endpoint(host, port, scheme='http'):
+    """返回 (host, scheme);非 loopback 明文 http 拒绝(安全默认,须 https)。"""
+    h = validate_master_host(host)
+    sch = str(scheme or '').strip().lower()
+    if sch not in ('http', 'https'):
+        raise ValueError(f'master_scheme须http/https: {scheme!r}')
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f'master_port须整数[1,65535]: {port!r}')
+    if sch == 'http' and not _is_loopback_host(h):
+        raise ValueError('非loopback主控明文http拒绝,请配置master_scheme=https')
+    return h, sch
+
+
+def master_base_url(config) -> str:
+    """构造主控 base URL(复核防配置被事后改写);IPv6 加方括号。"""
+    h, sch = validate_master_endpoint(
+        getattr(config, 'master_host', None),
+        getattr(config, 'master_port', None),
+        getattr(config, 'master_scheme', 'http'))
+    host_part = f'[{h}]' if ':' in h else h
+    return f'{sch}://{host_part}:{config.master_port}'
+
 @dataclass
 class NodeConfig:
     """节点配置"""
@@ -53,6 +117,7 @@ class NodeConfig:
     # 主控节点配置
     master_host: str = "localhost"
     master_port: int = 8888
+    master_scheme: str = "http"  # 非loopback须https,明文http拒绝
     auto_register: bool = True  # 启动时自动注册到主控
 
     # 性能配置
@@ -103,6 +168,8 @@ class NodeConfig:
             _v=getattr(self,_f)
             if not isinstance(_v,str) or not _v.strip() or len(_v)>_max:
                 raise ValueError(f'{_f}须非空字符串<={_max}')
+        self.master_host, self.master_scheme = validate_master_endpoint(
+            self.master_host, self.master_port, self.master_scheme)
         if self.node_id and (not isinstance(self.node_id,str) or not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',self.node_id) or '..' in self.node_id):
             raise ValueError('node_id身份非法')
         if not hasattr(self,'_explicit_node_id'):
@@ -221,6 +288,7 @@ class NodeConfig:
             api_key=os.getenv('NODE_API_KEY'),
             master_host=os.getenv('MASTER_HOST', 'localhost'),
             master_port=int(os.getenv('MASTER_PORT', '8888')),
+            master_scheme=os.getenv('MASTER_SCHEME', 'http'),
             auto_register=os.getenv('AUTO_REGISTER', 'true').lower() == 'true',
             max_workers=int(os.getenv('MAX_WORKERS', '4')),
             task_timeout=int(os.getenv('TASK_TIMEOUT', '300')),
@@ -261,28 +329,33 @@ class NodeConfig:
         return data
 
 
-# 全局配置实例
+# 全局配置实例(单例加锁:并发首访不得各建一份身份分叉)
 _global_config: Optional[NodeConfig] = None
+_global_config_lock = threading.RLock()
 
 
 def get_node_config() -> NodeConfig:
     """获取全局节点配置"""
     global _global_config
-    if _global_config is None:
-        # 优先从文件加载，其次环境变量
-        config_file = os.getenv('NODE_CONFIG_FILE', 'distributed_node/node_config.json')
-        if Path(config_file).exists():
-            _cfg = NodeConfig.load_from_file(config_file)
-            if getattr(_cfg, 'config_load_error', None):
-                _global_config = None
-                raise RuntimeError(f"节点配置加载失败拒绝默认身份运行: {_cfg.config_load_error}")
-            _global_config = _cfg
-        else:
-            _global_config = NodeConfig.load_from_env()
-    return _global_config
+    if _global_config is not None:
+        return _global_config
+    with _global_config_lock:
+        if _global_config is None:
+            # 优先从文件加载，其次环境变量
+            config_file = os.getenv('NODE_CONFIG_FILE', 'distributed_node/node_config.json')
+            if Path(config_file).exists():
+                _cfg = NodeConfig.load_from_file(config_file)
+                if getattr(_cfg, 'config_load_error', None):
+                    _global_config = None
+                    raise RuntimeError(f"节点配置加载失败拒绝默认身份运行: {_cfg.config_load_error}")
+                _global_config = _cfg
+            else:
+                _global_config = NodeConfig.load_from_env()
+        return _global_config
 
 
 def set_node_config(config: NodeConfig):
     """设置全局节点配置"""
     global _global_config
-    _global_config = config
+    with _global_config_lock:
+        _global_config = config

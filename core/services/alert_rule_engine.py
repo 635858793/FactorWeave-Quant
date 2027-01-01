@@ -23,6 +23,28 @@ from loguru import logger
 from .alert_deduplication_service import AlertDeduplicationService, AlertLevel, AlertMessage
 
 
+_REGEX_PATTERN_MAX = 512
+_REGEX_VALUE_MAX = 8192
+# 嵌套量词 (a+)+ / (a*)* 等灾难性回溯形态:拒绝评估(未知),不挂死告警线程
+_NESTED_QUANT_RE = re.compile(r"\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d*,?\d*\})")
+
+
+def _safe_regex_search(pattern, value, match=False):
+    """限长+嵌套量词拒绝+非法正则返回 None(未知),合法正则正常匹配。"""
+    if len(pattern) > _REGEX_PATTERN_MAX or len(value) > _REGEX_VALUE_MAX:
+        logger.warning("告警正则 pattern/value 超长,拒绝评估")
+        return None
+    if _NESTED_QUANT_RE.search(pattern):
+        logger.warning(f"告警正则含嵌套量词(疑似ReDoS),拒绝评估: {pattern[:80]!r}")
+        return None
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        logger.warning(f"告警正则非法,评估未知: {pattern[:80]!r}")
+        return None
+    return bool(rx.match(value) if match else rx.search(value))
+
+
 class RuleConditionType(Enum):
     """规则条件类型"""
     THRESHOLD = "threshold"          # 阈值条件
@@ -104,10 +126,12 @@ class RuleCondition:
                 if not str(self.threshold_value): return None
                 return str(self.threshold_value) in str(current_value)
             elif self.operator == "matches":
-                return bool(re.match(str(self.threshold_value), str(current_value)))
+                _m = _safe_regex_search(str(self.threshold_value),
+                                        str(current_value), match=True)
+                return None if _m is None else _m
             else:
                 return None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, re.error):
             return None
 
     def _evaluate_trend(self, current_value: Any, historical_values: List[Any]):
@@ -141,7 +165,7 @@ class RuleCondition:
             elif self.operator == "stable":
                 threshold = float(self.threshold_value)
                 if not _math.isfinite(threshold) or threshold < 0: return None
-                return all(abs(a - b) <= threshold for a, b in zip(values, values[1:]))
+                return (max(values) - min(values)) <= threshold  # 窗口全距,相邻步进会漏累积漂移
             else:
                 return None
         except (ValueError, TypeError):
@@ -154,7 +178,7 @@ class RuleCondition:
             value = str(current_value)
 
             if self.operator == "regex":
-                return bool(re.search(pattern, value))
+                return _safe_regex_search(pattern, value)
             elif self.operator in ("contains_all","contains_any"):
                 keywords = [k.strip() for k in pattern.split(",") if k.strip()]
                 if not keywords: return None
@@ -246,11 +270,20 @@ class RuleAction:
 
         def _send() -> bool:
             import smtplib
-            make = factory or (lambda: smtplib.SMTP(host, port, timeout=10))
+            from core.bool_parsing import strict_bool as _sb
+            from .smtp_tls import (starttls_verified, plaintext_login_allowed,
+                                   bounded_timeout)
+            _use_tls = _sb(params.get("smtp_use_tls", True), default=True)
+            _allow_plain = _sb(params.get("allow_plaintext_smtp", False), default=False)
+            if not plaintext_login_allowed(_use_tls, _allow_plain, user, password):
+                return False
+            _timeout = bounded_timeout(params.get("smtp_timeout", 10))
+            make = factory or (lambda: smtplib.SMTP(host, port, timeout=_timeout))
             with make() as server:
+                if _use_tls:
+                    # STARTTLS 证书+主机名校验,失败即中止,不明文发密码
+                    starttls_verified(server)
                 if user:
-                    # STARTTLS 失败即中止, 不明文发密码
-                    server.starttls()
                     server.login(user, password)
                 server.send_message(msg)
             return True
@@ -585,11 +618,12 @@ class AlertRuleEngine:
         Returns:
             List[AlertRule]: 规则列表
         """
+        from core.bool_parsing import strict_bool as _sb_list
         with self._rule_lock:
             rules = list(self._rules.values())
 
-            if enabled_only:
-                rules = [rule for rule in rules if rule.enabled]
+            if _sb_list(enabled_only):
+                rules = [rule for rule in rules if _sb_list(rule.enabled)]
 
             return __import__('copy').deepcopy(sorted(rules, key=lambda x: x.created_at, reverse=True))
 
@@ -787,7 +821,9 @@ class AlertRuleEngine:
         """更新统计信息"""
         with self._rule_lock:
             self._stats["total_rules"] = len(self._rules)
-            self._stats["active_rules"] = sum(1 for rule in self._rules.values() if rule.enabled)
+            from core.bool_parsing import strict_bool as _sb_stats
+            self._stats["active_rules"] = sum(
+                1 for rule in self._rules.values() if _sb_stats(rule.enabled))
 
     def get_statistics(self) -> Dict[str, Any]:
         """
@@ -815,48 +851,51 @@ class AlertRuleEngine:
 
             return stats
 
-    def reload_rules_sync(self, rules: List) -> None:
-        """
-        从热加载服务同步规则（同步方法）
-
-        将数据库模型格式的 AlertRule 转换为业务模型并批量加载
-
-        Args:
-            rules: 数据库模型格式的 AlertRule 列表
-                   (来自 db.models.alert_config_models.AlertRule)
-        """
+    def reload_rules_sync(self, rules: List) -> Dict[str, Any]:
+        """热加载同步,返回逐条成败回执(转换失败保留旧规则并在回执披露,
+        不再无回执假装全部生效)。"""
+        _new = {}
+        _applied, _failed, _retained = [], [], []
         try:
-            _new = {}
-            converted_count = 0
             for rule_data in rules:
+                _rid = str(getattr(rule_data, 'id', '') or '')
                 try:
+                    if _rid and _rid in _applied:
+                        raise ValueError(f'重复规则id拒绝覆盖: {_rid}')
                     business_rule = self._convert_db_rule_to_business_rule(rule_data)
-                    if business_rule:
-                        _new[business_rule.rule_id] = business_rule
-                        converted_count += 1
-                    else:
+                    if not business_rule:
                         raise ValueError('convert returned None')
+                    _new[business_rule.rule_id] = business_rule
+                    _applied.append(business_rule.rule_id)
                 except Exception as e:
                     self.logger.error(f"转换规则失败 {getattr(rule_data, 'name', 'unknown')}: {e}")
-                    _old_id = str(getattr(rule_data,'id',''))
+                    _failed.append({'id': _rid or None, 'error': str(e)})
                     with self._rule_lock:
-                        if _old_id in self._rules:
-                            _new[_old_id] = self._rules[_old_id]  # 转换失败保留旧规则不消失
-                    continue
+                        if _rid in self._rules:
+                            _new[_rid] = self._rules[_rid]
+                            _retained.append(_rid)
             with self._rule_lock:
-                for _rid,_r in _new.items():
-                    _old = self._rules.get(_rid)
+                for _rid2, _r in _new.items():
+                    _old = self._rules.get(_rid2)
                     if _old is not None and _old is not _r:
                         _r.last_execution = _old.last_execution
                         _r.execution_count = _old.execution_count
                         _r.last_reset_hour = _old.last_reset_hour
-                        _r.unknown_evaluations = getattr(_old,'unknown_evaluations',0)
+                        _r.unknown_evaluations = getattr(_old, 'unknown_evaluations', 0)
                 self._rules = _new
                 self._update_stats()
-                self.logger.info(f"热加载同步完成: 成功转换 {converted_count}/{len(rules)} 条规则")
-
+            self.logger.info(f"热加载同步完成: 成功 {len(_applied)}/{len(rules)} 失败 {len(_failed)}")
+            return {'success': not _failed, 'partial': bool(_failed and _applied),
+                    'degraded': bool(_failed), 'total': len(rules),
+                    'converted': len(_applied), 'applied_ids': _applied,
+                    'failed': _failed, 'retained_old_ids': _retained}
         except Exception as e:
             self.logger.error(f"热加载同步失败: {e}")
+            return {'success': False, 'partial': False, 'degraded': True,
+                    'total': len(rules) if rules else 0, 'converted': len(_applied),
+                    'applied_ids': _applied,
+                    'failed': _failed + [{'id': None, 'error': str(e)}],
+                    'retained_old_ids': _retained}
 
     def _convert_db_rule_to_business_rule(self, rule_data) -> Optional[AlertRule]:
         """
@@ -910,8 +949,10 @@ class AlertRuleEngine:
                 evaluation_frequency_seconds=rule_data.check_interval
             )
 
-            actions = []
             from core.bool_parsing import strict_bool as _sb4
+            if _sb4(getattr(rule_data, 'sms_notification', False)):
+                raise ValueError('短信告警渠道未接入,拒绝以LOG冒充短信通知')
+            actions = []
             if _sb4(rule_data.desktop_notification) or _sb4(rule_data.sound_notification):
                 actions.append(RuleAction(
                     action_type=RuleActionType.LOG,

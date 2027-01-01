@@ -25,6 +25,7 @@ from loguru import logger
 from .base_plugin_template import BasePluginTemplate
 from core.plugin_types import AssetType, DataType
 from core.cache_freshness import is_fresh_ts
+from plugins.http_response_cap import response_json_capped
 
 
 class HTTPAPIPluginTemplate(BasePluginTemplate):
@@ -202,6 +203,33 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         self._cache.clear()
         self._cache_timestamps.clear()
 
+    @staticmethod
+    def _result_ok(result) -> bool:
+        """响应回执全标记互核:success=0/ok=False/errors/degraded/error_message/
+        业务码非0 一律不计成功不入正缓存;无标记数据载荷才按载荷成功。"""
+        if result is None or result == [] or result == {} or result == "":
+            return False
+        if isinstance(result, dict):
+            if result.get('error_message'):
+                return False
+            for _k in ('code', 'retCode'):
+                if _k in result and result.get(_k) is not None:
+                    _v = result.get(_k)
+                    if isinstance(_v, bool):
+                        return False
+                    _ok_codes = ('0', '200', '00000') if _k == 'code' else ('0',)
+                    _norm = str(int(_v)) if isinstance(_v, float) and _v == int(_v) else str(_v).strip()
+                    if _norm not in _ok_codes:
+                        return False
+            _probe = dict(result)
+            # 数值/字符串200状态是HTTP语义成功,归一后交receipt_ok互核其余标记
+            if _probe.get('status') in (200, '200'):
+                _probe['status'] = 'ok'
+            from core.bool_parsing import receipt_ok
+            return receipt_ok(_probe, payload_ok=True)
+        from core.bool_parsing import receipt_ok
+        return receipt_ok(result, payload_ok=True)
+
     def _request(
         self,
         method: str,
@@ -230,6 +258,11 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         if not self.session:
             self.logger.error("Session未初始化")
             return None
+        from core.bool_parsing import strict_bool as _strict_bool
+        # 字符串"false"/垃圾值不得因真值启用缓存或签名(fail-closed)
+        use_cache = _strict_bool(use_cache)
+        signed = _strict_bool(signed)
+        _cache_enabled = _strict_bool(self.config.get('cache_enabled', True))
 
         try:
             # 限流检查
@@ -239,7 +272,7 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             url = f"{self.config['base_url']}{endpoint}"
 
             # 缓存检查（仅GET请求）
-            if method.upper() == 'GET' and use_cache and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('cache_enabled', True),default=True):
+            if method.upper() == 'GET' and use_cache and _cache_enabled:
                 cached_data = self._get_cached(url, params, method=method, headers=headers, data=data)
                 if cached_data is not None:
                     return cached_data
@@ -262,7 +295,7 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
                 params=params,
                 json=data,
                 headers=request_headers,
-                timeout=self.config.get('timeout', 30)
+                timeout=self.config.get('timeout', 30), stream=True
             )
 
             response_time = time.time() - start_time
@@ -271,22 +304,14 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             response.raise_for_status()
 
             # 解析响应
-            result = response.json()
+            result = response_json_capped(response)  # 流式封顶10MiB
 
-            _succ = result.get('success') if isinstance(result, dict) else None
-            _succ_bad = _succ is False or (isinstance(_succ, str) and _succ.strip().lower() in ('false','0','no'))
-            _is_err = isinstance(result, dict) and bool(
-                result.get('error') or _succ_bad
-                or (result.get('code') is not None and str(result.get('code')) not in ('0','200','00000'))
-                or (result.get('status') is not None and str(result.get('status')).lower() not in ('ok','success','200'))
-                or (result.get('retCode') is not None and str(result.get('retCode')) != '0'))
-            if (method.upper() == 'GET' and use_cache and not _is_err
-                    and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('cache_enabled', True),default=True)
-                    and result):
+            _is_ok = self._result_ok(result)
+            if method.upper() == 'GET' and use_cache and _cache_enabled and _is_ok:
                 self._set_cached(url, params, result, method=method, headers=headers, data_body=data)
 
-            # 记录统计:业务错误体不记成功
-            self._record_request(success=not _is_err, response_time=response_time)
+            # 记录统计:错误/降级回执不记成功
+            self._record_request(success=_is_ok, response_time=response_time)
 
             return result
 
@@ -387,6 +412,10 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             cache_ttl = self.config.get('cache_ttl', 300)
 
             if is_fresh_ts(timestamp, cache_ttl):
+                if not self._result_ok(self._cache[cache_key]):
+                    del self._cache[cache_key]
+                    del self._cache_timestamps[cache_key]
+                    return None  # 错误/降级缓存毒化条目不交付
                 self.logger.debug(f"缓存命中: {cache_key}")
                 return __import__('copy').deepcopy(self._cache[cache_key])
             else:
@@ -398,6 +427,8 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
 
     def _set_cached(self, url: str, params: Optional[Dict], data: Dict, method='GET', headers=None, data_body=None, **kw):
         """设置缓存"""
+        if not self._result_ok(data):
+            return  # 错误/降级回执不入正缓存(直调亦然)
         cache_key = self._generate_cache_key(url, params, method, headers, data_body)
         self._cache[cache_key] = __import__('copy').deepcopy(data)
         self._cache_timestamps[cache_key] = time.time()

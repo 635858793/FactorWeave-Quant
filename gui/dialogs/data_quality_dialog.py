@@ -16,6 +16,26 @@ from core.utils.user_error import show_user_error
 
 logger = logger
 
+
+def _valid_score(v):
+    """质量分须非bool有限数值且0..100;None/NaN/Inf/bool/越界=未评估。"""
+    import math as _math
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        # numpy标量等Real类型
+        import numbers as _numbers
+        if isinstance(v, bool) or not isinstance(v, _numbers.Real):
+            return None
+    try:
+        _f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _f if _math.isfinite(_f) and 0.0 <= _f <= 100.0 else None
+
+
+def _fmt_score(v, digits=1):
+    _f = _valid_score(v)
+    return f"{_f:.{digits}f}" if _f is not None else "未评估"
+
 class DataQualityDialog(BaseDialog):
     """数据质量检查对话框"""
 
@@ -435,11 +455,12 @@ class DataQualityDialog(BaseDialog):
             report['checks'].append({'name': '必需列', 'score': 0, 'status': '较差',
                 'details': f"缺必需列{sorted(_missing_required)} 日期列={'有' if _has_date else '无'}"})
             total_score = min(total_score, 59 * max_score / 100) if max_score else 0
-        _assessed = sum(1 for c in report['checks'] if c.get('score') is not None)
+        _assessed = sum(1 for c in report['checks'] if _valid_score(c.get('score')) is not None)
         report['assessed_dims'] = _assessed
         report['total_dims'] = len(report['checks'])
         report['coverage'] = (_assessed / len(report['checks'])) if report['checks'] else 0
         _score = round(total_score / max_score * 100, 2) if max_score > 0 else None
+        _score = _valid_score(_score)  # NaN/Inf总分不交付,标未评估
         if _score is not None and len(kdata) < 20:
             _score = min(_score, 59.0)  # 样本不足封顶,不给75分假良好
             report['data_limited'] = True
@@ -449,14 +470,16 @@ class DataQualityDialog(BaseDialog):
     def update_quality_display(self, report: Dict[str, Any]):
         """更新质量显示"""
         # 更新质量得分
-        score = report['quality_score']
+        score = _valid_score(report.get('quality_score'))
         if score is None:
             self.quality_score_label.setText("质量得分: 未评估")
             color = "#6c757d"
         else:
             color = "#28a745" if score > 90 else "#ffc107" if score > 70 else "#dc3545"
             _cov = report.get('coverage')
-            _suffix = f" (覆盖{_cov:.0%})" if _cov is not None and _cov < 1 else ""
+            _cov_ok = (isinstance(_cov, (int, float)) and not isinstance(_cov, bool)
+                       and _cov == _cov and abs(_cov) != float('inf') and 0 <= _cov <= 1)
+            _suffix = f" (覆盖{_cov:.0%})" if _cov_ok and _cov < 1 else ""
             self.quality_score_label.setText(f"质量得分: {score:.1f}{_suffix}")
         self.quality_score_label.setStyleSheet(f"""
             QLabel {{
@@ -471,46 +494,50 @@ class DataQualityDialog(BaseDialog):
         """)
 
         # 更新概览表格
-        self.overview_table.setRowCount(len(report['checks']))
-        for i, check in enumerate(report['checks']):
-            self.overview_table.setItem(i, 0, QTableWidgetItem(check['name']))
+        _checks = report.get('checks') or []
+        self.overview_table.setRowCount(len(_checks))
+        for i, check in enumerate(_checks):
+            self.overview_table.setItem(i, 0, QTableWidgetItem(str(check.get('name', ''))))
             self.overview_table.setItem(
-                i, 1, QTableWidgetItem(f"{check['score']:.1f}" if check.get('score') is not None else "未评估"))
+                i, 1, QTableWidgetItem(_fmt_score(check.get('score'))))
             self.overview_table.setItem(
-                i, 2, QTableWidgetItem(check['status']))
+                i, 2, QTableWidgetItem(str(check.get('status', '未评估'))))
 
         # 更新详细报告
         detail_text = f"""
 数据质量检查报告
 ==================
 
-股票代码: {report['stock_code']}
-检查时间: {report['check_time']}
-数据记录数: {report['data_count']}
-总体质量得分: {report['quality_score'] if report.get('quality_score') is not None else '未评估'}
+股票代码: {report.get('stock_code', '')}
+检查时间: {report.get('check_time', '')}
+数据记录数: {report.get('data_count', '')}
+总体质量得分: {_fmt_score(report.get('quality_score'), 2)}
 
 详细检查结果:
 """
 
-        for check in report['checks']:
+        for check in _checks:
             detail_text += f"""
-{check['name']}:
-  得分: {check['score'] if check.get('score') is not None else '未评估'}
-  状态: {check['status']}
-  详情: {check['details']}
+{check.get('name', '')}:
+  得分: {_fmt_score(check.get('score'), 2)}
+  状态: {check.get('status', '未评估')}
+  详情: {check.get('details', '')}
 """
 
         self.detail_text.setPlainText(detail_text)
 
     def update_batch_display(self, reports: List[Dict[str, Any]], attempted: int = None):
         """更新批量检查显示:平均分只算成功样本须披露分母,样本不冒充全池"""
-        _scores = [r['quality_score'] for r in reports if r.get('quality_score') is not None]
-        avg_score = float(np.mean(_scores)) if _scores else 0
+        _scores = [v for v in (_valid_score(r.get('quality_score')) for r in reports)
+                   if v is not None]
+        avg_score = float(np.mean(_scores)) if _scores else None  # 无评分不假0分
         self._batch_attempted = attempted if attempted is not None else len(reports)
         self._batch_scored = len(_scores)
 
-        color = "#28a745" if avg_score > 90 else "#ffc107" if avg_score > 70 else "#dc3545"
-        self.quality_score_label.setText(f"平均质量得分: {avg_score:.1f}")
+        color = ("#6c757d" if avg_score is None else
+                 "#28a745" if avg_score > 90 else "#ffc107" if avg_score > 70 else "#dc3545")
+        self.quality_score_label.setText(
+            "平均质量得分: 未评估" if avg_score is None else f"平均质量得分: {avg_score:.1f}")
         self.quality_score_label.setStyleSheet(f"""
             QLabel {{
                 font-size: 24px;
@@ -530,14 +557,16 @@ class DataQualityDialog(BaseDialog):
             ["股票代码", "质量得分", "状态", "问题数"])
 
         for i, report in enumerate(reports):
-            score = report['quality_score']
+            score = _valid_score(report.get('quality_score'))
             status = "未评估" if score is None else "优秀" if score > 90 else "良好" if score > 70 else "需要改进"
             problem_count = sum(
-                1 for check in report['checks'] if check.get('score') is not None and check['score'] < 80)
+                1 for check in (report.get('checks') or [])
+                if (_valid_score(check.get('score')) is not None
+                    and _valid_score(check.get('score')) < 80))
 
             self.overview_table.setItem(
-                i, 0, QTableWidgetItem(report['stock_code']))
-            self.overview_table.setItem(i, 1, QTableWidgetItem(f"{score:.1f}" if score is not None else "未评估"))
+                i, 0, QTableWidgetItem(str(report.get('stock_code', ''))))
+            self.overview_table.setItem(i, 1, QTableWidgetItem(_fmt_score(score)))
             self.overview_table.setItem(i, 2, QTableWidgetItem(status))
             self.overview_table.setItem(
                 i, 3, QTableWidgetItem(str(problem_count)))
@@ -551,14 +580,14 @@ class DataQualityDialog(BaseDialog):
 尝试检查数: {getattr(self, '_batch_attempted', len(reports))}（批量上限10只样本,非全池）
 成功出报告数: {len(reports)}
 计入平均分样本数: {getattr(self, '_batch_scored', len(reports))}
-平均质量得分: {avg_score:.2f}
+平均质量得分: {'未评估' if avg_score is None else f'{avg_score:.2f}'}
 
 各股票详细结果:
 """
 
         for report in reports:
             detail_text += f"""
-{report['stock_code']} - 得分: {report['quality_score']:.2f}
+{report.get('stock_code', '')} - 得分: {_fmt_score(report.get('quality_score'), 2)}
 """
 
         self.detail_text.setPlainText(detail_text)

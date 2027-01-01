@@ -151,6 +151,14 @@ class TradingConfirmationService(BaseService):
             if not order.symbol:
                 return False, "股票代码不能为空"
 
+            _status = getattr(order, 'status', None)
+            _status_val = str(getattr(_status, 'value', _status) or '').strip().lower()
+            if _status_val != OrderStatus.PENDING.value:
+                return False, f"订单状态{_status_val or 'unknown'}不可确认(仅pending可确认,终态拒绝)"
+            _acct = getattr(order, 'account_id', None)
+            if not isinstance(_acct, str) or not _acct.strip() or _acct.strip().lower() == 'default':
+                return False, "订单缺真实account_id,拒绝空值/default占位串号"
+
             if isinstance(order.quantity, bool) or not isinstance(order.quantity, int) or order.quantity <= 0:
                 return False, "数量必须为正整数"
 
@@ -186,8 +194,8 @@ class TradingConfirmationService(BaseService):
                 return {'passed': False, 'reason': '账户管理器未初始化'}
 
             _acct_id = getattr(order, 'account_id', None)
-            if not _acct_id:
-                return {'passed': False, 'reason': '订单缺account_id,拒绝默认账户串号'}
+            if not isinstance(_acct_id, str) or not _acct_id.strip() or _acct_id.strip().lower() == 'default':
+                return {'passed': False, 'reason': '订单缺真实account_id,拒绝空值/default占位串号'}
             account = self._account_manager.get_account(_acct_id)
             if not account:
                 return {'passed': False, 'reason': '账户不存在'}
@@ -241,8 +249,8 @@ class TradingConfirmationService(BaseService):
                 return {'passed': False, 'reason': '账户管理器未初始化'}
 
             _acct_id = getattr(order, 'account_id', None)
-            if not _acct_id:
-                return {'passed': False, 'reason': '订单缺account_id,拒绝默认账户串号'}
+            if not isinstance(_acct_id, str) or not _acct_id.strip() or _acct_id.strip().lower() == 'default':
+                return {'passed': False, 'reason': '订单缺真实account_id,拒绝空值/default占位串号'}
             account = self._account_manager.get_account(_acct_id)
             if not account:
                 return {'passed': False, 'reason': '账户不存在'}

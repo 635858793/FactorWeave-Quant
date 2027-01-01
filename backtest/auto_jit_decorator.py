@@ -71,6 +71,16 @@ class AutoJIT:
             description: 函数描述
             category: 函数分类
         """
+        for _f in (original_func, jit_func):
+            _u = _f
+            while hasattr(_u, 'func'):
+                _u = _u.func
+            if not callable(_f) or inspect.iscoroutinefunction(_u) \
+                    or inspect.isasyncgenfunction(_u) \
+                    or inspect.isgeneratorfunction(_u):
+                raise TypeError('AutoJIT注册须同步callable,async/生成器拒绝')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('AutoJIT函数名须非空字符串')
         with self._lock:
             if name not in self._jit_functions and len(self._jit_functions)>=512:
                 raise ValueError('AutoJIT注册表超512上限拒绝注册')
@@ -236,7 +246,12 @@ def auto_jit(
     cache, fastmath, parallel = _sbj(cache), _sbj(fastmath), _sbj(parallel)
     def decorator(func: Callable) -> Callable:
         import inspect as _ins
-        if _ins.iscoroutinefunction(func): raise TypeError('auto_jit不支持async函数')
+        _fn = func
+        while hasattr(_fn, 'func'):
+            _fn = _fn.func
+        if _ins.iscoroutinefunction(_fn) or _ins.isasyncgenfunction(_fn) \
+                or _ins.isgeneratorfunction(_fn):
+            raise TypeError('auto_jit不支持async/生成器函数(提前计成功假账)')
         # 获取函数名称
         func_name = name if name is not None else f"{func.__module__}.{func.__qualname__}"
         
@@ -279,6 +294,17 @@ def auto_jit(
             start_time = time.time()
             try:
                 result = selected_func(*args, **kwargs)
+                if inspect.isawaitable(result) \
+                        or hasattr(result, '__next__') \
+                        or hasattr(result, '__anext__'):
+                    _close = getattr(result, 'close', None)
+                    if callable(_close):
+                        try:
+                            _close()
+                        except Exception:
+                            pass
+                    raise TypeError(
+                        'auto_jit函数返回生成器/协程未执行,拒绝提前计成功')
                 execution_time = time.time() - start_time
                 
                 # 记录调用

@@ -156,6 +156,8 @@ class IntelligentDataRouter:
         self._monitor_thread = None
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
+        self._pending_tokens: Dict[str, str] = {}
+        self._last_route_token = None
 
         # 性能统计
         self.routing_stats = {
@@ -167,31 +169,53 @@ class IntelligentDataRouter:
 
         logger.info("智能数据路由器初始化完成")
 
-    def register_plugin(self, plugin_id: str, plugin: IDataSourcePlugin):
-        """注册数据源插件"""
+    def register_plugin(self, plugin_id: str, plugin: IDataSourcePlugin) -> Dict[str, Any]:
+        """注册数据源插件;重复注册不重置指标,回执明示duplicate。"""
         try:
+            if not isinstance(plugin_id, str) or not plugin_id.strip() or plugin is None:
+                return {'success': False, 'plugin_id': plugin_id,
+                        'error': 'plugin_id须非空字符串且plugin非None'}
             with self._lock:
+                _existing = self.registered_plugins.get(plugin_id)
+                if _existing is not None:
+                    return {'success': _existing is plugin, 'plugin_id': plugin_id,
+                            'duplicate': True,
+                            'error': None if _existing is plugin else 'plugin_id已注册其他插件,拒绝覆盖重置指标'}
                 self.registered_plugins[plugin_id] = plugin
                 self.plugin_metrics[plugin_id] = DataSourceMetrics(plugin_id=plugin_id)
-
             logger.info(f"数据源插件已注册: {plugin_id}")
-
+            return {'success': True, 'plugin_id': plugin_id, 'duplicate': False, 'error': None}
         except Exception as e:
             logger.error(f"注册数据源插件失败: {plugin_id}, {e}")
+            return {'success': False, 'plugin_id': plugin_id, 'error': str(e)}
 
-    def unregister_plugin(self, plugin_id: str):
-        """注销数据源插件"""
+    def unregister_plugin(self, plugin_id: str) -> Dict[str, Any]:
+        """注销数据源插件;未知id回执明示,不假成功。"""
         try:
             with self._lock:
-                if plugin_id in self.registered_plugins:
-                    del self.registered_plugins[plugin_id]
-                if plugin_id in self.plugin_metrics:
-                    del self.plugin_metrics[plugin_id]
-
-            logger.info(f"数据源插件已注销: {plugin_id}")
-
+                _known = plugin_id in self.registered_plugins
+                self.registered_plugins.pop(plugin_id, None)
+                self.plugin_metrics.pop(plugin_id, None)
+                self._pending_tokens = {t: pid for t, pid in self._pending_tokens.items()
+                                        if pid != plugin_id}
+            if _known:
+                logger.info(f"数据源插件已注销: {plugin_id}")
+            return {'success': _known, 'plugin_id': plugin_id,
+                    'error': None if _known else 'plugin_id未注册'}
         except Exception as e:
             logger.error(f"注销数据源插件失败: {plugin_id}, {e}")
+            return {'success': False, 'plugin_id': plugin_id, 'error': str(e)}
+
+    def begin_request(self, plugin_id: str):
+        """预留负载并签发一次性上报令牌;未知插件返None。"""
+        import uuid as _uuid
+        with self._lock:
+            if plugin_id not in self.plugin_metrics:
+                return None
+            _token = _uuid.uuid4().hex
+            self._pending_tokens[_token] = plugin_id
+            self.plugin_metrics[plugin_id].current_load += 1
+            return _token
 
     def add_routing_rule(self, data_type: DataType, asset_type: AssetType, rule: RoutingRule):
         """添加路由规则"""
@@ -288,7 +312,7 @@ class IntelligentDataRouter:
                     raise Exception(f"无可用数据源: {query.data_type.value} - {query.asset_type.value}")
                 selected_plugin_id = self._select_optimal_plugin(candidates, rule)
                 selected_plugin = self.registered_plugins[selected_plugin_id]
-                self.plugin_metrics[selected_plugin_id].current_load += 1
+                self._last_route_token = self.begin_request(selected_plugin_id)
 
             # 更新统计
             routing_time = time.time() - start_time
@@ -303,21 +327,30 @@ class IntelligentDataRouter:
             logger.error(f"数据请求路由失败: {e}")
             raise
 
-    def report_request_result(self, plugin_id: str, response_time: float, success: bool, quality_score: float = None):
-        """报告请求结果"""
+    def report_request_result(self, plugin_id: str, response_time: float, success: bool,
+                              quality_score: float = None, request_token: str = None) -> Dict[str, Any]:
+        """报告请求结果;带令牌一次性消费,无令牌须有未结负载,
+        重复上报不重复计指标/扣他人负载。"""
         try:
             with self._lock:
-                if plugin_id in self.plugin_metrics:
-                    metrics = self.plugin_metrics[plugin_id]
-                    metrics.update_metrics(response_time, success, quality_score)
-
-                    # 减少负载计数
-                    metrics.current_load = max(0, metrics.current_load - 1)
-
-                    logger.debug(f"请求结果已记录: {plugin_id} - 成功: {success}, 响应时间: {response_time:.3f}s")
-
+                metrics = self.plugin_metrics.get(plugin_id)
+                if metrics is None:
+                    return {'success': False, 'plugin_id': plugin_id, 'error': 'plugin_id未注册'}
+                if request_token is not None:
+                    if self._pending_tokens.get(request_token) != plugin_id:
+                        return {'success': False, 'plugin_id': plugin_id,
+                                'duplicate': True, 'error': '上报令牌无效/已消费/与插件不符'}
+                    del self._pending_tokens[request_token]
+                elif metrics.current_load <= 0:
+                    return {'success': False, 'plugin_id': plugin_id,
+                            'duplicate': True, 'error': '无未结请求负载,拒绝无令牌重复上报'}
+                metrics.update_metrics(response_time, success, quality_score)
+                metrics.current_load = max(0, metrics.current_load - 1)
+                logger.debug(f"请求结果已记录: {plugin_id} - 成功: {success}")
+                return {'success': True, 'plugin_id': plugin_id, 'error': None}
         except Exception as e:
             logger.error(f"报告请求结果失败: {plugin_id}, {e}")
+            return {'success': False, 'plugin_id': plugin_id, 'error': str(e)}
 
     def _get_routing_rule(self, data_type: DataType, asset_type: AssetType) -> RoutingRule:
         """获取路由规则"""
@@ -356,6 +389,39 @@ class IntelligentDataRouter:
 
         return candidates
 
+    @staticmethod
+    def _capability_ok(plugin, query) -> bool:
+        """能力互核:声明的data/asset types须含查询类型;未知/未声明
+        fail-closed不suitable(不冒充支持)。"""
+        try:
+            _info = getattr(plugin, 'plugin_info', None)
+            if callable(_info):
+                _info = _info()
+            if _info is None and hasattr(plugin, 'get_plugin_info'):
+                _info = plugin.get_plugin_info()
+            if _info is None:
+                return False
+            def _get(name):
+                return _info.get(name) if isinstance(_info, dict) else getattr(_info, name, None)
+            def _norm(v):
+                return str(getattr(v, 'value', getattr(v, 'name', v))).strip().lower()
+            _dts = _get('supported_data_types')
+            _caps = _get('capabilities') or {}
+            if not _dts and isinstance(_caps, dict):
+                _dts = _caps.get('data_types') or _caps.get('supported_data_types')
+            if not _dts:
+                return False
+            if _norm(query.data_type) not in {_norm(x) for x in _dts} and \
+                    str(getattr(query.data_type, 'name', '')).lower() not in {_norm(x) for x in _dts}:
+                return False
+            _ats = _get('supported_asset_types')
+            if _ats and _norm(query.asset_type) not in {_norm(x) for x in _ats} and \
+                    str(getattr(query.asset_type, 'name', '')).lower() not in {_norm(x) for x in _ats}:
+                return False
+            return True
+        except Exception:
+            return False
+
     def _is_plugin_suitable(self, plugin_id: str, query: StandardQuery, rule: RoutingRule) -> bool:
         """检查插件是否适合处理查询"""
         try:
@@ -363,6 +429,8 @@ class IntelligentDataRouter:
                 return False
 
             plugin = self.registered_plugins[plugin_id]
+            if not self._capability_ok(plugin, query):
+                return False  # 不支持/未知数据类型不路由
             metrics = self.plugin_metrics.get(plugin_id)
 
             if not metrics:
@@ -387,11 +455,6 @@ class IntelligentDataRouter:
             # 检查负载
             if metrics.current_load >= metrics.max_concurrent_requests:
                 return False
-
-            # 检查插件能力（这里需要根据实际插件接口实现）
-            # plugin_info = plugin.get_plugin_info()
-            # if query.data_type not in plugin_info.capabilities.get('data_types', []):
-            #     return False
 
             return True
 
@@ -529,30 +592,35 @@ class IntelligentDataRouter:
         return best_plugin
 
     def _perform_health_checks(self):
-        """执行健康检查"""
-        try:
-            for plugin_id, plugin in self.registered_plugins.items():
-                try:
+        """执行健康检查:兼容同步/协程health_check,strict_bool核
+        is_healthy,无论成败更新health_check_time。"""
+        from core.bool_parsing import strict_bool as _sb
+        with self._lock:
+            _items = list(self.registered_plugins.items())
+        for plugin_id, plugin in _items:
+            try:
+                _res = plugin.health_check()
+                import inspect as _ins
+                if _ins.isawaitable(_res):
                     from utils.async_utils import run_async_blocking
-                    health_result = run_async_blocking(plugin.health_check())
-
-                    with self._lock:
-                        if plugin_id in self.plugin_metrics:
-                            metrics = self.plugin_metrics[plugin_id]
-                            metrics.is_healthy = health_result.is_healthy
-                            metrics.health_check_time = datetime.now()
-
-                            if not health_result.is_healthy:
-                                logger.warning(f"插件健康检查失败: {plugin_id} - {health_result.message}")
-
-                except Exception as e:
-                    logger.error(f"插件健康检查异常: {plugin_id}, {e}")
-                    with self._lock:
-                        if plugin_id in self.plugin_metrics:
-                            self.plugin_metrics[plugin_id].is_healthy = False
-
-        except Exception as e:
-            logger.error(f"执行健康检查失败: {e}")
+                    _res = run_async_blocking(_res)
+                _healthy_raw = (_res.get('is_healthy') if isinstance(_res, dict)
+                                else getattr(_res, 'is_healthy', None))
+                _healthy = _sb(_healthy_raw)
+                _msg = (_res.get('message') if isinstance(_res, dict)
+                        else getattr(_res, 'message', ''))
+                with self._lock:
+                    if plugin_id in self.plugin_metrics:
+                        self.plugin_metrics[plugin_id].is_healthy = _healthy
+                        self.plugin_metrics[plugin_id].health_check_time = datetime.now()
+                if not _healthy:
+                    logger.warning(f"插件健康检查失败: {plugin_id} - {_msg}")
+            except Exception as e:
+                logger.error(f"插件健康检查异常: {plugin_id}, {e}")
+                with self._lock:
+                    if plugin_id in self.plugin_metrics:
+                        self.plugin_metrics[plugin_id].is_healthy = False
+                        self.plugin_metrics[plugin_id].health_check_time = datetime.now()
 
     def _update_availability_metrics(self):
         """更新可用性指标"""
@@ -673,6 +741,7 @@ class IntelligentDataRouter:
             with self._lock:
                 self.registered_plugins.clear()
                 self.plugin_metrics.clear()
+                self._pending_tokens.clear()
                 self.routing_rules.clear()
             logger.info("智能数据路由器资源清理完成")
         except Exception as e:

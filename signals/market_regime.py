@@ -131,9 +131,69 @@ def _guard_identity_price(df, price_col):
         validate_identity_columns(df)
     if price_col not in df.columns:
         raise ValueError(f'缺价格列 {price_col}')
+    if df[price_col].dtype == bool or df[price_col].map(
+            lambda v: isinstance(v, (bool, np.bool_))).any():
+        raise ValueError('bool价格拒绝')
     _px = pd.to_numeric(df[price_col], errors='coerce')
     if _px.isna().any() or not np.isfinite(_px).all() or (_px <= 0).any():
         raise ValueError('价格须全行有限正数,坏历史价拒绝计算市场状态')
+    # 字符串数字价格守卫后必须落 numeric 列,否则 rolling/pct_change
+    # 在 object 列上崩溃;转换只写调用方传入的副本
+    df[price_col] = _px.astype(float)
+
+
+def _freshness_attrs(df, result_df):
+    """陈旧数据披露:attrs写as_of/age,超7天或无时间轴标degraded;
+    空帧未评估标记。只披露不改计算口径。"""
+    _ts = None
+    for _c in ('datetime', 'timestamp', 'time', 'trade_date', 'date'):
+        if _c in df.columns and len(df):
+            try:
+                _ts = _parse_time_value(df[_c].iloc[-1])
+                break
+            except Exception:
+                _ts = None
+    if _ts is None and isinstance(df.index, pd.DatetimeIndex) and len(df):
+        _ts = df.index[-1]
+    if len(df) == 0:
+        result_df.attrs['degraded'] = 'empty_input'
+        result_df.attrs['assessed'] = False
+        result_df.attrs['as_of'] = None
+        return result_df
+    if _ts is None or pd.isna(_ts):
+        result_df.attrs['as_of'] = None
+        result_df.attrs['age_seconds'] = None
+        _prev = result_df.attrs.get('degraded')
+        result_df.attrs['degraded'] = ((_prev + ',') if _prev else '') + 'timestamp_missing'
+        return result_df
+    _ts = pd.Timestamp(_ts)
+    _now = pd.Timestamp.now(tz=_ts.tz) if _ts.tz is not None else pd.Timestamp.now()
+    _age = float((_now - _ts).total_seconds())
+    result_df.attrs['as_of'] = _ts.isoformat()
+    result_df.attrs['age_seconds'] = _age
+    result_df.attrs['age_days'] = _age / 86400.0
+    if _age > 7 * 86400:
+        _prev = result_df.attrs.get('degraded')
+        result_df.attrs['degraded'] = ((_prev + ',') if _prev else '') + 'stale_data'
+        result_df.attrs['stale'] = True
+    return result_df
+
+
+def _mark_assessed(result_df, evaluable, reason):
+    """无可评估行(预热期全NaN)=未评估:attrs assessed=False+degraded
+    原因,不得以全0/全-1冒充已评估的横盘/无信号/低波动。
+    有可评估行且未被其它标记判未评估时 assessed=True。"""
+    if len(result_df) and not evaluable:
+        result_df.attrs['assessed'] = False
+        _prev = result_df.attrs.get('degraded')
+        _parts = [x for x in str(_prev).split(',') if x] if _prev else []
+        if reason not in _parts:
+            _parts.append(reason)
+        result_df.attrs['degraded'] = ','.join(_parts)
+    elif len(result_df) and result_df.attrs.get('assessed') is not False:
+        result_df.attrs['assessed'] = True
+    return result_df
+
 
 def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regime_window=20):
     """
@@ -204,8 +264,9 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
     result_df['market_state'] = result_df['raw_market_state'].rolling(
         window=regime_window
     ).mean().round(0)
-
-    return result_df
+    _mark_assessed(result_df, bool(result_df['market_state'].notna().any()),
+                   'warmup_unassessed')
+    return _freshness_attrs(df, result_df)
 
 def detect_market_volatility(df, price_col='close', window=20, high_vol_percentile=0.8):
     """
@@ -255,7 +316,9 @@ def detect_market_volatility(df, price_col='close', window=20, high_vol_percenti
     result_df.loc[result_df['vol_percentile'] >
                   high_vol_percentile, 'high_volatility'] = 1
 
-    return result_df
+    _mark_assessed(result_df, bool(result_df['vol_percentile'].notna().any()),
+                   'warmup_unassessed')
+    return _freshness_attrs(df, result_df)
 
 def identify_trend_reversal(df, price_col='close', short_window=20, long_window=50, signal_threshold=0.02):
     """
@@ -334,7 +397,12 @@ def identify_trend_reversal(df, price_col='close', short_window=20, long_window=
     # Causal only: do NOT cancel signals using future returns (lookahead).
     # Confirmation, if needed, must use trailing data available at signal time.
 
-    return result_df
+    _mark_assessed(
+        result_df,
+        bool((result_df['long_ma'].notna()
+              & result_df['rsi'].notna()).any()),
+        'warmup_unassessed')
+    return _freshness_attrs(df, result_df)
 
 def plot_market_regimes(df, price_col='close', figsize=(15, 10)):
     """

@@ -169,26 +169,33 @@ class IndicatorDependencyManager:
         logger.info("指标依赖管理器初始化完成")
 
     def register_indicator(self, indicator_id: str, config: IndicatorConfig) -> bool:
-        """注册指标"""
+        """注册指标;重注册保留依赖边并清旧参数缓存,状态三处一致。"""
         try:
+            if not isinstance(indicator_id, str) or not indicator_id.strip() \
+                    or indicator_id.strip().lower() in ("nan", "none", "null"):
+                logger.error(f"指标ID非法: {indicator_id!r}")
+                return False
+            if config is None:
+                return False
             with self._lock:
-                # 创建计算节点
-                node = ComputeNode(
-                    indicator_id=indicator_id,
-                    indicator_config=config
-                )
-
+                old = self.compute_nodes.get(indicator_id)
+                if old is not None:
+                    self._clear_indicator_cache(indicator_id)
+                import copy as _copy
+                node = ComputeNode(indicator_id=indicator_id,
+                                   indicator_config=_copy.deepcopy(config))
+                if old is not None:
+                    node.dependencies = list(dict.fromkeys(old.dependencies))
+                    node.dependents = list(dict.fromkeys(old.dependents))
+                    node.compute_count = old.compute_count
+                    node.success_count = old.success_count
+                    node.error_count = old.error_count
                 self.compute_nodes[indicator_id] = node
-
-                # 添加到依赖图
                 self.dependency_graph.add_node(indicator_id)
-
-                # 分析依赖关系
-                self._analyze_indicator_dependencies(indicator_id, config)
-
+                if old is None:
+                    self._analyze_indicator_dependencies(indicator_id, node.indicator_config)
                 logger.info(f"指标已注册: {indicator_id}")
                 return True
-
         except Exception as e:
             logger.error(f"注册指标失败: {indicator_id}, {e}")
             return False
@@ -224,81 +231,103 @@ class IndicatorDependencyManager:
     def add_dependency(self, source_indicator: str, target_indicator: str,
                        dependency_type: DependencyType = DependencyType.DIRECT,
                        required_fields: List[str] = None, lag_periods: int = 0) -> bool:
-        """添加依赖关系"""
+        """添加依赖;成环回滚返False,重复添加幂等不复制边。"""
         try:
             with self._lock:
-                # 检查指标是否存在
                 if source_indicator not in self.compute_nodes or target_indicator not in self.compute_nodes:
                     logger.error(f"指标不存在: {source_indicator} -> {target_indicator}")
                     return False
-
-                # 创建依赖对象
+                if source_indicator == target_indicator:
+                    logger.error(f"自依赖拒绝: {source_indicator}")
+                    self.compute_stats['circular_dependencies_detected'] += 1
+                    return False
+                existing = [d for d in self.dependencies.get(target_indicator, [])
+                            if d.source_indicator == source_indicator]
+                if existing or self.dependency_graph.has_edge(source_indicator, target_indicator):
+                    # 同步三处为单边
+                    if not existing:
+                        self.dependencies[target_indicator].append(IndicatorDependency(
+                            source_indicator=source_indicator, target_indicator=target_indicator,
+                            dependency_type=dependency_type,
+                            required_fields=list(required_fields or []), lag_periods=lag_periods))
+                    else:
+                        self.dependencies[target_indicator] = [
+                            d for d in self.dependencies[target_indicator]
+                            if d.source_indicator != source_indicator] + [existing[0]]
+                    if not self.dependency_graph.has_edge(source_indicator, target_indicator):
+                        self.dependency_graph.add_edge(source_indicator, target_indicator)
+                    for lst, val in ((self.compute_nodes[source_indicator].dependents, target_indicator),
+                                     (self.compute_nodes[target_indicator].dependencies, source_indicator)):
+                        lst[:] = [x for x in lst if x != val] + [val]
+                    return True
                 dependency = IndicatorDependency(
-                    source_indicator=source_indicator,
-                    target_indicator=target_indicator,
+                    source_indicator=source_indicator, target_indicator=target_indicator,
                     dependency_type=dependency_type,
-                    required_fields=required_fields or [],
-                    lag_periods=lag_periods
-                )
-
-                # 添加到依赖列表
+                    required_fields=list(required_fields or []), lag_periods=lag_periods)
                 self.dependencies[target_indicator].append(dependency)
-
-                # 更新依赖图
                 self.dependency_graph.add_edge(source_indicator, target_indicator)
-
-                # 更新计算节点
                 self.compute_nodes[source_indicator].dependents.append(target_indicator)
                 self.compute_nodes[target_indicator].dependencies.append(source_indicator)
-
-                # 检查循环依赖
                 if self._has_circular_dependency():
-                    logger.warning(f"检测到循环依赖: {source_indicator} -> {target_indicator}")
+                    # 回滚三处
+                    self.dependencies[target_indicator] = [
+                        d for d in self.dependencies[target_indicator] if d is not dependency]
+                    self.dependency_graph.remove_edge(source_indicator, target_indicator)
+                    self.compute_nodes[source_indicator].dependents.remove(target_indicator)
+                    self.compute_nodes[target_indicator].dependencies.remove(source_indicator)
                     self.compute_stats['circular_dependencies_detected'] += 1
-
+                    logger.warning(f"循环依赖已拒绝回滚: {source_indicator} -> {target_indicator}")
+                    return False
                 logger.info(f"依赖关系已添加: {source_indicator} -> {target_indicator}")
                 return True
-
         except Exception as e:
             logger.error(f"添加依赖关系失败: {e}")
             return False
 
     def remove_dependency(self, source_indicator: str, target_indicator: str) -> bool:
-        """移除依赖关系"""
+        """移除依赖;不存在返False,三处全清(含历史重复边)。"""
         try:
             with self._lock:
-                # 移除依赖列表中的记录
-                target_deps = self.dependencies.get(target_indicator, [])
-                self.dependencies[target_indicator] = [
-                    dep for dep in target_deps
-                    if dep.source_indicator != source_indicator
-                ]
-
-                # 更新依赖图
+                had = bool([d for d in self.dependencies.get(target_indicator, [])
+                            if d.source_indicator == source_indicator]) \
+                    or self.dependency_graph.has_edge(source_indicator, target_indicator) \
+                    or (source_indicator in self.compute_nodes
+                        and target_indicator in self.compute_nodes[source_indicator].dependents) \
+                    or (target_indicator in self.compute_nodes
+                        and source_indicator in self.compute_nodes[target_indicator].dependencies)
+                if not had:
+                    return False
+                if target_indicator in self.dependencies:
+                    self.dependencies[target_indicator] = [
+                        d for d in self.dependencies[target_indicator]
+                        if d.source_indicator != source_indicator]
                 if self.dependency_graph.has_edge(source_indicator, target_indicator):
                     self.dependency_graph.remove_edge(source_indicator, target_indicator)
-
-                # 更新计算节点
                 if source_indicator in self.compute_nodes:
-                    dependents = self.compute_nodes[source_indicator].dependents
-                    if target_indicator in dependents:
-                        dependents.remove(target_indicator)
-
+                    lst = self.compute_nodes[source_indicator].dependents
+                    lst[:] = [x for x in lst if x != target_indicator]
                 if target_indicator in self.compute_nodes:
-                    dependencies = self.compute_nodes[target_indicator].dependencies
-                    if source_indicator in dependencies:
-                        dependencies.remove(source_indicator)
-
+                    lst = self.compute_nodes[target_indicator].dependencies
+                    lst[:] = [x for x in lst if x != source_indicator]
                 logger.info(f"依赖关系已移除: {source_indicator} -> {target_indicator}")
                 return True
-
         except Exception as e:
             logger.error(f"移除依赖关系失败: {e}")
             return False
 
     async def compute_indicator(self, indicator_id: str, symbol: str,
-                                data_point: Dict[str, Any], force_recompute: bool = False) -> Optional[IndicatorValue]:
-        """计算指标值"""
+                                data_point: Dict[str, Any], force_recompute: bool = False,
+                                _visited=None) -> Optional[IndicatorValue]:
+        """计算指标值;visited+深度上限防存量环递归爆栈。"""
+        _visited = frozenset(_visited or ())
+        if indicator_id in _visited:
+            logger.error(f"依赖环检出,拒绝递归: {sorted(_visited)} -> {indicator_id}")
+            self.compute_stats['circular_dependencies_detected'] += 1
+            return None
+        if len(_visited) >= max(1, int(getattr(self, 'max_dependency_depth', 10))):
+            logger.error(f"依赖深度超限: {indicator_id} depth={len(_visited)}")
+            return None
+        _visited = _visited | {indicator_id}
         try:
             # 检查缓存
             if not force_recompute:
@@ -320,7 +349,7 @@ class IndicatorDependencyManager:
             )
 
             # 执行计算
-            result = await self._execute_compute_task(task)
+            result = await self._execute_compute_task(task, _visited=_visited)
 
             # 缓存结果
             if result:
@@ -333,21 +362,18 @@ class IndicatorDependencyManager:
             return None
 
     async def compute_indicator_batch(self, requests: List[Dict[str, Any]]) -> Dict[str, IndicatorValue]:
-        """批量计算指标"""
+        """批量计算;重复请求逐个计算,结果键加序号不覆盖。"""
         try:
             results = {}
-
-            # 分析依赖关系并排序
-            compute_order = self._determine_compute_order(requests)
-
-            # 按顺序执行计算
-            for indicator_id, symbol, data_point in compute_order:
+            seen = {}
+            for indicator_id, symbol, data_point in self._determine_compute_order(requests):
                 result = await self.compute_indicator(indicator_id, symbol, data_point)
                 if result:
-                    results[f"{indicator_id}_{symbol}"] = result
-
+                    base = f"{indicator_id}_{symbol}"
+                    seen[base] = seen.get(base, 0) + 1
+                    key = base if seen[base] == 1 else f"{base}#{seen[base]}"
+                    results[key] = result
             return results
-
         except Exception as e:
             logger.error(f"批量计算指标失败: {e}")
             return {}
@@ -376,19 +402,20 @@ class IndicatorDependencyManager:
             logger.error(f"分析指标依赖失败: {e}")
 
     def _remove_indicator_dependencies(self, indicator_id: str):
-        """移除指标的所有依赖关系"""
+        """移除指标的所有依赖关系(三处同步)。"""
         try:
-            # 移除作为目标的依赖
-            if indicator_id in self.dependencies:
-                del self.dependencies[indicator_id]
-
-            # 移除作为源的依赖
-            for target_id, deps in self.dependencies.items():
+            self.dependencies.pop(indicator_id, None)
+            for target_id in list(self.dependencies.keys()):
                 self.dependencies[target_id] = [
-                    dep for dep in deps
-                    if dep.source_indicator != indicator_id
-                ]
-
+                    d for d in self.dependencies[target_id]
+                    if d.source_indicator != indicator_id]
+            for node in self.compute_nodes.values():
+                node.dependencies[:] = [x for x in node.dependencies if x != indicator_id]
+                node.dependents[:] = [x for x in node.dependents if x != indicator_id]
+            if self.dependency_graph.has_node(indicator_id):
+                for src, dst in list(self.dependency_graph.edges()):
+                    if src == indicator_id or dst == indicator_id:
+                        self.dependency_graph.remove_edge(src, dst)
         except Exception as e:
             logger.error(f"移除指标依赖失败: {e}")
 
@@ -398,12 +425,11 @@ class IndicatorDependencyManager:
             return not nx.is_directed_acyclic_graph(self.dependency_graph)
         except Exception as e:
             logger.error(f"检查循环依赖失败: {e}")
-            return False
+            return True  # 查不了按有环fail-closed
 
     @staticmethod
     def _cache_key(indicator_id, symbol, data_point=None):
-        # 键含 symbol+周期+数据时点+数据指纹/参数/源/复权:同股同日数据修订或
-        # 参数变化不得命中旧值(潜伏项,接线前先堵)
+        # 结构化元组键:下划线拼接 a_b/c 与 a/b_c 必碰撞
         import hashlib as _hl
         dp = data_point or {}
         ts = dp.get('timestamp') or dp.get('datetime') or dp.get('date') or ''
@@ -413,19 +439,32 @@ class IndicatorDependencyManager:
             if dp.get(_k) is not None:
                 _fp_parts.append(f"{_k}={dp[_k]!r}")
         _fp = _hl.sha256('|'.join(_fp_parts).encode()).hexdigest()[:12] if _fp_parts else 'nofp'
-        return f"{indicator_id}_{symbol}_{period}_{ts}_{_fp}"
+        return (str(indicator_id), str(symbol), str(period), str(ts), _fp)
+
+    def _cache_key_for(self, indicator_id, symbol, data_point=None):
+        base = self._cache_key(indicator_id, symbol, data_point)
+        node = self.compute_nodes.get(indicator_id)
+        cfg = getattr(node, 'indicator_config', None)
+        if cfg is None:
+            return base + ('nocfg',)
+        import hashlib as _hl
+        sig = repr((getattr(cfg, 'indicator_type', None), getattr(cfg, 'symbol', None),
+                    sorted((getattr(cfg, 'params', {}) or {}).items())
+                    if isinstance(getattr(cfg, 'params', None), dict) else getattr(cfg, 'params', None)))
+        return base + (_hl.sha256(sig.encode()).hexdigest()[:12],)
 
     def _get_cached_result(self, indicator_id: str, symbol: str,
                            data_point: Dict[str, Any] = None) -> Optional[IndicatorValue]:
         """获取缓存结果(只认复合键全局缓存, 不读节点单槽)"""
         try:
-            cache_key = self._cache_key(indicator_id, symbol, data_point)
+            cache_key = self._cache_key_for(indicator_id, symbol, data_point)
 
             # 检查全局缓存
             if cache_key in self.compute_cache:
                 cached_result = self.compute_cache[cache_key]
-                if hasattr(cached_result, 'calculation_time'):
-                    cache_age = datetime.now() - cached_result.calculation_time
+                _ct = getattr(cached_result, 'calculation_time', None)
+                if isinstance(_ct, datetime):
+                    cache_age = datetime.now() - _ct
                     if -__import__('datetime').timedelta(seconds=60) <= cache_age < self.cache_ttl:
                         import copy as _copy
                         return _copy.deepcopy(cached_result)
@@ -440,7 +479,7 @@ class IndicatorDependencyManager:
                       data_point: Dict[str, Any] = None):
         """缓存计算结果(复合键; 节点单槽不再写, 防跨股串值)"""
         try:
-            cache_key = self._cache_key(indicator_id, symbol, data_point)
+            cache_key = self._cache_key_for(indicator_id, symbol, data_point)
             import copy as _copy
             self.compute_cache[cache_key] = _copy.deepcopy(result)
             while len(self.compute_cache) > 5000:
@@ -458,66 +497,33 @@ class IndicatorDependencyManager:
                 node.cached_result = None
                 node.cache_expiry = None
 
-            # 清理全局缓存
-            # 前缀碰撞防护: rsi 不得连带删除 rsi_14 的缓存
-            _longer = [oid for oid in self.compute_nodes
-                       if oid != indicator_id and oid.startswith(f"{indicator_id}_")]
-            keys_to_remove = [key for key in self.compute_cache.keys()
-                              if key.startswith(f"{indicator_id}_")
-                              and not any(key.startswith(f"{oid}_") for oid in _longer)]
-            for key in keys_to_remove:
+            # 清理全局缓存:结构化键按首元精确匹配,无前缀碰撞
+            for key in [k for k in list(self.compute_cache)
+                        if (isinstance(k, tuple) and k and k[0] == indicator_id)
+                        or (isinstance(k, str) and k.startswith(f"{indicator_id}_"))]:
                 del self.compute_cache[key]
 
         except Exception as e:
             logger.error(f"清理指标缓存失败: {e}")
 
     def _determine_compute_order(self, requests: List[Dict[str, Any]]) -> List[Tuple[str, str, Dict[str, Any]]]:
-        """确定计算顺序"""
+        """拓扑序稳定排序;重复请求不覆盖丢失。"""
+        entries = [(req['indicator_id'], req['symbol'], req['data_point']) for req in requests]
+        requested = {e[0] for e in entries}
         try:
-            # 提取请求的指标ID
-            requested_indicators = set()
-            request_map = {}
+            subgraph = self.dependency_graph.subgraph(
+                [n for n in requested if self.dependency_graph.has_node(n)])
+            if nx.is_directed_acyclic_graph(subgraph):
+                rank = {n: i for i, n in enumerate(nx.topological_sort(subgraph))}
+            else:
+                logger.warning("存在循环依赖，保留请求序(visited防爆栈)")
+                rank = {}
+        except Exception:
+            rank = {}
+        return [e for _, e in sorted(enumerate(entries),
+                key=lambda t: (rank.get(t[1][0], len(rank)), t[0]))]
 
-            for req in requests:
-                indicator_id = req['indicator_id']
-                symbol = req['symbol']
-                data_point = req['data_point']
-
-                requested_indicators.add(indicator_id)
-                request_map[(indicator_id, symbol)] = (symbol, data_point)  # 同指标多股不互相覆盖
-
-            # 使用拓扑排序确定计算顺序
-            try:
-                # 创建子图，只包含请求的指标
-                subgraph = self.dependency_graph.subgraph(requested_indicators)
-
-                # 拓扑排序
-                if nx.is_directed_acyclic_graph(subgraph):
-                    topo_order = list(nx.topological_sort(subgraph))
-                else:
-                    # 如果有循环依赖，使用简单排序
-                    logger.warning("存在循环依赖，使用简单排序")
-                    topo_order = list(requested_indicators)
-
-            except Exception:
-                # 排序失败，使用原始顺序
-                topo_order = list(requested_indicators)
-
-            # 构建计算顺序
-            compute_order = []
-            for indicator_id in topo_order:
-                for (ind, _sym), (symbol, data_point) in request_map.items():
-                    if ind == indicator_id:
-                        compute_order.append((indicator_id, symbol, data_point))
-
-            return compute_order
-
-        except Exception as e:
-            logger.error(f"确定计算顺序失败: {e}")
-            # 返回原始顺序
-            return [(req['indicator_id'], req['symbol'], req['data_point']) for req in requests]
-
-    async def _execute_compute_task(self, task: ComputeTask) -> Optional[IndicatorValue]:
+    async def _execute_compute_task(self, task: ComputeTask, _visited=None) -> Optional[IndicatorValue]:
         """执行计算任务"""
         try:
             start_time = datetime.now()
@@ -532,7 +538,7 @@ class IndicatorDependencyManager:
             config = node.indicator_config
 
             # 检查依赖是否满足
-            dependency_results = await self._resolve_dependencies(task.indicator_id, task.symbol, task.data_point)
+            dependency_results = await self._resolve_dependencies(task.indicator_id, task.symbol, task.data_point, _visited=_visited)
 
             # 执行实际计算（这里需要集成实际的计算引擎）
             result = await self._perform_calculation(config, task.data_point, dependency_results)
@@ -562,12 +568,13 @@ class IndicatorDependencyManager:
 
             if task.indicator_id in self.compute_nodes:
                 self.compute_nodes[task.indicator_id].error_count += 1
+                self.compute_nodes[task.indicator_id].compute_count += 1
 
             logger.error(f"执行计算任务失败: {task.task_id}, {e}")
             return None
 
     async def _resolve_dependencies(self, indicator_id: str, symbol: str,
-                                    data_point: Dict[str, Any]) -> Dict[str, IndicatorValue]:
+                                    data_point: Dict[str, Any], _visited=None) -> Dict[str, IndicatorValue]:
         """解析依赖关系"""
         try:
             dependency_results = {}
@@ -579,7 +586,7 @@ class IndicatorDependencyManager:
                 source_id = dependency.source_indicator
 
                 # 递归计算依赖指标
-                dep_result = await self.compute_indicator(source_id, symbol, data_point)
+                dep_result = await self.compute_indicator(source_id, symbol, data_point, _visited=_visited)
 
                 if dep_result:
                     dependency_results[source_id] = dep_result
@@ -637,7 +644,7 @@ class IndicatorDependencyManager:
                     'compute_count': node.compute_count,
                     'success_count': node.success_count,
                     'error_count': node.error_count,
-                    'success_rate': node.success_count / node.compute_count if node.compute_count > 0 else 0.0,
+                    'success_rate': (node.success_count / (node.success_count + node.error_count) if (node.success_count + node.error_count) > 0 else None),
                     'avg_compute_duration': node.compute_duration,
                     'last_computed': node.last_computed.isoformat() if node.last_computed else None,
                     'cache_valid': node.is_cache_valid()
@@ -658,8 +665,8 @@ class IndicatorDependencyManager:
         try:
             # 使用拓扑排序和启发式算法优化计算顺序
             if not nx.is_directed_acyclic_graph(self.dependency_graph):
-                logger.warning("依赖图包含循环，无法完全优化")
-                return list(self.compute_nodes.keys())
+                logger.warning("依赖图包含循环，无合法拓扑序")
+                return []
 
             # 拓扑排序
             topo_order = list(nx.topological_sort(self.dependency_graph))
@@ -671,16 +678,17 @@ class IndicatorDependencyManager:
 
         except Exception as e:
             logger.error(f"优化计算顺序失败: {e}")
-            return list(self.compute_nodes.keys())
+            return []
 
     def invalidate_cache(self, indicator_id: str = None, symbol: str = None):
         """使缓存失效"""
         try:
             if indicator_id and symbol:
                 # 复合键为 id_symbol_period_ts,旧精确键永远删不掉致陈旧续用
-                _prefix = f"{indicator_id}_{symbol}_"
-                for _k in [k for k in self.compute_cache
-                           if k.startswith(_prefix) or k == f"{indicator_id}_{symbol}"]:
+                for _k in [k for k in list(self.compute_cache)
+                           if (isinstance(k, tuple) and len(k) >= 2
+                               and k[0] == indicator_id and k[1] == symbol)
+                           or (isinstance(k, str) and k.startswith(f"{indicator_id}_{symbol}_"))]:
                     del self.compute_cache[_k]
 
                 if indicator_id in self.compute_nodes:

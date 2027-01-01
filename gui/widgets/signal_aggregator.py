@@ -14,6 +14,8 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 import json
+import math
+import copy
 
 from loguru import logger
 
@@ -55,6 +57,7 @@ class TradingSignal:
     source_data: Dict[str, Any]
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
+    symbol: Optional[str] = None
 
     @property
     def confidence(self):
@@ -81,47 +84,100 @@ class TechnicalSignalDetector:
 
     def __init__(self):
         self.name = "技术信号检测器"
-        self._prev_macd_state = None
+        self._prev_macd_state = None  # 兼容旧引用,不再作跨标的状态
+        self._prev_macd_by_symbol = {}
+
+    @staticmethod
+    def _finite_range(value, lo=None, hi=None):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        v = float(value)
+        if not math.isfinite(v):
+            return None
+        if lo is not None and v < lo:
+            return None
+        if hi is not None and v > hi:
+            return None
+        return v
+
+    @staticmethod
+    def _extract_symbol(kdata, indicators):
+        for src in (indicators or {}, (indicators or {}).get('macd') or {}):
+            if isinstance(src, dict):
+                for k in ('symbol', 'code', 'stock_code'):
+                    v = src.get(k)
+                    if v is not None and str(v).strip() and str(v).strip().lower() not in ('nan','none','null'):
+                        return str(v).strip()
+        if kdata is not None and hasattr(kdata, 'columns'):
+            for k in ('symbol', 'code', 'stock_code'):
+                if k in kdata.columns:
+                    vals = {str(v).strip() for v in kdata[k].dropna().unique()}
+                    vals = {v for v in vals if v and v.lower() not in ('nan','none','null')}
+                    if len(vals) == 1:
+                        return next(iter(vals))
+                    if len(vals) > 1:
+                        return None  # 多标的混表身份不明
+            attrs = getattr(kdata, 'attrs', {}) or {}
+            v = attrs.get('symbol') or attrs.get('code')
+            if v:
+                return str(v).strip()
+        return None
+
+    @staticmethod
+    def _data_timestamp(kdata):
+        """信号时间用数据时间,不用now冒充新鲜;无数据时间才用now并标注。"""
+        try:
+            if kdata is not None and len(kdata):
+                for col in ('datetime', 'date', 'time', 'timestamp'):
+                    if col in kdata.columns:
+                        ts = pd.to_datetime(kdata[col].iloc[-1], errors='coerce')
+                        if pd.notna(ts):
+                            return ts.to_pydatetime().replace(tzinfo=None), 'data'
+                idx = kdata.index[-1]
+                ts = pd.to_datetime(idx, errors='coerce')
+                if pd.notna(ts) and not isinstance(idx, (int, float)):
+                    return ts.to_pydatetime().replace(tzinfo=None), 'data'
+        except Exception:
+            pass
+        return datetime.now(), 'now_no_data_time'
 
     def detect_signals(self, kdata: pd.DataFrame, technical_indicators: Dict[str, Any]) -> List[TradingSignal]:
-        """检测技术信号"""
+        """检测技术信号;量域校验+标的分键+数据时间。"""
         signals = []
-
         try:
-            if kdata.empty:
+            if kdata is None or (hasattr(kdata, 'empty') and kdata.empty):
                 return signals
-
-            current_time = datetime.now()
-
-            # RSI信号检测
-            if 'rsi' in technical_indicators:
-                rsi_value = float(technical_indicators['rsi'])
-                rsi_signal = self._detect_rsi_signal(rsi_value, current_time)
-                if rsi_signal:
-                    signals.append(rsi_signal)
-
-            # MACD信号检测
-            if 'macd' in technical_indicators:
-                macd_data = technical_indicators['macd']
-                macd_signal = self._detect_macd_signal(macd_data, current_time)
-                if macd_signal:
-                    signals.append(macd_signal)
-
-            # 均线信号检测
-            if 'ma' in technical_indicators:
-                ma_data = technical_indicators['ma']
-                ma_signal = self._detect_ma_signal(kdata, ma_data, current_time)
-                if ma_signal:
-                    signals.append(ma_signal)
-
-            # 价格突破信号
-            price_signal = self._detect_price_breakthrough(kdata, current_time)
-            if price_signal:
-                signals.append(price_signal)
-
+            indicators = technical_indicators if isinstance(technical_indicators, dict) else {}
+            symbol = self._extract_symbol(kdata, indicators)
+            current_time, time_source = self._data_timestamp(kdata)
+            if time_source == 'data' and (current_time - datetime.now()).total_seconds() > 86400:
+                logger.warning(f"技术信号数据时间未来,拒绝: {current_time}")
+                return []
+            if 'rsi' in indicators:
+                rsi_value = self._finite_range(indicators['rsi'], 0, 100)
+                if rsi_value is None:
+                    logger.warning(f"RSI量域非法跳过: {indicators['rsi']!r}")
+                else:
+                    sig = self._detect_rsi_signal(rsi_value, current_time)
+                    if sig: signals.append(sig)
+            if 'macd' in indicators:
+                if symbol is None:
+                    logger.warning("MACD无标的身份,金叉状态无法分键,跳过不串号")
+                elif isinstance(indicators['macd'], dict):
+                    sig = self._detect_macd_signal(indicators['macd'], current_time, symbol=symbol)
+                    if sig: signals.append(sig)
+            if 'ma' in indicators and isinstance(indicators['ma'], dict):
+                sig = self._detect_ma_signal(kdata, indicators['ma'], current_time)
+                if sig: signals.append(sig)
+            sig = self._detect_price_breakthrough(kdata, current_time)
+            if sig: signals.append(sig)
+            for sig in signals:
+                sig.symbol = symbol
+                sig.details = {**sig.details, 'symbol': symbol,
+                               'data_timestamp': current_time.isoformat(),
+                               'time_source': time_source}
         except Exception as e:
             logger.info(f"技术信号检测错误: {e}")
-
         return signals
 
     def _detect_rsi_signal(self, rsi_value: float, timestamp: datetime) -> Optional[TradingSignal]:
@@ -152,18 +208,19 @@ class TechnicalSignalDetector:
             )
         return None
 
-    def _detect_macd_signal(self, macd_data: Dict[str, Any], timestamp: datetime) -> Optional[TradingSignal]:
+    def _detect_macd_signal(self, macd_data: Dict[str, Any], timestamp: datetime, symbol: str = None) -> Optional[TradingSignal]:
         """检测MACD信号 - 仅金叉/死叉时刻触发"""
         try:
             if 'dif' in macd_data and 'dea' in macd_data:
-                dif = float(macd_data['dif'])
-                dea = float(macd_data['dea'])
-
+                dif = self._finite_range(macd_data['dif'])
+                dea = self._finite_range(macd_data['dea'])
+                if dif is None or dea is None or not symbol:
+                    return None
                 curr_state = dif > dea
-
-                if self._prev_macd_state is not None and abs(dif - dea) > 0.01:
-                    if curr_state and not self._prev_macd_state:
-                        self._prev_macd_state = curr_state
+                _prev = self._prev_macd_by_symbol.get(symbol)
+                if _prev is not None and abs(dif - dea) > 0.01:
+                    if curr_state and not _prev:
+                        self._prev_macd_by_symbol[symbol] = curr_state
                         return TradingSignal(
                             signal_id=f"macd_golden_cross_{timestamp.timestamp()}",
                             signal_type=SignalSourceType.TECHNICAL,
@@ -173,10 +230,10 @@ class TechnicalSignalDetector:
                             message="MACD金叉信号",
                             details={"dif": dif, "dea": dea},
                             timestamp=timestamp,
-                            source_data=macd_data
+                            source_data=copy.deepcopy(macd_data)
                         )
-                    elif not curr_state and self._prev_macd_state:
-                        self._prev_macd_state = curr_state
+                    elif not curr_state and _prev:
+                        self._prev_macd_by_symbol[symbol] = curr_state
                         return TradingSignal(
                             signal_id=f"macd_death_cross_{timestamp.timestamp()}",
                             signal_type=SignalSourceType.TECHNICAL,
@@ -186,10 +243,10 @@ class TechnicalSignalDetector:
                             message="MACD死叉信号",
                             details={"dif": dif, "dea": dea},
                             timestamp=timestamp,
-                            source_data=macd_data
+                            source_data=copy.deepcopy(macd_data)
                         )
 
-                self._prev_macd_state = curr_state
+                self._prev_macd_by_symbol[symbol] = curr_state
         except Exception as e:
             logger.info(f"MACD信号检测错误: {e}")
 
@@ -201,11 +258,14 @@ class TechnicalSignalDetector:
             if len(kdata) < 2:
                 return None
 
-            current_price = float(kdata.iloc[-1]['close'])
-
+            current_price = self._finite_range(kdata.iloc[-1]['close'], 0)
+            if current_price is None or current_price <= 0:
+                return None
             if 'ma5' in ma_data and 'ma20' in ma_data:
-                ma5 = float(ma_data['ma5'])
-                ma20 = float(ma_data['ma20'])
+                ma5 = self._finite_range(ma_data['ma5'], 0)
+                ma20 = self._finite_range(ma_data['ma20'], 0)
+                if not ma5 or not ma20:
+                    return None
 
                 # 价格突破均线
                 if current_price > ma5 > ma20:
@@ -218,7 +278,7 @@ class TechnicalSignalDetector:
                         message="价格突破短期均线",
                         details={"price": current_price, "ma5": ma5, "ma20": ma20},
                         timestamp=timestamp,
-                        source_data=ma_data
+                        source_data=copy.deepcopy(ma_data)
                     )
                 elif current_price < ma5 < ma20:
                     return TradingSignal(
@@ -230,7 +290,7 @@ class TechnicalSignalDetector:
                         message="价格跌破短期均线",
                         details={"price": current_price, "ma5": ma5, "ma20": ma20},
                         timestamp=timestamp,
-                        source_data=ma_data
+                        source_data=copy.deepcopy(ma_data)
                     )
         except Exception as e:
             logger.info(f"均线信号检测错误: {e}")
@@ -244,11 +304,12 @@ class TechnicalSignalDetector:
                 return None
 
             recent_data = kdata.tail(20)
-            current_price = float(recent_data.iloc[-1]['close'])
-            # 与前19根比, 含当前根时 high>=close 使突破恒假
+            current_price = self._finite_range(recent_data.iloc[-1]['close'], 0)
             prior = recent_data.iloc[:-1]
-            recent_high = float(prior['high'].max())
-            recent_low = float(prior['low'].min())
+            recent_high = self._finite_range(prior['high'].max(), 0)
+            recent_low = self._finite_range(prior['low'].min(), 0)
+            if not current_price or not recent_high or not recent_low or recent_high < recent_low:
+                return None
 
             # 突破近期高点
             if current_price >= recent_high * 1.02:  # 2%的突破确认
@@ -288,38 +349,55 @@ class SentimentSignalDetector:
         self.name = "情绪信号检测器"
 
     def detect_signals(self, sentiment_data: Dict[str, Any]) -> List[TradingSignal]:
-        """检测情绪信号"""
+        """检测情绪信号;量域:恐贪0-100,新闻情绪0-1,资金流-1..1,越界跳过不放大。"""
         signals = []
+        data = sentiment_data if isinstance(sentiment_data, dict) else {}
+        _ts = data.get('timestamp') or data.get('datetime') or data.get('date')
         current_time = datetime.now()
-
+        if _ts is not None:
+            _parsed = pd.to_datetime(_ts, errors='coerce')
+            if pd.isna(_parsed):
+                logger.warning(f"情绪数据时间非法跳过: {_ts!r}")
+                return []
+            current_time = _parsed.to_pydatetime().replace(tzinfo=None)
+            if (current_time - datetime.now()).total_seconds() > 86400:
+                logger.warning("情绪数据时间未来,拒绝")
+                return []
+        symbol = None
+        for k in ('symbol', 'code', 'stock_code'):
+            if data.get(k):
+                symbol = str(data[k]).strip()
+                break
+        def _range(v, lo, hi):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                return None
+            v = float(v)
+            return v if lo <= v <= hi else None
         try:
-            # 恐贪指数信号
-            if 'fear_greed_index' in sentiment_data:
-                fear_greed_signal = self._detect_fear_greed_signal(
-                    float(sentiment_data['fear_greed_index']), current_time
-                )
-                if fear_greed_signal:
-                    signals.append(fear_greed_signal)
-
-            # 新闻情绪信号
-            if 'news_sentiment' in sentiment_data:
-                news_signal = self._detect_news_sentiment_signal(
-                    float(sentiment_data['news_sentiment']), current_time
-                )
-                if news_signal:
-                    signals.append(news_signal)
-
-            # 资金流向信号
-            if 'money_flow' in sentiment_data:
-                money_flow_signal = self._detect_money_flow_signal(
-                    float(sentiment_data['money_flow']), current_time
-                )
-                if money_flow_signal:
-                    signals.append(money_flow_signal)
-
+            if 'fear_greed_index' in data:
+                v = _range(data['fear_greed_index'], 0, 100)
+                if v is None: logger.warning(f"恐贪量域非法跳过: {data['fear_greed_index']!r}")
+                else:
+                    sig = self._detect_fear_greed_signal(v, current_time)
+                    if sig: signals.append(sig)
+            if 'news_sentiment' in data:
+                v = _range(data['news_sentiment'], 0, 1)
+                if v is None: logger.warning(f"新闻情绪量域非法(须0-1)跳过: {data['news_sentiment']!r}")
+                else:
+                    sig = self._detect_news_sentiment_signal(v, current_time)
+                    if sig: signals.append(sig)
+            if 'money_flow' in data:
+                v = _range(data['money_flow'], -1, 1)
+                if v is None: logger.warning(f"资金流量域非法(须-1..1)跳过: {data['money_flow']!r}")
+                else:
+                    sig = self._detect_money_flow_signal(v, current_time)
+                    if sig: signals.append(sig)
+            for sig in signals:
+                sig.symbol = symbol
+                sig.details = {**sig.details, 'symbol': symbol,
+                               'data_timestamp': current_time.isoformat()}
         except Exception as e:
             logger.info(f"情绪信号检测错误: {e}")
-
         return signals
 
     def _detect_fear_greed_signal(self, fear_greed_index: float, timestamp: datetime) -> Optional[TradingSignal]:
@@ -442,45 +520,41 @@ class SignalAggregator(QObject):
         }
 
         # 信号历史记录
+        self.last_fundamental_status = 'not_provided'
+        self.last_degraded_sources = []
         self.signal_history: List[TradingSignal] = []
         self.alert_history: List[AggregatedAlert] = []
 
     def _deduplicate_signals(self, signals: List[TradingSignal]) -> List[TradingSignal]:
+        """按(标的,类型,方向)去重:反向/跨标的不吞;不改活对象。"""
         from datetime import timedelta
-
         if not signals:
             return signals
-
-        groups: Dict[SignalSourceType, List[TradingSignal]] = {}
+        groups = {}
         for signal in signals:
-            signal_type = signal.signal_type
-            if signal_type not in groups:
-                groups[signal_type] = []
-            groups[signal_type].append(signal)
-
-        deduplicated: List[TradingSignal] = []
+            key = (getattr(signal, 'symbol', None), signal.signal_type, signal.direction)
+            groups.setdefault(key, []).append(signal)
+        deduplicated = []
         time_window = timedelta(minutes=5)
-
-        for signal_type, group_signals in groups.items():
-            sorted_signals = sorted(group_signals, key=lambda s: s.timestamp)
-            if not sorted_signals:
-                continue
-            current_group = [sorted_signals[0]]
-            for sig in sorted_signals[1:]:
-                if sig.timestamp - current_group[-1].timestamp <= time_window:
-                    current_group.append(sig)
+        for group_signals in groups.values():
+            ordered = sorted(group_signals, key=lambda x: x.timestamp)
+            current = [ordered[0]]
+            for sig in ordered[1:]:
+                if sig.timestamp - current[0].timestamp <= time_window:
+                    current.append(sig)
                 else:
-                    latest = current_group[-1]
-                    if len(current_group) > 1:
-                        latest.message = "; ".join(s.message for s in current_group)
-                    deduplicated.append(latest)
-                    current_group = [sig]
-            latest = current_group[-1]
-            if len(current_group) > 1:
-                latest.message = "; ".join(s.message for s in current_group)
-            deduplicated.append(latest)
+                    deduplicated.append(self._merge_group(current))
+                    current = [sig]
+            deduplicated.append(self._merge_group(current))
+        return sorted(deduplicated, key=lambda x: x.timestamp)
 
-        return deduplicated
+    @staticmethod
+    def _merge_group(group):
+        latest = copy.deepcopy(group[-1])
+        if len(group) > 1:
+            latest.message = "; ".join(x.message for x in group)
+            latest.details = {**latest.details, 'merged_count': len(group)}
+        return latest
 
     def process_data(self,
                      kdata: pd.DataFrame,
@@ -495,9 +569,27 @@ class SignalAggregator(QObject):
         technical_signals = self.technical_detector.detect_signals(kdata, technical_indicators)
         all_signals.extend(technical_signals)
 
-        # 检测情绪信号 - 成交量类/情绪类信号
-        sentiment_signals = self.sentiment_detector.detect_signals(sentiment_data)
+        # 基本面未接入明示,不假装参与加权
+        if fundamental_data:
+            self.last_fundamental_status = 'not_connected'
+            self.last_degraded_sources = ['fundamental_not_connected']
+            logger.warning("基本面数据已提供但信号聚合未接入基本面检测器,未参与评分(degraded)")
+        else:
+            self.last_fundamental_status = 'not_provided'
+            self.last_degraded_sources = []
+        _sent = dict(sentiment_data) if isinstance(sentiment_data, dict) else {}
+        if not any(_sent.get(k) for k in ('symbol', 'code', 'stock_code')):
+            _sym = TechnicalSignalDetector._extract_symbol(
+                kdata, technical_indicators if isinstance(technical_indicators, dict) else {})
+            if _sym:
+                _sent['symbol'] = _sym
+        sentiment_signals = self.sentiment_detector.detect_signals(_sent)
         all_signals.extend(sentiment_signals)
+        # 分数域校验:非法信号不进聚合
+        all_signals = [x for x in all_signals
+                       if isinstance(x.score, (int, float)) and not isinstance(x.score, bool)
+                       and math.isfinite(float(x.score)) and 0 <= float(x.score) <= 1
+                       and x.direction in ('buy', 'sell', 'hold')]
 
         all_signals = self._deduplicate_signals(all_signals)
 
@@ -536,21 +628,17 @@ class SignalAggregator(QObject):
         if not signals:
             return alerts
 
-        # 按方向分组信号 - 看涨/看跌分别独立聚合，互不干扰
-        buy_signals = [s for s in signals if s.direction == "buy"]
-        sell_signals = [s for s in signals if s.direction == "sell"]
-
-        # 生成买入警报 - 至少2个同向信号触发
-        if len(buy_signals) >= 2:
-            alert = self._create_multi_signal_alert(buy_signals, "buy", current_time)
-            if alert:
-                alerts.append(alert)
-
-        # 生成卖出警报 - 至少2个同向信号触发
-        if len(sell_signals) >= 2:
-            alert = self._create_multi_signal_alert(sell_signals, "sell", current_time)
-            if alert:
-                alerts.append(alert)
+        # 按(标的,方向)分组:跨标的不拼凑同向信号
+        _groups = {}
+        for _s in signals:
+            if _s.direction in ("buy", "sell"):
+                _groups.setdefault((getattr(_s, 'symbol', None), _s.direction), []).append(_s)
+        for (_sym, _dir), _grp in _groups.items():
+            if len(_grp) >= 2:
+                _ts = max(x.timestamp for x in _grp)
+                alert = self._create_multi_signal_alert(_grp, _dir, _ts)
+                if alert:
+                    alerts.append(alert)
 
         # 检测特殊组合信号 - 跨类型的信号叠加具有更高的预测价值
         special_alerts = self._detect_special_combinations(signals, current_time)
@@ -624,24 +712,18 @@ class SignalAggregator(QObject):
         alerts = []
 
         # 检测"技术超买 + 情绪贪婪"组合 - 双重看空确认，评分均值
-        technical_overbought = any(
-            s.signal_type == SignalSourceType.TECHNICAL and
-            s.direction == "sell" and
-            "超买" in s.message
-            for s in signals
-        )
-
-        sentiment_greed = any(
-            s.signal_type == SignalSourceType.SENTIMENT and
-            s.direction == "sell" and
-            "贪婪" in s.message
-            for s in signals
-        )
+        _ob_syms = {getattr(s, 'symbol', None) for s in signals
+                    if s.signal_type == SignalSourceType.TECHNICAL and s.direction == "sell" and "超买" in s.message}
+        _gr_syms = {getattr(s, 'symbol', None) for s in signals
+                    if s.signal_type == SignalSourceType.SENTIMENT and s.direction == "sell" and "贪婪" in s.message}
+        technical_overbought = bool(_ob_syms & _gr_syms)
+        sentiment_greed = technical_overbought
+        _combo_sym = next(iter(_ob_syms & _gr_syms), None) if technical_overbought else None
 
         if technical_overbought and sentiment_greed:
-            relevant_signals = [s for s in signals if
-                                (s.signal_type == SignalSourceType.TECHNICAL and "超买" in s.message) or
-                                (s.signal_type == SignalSourceType.SENTIMENT and "贪婪" in s.message)]
+            relevant_signals = [s for s in signals if getattr(s, 'symbol', None) == _combo_sym and
+                                ((s.signal_type == SignalSourceType.TECHNICAL and "超买" in s.message) or
+                                 (s.signal_type == SignalSourceType.SENTIMENT and "贪婪" in s.message))]
 
             alert = AggregatedAlert(
                 alert_id=f"overbought_greed_combo_{timestamp.timestamp()}",
@@ -656,23 +738,18 @@ class SignalAggregator(QObject):
             alerts.append(alert)
 
         # 检测"技术突破 + 情绪恐惧"组合（逆向思维机会）- 技术面向好但市场恐惧，评分均值
-        technical_breakthrough = any(
-            s.signal_type == SignalSourceType.TECHNICAL and
-            s.direction == "buy" and
-            "突破" in s.message
-            for s in signals
-        )
-
-        sentiment_fear = any(
-            s.signal_type == SignalSourceType.SENTIMENT and
-            "恐惧" in s.message
-            for s in signals
-        )
+        _bt_syms = {getattr(s, 'symbol', None) for s in signals
+                    if s.signal_type == SignalSourceType.TECHNICAL and s.direction == "buy" and "突破" in s.message}
+        _fe_syms = {getattr(s, 'symbol', None) for s in signals
+                    if s.signal_type == SignalSourceType.SENTIMENT and "恐惧" in s.message}
+        technical_breakthrough = bool(_bt_syms & _fe_syms)
+        sentiment_fear = technical_breakthrough
+        _combo_sym2 = next(iter(_bt_syms & _fe_syms), None) if technical_breakthrough else None
 
         if technical_breakthrough and sentiment_fear:
-            relevant_signals = [s for s in signals if
-                                (s.signal_type == SignalSourceType.TECHNICAL and "突破" in s.message) or
-                                (s.signal_type == SignalSourceType.SENTIMENT and "恐惧" in s.message)]
+            relevant_signals = [s for s in signals if getattr(s, 'symbol', None) == _combo_sym2 and
+                                ((s.signal_type == SignalSourceType.TECHNICAL and "突破" in s.message) or
+                                 (s.signal_type == SignalSourceType.SENTIMENT and "恐惧" in s.message))]
 
             alert = AggregatedAlert(
                 alert_id=f"breakthrough_fear_combo_{timestamp.timestamp()}",
@@ -698,6 +775,7 @@ class SignalAggregator(QObject):
             "recent_signals": len(recent_signals),
             "buy_signals": len([s for s in recent_signals if s.direction == "buy"]),
             "sell_signals": len([s for s in recent_signals if s.direction == "sell"]),
-            "average_score": np.mean([s.score for s in recent_signals]) if recent_signals else 0,
+            "average_score": float(np.mean([s.score for s in recent_signals])) if recent_signals else None,
+            "degraded": not recent_signals,
             "signal_types": list(set(s.signal_type.value for s in recent_signals))
         }

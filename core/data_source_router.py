@@ -23,6 +23,15 @@ from collections import defaultdict, deque
 
 # 导入项目模块
 from .plugin_types import AssetType, DataType
+from .bool_parsing import strict_bool
+
+
+def _plugin_enabled(adapter) -> bool:
+    """enabled 缺失默认启用(现行口径);显式 'false'/0/None/垃圾值禁用。"""
+    _pl = getattr(adapter, 'plugin', adapter)
+    if not hasattr(_pl, 'enabled'):
+        return True
+    return strict_bool(getattr(_pl, 'enabled'), default=False)
 from .data_source_extensions import DataSourcePluginAdapter, HealthCheckResult
 
 
@@ -418,32 +427,57 @@ class DataSourceRouter:
         Returns:
             bool: 注册是否成功
         """
-        _pl = getattr(adapter, 'plugin', adapter)
-        if getattr(_pl, 'enabled', True) is False:
+        # 全校验后提交:域外 priority/weight/禁用/空ID 一律拒绝,不部分注册
+        import math as _math
+        if not isinstance(source_id, str) or not source_id.strip() or adapter is None:
+            logger.warning(f"数据源注册参数无效拒绝: {source_id!r}")
+            return False
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            logger.warning(f"数据源 priority 非整数拒绝: {source_id} {priority!r}")
+            return False
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
+                or not _math.isfinite(weight) or weight < 0:
+            logger.warning(f"数据源 weight 域外拒绝: {source_id} {weight!r}")
+            return False
+        if not _plugin_enabled(adapter):
             logger.warning(f"禁用数据源拒绝注册: {source_id}")
             return False
+        weight = float(weight)
+        _snap = None
         try:
             with self._lock:
                 if source_id in self.data_sources:
                     logger.warning(f"数据源 {source_id} 已存在，将被覆盖")
-
+                # 预构建可能失败的对象(熔断器配置非法等),失败时尚未改任何表
+                _new_breaker = (None if source_id in self.circuit_breakers
+                                else CircuitBreaker(source_id, self.circuit_breaker_config))
+                _new_metrics = (None if source_id in self.metrics
+                                else DataSourceMetrics(weight=weight))
+                _prio_strat = self.routing_strategies.get(RoutingStrategy.PRIORITY) \
+                    or PriorityRoutingStrategy({})
+                _wrr_strat = self.routing_strategies.get(RoutingStrategy.WEIGHTED_ROUND_ROBIN) \
+                    or WeightedRoundRobinRoutingStrategy({})
+                # 快照供异常回滚(假失败不得留部分注册)
+                _snap = (
+                    self.data_sources.get(source_id), source_id in self.data_sources,
+                    self.metrics.get(source_id), source_id in self.metrics,
+                    getattr(self.metrics.get(source_id), 'weight', None),
+                    self.circuit_breakers.get(source_id), source_id in self.circuit_breakers,
+                    dict(_prio_strat.priorities), dict(_wrr_strat.weights),
+                    RoutingStrategy.PRIORITY in self.routing_strategies,
+                    RoutingStrategy.WEIGHTED_ROUND_ROBIN in self.routing_strategies)
                 self.data_sources[source_id] = adapter
-                if source_id in self.metrics:
-                    self.metrics[source_id].weight = weight  # 重注册保留失败历史,防洗白
+                if _new_metrics is not None:
+                    self.metrics[source_id] = _new_metrics
                 else:
-                    self.metrics[source_id] = DataSourceMetrics(weight=weight)
-                # R279 修复：重复注册保留既有熔断器（含 OPEN/HALF_OPEN 状态与失败历史）。
-                # 此前无条件新建 CircuitBreaker 会把已熔断的源重置为 CLOSED，
-                # 插件加载/数据源同步/插件发现等重复注册点都会让熔断状态"切换后失效"。
-                if source_id not in self.circuit_breakers:
-                    self.circuit_breakers[source_id] = CircuitBreaker(source_id, self.circuit_breaker_config)
-
-                if RoutingStrategy.PRIORITY not in self.routing_strategies:
-                    self.routing_strategies[RoutingStrategy.PRIORITY] = PriorityRoutingStrategy({})
-                self.routing_strategies[RoutingStrategy.PRIORITY].priorities[source_id] = priority
-                if RoutingStrategy.WEIGHTED_ROUND_ROBIN not in self.routing_strategies:
-                    self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN] = WeightedRoundRobinRoutingStrategy({})
-                self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN].weights[source_id] = weight
+                    self.metrics[source_id].weight = weight  # 重注册保留失败历史,防洗白
+                # R279:重复注册保留既有熔断器(含OPEN状态与失败历史),不重置洗白
+                if _new_breaker is not None:
+                    self.circuit_breakers[source_id] = _new_breaker
+                self.routing_strategies[RoutingStrategy.PRIORITY] = _prio_strat
+                _prio_strat.priorities[source_id] = priority
+                self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN] = _wrr_strat
+                _wrr_strat.weights[source_id] = weight
 
                 logger.info(f"数据源 {source_id} 注册成功，优先级: {priority}, 权重: {weight}")
 
@@ -454,7 +488,30 @@ class DataSourceRouter:
                 return True
 
         except Exception as e:
-            logger.error(f"注册数据源 {source_id} 失败: {str(e)}")
+            if _snap is not None:
+                try:
+                    with self._lock:
+                        (_old_ad, _had_ad, _old_m, _had_m, _old_w, _old_cb, _had_cb,
+                         _old_prio, _old_wrr, _had_prio, _had_wrr) = _snap
+                        for _d, _had, _old in ((self.data_sources, _had_ad, _old_ad),
+                                               (self.metrics, _had_m, _old_m),
+                                               (self.circuit_breakers, _had_cb, _old_cb)):
+                            if _had:
+                                _d[source_id] = _old
+                            else:
+                                _d.pop(source_id, None)
+                        if _had_m and _old_m is not None:
+                            _old_m.weight = _old_w
+                        for _key, _had, _old_map, _attr in (
+                                (RoutingStrategy.PRIORITY, _had_prio, _old_prio, 'priorities'),
+                                (RoutingStrategy.WEIGHTED_ROUND_ROBIN, _had_wrr, _old_wrr, 'weights')):
+                            if _had:
+                                setattr(self.routing_strategies[_key], _attr, _old_map)
+                            else:
+                                self.routing_strategies.pop(_key, None)
+                except Exception:
+                    pass
+            logger.error(f"注册数据源 {source_id} 失败(已回滚): {str(e)}")
             return False
 
     def unregister_data_source(self, source_id: str) -> bool:
@@ -541,9 +598,7 @@ class DataSourceRouter:
             with self._lock:
                 if source_id not in self.data_sources:
                     return False
-                _pl = getattr(self.data_sources[source_id], 'plugin',
-                              self.data_sources[source_id])
-                if getattr(_pl, 'enabled', True) is False:
+                if not _plugin_enabled(self.data_sources[source_id]):
                     return False
 
                 circuit_breaker = self.circuit_breakers.get(source_id)
@@ -915,8 +970,7 @@ class DataSourceRouter:
             for sid in self.asset_priorities[asset_type]:
                 if sid not in self.data_sources:
                     continue
-                _pl = getattr(self.data_sources[sid], 'plugin', self.data_sources[sid])
-                if getattr(_pl, 'enabled', True) is False:
+                if not _plugin_enabled(self.data_sources[sid]):
                     continue
                 try:
                     if asset_type not in self.data_sources[sid].get_plugin_info().supported_asset_types:
@@ -929,8 +983,7 @@ class DataSourceRouter:
         # 然后检查其他支持该资产类型的数据源
         for source_id, adapter in self.data_sources.items():
             if source_id not in available:
-                _pl = getattr(adapter, 'plugin', adapter)
-                if getattr(_pl, 'enabled', True) is False:
+                if not _plugin_enabled(adapter):
                     continue
                 try:
                     logger.debug(f"正在检查数据源 {source_id} 的插件信息...")

@@ -49,6 +49,7 @@ from core.data_source_extensions import (
     ConnectionInfo,
 )
 from core.plugin_types import PluginType, AssetType, DataType
+from plugins.http_response_cap import response_json_capped
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +87,12 @@ class TencentIntradayProvider:
             if market is None:
                 _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='unknown_market'; return _e
             url = f"{_TENCENT_MINUTE_URL}?code={market}{code}"
-            resp = requests.get(url, timeout=_REQUEST_TIMEOUT)
+            resp = requests.get(url, timeout=_REQUEST_TIMEOUT, stream=True)
+            if resp.status_code >= 400:
+                resp.close()
             resp.raise_for_status()
 
-            payload = resp.json()
+            payload = response_json_capped(resp)  # 流式封顶10MiB
             rows, trade_date = cls._parse_payload(payload, market + code)
             if not rows:
                 logger.warning("腾讯分时响应无数据: %s", symbol)
@@ -109,10 +112,16 @@ class TencentIntradayProvider:
             base_date = trade_date
 
             import math as _math
+            from datetime import timedelta as _td
+            _now = datetime.now()
             records = []
             _dropped = 0
+            _future_dropped = 0
             _amount_estimated = False
             for hhmm, price_raw, vol_raw, amount_raw in rows:
+                if isinstance(price_raw, bool) or isinstance(vol_raw, bool) or isinstance(amount_raw, bool):
+                    _dropped += 1
+                    continue
                 try:
                     ts = datetime.strptime(f"{base_date}{hhmm}", '%Y%m%d%H%M')
                     price = float(price_raw)
@@ -123,6 +132,9 @@ class TencentIntradayProvider:
                 if not (_math.isfinite(price) and price > 0
                         and _math.isfinite(vol) and vol >= 0):
                     _dropped += 1
+                    continue
+                if ts > _now + _td(minutes=2):
+                    _future_dropped += 1  # 未来分钟bar剔除并标partial
                     continue
                 amount = None
                 if amount_raw not in (None, ''):
@@ -144,9 +156,17 @@ class TencentIntradayProvider:
                 _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='no_valid_records'; _e.attrs['degraded']=True; return _e
             df = pd.DataFrame(records)
             df = df.set_index('datetime').sort_index()
-            # 去重: 部分响应含 0930/0931 重复时段或集合竞价重复点, 保留后值
+            # 重复时刻:冲突值计数披露(保留后值),不静默吞
+            _dup_mask = df.index.duplicated(keep=False)
+            _dup_conflicts = 0
+            if _dup_mask.any():
+                for _ts_dup, _grp in df[_dup_mask].groupby(level=0):
+                    if _grp.drop_duplicates().shape[0] > 1:
+                        _dup_conflicts += 1
             df = df[~df.index.duplicated(keep='last')]
             # 实测腾讯 vol/amount 为累计值 → 转为每分钟增量 (非累计序列原样保留)
+            _vol_converted = cls._is_cumulative(df['vol'].tolist()) if not df.empty else False
+            _amt_converted = cls._is_cumulative(df['amount'].tolist()) if not df.empty else False
             if not df.empty:
                 df['vol'] = cls._cumulative_to_delta(df['vol'].tolist())
                 df['amount'] = cls._cumulative_to_delta(df['amount'].tolist())
@@ -166,6 +186,10 @@ class TencentIntradayProvider:
                 afternoon = ((hour == 13) & (minute >= 1)) | (hour == 14) | \
                     ((hour == 15) & (minute == 0))
                 df = df[morning | afternoon]
+            if df.empty:
+                _e = pd.DataFrame(columns=['price', 'vol', 'amount'], index=pd.DatetimeIndex([]))
+                _e.attrs.update(error='no_standard_minutes', degraded=True, trade_date=base_date)
+                return _e
             # R295-VWAP V-02: 昨收精确化 —— 解析行情 qt 字段 [4] 昨收并挂载到
             # df.attrs, 供上层 _convert_intraday_to_kline 透传 prev_close 列
             # (渲染侧昨收参考线优先读此值, 不再退化为分时首价近似)。
@@ -178,6 +202,18 @@ class TencentIntradayProvider:
             if base_date != _today:
                 df.attrs['stale'] = True
                 df.attrs['as_of'] = base_date
+            df.attrs['volume_cumulative_converted'] = bool(_vol_converted)
+            df.attrs['amount_cumulative_converted'] = bool(_amt_converted)
+            df.attrs['volume_semantics'] = ('cumulative_converted' if _vol_converted
+                                            else 'incremental_assumed')
+            if _future_dropped:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = True
+                df.attrs['future_rows_dropped'] = _future_dropped
+            if _dup_conflicts:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = True
+                df.attrs['duplicate_conflicts'] = _dup_conflicts
             if _dropped:
                 df.attrs['partial'] = True
                 df.attrs['degraded'] = True
@@ -195,6 +231,12 @@ class TencentIntradayProvider:
     # ------------------------------------------------------------------
     # 内部工具
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_cumulative(series: list) -> bool:
+        return (len(series) >= 2
+                and all(b >= a - 1e-9 for a, b in zip(series, series[1:]))
+                and series[-1] > series[0])
+
     @staticmethod
     def _cumulative_to_delta(series: list) -> list:
         """累计值序列 → 每分钟增量; 非单调 (非累计) 序列原样返回
@@ -242,7 +284,8 @@ class TencentIntradayProvider:
           - ["0931", "10.00", "1000", "10000"] (list)
         """
         try:
-            if not isinstance(payload, dict) or payload.get('code') not in (0, '0'):
+            _code = payload.get('code') if isinstance(payload, dict) else None
+            if not isinstance(payload, dict) or not ((type(_code) is int and _code == 0) or _code == '0'):
                 return [], None
             node = payload['data'][code]['data']
             trade_date = node.get('date')
@@ -369,19 +412,42 @@ class TencentStockPlugin(IDataSourcePlugin):
         try:
             resp = requests.get(_TENCENT_MINUTE_URL,
                                 params={"code": "sh600519"},
-                                timeout=_REQUEST_TIMEOUT)
+                                timeout=_REQUEST_TIMEOUT, stream=True)
             ok = resp.status_code == 200
+            if not ok:
+                resp.close()
+            _age_days = None; _biz_age = None; _td = None
             if ok:
                 try:
-                    _payload = resp.json()
+                    _payload = response_json_capped(resp)  # 流式封顶10MiB
                     _rows, _td = TencentIntradayProvider._parse_payload(_payload, 'sh600519')
-                    ok = bool(_rows) and bool(_td) and _td <= datetime.now().strftime('%Y%m%d')
+                    ok = bool(_rows) and bool(_td)
+                    if ok:
+                        # 交易日年龄上限:周末+长假窗口内健康,超龄旧数据不冒充健康
+                        from datetime import timedelta as _tdelta
+                        _trade_dt = datetime.strptime(_td, '%Y%m%d').date()
+                        _today = datetime.now().date()
+                        _age_days = (_today - _trade_dt).days
+                        if _age_days < 0 or _age_days > 14:
+                            ok = False
+                            _biz_age = None  # 超14天窗口已判超龄,不逐日数工作日
+                        else:
+                            _biz_age = sum(
+                                1 for _i in range(1, _age_days + 1)
+                                if (_trade_dt + _tdelta(days=_i)).weekday() < 5)
+                            ok = _biz_age <= 7 and _age_days <= 14
                 except Exception:
                     ok = False
             self._last_health_ok = ok; self._last_health_time = datetime.now()
+            _msg = ("腾讯行情接口可达且数据新鲜" if ok else
+                    f"腾讯行情接口异常/数据超龄 HTTP {resp.status_code} "
+                    f"trade_date={_td} age_days={_age_days} business_age={_biz_age}")
             return HealthCheckResult(
                 is_healthy=ok,
-                message="腾讯行情接口可达且有数据" if ok else f"腾讯行情接口异常 HTTP {resp.status_code}/空数据",
+                message=_msg,
+                extra_info={'trade_date': _td, 'age_days': _age_days,
+                            'business_age_days': _biz_age,
+                            'degraded': not ok, 'stale': bool(_age_days is not None and not ok)},
             )
         except Exception as e:
             self._last_health_ok = False; self._last_health_time = datetime.now()

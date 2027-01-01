@@ -67,6 +67,43 @@ def _json_safe(o):
     if isinstance(o, (list, tuple)): return [_json_safe(v) for v in o]
     return o
 
+
+def _as_utc(ts):
+    """解析为 tz-aware UTC Timestamp;naive 视为服务器本地时间。
+
+    tz-aware 输入与 naive now 直接比较会 TypeError 被误判坏数据(503),
+    统一转 UTC 后比较;日历年龄再转回本地日期算。
+    """
+    _t = pd.to_datetime(ts)
+    if pd.isna(_t):
+        return _t
+    if getattr(_t, 'tzinfo', None) is None:
+        _t = _t.tz_localize(datetime.now().astimezone().tzinfo)
+    return _t.tz_convert('UTC')
+
+
+def _local_date(ts_utc):
+    return ts_utc.tz_convert(datetime.now().astimezone().tzinfo).normalize()
+
+
+def _series_as_utc(s):
+    """Series 版:混合偏移/naive 统一 UTC aware;naive 按本地时间解释。"""
+    _t = pd.to_datetime(s, errors='coerce', utc=True)
+    # utc=True 把 naive 当 UTC;naive 原值实为本地时间,需回偏一个本地偏移。
+    # 仅当原列无任何 tz 标记时整体回偏(纯日期列回偏后本地日期不变)。
+    try:
+        _has_tz = any(getattr(v, 'tzinfo', None) is not None or
+                      (isinstance(v, str) and (v.rstrip().endswith('Z') or
+                       any(c in v[10:] for c in '+-') if len(v) > 10 else False))
+                      for v in s)
+    except Exception:
+        _has_tz = True
+    if not _has_tz:
+        _off = datetime.now().astimezone().utcoffset()
+        if _off:
+            _t = _t - _off
+    return _t
+
 def _api_num(params, key, default=None, lo=None, hi=None, lo_exclusive=False):
     """API数值参数先验:bool/字符串/非有限/越界一律400,不进引擎变500/假success"""
     v = params.get(key, default)
@@ -94,7 +131,10 @@ class _LazyDataManager:
                         _LazyDataManager._init_error = None
                     except Exception as e:
                         _LazyDataManager._init_error = str(e)
-                        raise
+                        # 依赖初始化失败明确 503,不返 None/裸异常让后续 500
+                        raise HTTPException(
+                            status_code=503,
+                            detail="数据管理器初始化失败,服务暂不可用") from e
         return _LazyDataManager._real
     def __getattr__(self, name):
         return getattr(self._get(), name)
@@ -222,7 +262,7 @@ _rate_limit_lock = threading.Lock()
 
 
 def rate_limit_check(client_ip: str, max_requests: int = 60, window: int = 60) -> bool:
-    now = time.time()
+    now = time.monotonic()  # 墙钟跳变(NTP/改时)不得清空或锁死限流窗
     with _rate_limit_lock:
         if len(_rate_limit_store) > 10000:  # bound memory under IP churn
             for ip in [k for k, v in _rate_limit_store.items()
@@ -289,7 +329,10 @@ else:
 
 
 from core.api_tenancy import TenantStore, hash_key as _hash_key
-_tenants = TenantStore(db_path=os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))
+from core.paths import resolve_data_path as _resolve_data_path
+# db_path 走配置且相对路径锚定数据根绝对解析,不随 cwd 漂移分叉两份库
+_tenants = TenantStore(db_path=str(_resolve_data_path(
+    os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))))
 _plan = os.environ.get("HIKYUU_PLAN", "free")
 # legacy 密钥默认非管理员、正常计量; 管理员须显式 HIKYUU_LEGACY_ADMIN=1
 _legacy_admin = os.environ.get("HIKYUU_LEGACY_ADMIN", "").strip().lower() in ("1", "true", "yes")
@@ -372,20 +415,60 @@ def get_stock_list(limit: int = 500, offset: int = 0, response: Response = None)
     返回：
         List[Dict]，每个dict包含code、name、market等字段
     """
-    limit=max(1,min(int(limit),5000)); offset=max(0,int(offset))
+    if isinstance(limit,bool) or not isinstance(limit,int) or not (1<=limit<=5000):
+        raise HTTPException(status_code=400, detail="limit须1..5000整数(limit=0不钳制冒充)")
+    if isinstance(offset,bool) or not isinstance(offset,int) or offset<0:
+        raise HTTPException(status_code=400, detail="offset须非负整数")
     df = data_manager.get_stock_list()
     if df is None:
         raise HTTPException(status_code=503, detail={"error": "股票列表数据源不可用"})
     attrs = getattr(df, 'attrs', {}) or {}
     if attrs.get('error'):
         raise HTTPException(status_code=503, detail={"error": str(attrs['error'])})
+    # 身份互核/重复/市场/新鲜度:坏列表不交付
+    if df is not None and not df.empty:
+        _idcs=[c for c in ('code','symbol','stock_code','ts_code') if c in df.columns]
+        if not _idcs:
+            raise HTTPException(status_code=503, detail="股票列表身份不可证")
+        from core.symbol_identity import identity_conflict as _icf, a_share_market_code as _amc
+        _keys=[]
+        for _i in range(len(df)):
+            _vals=[df[c].iloc[_i] for c in _idcs]
+            if any(v is None or str(v).strip().lower() in ('','nan','none','nat') for v in _vals) or _icf(_vals):
+                raise HTTPException(status_code=503, detail="股票列表身份冲突/空身份")
+            _mkt,_bare=_amc(_vals[0])
+            _keys.append(f"{_bare}.{_mkt}" if _mkt else str(_vals[0]).strip().upper())
+            if 'market' in df.columns:
+                _mv=str(df['market'].iloc[_i]).strip()
+                _alias={'SH':'SH','SSE':'SH','上海':'SH','上交所':'SH','SZ':'SZ','SZSE':'SZ','深圳':'SZ','深交所':'SZ','BJ':'BJ','BSE':'BJ','北京':'BJ','北交所':'BJ','A股':_mkt}
+                _mm=_alias.get(_mv.upper()) or _alias.get(_mv)
+                if _mkt and _mm != _mkt:
+                    raise HTTPException(status_code=503, detail="股票列表market与代码段不一致")
+        if len(set(_keys)) != len(_keys):
+            raise HTTPException(status_code=503, detail="股票列表重复标的")
+    _asof = attrs.get('as_of') or attrs.get('fetched_at') or attrs.get('update_time')
+    _stale_list = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(attrs.get('stale'))
+    if _asof:
+        try:
+            _ao=_as_utc(_asof)
+            if pd.isna(_ao) or _ao > pd.Timestamp.now(tz='UTC')+pd.Timedelta(days=1):
+                raise HTTPException(status_code=503, detail="股票列表as_of非法/未来")
+            if (pd.Timestamp.now().normalize()-_local_date(_ao).tz_localize(None)).days > 7:
+                _stale_list=True
+        except HTTPException: raise
+        except Exception:
+            raise HTTPException(status_code=503, detail="股票列表as_of不可解析")
+    else:
+        _stale_list=True  # 无as_of不可证新鲜,披露degraded
     total = len(df) if df is not None else 0
     if response is not None:
         response.headers['X-Total-Count'] = str(total)
         response.headers['X-Truncated'] = 'true' if offset + limit < total else 'false'
         _sb=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool
-        if _sb(attrs.get('degraded')) or _sb(attrs.get('partial')):
+        if _sb(attrs.get('degraded')) or _sb(attrs.get('partial')) or _stale_list:
             response.headers['X-Degraded'] = 'true'
+        if _stale_list:
+            response.headers['X-Stale'] = 'true'
         if attrs.get('markets_missing'):
             response.headers['X-Markets-Missing'] = ','.join(map(str, attrs['markets_missing']))
     if df is not None and df.empty and response is not None:
@@ -731,6 +814,12 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
         stock_code = params.get('stock_code', '')
         if not isinstance(stock_code, str) or not stock_code.strip():
             raise HTTPException(status_code=400, detail="stock_code 须非空字符串")
+        # 身份校验后才拼查询:非法/市场冲突 422,规范为 CODE.MKT 防串号
+        from core.symbol_identity import a_share_market_code as _amc_analyze
+        _mkt_a, _bare_a = _amc_analyze(stock_code)
+        if _mkt_a is None:
+            raise HTTPException(status_code=422, detail="stock_code 身份非法")
+        stock_code = f"{_bare_a}.{_mkt_a}"
 
         analysis_type = params.get('analysis_type', 'comprehensive')
         if analysis_type not in ('comprehensive', 'technical'):
@@ -775,7 +864,8 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
         # 不得用 or 取第一个遮盖其余冲突字段
         _id_bad = any(
             (not isinstance(result.get(_k), str) or not result.get(_k).strip()
-             or result.get(_k).strip().upper() != str(stock_code).strip().upper())
+             or __import__('core.symbol_identity', fromlist=['identity_conflict']).identity_conflict(
+                 [result.get(_k), stock_code]))
             for _k in ("stock_code", "symbol", "code") if _k in result)
         if (_id_bad
                 or ("data_available" in result and not _sb(result.get("data_available"), default=True))
@@ -2656,23 +2746,39 @@ def get_sector_fund_flow_ranking(
                 if len(_fwd) != len(_ids) or len(_rev) != len(_ovals):
                     raise HTTPException(status_code=503, detail='板块排行多身份列冲突')
             for _nc in df.columns:
-                if _nc in ('main_net_inflow','super_large_inflow','large_inflow','medium_inflow','small_inflow','change_pct','turnover_rate'):
+                if _nc in ('main_net_inflow','super_large_inflow','large_inflow','medium_inflow','small_inflow','change_pct','turnover_rate','avg_change_pct','total_turnover','super_large_net_inflow','large_net_inflow','medium_net_inflow','small_net_inflow','main_net_inflow_ratio','change_percent','amount','volume'):
                     if df[_nc].dtype == bool or any(isinstance(v, bool) for v in df[_nc]):
                         raise HTTPException(status_code=503, detail='板块排行数值bool非法')
                     _vals = pd.to_numeric(df[_nc], errors='coerce')
                     if _vals.isna().any() or not np.isfinite(_vals.astype(float)).all():
                         raise HTTPException(status_code=503, detail='板块排行数值非有限')
+            if sort_by not in df.columns:
+                raise HTTPException(status_code=503, detail='板块排行排序字段缺失不可证')
+            _sv=pd.to_numeric(df[sort_by],errors='coerce')
+            if _sv.isna().any() or not np.isfinite(_sv.astype(float)).all():
+                raise HTTPException(status_code=503, detail='板块排行排序字段非有限')
+            if len(_sv)>1 and bool((_sv.diff().iloc[1:]>1e-9).any()):
+                raise HTTPException(status_code=503, detail='板块排行未按排序字段降序')
             _asof = df.attrs.get('as_of')
             _stale = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('stale'))
+            _as_of_age_days = None
+            _as_of_business_age_days = None
             if not _asof:
                 _stale = True  # 无as_of不可证新鲜,按stale/degraded披露
             if _asof:
                 try:
-                    _ao = pd.to_datetime(_asof)
-                    if pd.isna(_ao) or _ao > pd.Timestamp.now() + pd.Timedelta(days=1):
+                    _ao = _as_utc(_asof)
+                    if pd.isna(_ao) or _ao > pd.Timestamp.now(tz='UTC') + pd.Timedelta(seconds=300):
                         raise HTTPException(status_code=503, detail='板块排行 as_of 非法/未来')
-                    _win = {'today':0,'3d':3,'5d':5,'7d':7,'10d':10,'30d':30}[date_range]
-                    if (pd.Timestamp.now().normalize() - _ao.normalize()).days > _win + 7:
+                    # as_of 是数据截止日,新鲜度与聚合窗口无关:容忍上一交易日
+                    # (周末口径:周五数据周一仍 fresh),超过 1 个工作日即 stale。
+                    # 此前 today 窗口+7 天,7 天前数据仍报 fresh。
+                    _today_d = pd.Timestamp.now().normalize()
+                    _ao_d = _local_date(_ao).tz_localize(None)
+                    _as_of_age_days = int((_today_d - _ao_d).days)
+                    _as_of_business_age_days = int(np.busday_count(
+                        _ao_d.date(), _today_d.date())) if _as_of_age_days > 0 else 0
+                    if _as_of_business_age_days > 1:
                         _stale = True
                 except HTTPException:
                     raise
@@ -2685,7 +2791,7 @@ def get_sector_fund_flow_ranking(
                 "data": result,
                 "count": len(result),
                 "total": len(df), "truncated": _trunc, "partial": _trunc,
-                "degraded": _trunc or _stale or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('degraded')) or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('partial')), "stale": _stale, "as_of": _asof, "params": {"date_range": date_range, "sort_by": sort_by}
+                "degraded": _trunc or _stale or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('degraded')) or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('partial')), "stale": _stale, "as_of": _asof, "as_of_age_days": _as_of_age_days, "as_of_business_age_days": _as_of_business_age_days, "params": {"date_range": date_range, "sort_by": sort_by}
             }
         else:
             return {
@@ -2713,21 +2819,35 @@ def _validate_sector_rows(df, *, period=None, date=None):
     for _dc in _dcs:
         if any(isinstance(_v, bool) for _v in df[_dc]):
             raise HTTPException(status_code=503, detail='板块日期bool非法')
-        _t = pd.to_datetime(df[_dc], errors='coerce')
-        if _t.isna().any() or (_t > pd.Timestamp.now() + pd.Timedelta(days=1)).any():
+        _t = _series_as_utc(df[_dc])
+        if _t.isna().any() or (_t > pd.Timestamp.now(tz='UTC') + pd.Timedelta(days=1)).any():
             raise HTTPException(status_code=503, detail='板块数据日期非法/未来')
         _parsed[_dc] = _t
     _times = _parsed[_dcs[0]]
+    _local_tz = datetime.now().astimezone().tzinfo
     for _dc in _dcs[1:]:
-        # 日期型列与时间型列按日互核;同精度列须逐行相等
         _a, _b = _times, _parsed[_dc]
-        if not ((_a == _b) | (_a.dt.normalize() == _b.dt.normalize())).all():
+        # 同精度(两列都有非零时刻)须逐行相等;一列纯日期才按日互核
+        _a_timed = bool(((_a.dt.tz_convert(_local_tz).dt.hour != 0) |
+                         (_a.dt.tz_convert(_local_tz).dt.minute != 0) |
+                         (_a.dt.tz_convert(_local_tz).dt.second != 0)).any())
+        _b_timed = bool(((_b.dt.tz_convert(_local_tz).dt.hour != 0) |
+                         (_b.dt.tz_convert(_local_tz).dt.minute != 0) |
+                         (_b.dt.tz_convert(_local_tz).dt.second != 0)).any())
+        if _a_timed and _b_timed:
+            if not (_a == _b).all():
+                raise HTTPException(status_code=503, detail='板块多日期列冲突')
+        elif not ((_a.dt.tz_convert(_local_tz).dt.normalize() ==
+                   _b.dt.tz_convert(_local_tz).dt.normalize())).all():
             raise HTTPException(status_code=503, detail='板块多日期列冲突')
     if _times.duplicated().any():
         raise HTTPException(status_code=503, detail='板块数据日期重复')
-    if period is not None and (_times < pd.Timestamp.now().normalize() - pd.Timedelta(days=int(period)+7)).any():
+    if len(_times) > 1 and not _times.is_monotonic_increasing:
+        # tail(500) 取最新前提是升序;乱序/降序会把旧数据当最新交付
+        raise HTTPException(status_code=503, detail='板块数据日期非单调升序')
+    if period is not None and (_times < pd.Timestamp.now(tz='UTC').normalize() - pd.Timedelta(days=int(period)+7)).any():
         raise HTTPException(status_code=503, detail='板块趋势日期超出请求窗口')
-    if date is not None and (_times.dt.normalize() != pd.Timestamp(date).normalize()).any():
+    if date is not None and (_times.dt.tz_convert(_local_tz).dt.normalize().dt.tz_localize(None) != pd.Timestamp(date).normalize()).any():
         raise HTTPException(status_code=503, detail='板块分时日期与请求不一致')
     for _nc in df.columns:
         if _nc in ('main_net_inflow','super_large_inflow','large_inflow','medium_inflow','small_inflow','change_pct','turnover_rate','net_inflow','inflow','outflow','super_large_net_inflow','large_net_inflow','medium_net_inflow','small_net_inflow','main_net_inflow_ratio','change_percent','amount','volume'):
@@ -2779,6 +2899,9 @@ def get_sector_historical_trend(
             if not _seen_id:
                 raise HTTPException(status_code=503, detail='板块数据身份不可证')
             _validate_sector_rows(df, period=period)
+            _dc_t=next(c for c in ('date','datetime','time','timestamp','trade_date','as_of') if c in df.columns)
+            _latest=_series_as_utc(df[_dc_t]).max()
+            _trend_stale=(pd.Timestamp.now().normalize()-_local_date(_latest).tz_localize(None)).days>7
             result = df.tail(500).to_dict(orient="records")
             _part = len(df) > 500 or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('partial'))
             return {
@@ -2786,7 +2909,7 @@ def get_sector_historical_trend(
                 "data": result,
                 "count": len(result),
                 "total": len(df), "truncated": len(df) > 500, "partial": _part,
-                "degraded": len(df) > 500 or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('degraded')) or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('partial')), "stale": __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('stale')), "as_of": df.attrs.get('as_of'), "params": {"sector_id": sector_id, "period": period}
+                "degraded": _trend_stale or len(df) > 500 or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('degraded')) or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('partial')), "stale": _trend_stale or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(df.attrs.get('stale')), "as_of": df.attrs.get('as_of') or str(_latest.date()), "params": {"sector_id": sector_id, "period": period}
             }
         else:
             return {
@@ -2945,7 +3068,7 @@ def import_sector_historical_data(params: Dict[str, Any]):
         _fc_ok = isinstance(_fc, int) and not isinstance(_fc, bool) and _fc >= 0
         _ist = str(import_result.get('status') or '').strip().lower() if isinstance(import_result, dict) else ''
         if isinstance(import_result, dict) and _sb(import_result.get('success', False)) and _ist not in ('failed','error','cancelled') and _fc_ok and isinstance(import_result.get('processed_count'),int) and not isinstance(import_result.get('processed_count'),bool) and import_result.get('processed_count')>=0:
-            _partial = _ist == 'partial' or _fc > 0 or import_result.get('processed_count') == 0
+            _partial = (_ist not in ('', 'completed', 'success', 'ok')) or _fc > 0 or import_result.get('processed_count') == 0
             return {
                 "status": "partial" if _partial else "success",
                 "degraded": _sb(import_result.get('degraded')) or _partial,
@@ -3041,9 +3164,57 @@ def get_sector_service_status():
 # 混合推荐API
 # ===========================================
 
+def _hybrid_bad_reason(result, stock_codes=None):
+    """推荐身份/重复/分数/未来时间校验;坏推荐整批拒绝不500不交付。"""
+    import math as _m
+    if not isinstance(result, dict):
+        return 'result_not_dict'
+    _recs=result.get('recommendations')
+    if _recs is None:
+        return None
+    if not isinstance(_recs,(list,tuple)):
+        return 'recommendations_not_list'
+    _seen=set()
+    for _r in _recs:
+        if not isinstance(_r,dict):
+            return 'recommendation_not_dict'
+        _vals=[_r.get(k) for k in ('stock_code','code','symbol','ts_code') if _r.get(k) is not None]
+        if not _vals or any(not isinstance(v,str) or not v.strip() for v in _vals):
+            return 'recommendation_identity_missing'
+        from core.symbol_identity import identity_conflict as _icf, symbols_match as _sm
+        if _icf(_vals):
+            return 'recommendation_identity_conflict'
+        _key=str(_vals[0]).strip().upper()
+        # 规范键:裸码+市场
+        from core.symbol_identity import a_share_market_code as _amc
+        _mkt,_bare=_amc(_vals[0]); _key=f"{_bare}.{_mkt}" if _mkt else _key
+        if _key in _seen:
+            return 'recommendation_duplicate'
+        _seen.add(_key)
+        if stock_codes and not any(_sm(_vals[0],c) for c in stock_codes):
+            return 'recommendation_not_requested'
+        for _sk in ('score','agreement_score','confidence'):
+            if _sk in _r and _r[_sk] is not None:
+                _v=_r[_sk]
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)) or not (0<=float(_v)<=1):
+                    return f'recommendation_bad_{_sk}'
+        for _tk in ('timestamp','created_at','generated_at','as_of','date'):
+            if _r.get(_tk) is not None:
+                try:
+                    _t=_as_utc(_r[_tk])
+                    if pd.isna(_t) or _t>pd.Timestamp.now(tz='UTC')+pd.Timedelta(days=1):
+                        return 'recommendation_future_time'
+                except Exception:
+                    return 'recommendation_bad_time'
+    return None
+
 def _hybrid_status(result):
     """内层degraded/errors/空推荐不得被外层ok遮盖。"""
     _sb = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool
+    if not isinstance(result,dict):
+        return 'error'
+    if _hybrid_bad_reason(result):
+        return 'error'
     _recs = result.get('recommendations')
     _st = str(result.get('status') or ('ok' if _recs else 'empty')).strip().lower()
     if _st not in ('ok', 'success', 'partial', 'degraded', 'empty', 'error'):
@@ -3144,6 +3315,9 @@ async def get_hybrid_recommendation(params: Dict[str, Any], request: Request):
     result = await engine.get_recommendation_by_request_id(request_id, timeout=30, owner_id=_owner_id(request))
     
     if result:
+        _bad=_hybrid_bad_reason(result, stock_codes or None)
+        if _bad:
+            raise HTTPException(status_code=503, detail={'status':'error','request_id':request_id,'errors':[_bad]})
         _st = _hybrid_status(result)
         if _st in ('partial','degraded','empty'):
             result = {**result, 'degraded': True}

@@ -39,35 +39,73 @@ from plugins.plugin_interface import PluginLifecycle
 
 logger = logger.bind(module=__name__)
 
-# --- HTTP CONNECT 隧道支持（2026-12-26 端到端实测修复）---
+# --- HTTP CONNECT 隧道支持（2026-12-26 端到端实测;作用域收窄修复）---
 # 直连 TCP 7709 在受限网络/VM 里会被 RST；若环境有 https_proxy，
-# 对通达信端口走 CONNECT 隧道。无代理环境零影响；TDX_NO_PROXY=1 可关。
+# 仅 pytdx 自己的 socket 子类对通达信端口走 CONNECT 隧道。
+# 不再全局 monkey-patch socket.socket.connect(会波及全进程所有连接,
+# 且 AF_UNIX/IPv6 地址解包崩溃)。无代理环境零影响；TDX_NO_PROXY=1 可关。
 import os as _os
-if _os.environ.get("TDX_NO_PROXY") != "1":
-    _proxy_url = _os.environ.get("TDX_HTTP_PROXY") or _os.environ.get("https_proxy") or _os.environ.get("HTTPS_PROXY")
-    if _proxy_url and not getattr(socket.socket.connect, "_tdx_tunnel", False):
-        from urllib.parse import urlparse as _urlparse
-        _p = _urlparse(_proxy_url)
-        if _p.hostname and _p.port:
-            _orig_connect = socket.socket.connect
-            def _tdx_tunnel_connect(self, address, _orig=_orig_connect, _ph=_p.hostname, _pp=_p.port):
-                ip, port = address
-                if port not in (7709, 7727, 7711):
-                    return _orig(self, address)
-                _orig(self, (_ph, _pp))
-                self.sendall(f"CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n".encode())
-                buf = b""
-                while b"\r\n\r\n" not in buf:
-                    chunk = self.recv(4096)
-                    if not chunk:
-                        raise ConnectionError("proxy closed during CONNECT")
-                    buf += chunk
-                if b" 200 " not in buf.split(b"\r\n")[0]:
-                    raise ConnectionError(f"proxy CONNECT rejected: {buf[:120]!r}")
-                return None
-            _tdx_tunnel_connect._tdx_tunnel = True
-            socket.socket.connect = _tdx_tunnel_connect
-            logger.info("通达信插件: 已启用 HTTP CONNECT 隧道 (7709/7727/7711)")
+_TDX_PORTS = (7709, 7727, 7711)
+_TDX_HEADER_MAX = 64 * 1024
+
+
+def _tdx_proxy_addr():
+    if _os.environ.get("TDX_NO_PROXY") == "1":
+        return None
+    url = (_os.environ.get("TDX_HTTP_PROXY") or _os.environ.get("https_proxy")
+           or _os.environ.get("HTTPS_PROXY"))
+    if not url:
+        return None
+    from urllib.parse import urlparse as _urlparse
+    parsed = _urlparse(url)
+    if parsed.hostname and parsed.port:
+        return parsed.hostname, parsed.port
+    return None
+
+
+def _tdx_tunnel_handshake(sock, host, port, orig_connect):
+    """对已建 socket 做 CONNECT 握手,返回头后剩余字节(不得丢弃)。
+
+    状态行严格解析 HTTP/1.x 200;响应头封顶 64KiB 防无界 recv。
+    """
+    proxy = _tdx_proxy_addr()
+    if proxy is None:
+        orig_connect(sock, (host, port))
+        return b""
+    orig_connect(sock, proxy)
+    authority = f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
+    sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > _TDX_HEADER_MAX:
+            raise ConnectionError("proxy CONNECT response header too large")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("proxy closed during CONNECT")
+        buf += chunk
+    head, _, leftover = buf.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    parts = status_line.split(" ", 2)
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or parts[1] != "200":
+        raise ConnectionError(f"proxy CONNECT rejected: {status_line[:120]!r}")
+    return leftover
+
+
+def _tdx_connect_ex(server, timeout):
+    """通达信服务器探活:有代理走隧道握手,无代理直连 connect_ex。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        if _tdx_proxy_addr() is None:
+            return sock.connect_ex(server)
+        host, port = server
+        _tdx_tunnel_handshake(sock, host, port, socket.socket.connect)
+        return 0
+    except OSError:
+        return 1
+    finally:
+        sock.close()
+
 
 # 检查pytdx库
 try:
@@ -76,6 +114,61 @@ try:
     from pytdx.crawler.history_financial_crawler import HistoryFinancialListCrawler
     PYTDX_AVAILABLE = True
     logger.info("pytdx 数据源可用")
+    # 隧道只装进 pytdx 的 socket 子类,不动全局 socket.socket.connect
+    try:
+        import pytdx.base_socket_client as _bsc
+        if not getattr(_bsc.TrafficStatSocket, "_tdx_tunnel", False):
+            _BaseTraffic = _bsc.TrafficStatSocket
+
+            class _TdxTunnelSocket(_BaseTraffic):
+                _tdx_tunnel = True
+
+                def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+                    # pytdx 原 __init__ 用 super(TrafficStatSocket, self) 显式类名,
+                    # 模块全局被替换后会递归;直接走 socket.__init__ 并补统计字段
+                    socket.socket.__init__(self, family, type, proto, fileno)
+                    self.send_pkg_num = 0
+                    self.recv_pkg_num = 0
+                    self.send_pkg_bytes = 0
+                    self.recv_pkg_bytes = 0
+                    self.first_pkg_send_time = None
+                    self.last_api_send_bytes = 0
+                    self.last_api_recv_bytes = 0
+                    self._tdx_leftover = b""
+
+                def connect(self, address):
+                    self._tdx_leftover = b""
+                    # 地址族/形态校验:非 IP 或非通达信端口原样直连,不崩
+                    if (self.family not in (socket.AF_INET, socket.AF_INET6)
+                            or not isinstance(address, tuple) or len(address) < 2
+                            or address[1] not in _TDX_PORTS
+                            or _tdx_proxy_addr() is None):
+                        return super().connect(address)
+                    self._tdx_leftover = _tdx_tunnel_handshake(
+                        self, address[0], address[1], socket.socket.connect)
+                    return None
+
+                def recv(self, bufsize, flags=0):
+                    leftover = getattr(self, "_tdx_leftover", b"")
+                    if leftover and not flags:
+                        self._tdx_leftover = leftover[bufsize:]
+                        return leftover[:bufsize]
+                    return super().recv(bufsize, flags)
+
+                def recv_into(self, buffer, nbytes=0, flags=0):
+                    leftover = getattr(self, "_tdx_leftover", b"")
+                    if leftover and not flags:
+                        take = min(len(buffer), nbytes or len(buffer), len(leftover))
+                        buffer[:take] = leftover[:take]
+                        self._tdx_leftover = leftover[take:]
+                        return take
+                    return super().recv_into(buffer, nbytes, flags)
+
+            _bsc.TrafficStatSocket = _TdxTunnelSocket
+            if _tdx_proxy_addr() is not None:
+                logger.info("通达信插件: 已启用 HTTP CONNECT 隧道 (7709/7727/7711, 仅pytdx)")
+    except Exception as _e:
+        logger.warning(f"通达信隧道子类安装失败,直连模式: {_e}")
     # --- SetupCmd3 毒化握手修复（2026-12-26 实测）---
     # pytdx 默认 setup() 发送 SetupCmd1/2/3；其中 Cmd3(0x1899 伪登录)
     # 自 2026-09 起被通达信服务器降级：发送后 bars/quotes/list 全部返回空，
@@ -284,10 +377,7 @@ class ConnectionPool:
         """
         try:
             start_time = time.time()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(3)
-            result = sock.connect_ex(server)
-            sock.close()
+            result = _tdx_connect_ex(server, 3)
 
             if result != 0:
                 return {
@@ -1400,10 +1490,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """
         try:
             start_time = time.time()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(3)  # 3秒超时
-            result = sock.connect_ex(server)
-            sock.close()
+            result = _tdx_connect_ex(server, 3)
 
             if result == 0:
                 response_time = time.time() - start_time
@@ -1825,10 +1912,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """测试服务器质量 - 优化版本"""
         try:
             start_time = time.time()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(1.5)  # 从3秒减少到1.5秒，提高响应速度
-            result = sock.connect_ex(server)
-            sock.close()
+            result = _tdx_connect_ex(server, 1.5)
 
             response_time = time.time() - start_time
 

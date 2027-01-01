@@ -64,7 +64,8 @@ class DuckDBConfigTestThread(QThread):
             workload_type = getattr(WorkloadType, self.profile.workload_type, WorkloadType.OLAP)
             success = optimizer.optimize_for_workload(workload_type)
 
-            if not success:
+            from core.bool_parsing import receipt_ok as _rok0
+            if not _rok0(success):
                 self.test_failed.emit("配置应用失败")
                 return
 
@@ -864,7 +865,7 @@ class DuckDBConfigDialog(BaseDialog):
             # 保存到数据库
             success = self.config_manager.update_profile(self.current_profile, "ui_user")
 
-            if success:
+            if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(success):
                 QMessageBox.information(self, "成功", "配置保存成功")
                 self.save_btn.setEnabled(False)
                 self.load_profiles()  # 刷新列表
@@ -887,6 +888,8 @@ class DuckDBConfigDialog(BaseDialog):
             )
 
             profile_id = self.config_manager.create_profile(new_profile)
+            if isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0:
+                raise ValueError(f'创建配置回执ID非法: {profile_id!r}')
             new_profile.id = profile_id
 
             QMessageBox.information(self, "成功", "新配置创建成功")
@@ -921,6 +924,8 @@ class DuckDBConfigDialog(BaseDialog):
             cloned_profile.updated_at = None
 
             profile_id = self.config_manager.create_profile(cloned_profile)
+            if isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0:
+                raise ValueError(f'克隆配置回执ID非法: {profile_id!r}')
             cloned_profile.id = profile_id
 
             QMessageBox.information(self, "成功", "配置克隆成功")
@@ -950,7 +955,7 @@ class DuckDBConfigDialog(BaseDialog):
             try:
                 success = self.config_manager.delete_profile(self.current_profile.id, "ui_user")
 
-                if success:
+                if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(success):
                     QMessageBox.information(self, "成功", "配置删除成功")
                     self.load_profiles()
                     self.current_profile = None
@@ -993,7 +998,7 @@ class DuckDBConfigDialog(BaseDialog):
         try:
             success = self.config_manager.activate_profile(self.current_profile.id, "ui_user")
 
-            if success:
+            if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(success):
                 QMessageBox.information(self, "成功", f"配置 '{self.current_profile.profile_name}' 已设为默认标记（未注入业务连接池，点“应用”才生效）")
                 self.load_profiles()
                 # 重新加载当前配置以更新状态
@@ -1045,20 +1050,27 @@ class DuckDBConfigDialog(BaseDialog):
         self.test_btn.setEnabled(True)
         self.apply_btn.setEnabled(True)
 
-        # 保存测试结果
         try:
-            self.config_manager.save_performance_test(test_result)
-
-            # 显示测试结果
-            success_rate = test_result.get('success_rate', 0)
-            avg_time = test_result.get('average_query_time', 0)
-
+            from core.bool_parsing import receipt_ok as _rok
+            _saved = _rok(self.config_manager.save_performance_test(test_result))
+            import math as _m
+            def _fmt_metric(v, fmt, lo=None, hi=None):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+                    return '--'
+                if lo is not None and v < lo: return '--'
+                if hi is not None and v > hi: return '--'
+                return format(float(v), fmt)
+            _sr = _fmt_metric(test_result.get('success_rate'), '.1f', 0, 100)
+            _at = _fmt_metric(test_result.get('average_query_time'), '.4f', 0)
+            _qc_raw = test_result.get('test_queries_count')
+            _qc = str(_qc_raw) if isinstance(_qc_raw, int) and not isinstance(_qc_raw, bool) and _qc_raw >= 0 else '--'
+            _title = "测试完成" if _saved else "测试完成但保存失败"
             QMessageBox.information(
-                self, "测试完成",
-                f"配置测试完成！\n\n"
-                f"成功率: {success_rate:.1f}%\n"
-                f"平均查询时间: {avg_time:.4f}s\n"
-                f"测试查询数: {test_result.get('test_queries_count', 0)}"
+                self, _title,
+                f"配置测试完成！{'结果已保存' if _saved else '结果保存未确认(degraded)'} \n\n"
+                f"成功率: {_sr}{'%' if _sr != '--' else ''}\n"
+                f"平均查询时间: {_at}{'s' if _at != '--' else ''}\n"
+                f"测试查询数: {_qc}"
             )
 
             # 刷新测试结果
@@ -1098,7 +1110,7 @@ class DuckDBConfigDialog(BaseDialog):
                 # 激活配置
                 success = self.config_manager.activate_profile(self.current_profile.id, "ui_user")
 
-                if success:
+                if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(success):
                     # R289 修复：原实现只写 SQLite is_active 标记（"假生效"）——
                     # 高级配置对话框编辑保存的配置从未推送到任何连接体系。
                     # 现在将 profile 映射为 manager 版 DuckDBConfig 并注入全局
@@ -1107,7 +1119,7 @@ class DuckDBConfigDialog(BaseDialog):
                     # DuckDBConnectionPool._apply_config 对每个池连接真正 SET。
                     applied = self._apply_profile_to_manager(self.current_profile)
 
-                    if applied:
+                    if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(applied):
                         QMessageBox.information(
                             self, "成功",
                             f"配置 '{self.current_profile.profile_name}' 已应用并激活，已注入业务 DuckDB 连接池")

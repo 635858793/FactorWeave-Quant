@@ -14,6 +14,17 @@ import math
 
 from core.plugin_types import AssetType
 
+def _pos_finite(value):
+    """乘法前校验:非bool有限正数(Decimal可),字符串/bool/NaN/Inf/<=0返回None。"""
+    from decimal import Decimal
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() and value > 0 else None
+    if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value) > 0:
+        return float(value)
+    return None
+
 
 class MarketCapResult:
     """市值计算结果"""
@@ -123,18 +134,19 @@ class StockMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price is None or not math.isfinite(float(price)) or price <= 0:
+            _price = _pos_finite(price)
+            if _price is None:
                 return MarketCapResult()
-            
             total_shares = additional_data.get('total_shares')
             circulating_shares = additional_data.get('circulating_shares')
-            
-            if total_shares and math.isfinite(float(total_shares)) and total_shares > 0:
-                market_cap = price * total_shares
+            if total_shares is not None and _pos_finite(total_shares) is None:
+                return MarketCapResult()  # 坏总股本不回退流通股本掩盖
+            if _pos_finite(total_shares) is not None:
+                market_cap = _price * _pos_finite(total_shares)
                 logger.debug(f"股票市值计算: {price} × {total_shares} = {market_cap}")
                 return MarketCapResult(market_cap=market_cap, unit="CNY")
-            elif circulating_shares and math.isfinite(float(circulating_shares)) and circulating_shares > 0:
-                market_cap = price * circulating_shares
+            elif _pos_finite(circulating_shares) is not None:
+                market_cap = _price * _pos_finite(circulating_shares)
                 logger.debug(f"股票流通市值计算: {price} × {circulating_shares} = {market_cap}")
                 return MarketCapResult(market_cap=None, alternative_metric='circulating_market_cap', alternative_value=market_cap, unit="CNY")
             else:
@@ -172,18 +184,19 @@ class CryptoMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price is None or not math.isfinite(float(price)) or price <= 0:
+            _price = _pos_finite(price)
+            if _price is None:
                 return MarketCapResult()
-            
             total_supply = additional_data.get('total_supply')
             circulating_supply = additional_data.get('circulating_supply')
-            
-            if total_supply and math.isfinite(float(total_supply)) and total_supply > 0:
-                market_cap = price * total_supply
+            if total_supply is not None and _pos_finite(total_supply) is None:
+                return MarketCapResult()
+            if _pos_finite(total_supply) is not None:
+                market_cap = _price * _pos_finite(total_supply)
                 logger.debug(f"加密货币市值计算: {price} × {total_supply} = {market_cap}")
                 return MarketCapResult(market_cap=market_cap, unit="USD")
-            elif circulating_supply and math.isfinite(float(circulating_supply)) and circulating_supply > 0:
-                market_cap = price * circulating_supply
+            elif _pos_finite(circulating_supply) is not None:
+                market_cap = _price * _pos_finite(circulating_supply)
                 logger.debug(f"加密货币流通市值计算: {price} × {circulating_supply} = {market_cap}")
                 return MarketCapResult(market_cap=None, alternative_metric='circulating_market_cap', alternative_value=market_cap, unit="USD")
             else:
@@ -221,13 +234,12 @@ class FundMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price is None or not math.isfinite(float(price)) or price <= 0:
+            _price = _pos_finite(price)
+            if _price is None:
                 return MarketCapResult()
-            
             total_units = additional_data.get('total_units')
-            
-            if total_units and total_units > 0:
-                market_cap = price * total_units
+            if _pos_finite(total_units) is not None:
+                market_cap = _price * _pos_finite(total_units)
                 logger.debug(f"基金市值计算: {price} × {total_units} = {market_cap}")
                 return MarketCapResult(market_cap=market_cap, unit="CNY")
             else:
@@ -263,7 +275,7 @@ class FuturesMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 返回持仓量作为替代指标
         """
         try:
-            open_interest = additional_data.get('open_interest')  # 缺失=None不编造0
+            open_interest = _pos_finite(additional_data.get('open_interest'))
             logger.debug(f"期货持仓量: {open_interest}")
             return MarketCapResult(
                 alternative_metric='open_interest',
@@ -300,7 +312,7 @@ class ForexMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 返回交易量作为替代指标
         """
         try:
-            volume = additional_data.get('volume')  # 缺失=None不编造0
+            volume = _pos_finite(additional_data.get('volume'))
             logger.debug(f"外汇交易量: {volume}")
             return MarketCapResult(
                 alternative_metric='volume',
@@ -337,9 +349,8 @@ class IndexMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 返回成分股总市值
         """
         try:
-            total_market_cap = additional_data.get('total_market_cap')
-            
-            if total_market_cap and total_market_cap > 0:
+            total_market_cap = _pos_finite(additional_data.get('total_market_cap'))
+            if total_market_cap is not None:
                 logger.debug(f"指数成分股总市值: {total_market_cap}")
                 return MarketCapResult(
                     market_cap=total_market_cap,

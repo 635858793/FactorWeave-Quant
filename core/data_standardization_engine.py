@@ -286,61 +286,89 @@ class DataStandardizationEngine:
 
         logger.info(f"初始化了 {len(self._standardization_rules)} 个内置标准化规则")
 
-    def _preprocess_tongdaxin_kline(self, raw_data: Any) -> pd.DataFrame:
+    @staticmethod
+    def _fill_identity(df, symbol=""):
+        """补 code/market(schema必填):已有列优先,其次 symbol 参数解析;
+        都没有则不编造,留缺失由 schema 必填校验拒绝。"""
+        from core.symbol_identity import parse_symbol
+        _src = symbol
+        if not _src:
+            for _c in ('symbol', 'ts_code', 'stock_code'):
+                if _c in df.columns and len(df) and str(df[_c].iloc[0]).strip():
+                    _src = str(df[_c].iloc[0])
+                    break
+        if 'code' in df.columns and len(df) and str(df['code'].iloc[0]).strip():
+            _src = _src or str(df['code'].iloc[0])
+        if _src:
+            _mkt, _code = parse_symbol(_src)
+            if _code and 'code' not in df.columns:
+                df['code'] = _code
+            if 'market' not in df.columns:
+                if not _mkt:
+                    try:
+                        from core.quant_rules import infer_market
+                        _mkt = infer_market(_src)
+                    except Exception:
+                        _mkt = None
+                if _mkt:
+                    df['market'] = _mkt
+        return df
+
+    @staticmethod
+    def _fill_period(df, period=None):
+        """period:调用方显式传优先,其次已有 period/frequency 列;
+        缺失默认 '1d' 并在 attrs 披露 period_defaulted,不静默硬编码。"""
+        _p = period
+        if not _p:
+            for _c in ('period', 'frequency'):
+                if _c in df.columns and len(df) and str(df[_c].iloc[0]).strip():
+                    _p = str(df[_c].iloc[0]).strip()
+                    break
+        df.attrs['period_defaulted'] = not bool(_p)
+        df['period'] = _p or '1d'
+        df['frequency'] = df['period']
+        return df
+
+    def _preprocess_tongdaxin_kline(self, raw_data: Any, period=None,
+                                    symbol="") -> pd.DataFrame:
         """预处理通达信K线数据"""
         if isinstance(raw_data, pd.DataFrame):
             df = raw_data.copy()
-
-            # 通达信字段映射
-            column_mapping = {
-                'Datetime': 'timestamp',
-                'Open': 'open',
-                'High': 'high',
-                'Low': 'low',
-                'Close': 'close',
-                'Volume': 'volume',
-                'Amount': 'amount'
-            }
-
-            # 重命名列
-            df = df.rename(columns=column_mapping)
-
-            # 添加数据源信息
+            df = df.rename(columns={
+                'Datetime': 'timestamp', 'Open': 'open', 'High': 'high',
+                'Low': 'low', 'Close': 'close', 'Volume': 'volume',
+                'Amount': 'amount'})
+            if 'timestamp' in df.columns and 'date' not in df.columns:
+                df['date'] = df['timestamp']
+            df = self._fill_identity(df, symbol)
+            df = self._fill_period(df, period)
             df['data_source'] = 'tongdaxin'
-            df['frequency'] = '1d'  # 默认日线
-
             return df
-
         return pd.DataFrame()
 
-    def _preprocess_eastmoney_kline(self, raw_data: Any) -> pd.DataFrame:
+    def _preprocess_eastmoney_kline(self, raw_data: Any, period=None,
+                                    symbol="") -> pd.DataFrame:
         """预处理东方财富K线数据"""
         if isinstance(raw_data, pd.DataFrame):
             df = raw_data.copy()
-
-            # 东方财富字段映射
-            column_mapping = {
-                'f51': 'timestamp',  # 日期
-                'f52': 'open',       # 开盘价
-                'f53': 'close',      # 收盘价
-                'f54': 'high',       # 最高价
-                'f55': 'low',        # 最低价
-                'f56': 'volume',     # 成交量
-                'f57': 'amount',     # 成交额
-            }
-
-            # 重命名列
-            df = df.rename(columns=column_mapping)
-
-            # 添加数据源信息
+            df = df.rename(columns={
+                'f51': 'timestamp', 'f52': 'open', 'f53': 'close',
+                'f54': 'high', 'f55': 'low', 'f56': 'volume',
+                'f57': 'amount', 'f12': 'code'})
+            if 'timestamp' in df.columns and 'date' not in df.columns:
+                df['date'] = df['timestamp']
+            if 'f13' in df.columns and 'market' not in df.columns:
+                df['market'] = df['f13'].map(
+                    lambda v: 'SH' if str(v) == '1' else
+                    ('SZ' if str(v) == '0' else None))
+            df = self._fill_identity(df, symbol)
+            df = self._fill_period(df, period)
             df['data_source'] = 'eastmoney'
-            df['frequency'] = '1d'
-
             return df
-
         return pd.DataFrame()
 
-    def _preprocess_binance_kline(self, raw_data: Any) -> pd.DataFrame:
+    def _preprocess_binance_kline(self, raw_data: Any, period=None,
+                                  symbol="") -> pd.DataFrame:
         """预处理币安K线数据"""
         if isinstance(raw_data, list):
             # 币安返回的是嵌套列表格式
@@ -349,27 +377,36 @@ class DataStandardizationEngine:
                        'taker_buy_quote_volume', 'ignore']
 
             df = pd.DataFrame(raw_data, columns=columns)
-
-            # 只保留需要的列
-            df = df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]
-
-            # 时间戳转换（币安返回毫秒时间戳）
+            df = df[['timestamp', 'open', 'high', 'low', 'close', 'volume',
+                     'quote_volume']]
             df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-
-            # 添加数据源信息
+            df['date'] = df['timestamp']
+            # amount=quote_volume(计价币成交额),不编造0.0
+            df['amount'] = pd.to_numeric(df['quote_volume'], errors='coerce')
+            if symbol and 'code' not in df.columns:
+                df['code'] = str(symbol).upper()
+            if 'market' not in df.columns:
+                df['market'] = 'BINANCE'
+            df = self._fill_period(df, period)
             df['data_source'] = 'binance'
-            df['frequency'] = '1d'
-            df['amount'] = 0.0  # 币安不直接提供成交额
-
             return df
         elif isinstance(raw_data, pd.DataFrame):
             df = raw_data.copy()
+            if 'amount' not in df.columns and 'quote_volume' in df.columns:
+                df['amount'] = pd.to_numeric(df['quote_volume'], errors='coerce')
+            if 'timestamp' in df.columns and 'date' not in df.columns:
+                df['date'] = df['timestamp']
+            df = self._fill_identity(df, symbol)
+            if 'market' not in df.columns:
+                df['market'] = 'BINANCE'
+            df = self._fill_period(df, period)
             df['data_source'] = 'binance'
             return df
 
         return pd.DataFrame()
 
-    def _preprocess_eastmoney_quote(self, raw_data: Any) -> pd.DataFrame:
+    def _preprocess_eastmoney_quote(self, raw_data: Any, period=None,
+                                    symbol="") -> pd.DataFrame:
         """预处理东方财富实时行情数据"""
         if isinstance(raw_data, pd.DataFrame):
             df = raw_data.copy()
@@ -391,14 +428,28 @@ class DataStandardizationEngine:
                 'f22': 'ask_volume',       # 卖一量
             }
 
-            # 重命名字段
             for old_col, new_col in field_map.items():
                 if old_col in df.columns:
                     df[new_col] = df[old_col]
-
-            # 添加时间戳
-            df['timestamp'] = datetime.now()
-
+            if 'f12' in df.columns and 'code' not in df.columns:
+                df['code'] = df['f12'].astype(str)
+            if 'f14' in df.columns and 'name' not in df.columns:
+                df['name'] = df['f14']
+            if 'f13' in df.columns and 'market' not in df.columns:
+                df['market'] = df['f13'].map(
+                    lambda v: 'SH' if str(v) == '1' else
+                    ('SZ' if str(v) == '0' else None))
+            df = self._fill_identity(df, symbol)
+            # 源时间:f124 epoch秒;无源时间不盖now,标stale且timestamp缺失
+            # 由schema必填拒绝(诚实失败,不冒充新鲜行情)
+            if 'f124' in df.columns:
+                df['timestamp'] = pd.to_datetime(
+                    pd.to_numeric(df['f124'], errors='coerce'), unit='s')
+                df['stale'] = df['timestamp'].isna()
+            elif 'timestamp' not in df.columns:
+                df['timestamp'] = pd.NaT
+                df['stale'] = True
+                df.attrs['stale_no_source_time'] = True
             return df
 
         return pd.DataFrame()
@@ -516,7 +567,7 @@ class DataStandardizationEngine:
             return ["数据为空"]
 
         # 检查必要字段的缺失情况
-        required_fields = ['symbol', 'timestamp', 'open', 'high', 'low', 'close']
+        required_fields = ['code', 'datetime', 'open', 'high', 'low', 'close']
         for field in required_fields:
             if field in data.columns:
                 null_count = data[field].isnull().sum()
@@ -526,8 +577,9 @@ class DataStandardizationEngine:
                 issues.append(f"缺少必要字段: {field}")
 
         # 检查时间序列连续性（日线数据）
-        if 'timestamp' in data.columns and len(data) > 1:
-            timestamps = pd.to_datetime(data['timestamp']).sort_values()
+        _tcol = 'datetime' if 'datetime' in data.columns else 'timestamp'
+        if _tcol in data.columns and len(data) > 1:
+            timestamps = pd.to_datetime(data[_tcol]).sort_values()
             gaps = (timestamps.diff() > pd.Timedelta(days=7)).sum()  # 超过7天的间隔认为是缺失
             if gaps > 0:
                 issues.append(f"时间序列存在 {gaps} 个较大间隔（>7天）")
@@ -562,23 +614,46 @@ class DataStandardizationEngine:
         if not isinstance(data, dict) or not data:
             return {}
         out = dict(data)
-        # symbol归一
-        if not out.get('symbol'):
-            for k in ('code', 'stock_code', 'ts_code', 'security_code'):
-                if out.get(k):
-                    out['symbol'] = str(out[k]).split('.')[0]
+        # 身份互核:所有身份别名须一致(000001.SH!=000001.SZ),冲突整条丢弃;
+        # symbol 保留 canonical 全键,不剥市场后缀防串号
+        # 注:不用 identity_conflict 的代码段校验,000001.SH 上证指数合法保留;
+        # 只做别名两两互核(双边带市场须一致)
+        from core.symbol_identity import canonical_key, symbols_match
+        _ids = [out[k] for k in ('symbol', 'code', 'stock_code', 'ts_code',
+                                 'security_code')
+                if out.get(k) is not None and str(out[k]).strip() not in ('', 'nan', 'None')]
+        if _ids:
+            if any(not symbols_match(_ids[0], _v) for _v in _ids[1:]):
+                logger.warning(f"实时数据身份别名冲突丢弃: {_ids!r}")
+                return {}
+            _canon = canonical_key(_ids[0])
+            if _canon is None:
+                return {}
+            # 裸码+带市场别名并存时取带市场者为全键
+            for _v in _ids:
+                _c = canonical_key(_v)
+                if _c and '.' in _c:
+                    _canon = _c
                     break
-        if out.get('symbol') is not None:
-            out['symbol'] = str(out['symbol']).split('.')[0]
-        # 价格/量数值化(失败保留原值由验证器拒绝,不编造0)
+            out['symbol'] = _canon
+        # 价格/量数值化;非有限(nan/inf字符串或数值)整条拒绝,不保留毒值
+        import math as _math
         for k in ('price', 'last_price', 'open', 'high', 'low', 'close',
-                  'bid_price', 'ask_price', 'volume', 'amount', 'turnover'):
+                  'bid_price', 'ask_price', 'bid_volume', 'ask_volume',
+                  'volume', 'amount', 'turnover', 'pre_close'):
             v = out.get(k)
+            if isinstance(v, bool):
+                return {}
             if isinstance(v, str):
                 try:
-                    out[k] = float(v.replace(',', ''))
+                    v = float(v.replace(',', ''))
                 except ValueError:
-                    pass
+                    pass  # 非数值字符串保留原值由验证器拒绝,不编造0
+                else:
+                    out[k] = v
+            if isinstance(out.get(k), (int, float)) and not _math.isfinite(out[k]):
+                logger.warning(f"实时数据字段{k}非有限拒绝: {out[k]!r}")
+                return {}
         if 'price' not in out and isinstance(out.get('last_price'), (int, float)):
             out['price'] = out['last_price']
         out.setdefault('data_type', getattr(data_type, 'value', str(data_type)) if data_type is not None else 'realtime')
@@ -587,7 +662,8 @@ class DataStandardizationEngine:
         return out
 
     def standardize_data(self, raw_data: Any, source: DataSource, data_type: DataType,
-                         asset_type: AssetType, symbol: str = "") -> StandardizationResult:
+                         asset_type: AssetType, symbol: str = "",
+                         period: str = None) -> StandardizationResult:
         """
         标准化数据
 
@@ -620,11 +696,32 @@ class DataStandardizationEngine:
             # 记录原始数据信息
             original_count = len(raw_data) if hasattr(raw_data, '__len__') else 1
 
-            # 预处理
-            preprocessed_data = rule.apply_preprocessing(raw_data)
+            # 预处理(内置预处理器接受 period/symbol,自定义旧签名兼容)
+            _pf = rule.preprocessing_func
+            if _pf is not None:
+                import inspect as _inspect
+                try:
+                    _params = _inspect.signature(_pf).parameters
+                except (TypeError, ValueError):
+                    _params = {}
+                _kw = {}
+                if 'period' in _params:
+                    _kw['period'] = period
+                if 'symbol' in _params:
+                    _kw['symbol'] = symbol
+                preprocessed_data = _pf(raw_data, **_kw)
+            else:
+                preprocessed_data = raw_data
+            _period_defaulted = bool(getattr(preprocessed_data, 'attrs', {})
+                                     .get('period_defaulted')) \
+                if hasattr(preprocessed_data, 'attrs') else False
+            _stale_no_time = bool(getattr(preprocessed_data, 'attrs', {})
+                                  .get('stale_no_source_time')) \
+                if hasattr(preprocessed_data, 'attrs') else False
 
             # 数据格式标准化
-            standardized_df = self._apply_schema_mapping(preprocessed_data, rule.schema, symbol)
+            standardized_df = self._apply_schema_mapping(
+                preprocessed_data, rule.schema, symbol, period=period)
 
             if standardized_df.empty:
                 return StandardizationResult(
@@ -658,7 +755,10 @@ class DataStandardizationEngine:
                     'rule_key': rule_key,
                     'source': source.value,
                     'data_type': data_type.value,
-                    'asset_type': asset_type.value
+                    'asset_type': asset_type.value,
+                    'period': period or '1d',
+                    'period_defaulted': _period_defaulted if period is None else False,
+                    'stale_no_source_time': _stale_no_time,
                 }
             )
 
@@ -677,7 +777,7 @@ class DataStandardizationEngine:
                 metadata={'error': str(e)}
             )
 
-    def _apply_schema_mapping(self, data: Any, schema: StandardDataSchema, symbol: str) -> pd.DataFrame:
+    def _apply_schema_mapping(self, data: Any, schema: StandardDataSchema, symbol: str, period: str = None) -> pd.DataFrame:
         """应用模式映射"""
         try:
             # 转换为DataFrame
@@ -708,8 +808,19 @@ class DataStandardizationEngine:
                         result_data[field_mapping.target_field] = transformed_values
 
                     elif field_mapping.source_field == 'symbol' and symbol:
-                        # 使用提供的symbol
                         result_data[field_mapping.target_field] = [symbol] * len(df)
+                    elif field_mapping.source_field in ('code', 'market') and symbol:
+                        from core.symbol_identity import parse_symbol
+                        _mkt, _code = parse_symbol(symbol)
+                        _val = _code if field_mapping.source_field == 'code' else _mkt
+                        if not _val:
+                            raise ValueError(
+                                f"symbol无法解析{field_mapping.source_field}: {symbol!r}")
+                        result_data[field_mapping.target_field] = [_val] * len(df)
+                    elif field_mapping.source_field == 'date' and 'timestamp' in df.columns:
+                        result_data[field_mapping.target_field] = list(df['timestamp'])
+                    elif field_mapping.source_field == 'period' and period:
+                        result_data[field_mapping.target_field] = [period] * len(df)
 
                     elif field_mapping.default_value is not None:
                         # 使用默认值

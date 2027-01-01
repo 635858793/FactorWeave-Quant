@@ -113,8 +113,13 @@ def initialize_jit_system():
                         
                         try:
                             registered = jit_optimizer.auto_discover_and_register(module_name, pattern)
-                            if registered:
+                            if registered is None or not isinstance(registered, (list, tuple)):
+                                _failures.append(f"自动发现模块{module_name}返回非法:{type(registered).__name__}")
+                                logger.warning(f"自动发现模块 {module_name} 返回非法(非list): {registered!r}")
+                            elif registered:
                                 logger.info(f"自动发现模块 {description} ({module_name}): 注册了 {len(registered)} 个函数")
+                            else:
+                                logger.info(f"自动发现模块 {description} ({module_name}): 注册了 0 个函数")
                         except Exception as e:
                             _failures.append(f"自动发现模块{module_name}失败"); logger.warning(f"自动发现模块 {module_name} 失败: {e}")
             else:

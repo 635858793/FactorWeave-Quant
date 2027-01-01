@@ -49,6 +49,19 @@ def _check_rf(risk_free_rate: float) -> float:
     return float(risk_free_rate)
 
 
+def _finite_or_nan(v):
+    try:
+        v=float(v)
+    except (TypeError,ValueError,OverflowError):
+        return float('nan')
+    return v if math.isfinite(v) else float('nan')
+
+
+def _scale(r):
+    m=float(np.max(np.abs(r))) if r.size else 0.0
+    return m if m>0 and math.isfinite(m) else 1.0
+
+
 def clean_returns(returns: Sequence[float]) -> np.ndarray:
     _obj = np.asarray(returns, dtype=object)
     if _obj.ndim > 1:
@@ -66,7 +79,12 @@ def total_return(returns: Sequence[float]) -> float:
     r = clean_returns(returns)
     if r.size == 0:
         return float('nan')  # 空输入未评估不报0
-    return float(np.prod(1.0 + r) - 1.0)
+    if np.any(r == -1.0):
+        return -1.0
+    with np.errstate(over='ignore', invalid='ignore'):
+        _log_growth = float(np.sum(np.log1p(r)))
+        _out = math.expm1(_log_growth) if _log_growth < 709 else float('inf')
+    return _finite_or_nan(_out)  # 溢出未评估NaN,不报inf冒充收益
 
 
 def annualized_return(returns: Sequence[float],
@@ -76,10 +94,12 @@ def annualized_return(returns: Sequence[float],
     r = clean_returns(returns)
     if r.size == 0:
         return float('nan')
-    growth = float(np.prod(1.0 + r))
-    if growth <= 0.0:
+    if np.any(r == -1.0):
         return -1.0
-    return float(growth ** (periods_per_year / r.size) - 1.0)
+    _log_growth = float(np.sum(np.log1p(r))) * (periods_per_year / r.size)
+    if _log_growth >= 709:
+        return float('nan')  # 年化溢出未评估,不报inf
+    return _finite_or_nan(math.expm1(_log_growth))
 
 
 def volatility(returns: Sequence[float],
@@ -88,7 +108,9 @@ def volatility(returns: Sequence[float],
     r = clean_returns(returns)
     if r.size < 2:
         return float('nan')
-    return float(np.std(r, ddof=1) * math.sqrt(periods_per_year))
+    _sc = _scale(r)
+    return _finite_or_nan(float(np.std(r / _sc, ddof=1)) * _sc
+                          * math.sqrt(periods_per_year))
 
 
 def sharpe_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
@@ -97,11 +119,13 @@ def sharpe_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
     r = clean_returns(returns)
     if r.size < 2:
         return float('nan')
-    excess = r - risk_free_rate / periods_per_year
-    std = float(np.std(r, ddof=1))
-    if std < 1e-12:  # constant returns: float residue gave Sharpe 8.6e16
-        return 0.0
-    return float(np.mean(excess) / std * math.sqrt(periods_per_year))
+    _sc = _scale(r)
+    _rs = r / _sc
+    std = float(np.std(_rs, ddof=1))
+    if std < 1e-12:  # 零/近零方差Sharpe未定义:NaN未评估,不报假零
+        return float('nan')
+    _excess_scaled = float(np.mean(_rs)) - (risk_free_rate / periods_per_year) / _sc
+    return _finite_or_nan(_excess_scaled / std * math.sqrt(periods_per_year))
 
 
 def downside_deviation(returns: Sequence[float], target: float = 0.0,
@@ -113,9 +137,10 @@ def downside_deviation(returns: Sequence[float], target: float = 0.0,
     r = clean_returns(returns)
     if r.size == 0:
         return float('nan')
-    downside = np.minimum(r - target, 0.0)
-    return float(math.sqrt(float(np.mean(downside ** 2)))
-                 * math.sqrt(periods_per_year))
+    _sc = max(_scale(r), abs(float(target)), 1e-300)
+    downside = np.minimum(r / _sc - target / _sc, 0.0)
+    return _finite_or_nan(math.sqrt(float(np.mean(downside ** 2))) * _sc
+                          * math.sqrt(periods_per_year))
 
 
 def sortino_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
@@ -127,10 +152,15 @@ def sortino_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
     target = risk_free_rate / periods_per_year
     dd = downside_deviation(r, target=target,
                             periods_per_year=periods_per_year)
-    if dd < 1e-12:
-        return float("inf") if float(np.mean(r)) > target else 0.0
-    excess_annual = float(np.mean(r) - target) * periods_per_year
-    return float(excess_annual / dd)
+    if dd == 0.0 or not math.isfinite(dd):
+        # 下行偏差为零且均值>目标:数学上inf(summarize转None+degraded);
+        # dd非有限(溢出)未评估NaN
+        if not math.isfinite(dd):
+            return float('nan')
+        return float("inf") if float(np.mean(r / _scale(r))) > target / _scale(r) else 0.0
+    _sc = _scale(r)
+    excess_annual = (float(np.mean(r / _sc)) - target / _sc) * periods_per_year
+    return _finite_or_nan(excess_annual / (dd / _sc))
 
 
 def drawdown_series(returns: Sequence[float]) -> np.ndarray:
@@ -141,12 +171,15 @@ def drawdown_series(returns: Sequence[float]) -> np.ndarray:
     r = clean_returns(returns)  # <-100% 拒绝,NaN/inf 剔除口径统一
     if r.size == 0:
         return np.empty(0, dtype=float)
-    equity = np.cumprod(1.0 + r)
-    peak = np.maximum.accumulate(np.concatenate(([1.0], equity)))[:-1]
-    peak = np.maximum(peak, equity)  # current bar can be the new peak
-    with np.errstate(divide="ignore", invalid="ignore"):
-        dd = np.where(peak > 0, equity / peak - 1.0, 0.0)
-    return dd
+    # 对数权益防cumprod溢出inf/inf=NaN假回撤;单期-100%后权益恒0
+    with np.errstate(divide='ignore', invalid='ignore'):
+        _log_eq = np.cumsum(np.log1p(r))
+        _log_peak = np.maximum.accumulate(
+            np.concatenate(([0.0], _log_eq)))
+        _log_peak = np.maximum(_log_peak[:-1], _log_eq)
+        _diff = _log_eq - _log_peak
+        dd = np.where(np.isfinite(_diff), np.expm1(np.minimum(_diff, 0.0)), -1.0)
+    return np.clip(dd, -1.0, 0.0)
 
 
 def max_drawdown(returns: Sequence[float]) -> float:
@@ -154,12 +187,14 @@ def max_drawdown(returns: Sequence[float]) -> float:
     dd = drawdown_series(returns)
     if dd.size == 0:
         return float('nan')
-    return float(-np.min(dd))
+    return float(-np.min(dd)) + 0.0
 
 
-def max_drawdown_duration(returns: Sequence[float]) -> int:
-    """Longest consecutive underwater spell, in bars."""
+def max_drawdown_duration(returns: Sequence[float]):
+    """Longest consecutive underwater spell, in bars;空样本None未评估。"""
     dd = drawdown_series(returns)
+    if dd.size == 0:
+        return None
     longest = current = 0
     for v in dd:
         current = current + 1 if v < 0 else 0
@@ -175,15 +210,21 @@ def calmar_ratio(returns: Sequence[float],
         return float('nan')
     if mdd < 1e-12:
         ann = annualized_return(returns, periods_per_year)
+        if not math.isfinite(ann):
+            return float('nan')
         return float("inf") if ann > 0 else 0.0
-    return float(annualized_return(returns, periods_per_year) / mdd)
+    return _finite_or_nan(annualized_return(returns, periods_per_year) / mdd)
 
 
 def var_cvar(returns: Sequence[float], confidence: float = 0.95
              ) -> Tuple[float, float]:
     """Historical VaR/CVaR as signed loss fractions (negative = gain)."""
-    if not (0.0 < float(confidence) < 1.0):
-        raise ValueError(f"confidence must be in (0,1): {confidence!r}")
+    import numbers as _num
+    if isinstance(confidence, bool) or type(confidence).__name__ == 'bool_' \
+            or not isinstance(confidence, _num.Real) \
+            or not math.isfinite(float(confidence)) \
+            or not (0.0 < float(confidence) < 1.0):
+        raise ValueError(f"confidence must be numeric in (0,1): {confidence!r}")
     r = clean_returns(returns)
     if r.size == 0:
         return float('nan'), float('nan')
@@ -199,11 +240,12 @@ def var_cvar(returns: Sequence[float], confidence: float = 0.95
     tail_mass = alpha * ordered.size
     full = int(np.floor(tail_mass))
     frac = tail_mass - full
-    tail_sum = float(np.sum(ordered[:full]))
+    _sc = _scale(ordered)
+    tail_sum = float(np.sum(ordered[:full] / _sc))
     if frac > 0 and full < ordered.size:
-        tail_sum += frac * float(ordered[full])
-    cvar = -(tail_sum / tail_mass) if tail_mass > 0 else -threshold
-    return -threshold, float(cvar)
+        tail_sum += frac * float(ordered[full] / _sc)
+    cvar = -(tail_sum / tail_mass) * _sc if tail_mass > 0 else -threshold
+    return _finite_or_nan(-threshold), _finite_or_nan(cvar)
 
 
 def omega_ratio(returns: Sequence[float], threshold: float = 0.0) -> float:
@@ -212,12 +254,13 @@ def omega_ratio(returns: Sequence[float], threshold: float = 0.0) -> float:
     r = clean_returns(returns)
     if r.size == 0:
         return float('nan')
-    excess = r - threshold
+    _sc = max(_scale(r), abs(float(threshold)), 1e-300)
+    excess = r / _sc - threshold / _sc
     gains = float(np.sum(excess[excess > 0]))
     losses = float(-np.sum(excess[excess < 0]))
     if losses == 0.0:
         return float("inf") if gains > 0 else 0.0
-    return gains / losses
+    return _finite_or_nan(gains / losses)
 
 
 def beta_alpha(returns: Sequence[float], benchmark_returns: Sequence[float],
@@ -248,14 +291,19 @@ def beta_alpha(returns: Sequence[float], benchmark_returns: Sequence[float],
     if r.size < 2:
         raise ValueError('beta_alpha样本不足未评估')
     daily_rf = risk_free_rate / periods_per_year
-    er, eb = r - daily_rf, b - daily_rf
+    _sr, _sb = _scale(r), _scale(b)
+    er = r / _sr - daily_rf / _sr
+    eb = b / _sb - daily_rf / _sb
     var_b = float(np.var(eb, ddof=1))
     if var_b == 0.0 or not math.isfinite(var_b):
         raise ValueError('基准方差为零beta未评估不报假零')
     cov = float(np.cov(er, eb, ddof=1)[0, 1])
-    beta = cov / var_b
-    alpha_daily = float(np.mean(er) - beta * np.mean(eb))
-    return float(beta), float(alpha_daily * periods_per_year)
+    beta = (cov / var_b) * (_sr / _sb)
+    alpha_daily = float(np.mean(er) - (cov / var_b) * np.mean(eb)) * _sr
+    _beta, _alpha = _finite_or_nan(beta), _finite_or_nan(alpha_daily * periods_per_year)
+    if not (math.isfinite(_beta) and math.isfinite(_alpha)):
+        raise ValueError('beta/alpha溢出未评估不报inf/假零')
+    return _beta, _alpha
 
 
 def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
@@ -272,7 +320,8 @@ def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
         "sortino_ratio": sortino_ratio(r, risk_free_rate, periods_per_year),
         "calmar_ratio": calmar_ratio(r, periods_per_year),
         "max_drawdown": max_drawdown(r),
-        "max_drawdown_duration": float(max_drawdown_duration(r)),
+        "max_drawdown_duration": (float(max_drawdown_duration(r))
+                                  if max_drawdown_duration(r) is not None else None),
         "downside_deviation": downside_deviation(
             r, target=risk_free_rate / periods_per_year,
             periods_per_year=periods_per_year),
@@ -287,8 +336,12 @@ def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
     _dropped = int(_raw.size - r.size)
     _out["dropped_nonfinite"] = _dropped
     _core_none = sum(1 for k in ('total_return','annualized_return','volatility','sharpe_ratio','max_drawdown') if _out.get(k) is None)
+    _extra_none = sum(1 for k in ('sortino_ratio','calmar_ratio','omega_ratio',
+                                  'downside_deviation','var_95','cvar_95',
+                                  'var_99','cvar_99','max_drawdown_duration')
+                      if _out.get(k) is None)
     _below = bool(r.size and np.any(r < -1.0))
-    _out["degraded"] = bool(_core_none or _below or (_raw.size and _dropped/_raw.size > 0.05))
+    _out["degraded"] = bool(_core_none or _extra_none or _below or (_raw.size and _dropped/_raw.size > 0.05))
     _out["coverage"] = float(r.size/_raw.size) if _raw.size else 0.0
     _out["assessed"] = bool(r.size >= 2 and (not _raw.size or r.size/_raw.size >= 0.9) and _core_none == 0 and not _below)
     _out["sample_size"] = int(r.size)

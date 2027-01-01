@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
 import threading
-from collections import defaultdict, deque
+from collections import defaultdict, deque, OrderedDict
 import warnings
 
 from loguru import logger
@@ -81,7 +81,8 @@ class EnhancedIndicatorService:
         """初始化TA-Lib指标服务"""
         self._lock = threading.RLock()
         self._indicators: Dict[str, IndicatorDefinition] = {}
-        self._results_cache: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
+        self._results_cache: OrderedDict = OrderedDict()  # LRU键上限防无界涨
+        self._results_cache_max_keys = 256
         self._error_counters: Dict[str, int] = defaultdict(int)
         
         # 初始化指标定义
@@ -335,11 +336,28 @@ class EnhancedIndicatorService:
             _as_of = None
             _fp_src = ''
             if isinstance(data, pd.DataFrame):
-                _fp_src = f"{data.shape}|{list(data.columns)}|{data.index[0] if len(data) else ''}|{data.index[-1] if len(data) else ''}"
+                # 指纹纳入数值摘要:同形不同价不得同键
+                _num = data.select_dtypes(include=[np.number])
+                _vals_hash = ''
+                if len(data) and _num.shape[1]:
+                    _vals_hash = _hl.sha256(
+                        pd.util.hash_pandas_object(_num, index=True).values.tobytes()
+                    ).hexdigest()
+                _fp_src = (f"{data.shape}|{list(data.columns)}|"
+                           f"{[str(t) for t in data.dtypes]}|"
+                           f"{data.index[0] if len(data) else ''}|"
+                           f"{data.index[-1] if len(data) else ''}|{_vals_hash}")
                 _as_of = str(data.index[-1]) if len(data) else None
                 for _c in ('date', 'datetime', 'time'):
                     if _c in data.columns and len(data):
                         _as_of = str(data[_c].iloc[-1]); break
+            elif isinstance(data, dict) and data:
+                _parts = []
+                for _k in sorted(data):
+                    _arr = np.asarray(data[_k])
+                    _parts.append(f"{_k}|{_arr.shape}|{_arr.dtype}|"
+                                  f"{_hl.sha256(_arr.tobytes()).hexdigest()}")
+                _fp_src = '|'.join(_parts)
             _fingerprint = _hl.sha256(_fp_src.encode()).hexdigest()[:16] if _fp_src else None
             indicator_result = IndicatorResult(
                 name=indicator_name,
@@ -354,7 +372,13 @@ class EnhancedIndicatorService:
             # 缓存结果:键含标的+数据指纹+参数哈希,不同股票/数据集不混合
             _param_hash = _hl.sha256(repr(sorted(params.items())).encode()).hexdigest()[:12]
             cache_key = f"{indicator_name}_{_symbol or 'unknown'}_{_fingerprint or 'nofp'}_{_param_hash}"
-            self._results_cache[cache_key].append(indicator_result)
+            with self._lock:
+                if cache_key not in self._results_cache:
+                    self._results_cache[cache_key] = deque(maxlen=100)
+                self._results_cache[cache_key].append(indicator_result)
+                self._results_cache.move_to_end(cache_key)
+                while len(self._results_cache) > self._results_cache_max_keys:
+                    self._results_cache.popitem(last=False)
             
             # 重置错误计数
             self._error_counters[indicator_name] = 0
@@ -558,8 +582,11 @@ class EnhancedIndicatorService:
             
             for cache_key, result_queue in self._results_cache.items():
                 if cache_key.startswith(cache_key_prefix):
+                    # 前缀仅预筛:按result.name精确过滤,RSI不串RSI_14
                     matching_results.extend(
-                        r for r in result_queue if symbol is None or getattr(r, 'symbol', None) == symbol)
+                        r for r in result_queue
+                        if getattr(r, 'name', None) == indicator_name
+                        and (symbol is None or getattr(r, 'symbol', None) == symbol))
                     
             # 按时间排序，取最新的limit个
             from datetime import datetime as _dt

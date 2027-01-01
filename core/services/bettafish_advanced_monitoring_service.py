@@ -78,22 +78,55 @@ class EmailAlertChannel(ExternalAlertChannel):
     """邮件告警渠道"""
     
     def __init__(self, smtp_server: str, smtp_port: int, username: str, 
-                 password: str, from_email: str, to_emails: List[str]):
+                 password: str, from_email: str, to_emails: List[str],
+                 use_tls: bool = True, allow_plaintext_smtp: bool = False,
+                 smtp_timeout: float = 10.0):
         self.smtp_server = smtp_server
         self.smtp_port = smtp_port
         self.username = username
         self.password = password
         self.from_email = from_email
-        self.to_emails = to_emails
+        self.to_emails = list(to_emails) if isinstance(to_emails, (list, tuple)) else to_emails
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        self._config_errors = []
+        if not _ivb(use_tls):
+            self._config_errors.append('use_tls非法')
+        if not _ivb(allow_plaintext_smtp):
+            self._config_errors.append('allow_plaintext_smtp非法')
+        self.use_tls = _sb(use_tls, default=True)
+        self.allow_plaintext_smtp = _sb(allow_plaintext_smtp, default=False)
+        import math as _m
+        if isinstance(smtp_timeout, bool) or not isinstance(smtp_timeout, (int, float)) \
+                or not _m.isfinite(float(smtp_timeout)) or not (0 < float(smtp_timeout) <= 120):
+            self._config_errors.append('smtp_timeout非法')
+            self.smtp_timeout = 10.0
+        else:
+            self.smtp_timeout = float(smtp_timeout)
+        if not isinstance(smtp_server, str) or not smtp_server.strip():
+            self._config_errors.append('smtp_server缺失')
+        if isinstance(smtp_port, bool) or not isinstance(smtp_port, int) or not (1 <= smtp_port <= 65535):
+            self._config_errors.append('smtp_port非法')
+        if not isinstance(from_email, str) or '@' not in from_email:
+            self._config_errors.append('from_email非法')
+        if not isinstance(self.to_emails, list) or not self.to_emails \
+                or any(not isinstance(x, str) or '@' not in x for x in self.to_emails):
+            self._config_errors.append('to_emails非法')
+        self.degraded = bool(self._config_errors)
+        self.last_error = ';'.join(self._config_errors) or None
+        if self.degraded:
+            logger.error(f"EmailAlertChannel配置degraded,不会假报已初始化: {self.last_error}")
     
     async def send_alert(self, alert: Alert) -> bool:
         """通过邮件发送告警"""
+        if getattr(self, 'degraded', False):
+            logger.error(f"EmailAlertChannel degraded拒绝发送: {self.last_error}")
+            return False
         try:
             import smtplib
-            from email.mime.text import MimeText
-            from email.mime.multipart import MimeMultipart
+            from email.mime.text import MIMEText
+            from email.mime.multipart import MIMEMultipart
             
-            msg = MimeMultipart()
+            msg = MIMEMultipart()
             msg['From'] = self.from_email
             msg['To'] = ', '.join(self.to_emails)
             msg['Subject'] = f"[BettaFish监控告警-{alert.severity.value.upper()}] {alert.component}"
@@ -110,13 +143,24 @@ class EmailAlertChannel(ExternalAlertChannel):
             <p><strong>详情:</strong> {alert.message}</p>
             """
             
-            msg.attach(MimeText(body, 'html'))
+            msg.attach(MIMEText(body, 'html'))
             
             # 发送邮件
-            with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
-                server.starttls()
+            from .smtp_tls import starttls_verified, plaintext_login_allowed
+            if not plaintext_login_allowed(self.use_tls, self.allow_plaintext_smtp,
+                                           self.username, self.password):
+                return False
+            with smtplib.SMTP(self.smtp_server, self.smtp_port,
+                              timeout=self.smtp_timeout) as server:
+                if self.use_tls:
+                    starttls_verified(server)
                 server.login(self.username, self.password)
-                server.send_message(msg)
+                _refused = server.send_message(msg)
+                if _refused:
+                    self.last_error = f'refused_recipients:{sorted(_refused)}'
+                    logger.error(f"Alert email部分收件人被拒: {sorted(_refused)}")
+                    return False
+            self.last_error = None
             
             logger.info(f"Alert email sent for {alert.alert_id}")
             return True
@@ -245,11 +289,15 @@ class SMSAlertChannel(ExternalAlertChannel):
                     if response.status == 200:
                         result = await response.json()
                         _ss=result.get("Response", {}).get("SendStatusSet", []) or []
-                        if _ss and all((x or {}).get("Code")=="Ok" for x in _ss):
+                        from collections import Counter as _Counter
+                        _want=_Counter(str(x).strip() for x in (self.to_numbers or []))
+                        _got=_Counter(str((x or {}).get("PhoneNumber","")).strip() for x in _ss)
+                        if _ss and len(_ss)==len(self.to_numbers or []) and _got==_want \
+                                and all((x or {}).get("Code")=="Ok" for x in _ss):
                             logger.info(f"SMS sent successfully via Tencent Cloud for {len(self.to_numbers)} recipients")
                             return True
                         else:
-                            logger.error(f"Tencent SMS API error: {result}")
+                            logger.error(f"Tencent SMS部分送达/回执身份不符,不报全成功: want={dict(_want)} got={dict(_got)} result={result}")
                             return False
                     else:
                         logger.error(f"HTTP error {response.status} sending Tencent SMS")
@@ -283,17 +331,35 @@ class SMSAlertChannel(ExternalAlertChannel):
 
 
 class WebhookAlertChannel(ExternalAlertChannel):
-    """Webhook告警渠道"""
-    
-    def __init__(self, webhook_url: str, headers: Dict[str, str] = None):
+    """Webhook告警渠道:SSRF strict 校验+钉IP发送,不跟随重定向。
+
+    旧 aiohttp 直连可打内网/回环、无超时、跟随重定向带凭据头、
+    响应体不封顶、仅 200 算送达(201/204 误判失败)。现与
+    external_alert_channels_service 同口径走 safe_http_request:
+    strict 模式、总超时、3xx 不跟随(凭据不跨 host)、响应封顶 1MiB、
+    2xx 判送达。
+    """
+
+    def __init__(self, webhook_url: str, headers: Dict[str, str] = None,
+                 timeout: float = 10.0):
         self.webhook_url = webhook_url
-        self.headers = headers or {}
-    
+        self.headers = dict(headers) if isinstance(headers, dict) else {}
+        import math as _m
+        self.timeout = float(timeout) if isinstance(timeout, (int, float)) \
+            and not isinstance(timeout, bool) and _m.isfinite(float(timeout)) \
+            and 0 < float(timeout) <= 60 else 10.0
+        self.last_error = None
+
     async def send_alert(self, alert: Alert) -> bool:
         """通过Webhook发送告警"""
         try:
-            import aiohttp
-            
+            for _k, _v in self.headers.items():
+                if not isinstance(_k, str) or not isinstance(_v, str) \
+                        or any(c in _k for c in '\r\n:') \
+                        or any(c in _v for c in '\r\n'):
+                    self.last_error = 'invalid_webhook_header'
+                    logger.error("Webhook告警头非法,拒绝发送")
+                    return False
             payload = {
                 "alert_id": alert.alert_id,
                 "severity": alert.severity.value,
@@ -304,21 +370,20 @@ class WebhookAlertChannel(ExternalAlertChannel):
                 "message": alert.message,
                 "timestamp": alert.timestamp.isoformat()
             }
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    self.webhook_url,
-                    json=payload,
-                    headers=self.headers
-                ) as response:
-                    if response.status == 200:
-                        logger.info(f"Alert webhook sent for {alert.alert_id}")
-                        return True
-                    else:
-                        logger.error(f"Failed to send alert webhook: {response.status}")
-                        return False
-            
+            from core.security.url_validator import safe_http_request
+            _status, _body = await asyncio.to_thread(
+                safe_http_request, self.webhook_url, 'POST', self.headers,
+                payload, self.timeout, 'strict', 1024 * 1024)
+            if 200 <= _status < 300:
+                self.last_error = None
+                logger.info(f"Alert webhook sent for {alert.alert_id}")
+                return True
+            self.last_error = f'webhook_status_{_status}'
+            logger.error(f"Failed to send alert webhook: {_status}")
+            return False
         except Exception as e:
+            # 含 SSRF 拦截/3xx 重定向(HTTPError)/超时/响应超限:一律未送达
+            self.last_error = str(e)
             logger.error(f"Failed to send alert webhook: {e}")
             return False
 
@@ -382,9 +447,18 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                     username=email_config["username"],
                     password=email_config["password"],
                     from_email=email_config["from_email"],
-                    to_emails=email_config["to_emails"]
+                    to_emails=email_config["to_emails"],
+                    use_tls=email_config.get("use_tls", True),
+                    allow_plaintext_smtp=email_config.get("allow_plaintext_smtp", False),
+                    smtp_timeout=email_config.get("smtp_timeout", 10.0)
                 )
-                self.register_external_alert_channel(email_channel)
+                if getattr(email_channel, 'degraded', False):
+                    self.degraded_alert_channels = getattr(self, 'degraded_alert_channels', [])
+                    self.degraded_alert_channels.append(
+                        {'channel': 'email', 'error': email_channel.last_error})
+                    logger.error(f"邮件告警渠道degraded未注册: {email_channel.last_error}")
+                else:
+                    self.register_external_alert_channel(email_channel)
             
             # 短信告警
             if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get("sms", {}).get("enabled", False), default=False):
@@ -402,11 +476,14 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                 webhook_config = config["webhook"]
                 webhook_channel = WebhookAlertChannel(
                     webhook_url=webhook_config["webhook_url"],
-                    headers=webhook_config.get("headers", {})
+                    headers=webhook_config.get("headers", {}),
+                    timeout=webhook_config.get("timeout", 10.0)
                 )
                 self.register_external_alert_channel(webhook_channel)
             
-            logger.info(f"Initialized {len(self.external_alert_channels)} external alert channels")
+            _deg = getattr(self, 'degraded_alert_channels', [])
+            logger.info(f"Initialized {len(self.external_alert_channels)} external alert channels"
+                        + (f", degraded未注册{len(_deg)}: {_deg}" if _deg else ""))
             
         except Exception as e:
             logger.error(f"Failed to initialize external alert channels: {e}")

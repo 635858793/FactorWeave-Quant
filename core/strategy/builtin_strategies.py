@@ -307,27 +307,43 @@ class RSIStrategy(BaseStrategy):
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
         """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
+        import math as _m
         if signal_index < 10:
             return 0.0  # 数据不足不编造0.5,低门槛下也不放行
-
+        if not all(_c in data.columns for _c in ('rsi', 'close')):
+            return 0.0
         recent_data = data.iloc[signal_index-10:signal_index+1]
-
-        # RSI极值程度
         current_rsi = recent_data['rsi'].iloc[-1]
-        # 旧式 min(rsi,100-rsi)/50 在极值处=0、中性=1, 与注释完全相反
-        rsi_extreme = 1.0 - min(current_rsi, 100 - current_rsi) / 50
-
-        # 价格确认
-        price_change = (recent_data['close'].iloc[-1] -
-                        recent_data['close'].iloc[-3]) / recent_data['close'].iloc[-3]
-
-        # 成交量确认
-        volume_ratio = recent_data['volume'].iloc[-1] / \
-            recent_data['volume'].mean(
-        ) if recent_data['volume'].mean() > 0 else 1
-
-        confidence = 0.52 + rsi_extreme * 0.30  # 穿越点 RSI≈30, extreme≈0.4 + min(abs(price_change) * 2, 0.15)
-        import math as _m
+        if isinstance(current_rsi, bool) or not _m.isfinite(float(current_rsi)):
+            return 0.0
+        # RSI 钳制[0,100]极值饱和,超界不反转评分
+        _rsi_c = min(100.0, max(0.0, float(current_rsi)))
+        rsi_extreme = 1.0 - min(_rsi_c, 100 - _rsi_c) / 50
+        # 方向:超卖穿越买入/超买穿越卖出,以RSI中线判
+        _direction = 1.0 if _rsi_c <= 50 else -1.0
+        _close_now = float(recent_data['close'].iloc[-1])
+        _close_ref = float(recent_data['close'].iloc[-3])
+        if not (_m.isfinite(_close_now) and _m.isfinite(_close_ref)
+                and _close_ref > 0):
+            return 0.0
+        price_change = (_close_now - _close_ref) / _close_ref
+        # 价格确认计入:顺信号方向加分,逆向扣分(此前算而不用)
+        _price_confirm = max(-0.15, min(0.10, _direction * price_change))
+        # 成交量确认计入:放量加分,无量/缩量扣分;无量列中性
+        _volume_confirm = 0.0
+        if 'volume' in recent_data.columns:
+            _vol = recent_data['volume'].astype(float)
+            _vol_mean = float(_vol.mean()) if len(_vol) else 0.0
+            _vol_now = float(_vol.iloc[-1]) if len(_vol) else 0.0
+            if _m.isfinite(_vol_mean) and _vol_mean > 0 \
+                    and _m.isfinite(_vol_now) and _vol_now >= 0:
+                _ratio = _vol_now / _vol_mean
+                _volume_confirm = 0.05 * (min(_ratio, 2.0) - 1.0) \
+                    if _ratio >= 1 else -0.05 * (1.0 - _ratio)
+            elif _vol_now == 0:
+                _volume_confirm = -0.05
+        confidence = 0.52 + rsi_extreme * 0.30 \
+            + _price_confirm + _volume_confirm
         return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("KDJ策略", {
@@ -410,25 +426,33 @@ class KDJStrategy(BaseStrategy):
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
         """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
-        if signal_index < 10:
-            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
-
-        recent_data = data.iloc[signal_index-10:signal_index+1]
-
-        # KD值分离度
-        kd_separation = abs(
-            recent_data['k'].iloc[-1] - recent_data['d'].iloc[-1]) / 100
-
-        # J值极值程度
-        _j = recent_data['j'].iloc[-1]
-        j_extreme = 1.0 - min(abs(_j), abs(100 - _j)) / 50  # 旧式极值处=0, 反了
-
-        # 价格确认
-        price_trend = (recent_data['close'].iloc[-1] -
-                       recent_data['close'].iloc[-5]) / recent_data['close'].iloc[-5]
-
-        confidence = 0.45 + min(kd_separation * 2, 0.15) + max(j_extreme, 0) * 0.3 + min(abs(price_trend) * 2, 0.1)
         import math as _m
+        if signal_index < 10:
+            return 0.0
+        if not all(_c in data.columns for _c in ('k', 'd', 'j', 'close')):
+            return 0.0
+        recent_data = data.iloc[signal_index-10:signal_index+1]
+        _k = float(recent_data['k'].iloc[-1])
+        _d = float(recent_data['d'].iloc[-1])
+        _j = float(recent_data['j'].iloc[-1])
+        if not all(_m.isfinite(_v) for _v in (_k, _d, _j)):
+            return 0.0
+        kd_separation = abs(_k - _d) / 100
+        # J钳制[0,100]极值饱和:J=150与J=100同为极值,
+        # 此前公式超界后极值分反转下降
+        _j_c = min(100.0, max(0.0, _j))
+        j_extreme = 1.0 - min(_j_c, 100 - _j_c) / 50
+        _close_now = float(recent_data['close'].iloc[-1])
+        _close_ref = float(recent_data['close'].iloc[-5])
+        if not (_m.isfinite(_close_now) and _m.isfinite(_close_ref)
+                and _close_ref > 0):
+            return 0.0
+        price_trend = (_close_now - _close_ref) / _close_ref
+        # 价格确认方向化:低位金叉买入顺涨加分,高位死叉卖出顺跌加分
+        _direction = 1.0 if _k <= 50 else -1.0
+        _price_confirm = max(-0.10, min(0.10, _direction * price_trend * 2))
+        confidence = 0.45 + min(kd_separation * 2, 0.15) \
+            + j_extreme * 0.3 + _price_confirm
         return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("布林带策略", {
@@ -555,6 +579,135 @@ class PatternAnalysisStrategy(BaseStrategy):
         """形态分析策略无额外参数"""
         pass
 
+    @staticmethod
+    def _pattern_receipt_matches(result, data, pos) -> bool:
+        """回执全字段与 data 第 pos 根 bar 互核。"""
+        import math as _m
+        import numbers as _numbers
+        try:
+            # index/start/end:整数域内、start<=index<=end
+            _idx = getattr(result, 'index', None)
+            _start = getattr(result, 'start_index', None)
+            _end = getattr(result, 'end_index', None)
+            for _v in (_idx, _start, _end):
+                if _v is not None and (isinstance(_v, bool)
+                        or not isinstance(_v, _numbers.Integral)
+                        or not (0 <= int(_v) < len(data))):
+                    return False
+            if _start is not None and _end is not None and int(_start) > int(_end):
+                return False
+            if _idx is not None and _start is not None and int(_idx) < int(_start):
+                return False
+            if _idx is not None and _end is not None and int(_idx) > int(_end):
+                return False
+            if _end is not None and int(_end) != pos:
+                return False
+            # 名称/类别/score/extra_data 形态
+            for _f in ('pattern_name', 'pattern_type', 'pattern_category',
+                       'confidence_level'):
+                _v = getattr(result, _f, None)
+                if _v is not None and (not isinstance(_v, str) or not _v.strip()):
+                    return False
+            _score = getattr(result, 'score', None)
+            if _score is not None and (isinstance(_score, bool)
+                    or not isinstance(_score, (int, float))
+                    or not _m.isfinite(float(_score))
+                    or not (0.0 <= float(_score) <= 1.0)):
+                return False
+            _extra = getattr(result, 'extra_data', None)
+            if _extra is not None and not isinstance(_extra, dict):
+                return False
+            # 身份:回执/extra 带标的须与 data 身份列匹配(错市场不合并)
+            from core.symbol_identity import symbols_match as _sm
+            _data_ids = [str(data[c].iloc[pos]) for c in
+                         ('code', 'symbol', 'stock_code', 'ts_code')
+                         if c in data.columns]
+            _rcpt_ids = [getattr(result, c, None) for c in
+                         ('code', 'symbol', 'stock_code', 'ts_code')]
+            if isinstance(_extra, dict):
+                _rcpt_ids += [_extra.get(c) for c in
+                              ('code', 'symbol', 'stock_code', 'ts_code')]
+                for _k in ('index', 'start_index', 'end_index'):
+                    _ev = _extra.get(_k)
+                    _rv = getattr(result, _k, None)
+                    if _ev is not None and _rv is not None and int(_ev) != int(_rv):
+                        return False
+            for _rid in _rcpt_ids:
+                if _rid is not None and str(_rid).strip() and _data_ids \
+                        and not any(_sm(str(_rid), _d) for _d in _data_ids):
+                    return False
+            # price:须落在该 bar [low, high] 内(doji 类为 (open+close)/2);
+            # 无 OHLC 时与 close 偏差 <=20%
+            _rp = getattr(result, 'price', None)
+            if isinstance(_extra, dict) and _extra.get('price') is not None:
+                if _rp is None:
+                    _rp = _extra.get('price')
+                elif float(_extra['price']) != float(_rp):
+                    return False
+            if _rp is not None:
+                if isinstance(_rp, bool) or not isinstance(_rp, (int, float)) \
+                        or not _m.isfinite(float(_rp)) or float(_rp) <= 0:
+                    return False
+                _close = float(data['close'].iloc[pos])
+                if 'low' in data.columns and 'high' in data.columns:
+                    _lo = float(data['low'].iloc[pos])
+                    _hi = float(data['high'].iloc[pos])
+                    if not (_lo * (1 - 1e-9) <= float(_rp) <= _hi * (1 + 1e-9)):
+                        return False
+                elif abs(float(_rp) - _close) / _close > 0.2:
+                    return False
+            # datetime_val:须与该 bar 时间轴一致;无时间轴可核则拒绝
+            _rdt = getattr(result, 'datetime_val', None)
+            if _rdt is None and isinstance(_extra, dict):
+                _rdt = _extra.get('datetime_val') or _extra.get('datetime')
+            if _rdt is not None and str(_rdt).strip():
+                def _parse(_v):
+                    if isinstance(_v, bool) or _v is None:
+                        return None
+                    if isinstance(_v, (int, float)) or \
+                            type(_v).__module__.startswith('numpy'):
+                        _s = str(int(float(_v))) if float(_v) == int(float(_v)) else ''
+                        if len(_s) == 8:
+                            return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d'))
+                        if len(_s) == 14:
+                            return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d%H%M%S'))
+                        return None
+                    _s = str(_v).strip()
+                    if _s.isdigit() and len(_s) in (8, 14):
+                        return _parse(int(_s))
+                    _ts = pd.to_datetime(_s, errors='coerce')
+                    return None if pd.isna(_ts) else pd.Timestamp(_ts)
+                _want = _parse(_rdt)
+                if _want is None:
+                    return False
+                _bar_times = []
+                if isinstance(data.index, pd.DatetimeIndex):
+                    _bar_times.append(pd.Timestamp(data.index[pos]))
+                for _dc in ('datetime', 'date', 'timestamp', 'trade_date', 'time'):
+                    if _dc in data.columns:
+                        _bt = _parse(data[_dc].iloc[pos])
+                        if _bt is None:
+                            return False
+                        _bar_times.append(_bt)
+                if not _bar_times:
+                    return False
+                for _bt in _bar_times:
+                    if (_bt.tzinfo is None) != (_want.tzinfo is None):
+                        # 一边带时区一边不带:按墙钟日期比,日期不符拒绝
+                        if _bt.normalize() != _want.normalize():
+                            return False
+                        continue
+                    if _bt.normalize() != _want.normalize():
+                        return False
+                    _bt_day = _bt == _bt.normalize()
+                    _want_day = _want == _want.normalize()
+                    if not _bt_day and not _want_day and \
+                            abs((_bt - _want).total_seconds()) > 1:
+                        return False
+            return True
+        except Exception:
+            return False
+
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成形态分析信号"""
         signals = []
@@ -605,6 +758,10 @@ class PatternAnalysisStrategy(BaseStrategy):
             # confidence 越界拒绝,不钳制冒充合法
             if isinstance(_cf, bool) or not isinstance(_cf, (int, float)) or _cf != _cf \
                     or abs(_cf) == float('inf') or not (0.0 <= float(_cf) <= 1.0):
+                self.last_degraded = 'pattern_receipt_invalid'; continue
+            # 全字段互核:错位回执(datetime 2020/price999/start>end)
+            # 不得被重锚成合法信号,任一字段与 bar 不符即跳过
+            if not self._pattern_receipt_matches(result, data, pos):
                 self.last_degraded = 'pattern_receipt_invalid'; continue
             signals.append(StrategySignal(
                 timestamp=data.index[pos], signal_type=sig_type,

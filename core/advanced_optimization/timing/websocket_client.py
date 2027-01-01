@@ -72,6 +72,25 @@ class ConnectionConfig:
     api_key: Optional[str] = None
     secret_key: Optional[str] = None
 
+    def __post_init__(self):
+        # heartbeat_interval='false' 真值启用/NaN 间隔拒绝;须有限正数
+        import math as _math
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if isinstance(self.heartbeat_interval, bool) or not isinstance(
+                self.heartbeat_interval, (int, float)) or not _math.isfinite(
+                float(self.heartbeat_interval)) or float(self.heartbeat_interval) <= 0:
+            raise ValueError(
+                f'heartbeat_interval须有限正数: {self.heartbeat_interval!r}')
+        self.heartbeat_interval = float(self.heartbeat_interval)
+        for _f in ('reconnect_delay', 'max_reconnect_delay', 'timeout'):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _math.isfinite(float(_v)) or float(_v) <= 0:
+                raise ValueError(f'{_f}须有限正数: {_v!r}')
+        if not _ivb(self.compression):
+            raise ValueError(f'compression须布尔: {self.compression!r}')
+        self.compression = _sb(self.compression)
+
 class MessageQueue:
     """优先级消息队列"""
     

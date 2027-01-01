@@ -77,16 +77,24 @@ def _field_matches(value, items):
                for start, end, step in items)
 
 
+def _star_flags(cron_expr):
+    """日/周字段是否以 * 开头(Vixie cron 星号判定:*/step 也算星号)。"""
+    parts = str(cron_expr).strip().split()
+    if len(parts) != 5:
+        return False, False
+    return parts[2].startswith('*'), parts[4].startswith('*')
+
+
 def matches(cron_expr, when):
     """when 是否命中；表达式非法返回 False。"""
     try:
         fields = parse(cron_expr)
     except ValueError:
         return False
-    return _matches_fields(fields, when)
+    return _matches_fields(fields, when, _star_flags(cron_expr))
 
 
-def _matches_fields(fields, when):
+def _matches_fields(fields, when, star_flags=(False, False)):
     minute, hour, dom, month, dow = fields
     if not _field_matches(when.minute, minute):
         return False
@@ -99,18 +107,17 @@ def _matches_fields(fields, when):
         for a, b, st in items:
             vals.update(range(a, b + 1, st))
         return set(range(lo, hi + 1)) <= vals
-    dom_r = not _full(dom, 1, 31)
-    dow_r = not (_full(dow, 0, 6) or _full(dow, 1, 7))
+    # Vixie cron:字段以 * 开头(含 */step)即星号字段,任一星号取 AND
+    # (步进仍生效);两者都非星号(1-31 全覆盖也算受限)才取 OR。
+    # 旧版按全覆盖判定,1-31 被误判星号走 AND。
+    dom_r = not star_flags[0]
+    dow_r = not star_flags[1]
     dom_ok = _field_matches(when.day, dom)
     dv = when.isoweekday() % 7
     dow_ok = _field_matches(dv, dow) or (dv == 0 and _field_matches(7, dow))
     if dom_r and dow_r:
         return dom_ok or dow_ok
-    if dom_r:
-        return dom_ok
-    if dow_r:
-        return dow_ok
-    return True
+    return dom_ok and dow_ok  # 任一星号:AND,*/step 步进仍须命中
 
 
 def next_time(cron_expr, from_time=None):
@@ -125,7 +132,7 @@ def next_time(cron_expr, from_time=None):
     for _ in range(366 * 4 + 2):
         probe = day.replace(hour=hours[0], minute=minutes[0])
         # 日期字段与时刻无关(分/时已单独枚举),用任一时刻探日期命中
-        if _matches_fields(fields, probe):
+        if _matches_fields(fields, probe, _star_flags(cron_expr)):
             for h in hours:
                 for m in minutes:
                     cand = day.replace(hour=h, minute=m)

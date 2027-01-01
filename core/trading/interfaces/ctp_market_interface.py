@@ -318,7 +318,7 @@ class CTPMarketInterface:
         logger.info("正在断开CTP行情连接...")
         if self._app:
             try:
-                if self._app.stop() is False:
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._app.stop(), none_ok=True):
                     logger.error("停止CTP行情应用返回失败,保留引用待重试")
                     return False
             except Exception as e:

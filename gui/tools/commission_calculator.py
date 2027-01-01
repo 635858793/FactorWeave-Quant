@@ -368,9 +368,17 @@ class CommissionCalculator(QDialog):
             self.stamp_tax_result.setText(f"{float(stamp_tax):.2f} 元")
             self.transfer_fee_result.setText(f"{float(transfer_fee):.2f} 元")
             self.total_fee_result.setText(f"{float(total_fee):.2f} 元")
+            for _f in (self.commission_result, self.stamp_tax_result,
+                       self.transfer_fee_result, self.total_fee_result):
+                _f.setStyleSheet("")
 
         except Exception as e:
             logger.error(f"费用计算失败: {e}")
+            # 计算异常清空并标红结果区,不保留旧值冒充当前结果
+            for _f in (self.commission_result, self.stamp_tax_result,
+                       self.transfer_fee_result, self.total_fee_result):
+                _f.setText("计算失败")
+                _f.setStyleSheet("color: red;")
 
     def _reset_values(self) -> None:
         """重置值"""
@@ -382,7 +390,7 @@ class CommissionCalculator(QDialog):
     def _set_broker_comparison(self) -> None:
         """设置券商费率对比信息"""
         comparison_text = """
-主要券商费率对比（仅供参考）：
+主要券商费率对比（示例费率，非实时报价；印花税0.05%为2023-08减半后口径、过户费万0.1为中国结算口径，佣金万2.5/最低5元为常见示例值，无统一公布日期）：
 
 券商          佣金费率    最低佣金    印花税      过户费
 华泰证券      万2.5      5元        0.05%(卖)  万0.1
@@ -390,7 +398,7 @@ class CommissionCalculator(QDialog):
 国泰君安      万2.5      5元        0.05%(卖)  万0.1
 招商证券      万2.5      5元        0.05%(卖)  万0.1
 
-注：实际费率请以券商最新公布为准
+注：四家同值是示例占位、不是各券商真实费率对比；实际费率请以券商最新公布为准
         """
         self.broker_comparison.setText(comparison_text.strip())
 

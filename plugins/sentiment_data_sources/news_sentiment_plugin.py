@@ -355,6 +355,8 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         return weights
 
+    # 注:本辅助返回0..100内部量纲,未接入SentimentResponse;
+    # 接入时须映射score/50-1到interface契约[-1,1](见iter197b)
     def _calculate_news_composite_score(self, sentiment_data: List[SentimentData]):
         """计算新闻综合情绪指数; 空集返回 None 不冒充中性 50"""
         if not sentiment_data:

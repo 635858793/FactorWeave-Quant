@@ -58,9 +58,9 @@ def test_template_health_check_not_false_negative():
 def test_trend_consensus_copy_and_min_agreement():
     from plugins.strategies.trend_following import TrendFollowingManager
     mgr = TrendFollowingManager.__new__(TrendFollowingManager)
-    sig = SimpleNamespace(timestamp='2026-12-30', signal_type='buy',
+    sig = SimpleNamespace(symbol='000001.SZ', timestamp='2026-12-30', signal_type='buy',
                           confidence=0.8, reason='orig')
-    sig2 = SimpleNamespace(timestamp='2026-12-30', signal_type='buy',
+    sig2 = SimpleNamespace(symbol='000001.SZ', timestamp='2026-12-30', signal_type='buy',
                            confidence=0.6, reason='orig2')
     mgr.generate_all_signals = lambda data: {'a': [sig], 'b': [sig2]}
     out = mgr.get_consensus_signals(pd.DataFrame(), min_agreement=2)

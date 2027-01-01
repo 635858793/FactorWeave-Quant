@@ -163,7 +163,7 @@ class RecommendationFusionEngine:
         try:
             def _score_ok(r):
                 _v = r.get('score') if isinstance(r, dict) else None
-                return isinstance(_v, (int, float)) and not isinstance(_v, bool) and math.isfinite(float(_v))
+                return isinstance(_v, (int, float)) and not isinstance(_v, bool) and math.isfinite(float(_v)) and 0<=float(_v)<=1 and isinstance(r.get('stock_code'),str) and bool(r['stock_code'].strip())
             _dropped = [r for r in (traditional_recs or []) if not _score_ok(r)]
             traditional_recs = [r for r in (traditional_recs or []) if _score_ok(r)]
             # 将BettaFish信号转换为推荐格式
@@ -229,7 +229,7 @@ class RecommendationFusionEngine:
                 'score': score,
                 'reason': f"BettaFish推荐: {signal.get('reasoning', '基于智能体分析')}",
                 'confidence': None,
-                'agreement_score': (float(signal.get('score', signal.get('confidence'))) if isinstance(signal.get('score', signal.get('confidence')),(int,float)) and not isinstance(signal.get('score', signal.get('confidence')),bool) and math.isfinite(float(signal.get('score', signal.get('confidence')))) else 0.0),
+                'agreement_score': (float(signal.get('score', signal.get('confidence'))) if isinstance(signal.get('score', signal.get('confidence')),(int,float)) and not isinstance(signal.get('score', signal.get('confidence')),bool) and math.isfinite(float(signal.get('score', signal.get('confidence')))) and 0<=float(signal.get('score', signal.get('confidence')))<=1 else 0.0),
                 'confidence_calibrated': False,
                 'recommendation_type': signal.get('signal_type') or signal.get('recommendation_type') or 'UNKNOWN',
                 'metadata': {
@@ -288,7 +288,7 @@ class RecommendationFusionEngine:
             _present = [(sc, self.weights[k]) for sc, k in
                         ((traditional_score, 'traditional'),
                          (bettafish_score, 'bettafish'))
-                        if isinstance(sc, (int, float)) and not isinstance(sc,bool) and __import__('math').isfinite(sc) and sc > 0]
+                        if isinstance(sc, (int, float)) and not isinstance(sc,bool) and __import__('math').isfinite(sc) and 0 < sc <= 1]
             _wsum = sum(w for _, w in _present)
             fused_score = (sum(sc * w for sc, w in _present) / _wsum
                            if _present and _wsum > 0 else 0.0)
@@ -299,7 +299,7 @@ class RecommendationFusionEngine:
             # 两路未校准评分加权平均（非置信度，缺失按0）
             def _agr(_rec):
                 _v = _rec.get('agreement_score', _rec.get('confidence'))
-                return float(_v) if not isinstance(_v, bool) and isinstance(_v, (int, float)) and __import__('math').isfinite(_v) else 0.0
+                return float(_v) if not isinstance(_v, bool) and isinstance(_v, (int, float)) and __import__('math').isfinite(_v) and 0<=float(_v)<=1 else 0.0
             confidence = (_agr(traditional_rec) * self.weights['traditional']
                           + _agr(bettafish_rec) * self.weights['bettafish'])
             
@@ -1262,6 +1262,23 @@ class HybridRecommendationEngine(BaseService):
             logger.error(f"获取数据质量报告失败: {e}")
             return None
             
+    @staticmethod
+    def _typed_key(payload) -> str:
+        def norm(v):
+            if isinstance(v,dict):
+                return ['dict',[[type(k).__name__,str(k),norm(x)] for k,x in sorted(v.items(),key=lambda kv:(type(kv[0]).__name__,str(kv[0])))]]
+            if isinstance(v,(list,tuple)):
+                return [type(v).__name__,[norm(x) for x in v]]
+            return [type(v).__name__,repr(v)]
+        return hashlib.sha256(json.dumps(norm(payload),sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+
+    @staticmethod
+    def _valid_cached_recs(v):
+        import math as _m
+        return isinstance(v,list) and bool(v) and all(isinstance(r,dict) and isinstance(r.get('stock_code'),str) and r['stock_code'].strip()
+            and isinstance(r.get('score'),(int,float)) and not isinstance(r.get('score'),bool)
+            and _m.isfinite(float(r['score'])) and 0<=float(r['score'])<=1 for r in v)
+
     def _generate_cache_key(self, user_id: str, context: Dict, stock_codes: List[str]) -> str:
         """
         生成缓存键
@@ -1276,17 +1293,7 @@ class HybridRecommendationEngine(BaseService):
         """
         try:
             # 创建用于生成键的内容
-            key_content = {
-                'user_id': user_id,
-                'context': json.dumps(context, sort_keys=True, default=str),
-                'stock_codes': sorted(stock_codes) if stock_codes else []
-            }
-            
-            # 生成MD5哈希作为键
-            key_string = json.dumps(key_content, sort_keys=True)
-            cache_key = hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
-            
-            return f"hybrid_rec_{cache_key}"
+            return "hybrid_rec_" + self._typed_key({'user_id':user_id,'context':context,'stock_codes':sorted(stock_codes) if stock_codes else []})
             
         except Exception as e:
             logger.error(f"生成缓存键失败: {e}")
@@ -1361,14 +1368,17 @@ class HybridRecommendationEngine(BaseService):
             # 生成传统推荐缓存键
             key_content = {
                 'user_id': user_id,
-                'context': json.dumps(context, sort_keys=True, default=str),
+                'context': context,
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
+            cache_key = self._typed_key(key_content)
             
             # 尝试从缓存获取
             cached_result = await self.traditional_cache.get(cache_key)
-            
+            if cached_result and not self._valid_cached_recs(cached_result):
+                try: await self.traditional_cache.delete(cache_key)
+                except Exception: pass
+                cached_result=None
             if cached_result:
                 await self._update_cache_metrics("traditional", "get", True)
                 logger.debug(f"缓存命中传统推荐: {cache_key}")
@@ -1404,11 +1414,14 @@ class HybridRecommendationEngine(BaseService):
                 'stock_codes': sorted(stock_codes) if stock_codes else [],
                 'context': context or {}  # 迭代128: 上下文入键防串号
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
+            cache_key = self._typed_key(key_content)
             
             # 尝试从缓存获取
             cached_result = await self.bettafish_cache.get(cache_key)
-            
+            if cached_result and not (isinstance(cached_result,list) and all(isinstance(r,dict) and r.get('stock_code') for r in cached_result)):
+                try: await self.bettafish_cache.delete(cache_key)
+                except Exception: pass
+                cached_result=None
             if cached_result:
                 await self._update_cache_metrics("bettafish", "get", True)
                 logger.debug(f"缓存命中BettaFish信号: {cache_key}")
@@ -1439,10 +1452,10 @@ class HybridRecommendationEngine(BaseService):
             # 生成缓存键
             key_content = {
                 'user_id': user_id,
-                'context': json.dumps(context, sort_keys=True, default=str),
+                'context': context,
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
+            cache_key = self._typed_key(key_content)
             
             # 缓存结果
             await self.traditional_cache.set(cache_key, recommendations)
@@ -1473,7 +1486,7 @@ class HybridRecommendationEngine(BaseService):
                 'stock_codes': sorted(stock_codes) if stock_codes else [],
                 'context': context or {}  # 迭代128: 上下文入键防串号
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
+            cache_key = self._typed_key(key_content)
             
             # 缓存结果
             await self.bettafish_cache.set(cache_key, signals)

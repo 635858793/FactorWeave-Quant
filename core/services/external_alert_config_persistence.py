@@ -147,11 +147,29 @@ class ExternalAlertConfigPersistence:
             self.last_load_degraded = False
             logger.debug(f"加载外部告警渠道配置成功: {list(configs.keys())}")
             return configs
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, ValueError) as e:
             logger.error(f"配置文件JSON格式错误: {e}")
             restored = self._restore_from_backup()
-            self.last_load_degraded = bool(restored)
-            self.last_load_error = 'restored_from_backup_degraded' if restored else str(e)
+            if restored:
+                # 留损坏副本后原子回写主文件并清error,解save恒拒死锁
+                try:
+                    from datetime import datetime as _dt
+                    import shutil as _sh
+                    _corrupt = self.backup_dir / f"corrupt_{_dt.now().strftime('%Y%m%d_%H%M%S_%f')}.json"
+                    _sh.copy2(self.config_file, _corrupt)
+                    os.chmod(_corrupt, 0o600)
+                except Exception as _ce:
+                    logger.warning(f"损坏配置副本保存失败: {_ce}")
+                if self._save_all_configs(restored):
+                    self.last_load_error = None
+                    self.last_load_degraded = False
+                    logger.info("配置已从备份恢复并回写主文件")
+                    return restored
+                self.last_load_degraded = True
+                self.last_load_error = 'restored_from_backup_degraded'
+                return restored
+            self.last_load_degraded = False
+            self.last_load_error = str(e)
             return restored
         except Exception as e:
             logger.error(f"加载所有渠道配置失败: {e}")
@@ -257,14 +275,24 @@ class ExternalAlertConfigPersistence:
 
     @staticmethod
     def _redact(obj):
-        sensitive = ('password','secret','api_key','apikey','x-api-key','token','webhook_url','authorization','headers','cookie','credential','private_key')
+        sensitive = ('password', 'passwd', 'pwd', 'smtp_pass', 'secret', 'api_key',
+                     'apikey', 'x-api-key', 'access_key', 'signing_key', 'token',
+                     'webhook_url', 'authorization', 'auth', 'bearer', 'headers',
+                     'cookie', 'credential', 'private_key', 'signature', 'session')
         if isinstance(obj, dict):
-            # 迭代101: 敏感键命中无论值类型整体脱敏, 嵌套headers.Cookie不得明文导出
-            return {k: ('***' if any(s in k.lower() for s in sensitive) and v
+            return {k: ('***' if any(s in str(k).lower() for s in sensitive) and v
                         else ExternalAlertConfigPersistence._redact(v))
                     for k, v in obj.items()}
         if isinstance(obj, list):
             return [ExternalAlertConfigPersistence._redact(x) for x in obj]
+        if isinstance(obj, str):
+            # 导出字符串值扫描URL query凭据/Bearer/userinfo明文
+            import re as _re
+            obj = _re.sub(r"([?&](?:token|access_token|api_key|apikey|password|passwd|pwd|secret|auth|signature|sign|key|session|credential)=)[^&#\s\"']+",
+                          r'\g<1>***', obj, flags=_re.IGNORECASE)
+            obj = _re.sub(r'(Bearer\s+)[A-Za-z0-9._~+/=-]+', r'\g<1>***', obj, flags=_re.IGNORECASE)
+            obj = _re.sub(r"(://[^:/@\s\"']+:)[^/@\s\"']+(@)", r"\g<1>***\g<2>", obj)
+            return obj
         return obj
 
     def _save_all_configs(self, configs: Dict[str, Dict[str, Any]]) -> bool:
@@ -390,12 +418,15 @@ class ExternalAlertConfigPersistence:
                 'backup_dir': str(self.backup_dir),
                 'backup_count': backup_count,
                 'configured_channels': list(configs.keys()),
-                'channel_count': len(configs)
+                'channel_count': len(configs),
+                'degraded': bool(self.last_load_degraded or self.last_load_error),
+                'last_load_error': self.last_load_error,
             }
 
         except Exception as e:
             logger.error(f"获取配置信息失败: {e}")
-            return {}
+            return {'degraded': True, 'last_load_error': str(e),
+                    'configured_channels': [], 'channel_count': 0}
 
 
 # 全局配置持久化实例

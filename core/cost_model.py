@@ -58,6 +58,13 @@ def stamp_tax_rate_for_date(trade_date) -> float:
         else _STAMP_TAX_POST_CUT
 
 
+def _is_real(v) -> bool:
+    """真数值(int/float/numpy标量),bool与字符串不强转。"""
+    import numbers as _num
+    return isinstance(v, _num.Real) and not isinstance(v, bool) \
+        and type(v).__name__ != 'bool_'
+
+
 def _sell_flag(v):
     if not isinstance(v,bool):
         raise ValueError(f'is_sell 须为bool,非法方向不默认免印花税: {v!r}')
@@ -194,8 +201,10 @@ class CostModel:
         Exact under the min-commission kink: buy_cost(result) == budget
         (when budget exceeds the minimum commission)."""
         import math
-        if isinstance(budget,bool) or isinstance(price,bool) or not (math.isfinite(float(budget)) and math.isfinite(float(price))):
-            return 0.0
+        if not _is_real(budget) or not _is_real(price) \
+                or not (math.isfinite(float(budget)) and math.isfinite(float(price))):
+            return 0.0  # 字符串预算/价格干净拒绝,不强转不崩
+        budget, price = float(budget), float(price)
         if budget <= 0 or price <= 0:
             return 0.0
         exec_price = self.execution_price(price, True)
@@ -212,8 +221,9 @@ class CostModel:
         """Floor an opening quantity to whole lots (odd-lot sells stay legal:
         closing is never rounded). lot_size<=1 disables rounding."""
         import math
-        if isinstance(shares,bool) or not math.isfinite(float(shares)) or shares <= 0:
+        if not _is_real(shares) or not math.isfinite(float(shares)) or float(shares) <= 0:
             return 0.0
+        shares = float(shares)
         if self.lot_size <= 1:
             return float(shares)
         if shares < self.lot_size:
@@ -230,18 +240,19 @@ class CostModel:
         """Whether `signal` may open a position from flat. Closing an
         existing position is never gated here."""
         import math
-        if isinstance(signal,bool) or isinstance(position,bool) or not (math.isfinite(float(signal)) and math.isfinite(float(position))):
+        if not _is_real(signal) or not _is_real(position) \
+                or not (math.isfinite(float(signal)) and math.isfinite(float(position))):
+            return False  # 字符串信号干净拒绝,不强转不崩
+        if float(position) != 0 or float(signal) == 0:
             return False
-        if position != 0 or signal == 0:
-            return False
-        return signal > 0 or self.allow_short
+        return float(signal) > 0 or self.allow_short
 
     def check_open(self, signal: float, position: float) -> None:
         import math
-        if isinstance(signal, bool) or isinstance(position, bool) \
+        if not _is_real(signal) or not _is_real(position) \
                 or not math.isfinite(float(signal)) or not math.isfinite(float(position)):
-            raise ValueError(f"signal/position must be finite: {signal!r}/{position!r}")
-        if position == 0 and signal < 0 and not self.allow_short:
+            raise ValueError(f"signal/position must be finite numbers: {signal!r}/{position!r}")
+        if float(position) == 0 and float(signal) < 0 and not self.allow_short:
             raise ValueError(
                 "A-share cash equity cannot open a short position; "
                 "pass allow_short=True only for margin/futures modelling")
@@ -284,9 +295,17 @@ def stamp_tax_rates_for_dates(dates, base_pct: float):
     """Per-bar stamp rates (numpy float64) for njit cores. `dates` is a
     sequence of date-like values or None (all bars at base_pct). Custom
     base rates ( != statutory 0.05%) are respected for every bar."""
+    import math as _math
     import numpy as np
+    if not _is_real(base_pct) or not _math.isfinite(float(base_pct)) \
+            or not (0.0 <= float(base_pct) < 1.0):
+        raise ValueError(f"base_pct须有限且在[0,1): {base_pct!r}")
+    base_pct = float(base_pct)
     if dates is None:
         return None
+    if isinstance(dates, (str, bytes)):
+        # 单个日期字符串逐字符迭代会生成8个假税率,拒绝
+        raise ValueError(f"dates须日期序列而非单个字符串: {dates!r}")
     dates = list(dates)
     if base_pct != _STAMP_TAX_POST_CUT:
         return np.full(len(dates), float(base_pct))
@@ -329,6 +348,23 @@ def lot_for_code(code) -> tuple:
         if not _m or (_m.group(1) and _m.group(3) and _m.group(1) != _m.group(3)):
             raise ValueError(f"code非法拒绝抽数字猜板块: {code!r}")
         digits = _m.group(2)
+        _explicit = _m.group(1) or _m.group(3)
+        if _explicit:
+            # 号段推断市场与显式前缀/后缀冲突拒绝(000001.SH/688001.SZ
+            # 不得按号段静默取整手规则);未知号段以显式市场为准
+            _inferred = None
+            if digits.startswith(("600", "601", "603", "605", "688", "689",
+                                  "900", "50", "51", "52", "56", "58")):
+                _inferred = "SH"
+            elif digits.startswith(("920", "43", "83", "87", "88")) \
+                    or digits[0] in "48":
+                _inferred = "BJ"
+            elif digits.startswith(("000", "001", "002", "003", "300",
+                                    "301", "200", "15", "16", "18")):
+                _inferred = "SZ"
+            if _inferred is not None and _inferred != _explicit:
+                raise ValueError(
+                    f"code市场{_explicit}与号段{digits}推断{_inferred}冲突: {code!r}")
     if digits.startswith(("688", "689")):
         return 200, 1
     if digits.startswith("920") or digits[0] in "48":

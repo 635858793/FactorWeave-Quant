@@ -231,8 +231,10 @@ class Account:
 
     @property
     def total_balance(self) -> float:
-        """总余额"""
-        return self.balance + self.frozen_balance
+        """总资金余额。balance 语义=含冻结的总余额(同步时
+        balance=fund_info.total_balance,冻结只挪 available->frozen
+        不改 balance),故不得再加 frozen_balance 双计。"""
+        return self.balance
 
     _SECRET_FIELDS = frozenset({
         'ctp_password','ctp_auth_code','xtp_password','xtp_software_key',
@@ -273,6 +275,34 @@ class Account:
             _finite(getattr(self, _k), _k)
         if float(self.available_balance) > float(self.total_assets) + 1e-6:
             raise ValueError('available_balance超过total_assets,账目不一致拒绝')
+        # 关系勾稽:balance=含冻结总余额,available+frozen不得超过它;
+        # total_assets 不得超过 balance+market_value(期货 total=balance、
+        # 股票 total=balance+市值),超出即账目矛盾拒绝,不交付假资产
+        _tol = max(1.0, abs(float(self.balance)) * 0.01,
+                   abs(float(self.total_assets)) * 0.01)
+        if float(self.available_balance) + float(self.frozen_balance) \
+                > float(self.balance) + _tol:
+            raise ValueError('available+frozen超过balance,账目不一致拒绝')
+        if float(self.total_assets) > float(self.balance) \
+                + float(self.market_value) + _tol:
+            raise ValueError('total_assets超过balance+market_value,账目矛盾拒绝')
+        if float(self.total_assets) + _tol < float(self.balance) \
+                and float(self.market_value) <= _tol:
+            raise ValueError('total_assets小于balance且无市值解释,账目矛盾拒绝')
+        if float(self.margin_ratio) > 10:
+            raise ValueError('margin_ratio超过10(疑百分数误填),拒绝')
+        if float(self.maintenance_margin) > float(self.total_assets) + _tol \
+                and float(self.total_assets) > 0:
+            raise ValueError('maintenance_margin超过total_assets,账目矛盾拒绝')
+        for _pk in ('xtp_md_port', 'xtp_td_port', 'miniqmt_port'):
+            _pv = getattr(self, _pk)
+            if isinstance(_pv, bool) or not isinstance(_pv, int) \
+                    or not (0 <= _pv <= 65535):
+                raise ValueError(f'{_pk}须0(未配置)或1..65535整数端口: {_pv!r}')
+        for _ik in ('xtp_client_id', 'xtp_buffer_size', 'miniqmt_session_id'):
+            _iv = getattr(self, _ik)
+            if isinstance(_iv, bool) or not isinstance(_iv, int) or _iv < 0:
+                raise ValueError(f'{_ik}须非负整数: {_iv!r}')
         _not_future(self.create_time, 'create_time')
         _not_future(self.update_time, 'update_time')
         self.metadata = _parse_metadata(self.metadata)
@@ -550,11 +580,21 @@ class Position:
         return self.side == PositionSide.SHORT
 
     @property
+    def contract_multiplier(self) -> float:
+        _mult = (self.metadata or {}).get('contract_multiplier', 1)
+        if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) \
+                or not _math.isfinite(_mult) or _mult <= 0:
+            raise ValueError(f'contract_multiplier非法: {_mult!r}')
+        return float(_mult)
+
+    @property
     def unrealized_pnl(self) -> float:
-        """浮动盈亏 = (当前价 - 成本价) * 持仓数量"""
+        """浮动盈亏 = (当前价 - 成本价) * 数量 * 合约乘数
+        (与 market_value/cost_value 同口径;漏乘数期货盈亏缩小乘数倍)"""
+        _mult = self.contract_multiplier
         if self.side == PositionSide.LONG:
-            return (self.current_price - self.cost_price) * self.quantity
-        return (self.cost_price - self.current_price) * self.quantity
+            return (self.current_price - self.cost_price) * self.quantity * _mult
+        return (self.cost_price - self.current_price) * self.quantity * _mult
 
     @property
     def realized_pnl(self) -> float:
@@ -691,6 +731,17 @@ class FundInfo:
             raise ValueError('available_balance超过total_assets,账目不一致拒绝')
         if float(self.margin_used) > float(self.total_assets) + float(self.margin_available) + 1e-6:
             raise ValueError('margin_used与资产/可用保证金不一致拒绝')
+        _tol = max(1.0, abs(float(self.total_balance)) * 0.01,
+                   abs(float(self.total_assets)) * 0.01)
+        if float(self.total_assets) > float(self.total_balance) \
+                + float(self.market_value) + _tol:
+            raise ValueError('total_assets超过total_balance+market_value,账目矛盾拒绝')
+        if float(self.margin_available) > float(self.available_balance) \
+                + float(self.margin_used) + _tol:
+            raise ValueError('margin_available超过available+margin_used,账目矛盾拒绝')
+        if float(self.maintenance_margin) > float(self.margin_used) + _tol \
+                and float(self.margin_used) > 0:
+            raise ValueError('maintenance_margin超过margin_used,账目矛盾拒绝')
         _not_future(self.update_time, 'update_time')
         self.metadata = _parse_metadata(self.metadata)
 
@@ -772,6 +823,30 @@ class FundInfo:
         )
 
 
+def _validate_query_identity(obj, fields, enum_fields):
+    """查询身份/枚举过滤校验:None=不过滤;空/空白/非字符串身份与
+    未知枚举拒绝,不得被真值判断丢弃后扩大为全表。合法枚举值
+    字符串归一为枚举。构造后变异由仓储/管理器执行前复核。"""
+    for _k in fields:
+        _v = getattr(obj, _k)
+        if _v is not None and (not isinstance(_v, str) or not _v.strip()):
+            raise ValueError(
+                f'{type(obj).__name__}.{_k}须非空字符串或None: {_v!r}')
+    for _k, _enum in enum_fields:
+        _v = getattr(obj, _k)
+        if _v is None or isinstance(_v, _enum):
+            continue
+        if isinstance(_v, str) and _v.strip():
+            try:
+                setattr(obj, _k, _enum(_v.strip()))
+                continue
+            except ValueError:
+                pass
+        raise ValueError(
+            f'{type(obj).__name__}.{_k}须{_enum.__name__}枚举或None: {_v!r}')
+    return obj
+
+
 @dataclass
 class AccountQuery:
     """账户查询条件"""
@@ -783,6 +858,23 @@ class AccountQuery:
     offset: int = 0
     sort_by: str = "update_time"
     sort_order: str = "desc"
+
+    def __post_init__(self):
+        self.validate()
+
+    def validate(self):
+        # account_type 为自由字符串类目,按身份口径校验;枚举入参归一为值
+        _at = self.account_type
+        if _at is not None and not isinstance(_at, str):
+            _val = getattr(_at, 'value', None)
+            if isinstance(_val, str) and _val.strip():
+                self.account_type = _val
+            else:
+                raise ValueError(
+                    f'AccountQuery.account_type须非空字符串或None: {_at!r}')
+        return _validate_query_identity(
+            self, ('account_id', 'user_id', 'account_type'),
+            (('status', AccountStatus),))
 
 
 @dataclass
@@ -796,3 +888,11 @@ class PositionQuery:
     offset: int = 0
     sort_by: str = "update_time"
     sort_order: str = "desc"
+
+    def __post_init__(self):
+        self.validate()
+
+    def validate(self):
+        return _validate_query_identity(
+            self, ('account_id', 'stock_code'),
+            (('asset_type', AssetType), ('side', PositionSide)))

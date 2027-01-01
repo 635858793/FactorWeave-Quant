@@ -183,29 +183,70 @@ class AKSharePlugin(IDataSourcePlugin):
 
         return plugin_info
 
-    def initialize(self, config: Dict[str, Any] = None) -> bool:
-        """同步初始化插件（快速，不做网络连接）"""
-        try:
-            self.plugin_state = PluginLifecycle.INITIALIZING
+    _CONFIG_KEYS = frozenset({
+        'enabled', 'cache_duration', 'timeout', 'max_retries',
+        'priority', 'weight'})
 
-            # 检查 akshare 库是否可用
+    def initialize(self, config: Dict[str, Any] = None) -> bool:
+        """同步初始化:未知键拒绝,enabled strict_bool,无参不复活显式禁用。"""
+        try:
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                self.last_error = f"config_type_invalid:{type(config).__name__}"
+                self.plugin_state = PluginLifecycle.FAILED
+                return False
+            _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
+            if _unknown:
+                self.last_error = f"config_unknown_keys:{_unknown}"
+                self.plugin_state = PluginLifecycle.FAILED
+                self.logger.error(f"AkShare插件初始化失败: 未知配置键 {_unknown}")
+                return False
+            from core.bool_parsing import strict_bool, is_valid_bool_value
+            if 'enabled' in config:
+                if not is_valid_bool_value(config['enabled']):
+                    self.last_error = "config_enabled_invalid"
+                    self.plugin_state = PluginLifecycle.FAILED
+                    return False
+                _enabled = strict_bool(config['enabled'], default=False)
+            elif getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                self.initialized = False
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                self.logger.warning("AkShare插件已显式禁用,无参重初始化不复活")
+                return False
+            else:
+                _enabled = True
+            if not _enabled:
+                self._enabled = False
+                self.enabled = False
+                self.initialized = False
+                self.last_error = "config_disabled"
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                self.config = {**getattr(self, 'config', {}), **config, 'enabled': False}
+                self.logger.warning("AkShare插件配置enabled=false,不初始化")
+                return False
+            self.plugin_state = PluginLifecycle.INITIALIZING
             if not AKSHARE_AVAILABLE:
                 self.last_error = "akshare库未安装"
                 self.plugin_state = PluginLifecycle.FAILED
                 self.logger.error("AkShare插件初始化失败: akshare库未安装")
-                self.logger.error("请安装: pip install akshare")
                 return False
-
-            # 合并配置
-            if config:
-                self.config.update(config)
-
-            # 标记初始化完成
+            if 'cache_duration' in config:
+                _v = config['cache_duration']
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not (0 <= float(_v) <= 86400):
+                    self.last_error = "config_cache_duration_invalid"
+                    self.plugin_state = PluginLifecycle.FAILED
+                    return False
+                self.cache_duration = float(_v)
+            self.config.update(config)
+            self._enabled = True
+            self.enabled = True
             self.initialized = True
             self.plugin_state = PluginLifecycle.INITIALIZED
             self.logger.info("AkShare插件同步初始化完成（<10ms）")
             return True
-
         except Exception as e:
             self.last_error = str(e)
             self.plugin_state = PluginLifecycle.FAILED
@@ -250,6 +291,9 @@ class AKSharePlugin(IDataSourcePlugin):
     def _internal_connect(self, **kwargs) -> bool:
         """内部连接实现"""
         try:
+            if getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                return False
             if not AKSHARE_AVAILABLE:
                 self.last_error = "akshare库未安装"
                 return False
@@ -474,23 +518,64 @@ class AKSharePlugin(IDataSourcePlugin):
         return self.perform_health_check()
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> List[Dict[str, Any]]:
-        """获取资产列表"""
+        """获取资产列表:A股身份门规范化code.market,重复/空/NaN丢弃标partial,
+        全无效返空+last_error,不裸码冒充。"""
         try:
-            if asset_type == AssetType.STOCK_A:
-                # 使用AKShare获取股票列表
-                import akshare as ak
-                stock_list = ak.stock_info_a_code_name()
-                if not stock_list.empty:
-                    assets = stock_list.assign(
-                        symbol=stock_list['code'],
-                        market='A股',
-                        asset_type='stock',
-                        category='股票'
-                    )[['symbol', 'name', 'market', 'asset_type', 'code', 'category']].to_dict('records')
-                    self.logger.info(f"AKShare获取股票列表成功: {len(assets)} 只股票")
-                    return assets
-            self.last_error = 'empty_asset_list'
-            return []
+            if asset_type != AssetType.STOCK_A:
+                self.last_error = f'unsupported_asset_type:{asset_type}'
+                return []
+            _want_market = None
+            if market is not None and str(market).strip() not in ('', 'A股', 'ALL', 'all'):
+                _want_market = str(market).strip().upper()
+                _want_market = {'SSE': 'SH', 'SZSE': 'SZ', 'BSE': 'BJ'}.get(_want_market, _want_market)
+                if _want_market not in ('SH', 'SZ', 'BJ'):
+                    self.last_error = f'unknown_market:{market}'
+                    return []
+            import akshare as ak
+            stock_list = ak.stock_info_a_code_name()
+            if not isinstance(stock_list, pd.DataFrame) or stock_list.empty \
+                    or 'code' not in stock_list.columns or 'name' not in stock_list.columns:
+                self.last_error = 'empty_or_malformed_asset_list'
+                self._asset_list_partial = False
+                return []
+            from core.symbol_identity import a_share_market_code as _amc
+            import math as _m
+            assets = []; seen = set(); dropped = 0
+            for _rec in stock_list[['code', 'name']].to_dict('records'):
+                _raw_code, _raw_name = _rec.get('code'), _rec.get('name')
+                if isinstance(_raw_code, float) and _m.isfinite(_raw_code) \
+                        and float(_raw_code).is_integer():
+                    _code_str = f"{int(_raw_code):06d}"
+                elif isinstance(_raw_code, int) and not isinstance(_raw_code, bool):
+                    _code_str = f"{_raw_code:06d}"
+                else:
+                    _code_str = str(_raw_code).strip() if _raw_code is not None else ''
+                _mkt, _bare = _amc(_code_str)
+                _name = str(_raw_name).strip() if _raw_name is not None else ''
+                if _mkt is None or not _name or _name.lower() in ('nan', 'none', '<na>'):
+                    dropped += 1
+                    continue
+                if _want_market and _mkt != _want_market:
+                    continue
+                _symbol = f"{_bare}.{_mkt}"
+                if _symbol in seen:
+                    dropped += 1
+                    continue
+                seen.add(_symbol)
+                assets.append({
+                    'symbol': _symbol, 'name': _name, 'market': _mkt,
+                    'market_name': 'A股', 'asset_type': 'stock',
+                    'code': _bare, 'category': '股票',
+                })
+            self._asset_list_partial = dropped > 0
+            self._asset_list_dropped = dropped
+            if not assets:
+                self.last_error = f'all_asset_rows_invalid:dropped={dropped}'
+                return []
+            self.last_error = f'partial_asset_list:dropped={dropped}' if dropped else None
+            self.logger.info(
+                f"AKShare获取股票列表: {len(assets)}只 (丢弃{dropped}行重复/无效)")
+            return assets
         except Exception as e:
             self.logger.error(f"AKShare获取资产列表失败: {e}")
             self.last_error = str(e)
@@ -511,6 +596,9 @@ class AKSharePlugin(IDataSourcePlugin):
         Returns:
             pd.DataFrame: K线数据（包含datetime, open, high, low, close, volume等）
         """
+        if count is not None and (isinstance(count,bool) or not isinstance(count,int) or not (1<=count<=200000)):
+            self.last_error=f'invalid_count:{count!r}'
+            _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
         try:
             if not AKSHARE_AVAILABLE:
                 self.logger.warning("AKShare库未可用，无法获取K线数据")
@@ -559,40 +647,26 @@ class AKSharePlugin(IDataSourcePlugin):
                 _e = pd.DataFrame(); _e.attrs['error'] = self.last_error; return _e
             period = period_map[freq]
 
-            # 转换日期格式（AKShare需要YYYYMMDD格式）
+            # 转换日期格式（AKShare需要YYYYMMDD格式）:严格解析,
+            # 垃圾/非法日历日期拒绝,不静默改默认/直通上游
             def format_date(date_input):
-                """将各种日期格式转换为AKShare要求的YYYYMMDD格式"""
-                if date_input is None:
+                if date_input is None or (isinstance(date_input, str) and not date_input.strip()):
                     return None
-
                 import datetime as dt
                 import re
-
-                # 如果是 datetime 对象
                 if isinstance(date_input, dt.datetime):
                     return date_input.strftime('%Y%m%d')
-                elif isinstance(date_input, dt.date):
+                if isinstance(date_input, dt.date):
                     return date_input.strftime('%Y%m%d')
-
-                # 如果是字符串
                 if isinstance(date_input, str):
-                    date_str = date_input.strip()
-
-                    # 正则匹配 YYYY-MM-DD 或 YYYYMMDD 或包含时间戳的日期格式
-                    # 匹配格式：YYYY-MM-DD 或 YYYYMMDD
-                    match = re.search(r'(\d{4})[-/]?(\d{2})[-/]?(\d{2})', date_str)
-                    if match:
-                        year, month, day = match.groups()
-                        return f'{year}{month}{day}'
-
-                    # 备用方案：移除所有非数字字符，获取前8个数字
-                    date_clean = ''.join(c for c in date_str if c.isdigit())
-                    if len(date_clean) >= 8:
-                        return date_clean[:8]
-                    elif len(date_clean) == 6:  # YYMMDD格式
-                        return '20' + date_clean
-
-                return None
+                    m = re.fullmatch(r'(\d{4})[-/](\d{2})[-/](\d{2})', date_input.strip()) or \
+                        re.fullmatch(r'(\d{4})(\d{2})(\d{2})', date_input.strip())
+                    if not m:
+                        raise ValueError(f'invalid_date:{date_input!r}')
+                    y, mo, d = (int(x) for x in m.groups())
+                    dt.date(y, mo, d)  # 非法日历日期抛 ValueError
+                    return f'{y:04d}{mo:02d}{d:02d}'
+                raise ValueError(f'invalid_date_type:{type(date_input).__name__}')
 
             ak_start_date = format_date(start_date)
             ak_end_date = format_date(end_date)
@@ -645,7 +719,7 @@ class AKSharePlugin(IDataSourcePlugin):
 
             df = fetch_kline_data()
 
-            if df.empty:
+            if df is None or not hasattr(df, 'empty') or df.empty:
                 self.logger.warning(f"AKShare未返回{symbol}的K线数据。依然无法获取数据 (symbol={symbol_clean}, period={period}, dates={ak_start_date}~{ak_end_date})")
                 self.logger.info(f"建议使用其他数据源获取{symbol}的K线数据（如：新浪财经、东方财富等）")
                 _e = pd.DataFrame(); _e.attrs['error'] = 'empty_kdata'; _e.attrs['degraded'] = True
@@ -667,7 +741,9 @@ class AKSharePlugin(IDataSourcePlugin):
                 '振幅': 'amplitude',
                 '涨跌幅': 'pct_change',
                 '涨跌额': 'change',
-                '换手率': 'turnover'
+                '换手率': 'turnover',
+                '代码': 'code',
+                '股票代码': 'code',
             }
 
             # 重命名列
@@ -675,22 +751,83 @@ class AKSharePlugin(IDataSourcePlugin):
                 if old_col in df.columns:
                     df = df.rename(columns={old_col: new_col})
 
-            # 处理日期列
-            if 'datetime' in df.columns:
-                df['datetime'] = pd.to_datetime(df['datetime'])
-                df = df.set_index('datetime')
-
-            # 确保关键列存在且为数值类型
+            _src_attrs = dict(getattr(df, 'attrs', {}) or {})
+            if _src_attrs.get('error'):
+                _e = pd.DataFrame(); _e.attrs.update(
+                    {'error': str(_src_attrs['error']), 'degraded': True})
+                return _e
+            # 身份列互核:错票行剔除计数,全错票拒绝
+            _bad = 0
+            from core.symbol_identity import symbols_match as _sm
+            _expected = f"{symbol_clean}.{_mkt}"
+            for _ic in ('code', 'symbol', 'stock_code', 'ts_code'):
+                if _ic in df.columns:
+                    _mask = df[_ic].map(lambda v: _sm(str(v).strip(), _expected))
+                    _bad += int((~_mask).sum())
+                    df = df[_mask].copy()
+            if df.empty:
+                _e = pd.DataFrame(); _e.attrs.update(
+                    {'error': 'identity_mismatch_all_rows', 'degraded': True,
+                     'bad_rows': _bad})
+                return _e
+            # 处理日期列:不可解析/未来/重复/乱序/越界计坏行
+            if 'datetime' not in df.columns:
+                _e = pd.DataFrame(); _e.attrs.update(
+                    {'error': 'missing_datetime_column', 'degraded': True})
+                return _e
+            df['datetime'] = pd.to_datetime(df['datetime'], errors='coerce')
             numeric_cols = ['open', 'high', 'low', 'close', 'volume', 'amount']
             for col in numeric_cols:
                 if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
+                    if df[col].dtype == bool:
+                        df[col] = pd.Series([float('nan')] * len(df), index=df.index)
+                    else:
+                        df[col] = pd.to_numeric(df[col], errors='coerce')
+            import numpy as _np
+            _keep = pd.Series(True, index=df.index)
+            _keep &= df['datetime'].notna()
+            _now = pd.Timestamp.now()
+            _future_limit = _now + pd.Timedelta(minutes=5) if period in ('1','5','15','30','60') else _now.normalize() + pd.Timedelta(days=1)
+            _keep &= df['datetime'] < _future_limit
+            if ak_start_date:
+                _keep &= df['datetime'] >= pd.Timestamp(ak_start_date)
+            if ak_end_date:
+                _keep &= df['datetime'] < pd.Timestamp(ak_end_date) + pd.Timedelta(days=1)
+            for _c in ('open', 'high', 'low', 'close'):
+                if _c not in df.columns:
+                    _keep &= False
+                else:
+                    _keep &= df[_c].notna() & _np.isfinite(df[_c]) & (df[_c] > 0)
+            if all(_c in df.columns for _c in ('open', 'high', 'low', 'close')):
+                _keep &= (df['high'] >= df[['open', 'close']].max(axis=1)) & \
+                         (df['low'] <= df[['open', 'close']].min(axis=1)) & \
+                         (df['high'] >= df['low'])
+            for _c in ('volume', 'amount'):
+                if _c in df.columns:
+                    _keep &= df[_c].notna() & _np.isfinite(df[_c]) & (df[_c] >= 0)
+            _keep &= ~df['datetime'].duplicated(keep='first')
+            # 单调:乱序行(时间早于此前最大值)计坏,不静默排序洗白
+            _running_max = df['datetime'].cummax().shift(1)
+            _keep &= ~(_running_max.notna() & (df['datetime'] < _running_max))
+            _bad += int((~_keep).sum())
+            df = df[_keep].copy()
+            if df.empty:
+                _e = pd.DataFrame(); _e.attrs.update(
+                    {'error': 'no_valid_kline_rows', 'degraded': True,
+                     'bad_rows': _bad})
+                return _e
             if 'volume' in df.columns:
-                df['volume'] = df['volume'] * 100  # akshare 成交量为手 -> 股
-
+                df['volume'] = df['volume'] * 100  # akshare 成交量为手 -> 股(已验非负)
+            df['symbol'] = _expected
+            df = df.set_index('datetime')
+            _attrs = {k: v for k, v in _src_attrs.items()
+                      if k in ('degraded', 'partial', 'stale', 'truncated')}
+            if _bad:
+                _attrs.update({'partial': True, 'degraded': True, 'bad_rows': _bad})
             # 限制数据条数（如果指定了count）
             if isinstance(count,int) and not isinstance(count,bool) and 0 < count <= 200000 and len(df) > count:
-                df = df.tail(count)
+                df = df.tail(count).copy()
+            df.attrs.update(_attrs)
             
             # 添加复权类型标识
             df['adj_type'] = adjustment
@@ -733,17 +870,35 @@ class AKSharePlugin(IDataSourcePlugin):
                 - debt_ratio: 负债率
         """
         try:
+            # 入口身份校验:A股代码段/市场后缀互核,垃圾代码不调API不入正缓存
+            from core.symbol_identity import a_share_market_code as _amc_entry
+            _market, _bare = _amc_entry(symbol)
+            if not _bare or not _market:
+                self.last_error = f'invalid_symbol:{symbol!r}'
+                return {'error': 'invalid_symbol', 'degraded': True,
+                        'symbol': symbol}
+            symbol = _bare  # akshare接口须裸码
+            _canonical = f"{_bare}.{_market}"
             if not AKSHARE_AVAILABLE:
                 self.logger.error("akshare库不可用，无法获取基本面数据")
-                return {}
+                self.last_error = 'akshare_unavailable'
+                return {'error': 'akshare_unavailable', 'degraded': True,
+                        'symbol': _canonical, 'code': _bare, 'market': _market}
 
-            # 检查缓存
-            cache_key = f"fundamental_{symbol}"
+            # 检查缓存(规范键 code.market,alias写法同键)
+            cache_key = f"fundamental_{_canonical}"
             if hasattr(self, 'cached_fundamental_data') and cache_key in self.cached_fundamental_data:
                 _data, _ts = self.cached_fundamental_data[cache_key]
                 if is_fresh_dt(_ts, getattr(self, 'cache_duration', 3600)):
-                    import copy as _copy
-                    return _copy.deepcopy(_data)  # 活引用毒化防护
+                    # 缓存身份三列互核,错票缓存驱逐不交付
+                    from core.symbol_identity import symbols_match as _sm_cache
+                    if (_data.get('code') == _bare
+                            and _data.get('market') == _market
+                            and _sm_cache(str(_data.get('symbol') or ''), _canonical)):
+                        import copy as _copy
+                        return _copy.deepcopy(_data)  # 活引用毒化防护
+                    self.cached_fundamental_data.pop(cache_key, None)
+                    self.logger.warning(f"基本面缓存身份不符已驱逐: {cache_key}")
 
             self.logger.info(f"从AKShare获取股票 {symbol} 的基本面数据...")
 
@@ -751,6 +906,7 @@ class AKSharePlugin(IDataSourcePlugin):
             time.sleep(1.0)
 
             fundamental_data = {}
+            _identity_proven = False
 
             # 调用AKShare API获取个股信息
             try:
@@ -765,8 +921,9 @@ class AKSharePlugin(IDataSourcePlugin):
                     _rc=info_dict.get('股票代码') or info_dict.get('代码')
                     if _rc is not None and str(_rc).strip() not in ('','None','nan'):
                         from core.symbol_identity import symbols_match as _sm
-                        if not _sm(str(_rc), symbol):
-                            raise ValueError(f'akshare基本面错票: {_rc} vs {symbol}')
+                        if not _sm(str(_rc), _canonical):
+                            raise ValueError(f'akshare基本面错票: {_rc} vs {_canonical}')
+                        _identity_proven = True
 
                     # 提取总股本
                     if '总股本' in info_dict:
@@ -881,9 +1038,11 @@ class AKSharePlugin(IDataSourcePlugin):
                 if a_stock_df is not None and not a_stock_df.empty:
                     # 查找对应股票的估值数据
                     from core.symbol_identity import symbols_match as _sm3
-                    stock_row = a_stock_df[a_stock_df['代码'].astype(str).map(lambda _v: _sm3(_v, symbol))]
+                    stock_row = a_stock_df[a_stock_df['代码'].astype(str).map(lambda _v: _sm3(_v, _canonical))]
                     if len(stock_row)>1:
                         stock_row=stock_row.iloc[0:0]; fundamental_data['degraded']='spot_identity_duplicate'
+                    elif len(stock_row)==1:
+                        _identity_proven = True
                     
                     if not stock_row.empty:
                         # 提取PE、PB等估值指标
@@ -936,11 +1095,12 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.last_error = 'fundamental_all_failed'
                 return {'error': 'fundamental_all_failed', 'degraded': True}
             fundamental_data['data_source'] = 'akshare'
-            fundamental_data['symbol'] = symbol
-            try:
-                from core.symbol_identity import a_share_market_code as _amc
-                _m,_b=_amc(symbol); fundamental_data['code']=_b; fundamental_data['market']=_m
-            except Exception: pass
+            # 身份三列互核:symbol=code.market 与 code/market 一致
+            fundamental_data['symbol'] = _canonical
+            fundamental_data['code'] = _bare
+            fundamental_data['market'] = _market
+            if not _identity_proven and not fundamental_data.get('degraded'):
+                fundamental_data['degraded'] = 'identity_unverified'
             # 抓取时刻不是财务报告期: 改名 fetched_at 防冒充数据日期
             fundamental_data['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             if len(_core) < 3:
@@ -979,23 +1139,65 @@ class AKSharePlugin(IDataSourcePlugin):
 
             response_time = (time.time() - start_time) * 1000  # 转换为毫秒
 
-            if test_data is not None and not test_data.empty:
+            # 必需列+有效数值+行数+新鲜度核验:一行NaN垃圾不算健康
+            _reason = None; _valid_rows = 0; _freshness = 'unknown_no_date_column'
+            if not isinstance(test_data, pd.DataFrame) or test_data.empty:
+                _reason = 'no data returned'
+            elif test_data.attrs.get('error') or test_data.attrs.get('degraded'):
+                _reason = f"degraded_payload:{test_data.attrs.get('error')}"
+            else:
+                _cols = [str(c) for c in test_data.columns]
+                _name_col = next((c for c in test_data.columns
+                                  if str(c) in ('名称', '板块', '板块名称', 'sector_name', 'name')), None)
+                _num_col = next((c for c in test_data.columns
+                                 if '主力净流入' in str(c) or '涨跌幅' in str(c)
+                                 or str(c) in ('main_net_inflow', 'change_pct')), None)
+                if _name_col is None or _num_col is None:
+                    _reason = f'missing_required_columns:{_cols}'
+                else:
+                    import math as _m
+                    for _rec in test_data[[_name_col, _num_col]].to_dict('records'):
+                        _nm = str(_rec.get(_name_col) or '').strip()
+                        try:
+                            _num = float(str(_rec.get(_num_col)).replace(',', '').replace('%', ''))
+                        except (TypeError, ValueError):
+                            continue
+                        if _nm and _nm.lower() not in ('nan', 'none') and _m.isfinite(_num):
+                            _valid_rows += 1
+                    if _valid_rows < 5:
+                        _reason = f'insufficient_valid_rows:{_valid_rows}/{len(test_data)}'
+                    else:
+                        _date_col = next((c for c in test_data.columns
+                                          if str(c) in ('日期', 'date', '时间', 'trade_date')), None)
+                        if _date_col is not None:
+                            _dates = pd.to_datetime(test_data[_date_col], errors='coerce').dropna()
+                            if _dates.empty:
+                                _reason = 'unparseable_date_column'
+                                _freshness = 'invalid'
+                            else:
+                                _age = (datetime.now().date() - _dates.max().date()).days
+                                _freshness = f'age_days={_age}'
+                                if _age < 0 or _age > 14:
+                                    _reason = f'stale_data:age_days={_age}'
+            if _reason is None:
                 return HealthCheckResult(
                     is_healthy=True,
-                    message=f"AKShare数据源健康，获取到{len(test_data)}条数据",
+                    message=f"AKShare数据源健康，有效{ _valid_rows}条,新鲜度{_freshness}",
                     response_time=response_time,
                     extra_info={
                         'data_count': len(test_data),
+                        'valid_rows': _valid_rows,
+                        'freshness': _freshness,
                         'cache_status': 'valid' if self._is_cache_valid() else 'expired'
                     }
                 )
-            else:
-                return HealthCheckResult(
-                    is_healthy=False,
-                    message="AKShare数据源无数据返回",
-                    response_time=response_time,
-                    extra_info={'error': 'no data returned'}
-                )
+            return HealthCheckResult(
+                is_healthy=False,
+                message=f"AKShare数据源不健康: {_reason}",
+                response_time=response_time,
+                extra_info={'error': _reason, 'valid_rows': _valid_rows,
+                            'freshness': _freshness, 'degraded': True}
+            )
 
         except Exception as e:
             return HealthCheckResult(

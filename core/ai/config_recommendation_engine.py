@@ -110,6 +110,7 @@ class ConfigRecommendationEngine:
         self.label_encoders: Dict[str, LabelEncoder] = {}
         
         self.historical_data: Optional[pd.DataFrame] = None
+        self.historical_data_truncated: bool = False
         self.feature_importance: Dict[str, Dict[str, float]] = {}
         
         self.recommendation_cache: Dict[str, ConfigRecommendation] = {}
@@ -207,9 +208,10 @@ class ConfigRecommendationEngine:
                     )
                 """)
                 conn.commit()
-                # 加载配置性能历史数据
+                # 加载配置性能历史数据(LIMIT cap+1 探截断,不无界物化)
+                _HISTORY_CAP = 50000
                 query = """
-                    SELECT 
+                    SELECT
                         config_hash,
                         performance_data,
                         execution_time,
@@ -220,9 +222,15 @@ class ConfigRecommendationEngine:
                     FROM config_performance_history
                     WHERE created_at >= datetime('now', '-90 days')
                     ORDER BY created_at DESC
+                    LIMIT ?
                 """
-                
-                self.historical_data = pd.read_sql_query(query, conn)
+                self.historical_data = pd.read_sql_query(
+                    query, conn, params=(_HISTORY_CAP + 1,))
+                self.historical_data_truncated = len(self.historical_data) > _HISTORY_CAP
+                if self.historical_data_truncated:
+                    logger.warning(
+                        f"历史性能数据超{_HISTORY_CAP}上限截断,已标truncated")
+                    self.historical_data = self.historical_data.head(_HISTORY_CAP).reset_index(drop=True)
                 
                 if len(self.historical_data) > 0:
                     # 解析性能数据JSON
@@ -248,6 +256,14 @@ class ConfigRecommendationEngine:
         except Exception as e:
             logger.error(f"加载历史性能数据失败: {e}")
             self.historical_data = pd.DataFrame()
+            self.historical_data_truncated = False
+        finally:
+            try:
+                if self.historical_data is not None:
+                    self.historical_data.attrs['truncated'] = bool(
+                        getattr(self, 'historical_data_truncated', False))
+            except Exception:
+                pass
 
     def _prepare_features(self, data: pd.DataFrame, fit: bool = False) -> Tuple[np.ndarray, Dict[str, Any]]:
         """准备机器学习特征"""
@@ -798,6 +814,9 @@ class ConfigRecommendationEngine:
                 model_confidence = max(0.0, min(1.0, avg_score))
             confidence_factors.append(model_confidence)
             
+            # 无历史且无模型分数:合理性先验不得凑置信,恒0
+            if confidence_factors[0] == 0.0 and model_confidence == 0.0:
+                return 0.0
             # 基于配置合理性的置信度
             config_confidence = self._assess_config_reasonableness(config)
             confidence_factors.append(config_confidence)
@@ -1115,33 +1134,66 @@ class ConfigRecommendationEngine:
                 risk_assessment={'unknown': 0.7}, degraded=True, source='fallback_default'
             )
 
+
+    # 非语义字段显式排除:身份/描述/时间戳不影响推荐结果
+    _CACHE_KEY_EXCLUDED_FIELDS = frozenset(
+        {'task_id', 'name', 'description', 'created_at', 'updated_at'})
+
+    @staticmethod
+    def _canonical_config_value(obj):
+        """规范序列化:类型标记防碰撞,symbols 以 JSON 数组编码
+        (['a|b','c'] 与 ['a','b|c'] 不再拼接碰撞)。"""
+        import dataclasses as _dc
+        if obj is None or isinstance(obj, bool):
+            return ['bool' if isinstance(obj, bool) else 'none', obj]
+        if isinstance(obj, (int, float)):
+            return ['num', repr(float(obj)) if isinstance(obj, float) else obj]
+        if isinstance(obj, str):
+            return ['str', obj]
+        if isinstance(obj, Enum):
+            return ['enum', type(obj).__name__,
+                    ConfigRecommendationEngine._canonical_config_value(obj.value)]
+        if _dc.is_dataclass(obj) and not isinstance(obj, type):
+            return ['dataclass', type(obj).__name__, {
+                f.name: ConfigRecommendationEngine._canonical_config_value(getattr(obj, f.name))
+                for f in _dc.fields(obj)
+                if f.name not in ConfigRecommendationEngine._CACHE_KEY_EXCLUDED_FIELDS}]
+        if isinstance(obj, dict):
+            return ['dict', [[str(k), ConfigRecommendationEngine._canonical_config_value(obj[k])]
+                              for k in sorted(obj, key=lambda x: str(x))]]
+        if isinstance(obj, (list, tuple)):
+            return ['seq', [ConfigRecommendationEngine._canonical_config_value(x) for x in obj]]
+        if isinstance(obj, (set, frozenset)):
+            return ['set', sorted(
+                (ConfigRecommendationEngine._canonical_config_value(x) for x in obj),
+                key=lambda x: json.dumps(x, sort_keys=True, default=str))]
+        return ['obj', type(obj).__name__, repr(obj)]
+
     def _generate_cache_key(self,
                            base_config: ImportTaskConfig,
                            strategy: RecommendationStrategy,
                            objective: OptimizationObjective,
                            constraints: Optional[Dict[str, Any]]) -> str:
-        """生成缓存键"""
+        """生成缓存键:完整配置规范序列化 sha256。
+
+        此前只取 data_source/asset_type/frequency/symbols_count/hash/
+        workers/batch,漏 data_type/mode/plugin_id/日期/retry/timeout
+        等语义字段,不同配置串缓存;symbols '|' 拼接可碰撞。
+        """
         import hashlib
-        
         key_data = {
-            'data_source': base_config.data_source,
-            'asset_type': base_config.asset_type,
-            'frequency': base_config.frequency.value,
-            'symbols_count': len(base_config.symbols),
-            'symbols_hash': hashlib.md5('|'.join(sorted(map(str, base_config.symbols))).encode(), usedforsecurity=False).hexdigest(),
-            'max_workers': getattr(base_config, 'max_workers', None),
-            'batch_size': getattr(base_config, 'batch_size', None),
+            'config': self._canonical_config_value(base_config),
             'history_rows': 0 if self.historical_data is None else len(self.historical_data),
+            'history_truncated': bool(getattr(self, 'historical_data_truncated', False)),
             'history_hash': ('' if self.historical_data is None or self.historical_data.empty else
-                hashlib.md5(pd.util.hash_pandas_object(self.historical_data, index=True).values.tobytes(), usedforsecurity=False).hexdigest()),
+                hashlib.sha256(pd.util.hash_pandas_object(self.historical_data, index=True).values.tobytes()).hexdigest()),
             'trained_targets': sorted(self.trained_targets),
-            'strategy': strategy.value,
-            'objective': objective.value,
-            'constraints': constraints or {}
+            'strategy': self._canonical_config_value(strategy),
+            'objective': self._canonical_config_value(objective),
+            'constraints': self._canonical_config_value(constraints or {}),
         }
-        
-        key_str = json.dumps(key_data, sort_keys=True)
-        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
+        key_str = json.dumps(key_data, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(key_str.encode()).hexdigest()
 
     def get_feature_importance(self, target: str = 'success_rate') -> Dict[str, float]:
         """获取特征重要性"""

@@ -75,11 +75,11 @@ def test_batch_analysis_skipped_partial():
     opt = ProfessionalBacktestOptimizer.__new__(ProfessionalBacktestOptimizer)
     results = {
         'k1': {'result': pd.DataFrame({'returns': [0.01, -0.005, 0.02]}),
-               'stock_code': 'A', 'params': {}},
+               'stock_code': 'A', 'params': {}, 'status': 'completed'},
         'k2': {'result': pd.DataFrame({'returns': []}),
-               'stock_code': 'B', 'params': {}},
+               'stock_code': 'B', 'params': {}, 'status': 'completed'},
         'k3': {'result': pd.DataFrame({'returns': [np.nan, 0.01]}),
-               'stock_code': 'C', 'params': {}},
+               'stock_code': 'C', 'params': {}, 'status': 'completed'},
     }
     a = opt._analyze_batch_results(results)
     assert a['degraded'] and a['partial'] and a['total_results'] == 3

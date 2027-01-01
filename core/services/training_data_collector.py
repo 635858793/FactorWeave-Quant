@@ -37,6 +37,8 @@ class TrainingDataSample:
     pb_ratio: float
     roe: float
     label_end_timestamp: Optional[datetime] = None  # 标签窗末端,日期切分purge用
+    fundamental_as_of: Optional[datetime] = None  # 基本面时点;None=未知(不用当前快照回填)
+    fundamental_status: str = 'unknown_not_point_in_time'
 
 
 @dataclass
@@ -222,6 +224,45 @@ class TrainingDataCollector:
         """由截至标签窗口末端的K线构建单时点样本;特征只用样本时点(t-20)及以前。"""
         if price_data is None or price_data.empty or len(price_data) < 81:
             return None
+        # 身份全列互核:任一行错symbol整样本拒绝
+        from core.symbol_identity import symbols_match as _sm
+        for _col in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+            if _col in price_data.columns:
+                if any(not _sm(v, stock_code) for v in price_data[_col]):
+                    logger.warning(f"训练样本身份列{_col}与{stock_code}不一致,拒绝串号样本")
+                    return None
+        # 日期轴:严格递增、无重复、无未来、无NaT;日期别名列与索引互核
+        try:
+            _idx = pd.DatetimeIndex(pd.to_datetime(price_data.index, errors='raise'))
+        except Exception:
+            return None
+        if _idx.isna().any() or _idx.has_duplicates or not _idx.is_monotonic_increasing:
+            return None
+        if len(_idx) > 1 and not (_idx[1:] > _idx[:-1]).all():
+            return None
+        _today = pd.Timestamp.now(tz=_idx.tz).normalize() if _idx.tz is not None else pd.Timestamp.now().normalize()
+        if _idx.max().normalize() > _today:
+            logger.warning(f"训练样本含未来bar {_idx.max()},拒绝")
+            return None
+        for _dcol in ('date', 'datetime', 'trade_date', 'timestamp'):
+            if _dcol in price_data.columns:
+                try:
+                    _dv = pd.DatetimeIndex(pd.to_datetime(price_data[_dcol], errors='raise'))
+                except Exception:
+                    return None
+                if len(_dv) != len(_idx) or (_dv.normalize() != _idx.normalize()).any():
+                    logger.warning(f"训练样本日期列{_dcol}与索引不一致,拒绝")
+                    return None
+        # close 有限非bool正数(全行)
+        if 'close' not in price_data.columns:
+            return None
+        _close_raw = price_data['close']
+        if _close_raw.dtype == bool or any(isinstance(v, bool) for v in _close_raw):
+            return None
+        _close = pd.to_numeric(_close_raw, errors='coerce')
+        if _close.isna().any() or not np.isfinite(_close.to_numpy(dtype=float)).all() or (_close <= 0).any():
+            return None
+        price_data = price_data.assign(close=_close)
         returns_5d = price_data['close'].pct_change(5)
         _base = price_data['close'].iloc[-21]
         if not _base or pd.isna(_base):
@@ -239,6 +280,31 @@ class TrainingDataCollector:
         features = await self._calculate_features(price_data.iloc[:-20])
         if not features:
             return None  # 无特征样本不得入训练集冒充可用
+        # 基本面 point-in-time:仅 as_of<=样本时点且身份一致才用;
+        # 当前快照(无时点/时点在样本后)置未知NaN披露,严禁未来泄漏回填
+        _sample_ts = price_data.index[-21]
+        _fund = fundamental_data or {}
+        _as_of = None
+        for _k in ('as_of', 'asof', 'report_date', 'ann_date', 'date', 'timestamp'):
+            if _fund.get(_k) is not None:
+                try:
+                    _as_of = pd.to_datetime(_fund[_k])
+                except Exception:
+                    _as_of = None
+                break
+        _fund_ok = False
+        if _as_of is not None and not pd.isna(_as_of):
+            try:
+                _fund_ok = pd.Timestamp(_as_of).normalize() <= pd.Timestamp(_sample_ts).normalize()
+            except Exception:
+                _fund_ok = False
+        for _k in ('symbol', 'code', 'stock_code', 'ts_code'):
+            if _fund.get(_k) is not None and not _sm(_fund[_k], stock_code):
+                _fund_ok = False
+        if not _fund_ok:
+            _fund = {}
+            _as_of = None
+        fundamental_data = _fund
         return TrainingDataSample(
             stock_code=stock_code,
             stock_name=stock_name,
@@ -251,7 +317,9 @@ class TrainingDataCollector:
             pe_ratio=(float(fundamental_data['pe_ratio']) if fundamental_data.get('pe_ratio') is not None else float('nan')),
             pb_ratio=(float(fundamental_data['pb_ratio']) if fundamental_data.get('pb_ratio') is not None else float('nan')),
             roe=(float(fundamental_data['roe']) if fundamental_data.get('roe') is not None else float('nan')),
-            label_end_timestamp=(price_data.index[-1].to_pydatetime() if hasattr(price_data.index[-1], 'to_pydatetime') else None)
+            label_end_timestamp=(price_data.index[-1].to_pydatetime() if hasattr(price_data.index[-1], 'to_pydatetime') else None),
+            fundamental_as_of=(_as_of.to_pydatetime() if _as_of is not None and hasattr(_as_of, 'to_pydatetime') else None),
+            fundamental_status=('point_in_time' if _fund_ok else 'unknown_not_point_in_time')
         )
 
     async def collect_panel_samples(self, stock_code: str, lookback_days: int = 504,
@@ -348,9 +416,14 @@ class TrainingDataCollector:
             if fundamental_data:
                 # 缺失字段不填0冒充真实基本面, 只返真有字段
                 out = {}
+                for _k in ('as_of', 'report_date', 'ann_date', 'symbol', 'code', 'stock_code', 'ts_code'):
+                    if fundamental_data.get(_k) is not None:
+                        out[_k] = fundamental_data[_k]
                 for _k in ('market_cap', 'pe_ratio', 'pb_ratio', 'roe'):
                     _v = fundamental_data.get(_k)
                     if _v is None:
+                        continue
+                    if isinstance(_v, bool):
                         continue
                     try:
                         _f = float(_v)

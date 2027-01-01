@@ -28,6 +28,7 @@ from enum import Enum
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 import statistics
+import uuid
 from loguru import logger
 
 from .performance_data_bridge import PerformanceDataBridge, get_performance_bridge
@@ -132,6 +133,8 @@ class EnhancedPerformanceBridge:
 
         # 预测模型缓存
         self.prediction_models: Dict[str, Any] = {}
+        self.suggestion_executor = None  # 无执行器时apply诚实False不删条目
+        self.last_apply_receipt = None
 
         logger.info("增强版性能数据桥接器初始化完成")
 
@@ -379,7 +382,7 @@ class EnhancedPerformanceBridge:
                 # 创建异常记录
                 for anomaly_info in anomalies_detected:
                     anomaly = PerformanceAnomaly(
-                        anomaly_id=f"{metric_name}_{current_time.strftime('%Y%m%d_%H%M%S')}",
+                        anomaly_id=f"{metric_name}_{current_time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}",
                         anomaly_type=anomaly_info['type'],
                         metric_name=metric_name,
                         current_value=current_value,
@@ -771,7 +774,7 @@ class EnhancedPerformanceBridge:
                 difficulty = "easy"
 
             suggestion = PerformanceOptimizationSuggestion(
-                suggestion_id=f"{metric_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+                suggestion_id=f"{metric_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}",
                 metric_name=metric_name,
                 current_performance=current_performance,
                 target_performance=target_performance,
@@ -972,8 +975,8 @@ class EnhancedPerformanceBridge:
                     'current_performance': s.current_performance,
                     'target_performance': s.target_performance,
                     'improvement_potential': s.improvement_potential,
-                    'optimization_actions': s.optimization_actions,
-                    'estimated_impact': s.estimated_impact,
+                    'optimization_actions': list(s.optimization_actions),
+                    'estimated_impact': dict(s.estimated_impact),
                     'implementation_difficulty': s.implementation_difficulty,
                     'priority': s.priority,
                     'created_at': s.created_at.isoformat()
@@ -1010,33 +1013,78 @@ class EnhancedPerformanceBridge:
             return []
 
     def resolve_anomaly(self, anomaly_id: str) -> bool:
-        """标记异常为已解决"""
+        """标记异常为已解决:同ID多条全解;已解决/不存在返False。"""
         try:
-            for anomaly in self.anomalies:
-                if anomaly.anomaly_id == anomaly_id:
-                    anomaly.resolved_at = datetime.now()
-                    logger.info(f"异常已标记为解决: {anomaly_id}")
-                    return True
-
-            return False
-
+            _matched = [a for a in self.anomalies if a.anomaly_id == anomaly_id]
+            _open = [a for a in _matched if a.resolved_at is None]
+            if not _open:
+                return False
+            _now = datetime.now()
+            for anomaly in _open:
+                anomaly.resolved_at = _now
+            self.last_resolved_anomaly_count = len(_open)
+            logger.info(f"异常已标记为解决: {anomaly_id} ({len(_open)}条)")
+            return True
         except Exception as e:
             logger.error(f"解决异常失败: {e}")
             return False
 
-    def apply_optimization_suggestion(self, suggestion_id: str) -> bool:
-        """应用优化建议（标记为已应用）"""
-        try:
-            for i, suggestion in enumerate(self.optimization_suggestions):
-                if suggestion.suggestion_id == suggestion_id:
-                    # 从列表中移除已应用的建议
-                    self.optimization_suggestions.pop(i)
-                    logger.info(f"优化建议已应用: {suggestion_id}")
-                    return True
-
+    def register_suggestion_executor(self, executor) -> bool:
+        """注册优化建议执行器:executor(suggestion)->回执,
+        须返True或成功dict(receipt_ok口径),None/失败dict不算已应用。"""
+        if not callable(executor):
             return False
+        self.suggestion_executor = executor
+        return True
 
+    def apply_optimization_suggestion(self, suggestion_id: str) -> bool:
+        """应用优化建议:真执行并核回执才删条目报成功;
+        无执行器/执行失败诚实False+degraded回执,条目保留。"""
+        try:
+            _matched = [s for s in self.optimization_suggestions
+                        if s.suggestion_id == suggestion_id]
+            if not _matched:
+                self.last_apply_receipt = {
+                    'status': 'not_found', 'applied': False,
+                    'suggestion_id': suggestion_id}
+                return False
+            _executor = getattr(self, 'suggestion_executor', None)
+            if not callable(_executor):
+                self.last_apply_receipt = {
+                    'status': 'no_executor', 'applied': False,
+                    'degraded': True, 'suggestion_id': suggestion_id,
+                    'error': '无优化建议执行器,未执行不删条目'}
+                logger.warning(f"优化建议未应用(无执行器): {suggestion_id}")
+                return False
+            import inspect as _ins
+            from core.bool_parsing import receipt_ok as _rok
+            _result = _executor(_matched[0])
+            if _ins.iscoroutine(_result) or _ins.isasyncgen(_result) \
+                    or _ins.isgenerator(_result):
+                try:
+                    _result.close()
+                except Exception:
+                    pass
+                raise RuntimeError('执行器返回未执行协程/生成器,不算已应用')
+            if not _rok(_result):
+                self.last_apply_receipt = {
+                    'status': 'executor_rejected', 'applied': False,
+                    'degraded': True, 'suggestion_id': suggestion_id,
+                    'error': f'执行器回执非成功: {_result!r}'}
+                return False
+            self.optimization_suggestions = [
+                s for s in self.optimization_suggestions
+                if s.suggestion_id != suggestion_id]
+            self.last_apply_receipt = {
+                'status': 'applied', 'applied': True,
+                'suggestion_id': suggestion_id,
+                'removed_count': len(_matched)}
+            logger.info(f"优化建议已应用: {suggestion_id}")
+            return True
         except Exception as e:
+            self.last_apply_receipt = {
+                'status': 'error', 'applied': False, 'degraded': True,
+                'suggestion_id': suggestion_id, 'error': str(e)}
             logger.error(f"应用优化建议失败: {e}")
             return False
 

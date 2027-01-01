@@ -394,7 +394,9 @@ class TaskPersistence:
             logger.error(f"更新任务状态失败: {e}")
 
     def get_tasks_by_status(self, status: TaskStatus, limit: int = 100) -> List[Dict[str, Any]]:
-        """根据状态获取任务"""
+        """根据状态获取任务;limit非法抛错(负limit=全表物化),不吞成空。"""
+        from core.limit_validation import validate_limit
+        limit = validate_limit(limit)
         try:
             db = self._get_db()
             with db.get_connection() as conn:

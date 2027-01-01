@@ -67,15 +67,51 @@ class PositionManager:
             int: 买入数量
         """
         import math as _m
-        if isinstance(signal.buy_price,bool) or not isinstance(signal.buy_price,(int,float)) or not _m.isfinite(signal.buy_price) or signal.buy_price <= 0:
+        # 对齐真实 Signal 模型(price/signal_type)与账户模型
+        # (available_balance);旧别名 buy_price/available_cash 仅作
+        # 兼容,双写冲突拒绝取一。方向非买入/未知一律 0,不误买。
+        def _field(_obj, _name):
+            if isinstance(_obj, dict):
+                return _obj.get(_name) if _name in _obj else None, _name in _obj
+            return getattr(_obj, _name, None), hasattr(_obj, _name)
+        _dirs = []
+        for _dn in ('signal_type', 'side', 'direction', 'action'):
+            _dv, _present = _field(signal, _dn)
+            if _present and _dv is not None:
+                _dirs.append(str(getattr(_dv, 'value', _dv)).strip().lower())
+        _BUY = {'buy', 'strong_buy', 'close_short', 'open_long', 'cover'}
+        if not _dirs or any(_d not in _BUY for _d in _dirs):
             return 0
+        _prices = []
+        for _pn in ('price', 'buy_price'):
+            _pv, _present = _field(signal, _pn)
+            if _present and _pv is not None:
+                _prices.append(_pv)
+        if not _prices or any(
+                isinstance(_p, bool) or not isinstance(_p, (int, float))
+                or not _m.isfinite(_p) or _p <= 0 for _p in _prices):
+            return 0
+        if any(abs(float(_p) - float(_prices[0]))
+               > 1e-9 * max(1.0, abs(float(_prices[0]))) for _p in _prices[1:]):
+            return 0
+        _price = float(_prices[0])
 
-        if not self.account or not hasattr(self.account, 'available_cash'):
+        if not self.account:
             return 0
-            
-        available_cash = self.account.available_cash
-        if isinstance(available_cash,bool) or not isinstance(available_cash,(int,float)) or not _m.isfinite(available_cash) or available_cash <= 0:
+        _cash_vals = []
+        for _cn in ('available_balance', 'available_cash'):
+            _cv, _present = _field(self.account, _cn)
+            if _present and _cv is not None:
+                _cash_vals.append(_cv)
+        if not _cash_vals or any(
+                isinstance(_c, bool) or not isinstance(_c, (int, float))
+                or not _m.isfinite(_c) or _c <= 0 for _c in _cash_vals):
             return 0
+        if any(abs(float(_c) - float(_cash_vals[0]))
+               > 1e-6 * max(1.0, abs(float(_cash_vals[0])))
+               for _c in _cash_vals[1:]):
+            return 0
+        available_cash = float(_cash_vals[0])
 
         if isinstance(self.lot_size,bool) or not isinstance(self.lot_size,int) or self.lot_size<=0:
             return 0
@@ -84,7 +120,7 @@ class PositionManager:
         if isinstance(self.position_limit,bool) or not isinstance(self.position_limit,int) or self.position_limit<0:
             return 0
         # 计算每手交易成本
-        cost_per_lot = signal.buy_price * \
+        cost_per_lot = _price * \
             self.lot_size * (1 + self.commission_rate)
 
         if not _m.isfinite(cost_per_lot) or cost_per_lot <= 0:
@@ -136,6 +172,44 @@ class PositionManager:
             return dict(_unassessed)
         if _unknown or _bad_num:
             return {'long': None, 'short': None, 'net': None, 'assessed': False}
+        # 同一持仓重复传入双计敞口:同对象/同唯一键(账户+标的+方向)/
+        # 无标的同指纹重复一律未评估拒绝,不双计
+        _seen_ids = set(); _seen_keys = set()
+        for _p in positions:
+            if id(_p) in _seen_ids:
+                return dict(_unassessed)
+            _seen_ids.add(id(_p))
+            # 身份别名全列互核:任一别名出现即须有效且与其它别名
+            # 一致,首个别名空串不得被 or 跳过后用次别名冒充,
+            # ts_code 与 symbol 冲突不得忽略(串号敞口)
+            _aliases = [getattr(_p, _an) for _an in
+                        ('symbol', 'stock_code', 'code', 'ts_code')
+                        if hasattr(_p, _an) and getattr(_p, _an) is not None]
+            _acct = getattr(_p, 'account_id', None)
+            if _acct is not None and (not isinstance(_acct, str)
+                                      or not _acct.strip()):
+                return dict(_unassessed)
+            if _aliases:
+                if any(not isinstance(_a, str) or not _a.strip()
+                       for _a in _aliases):
+                    return dict(_unassessed)
+                from core.symbol_identity import (
+                    canonical_key as _ck_pm, identity_conflict as _ic_pm)
+                if _ic_pm(_aliases):
+                    return dict(_unassessed)
+                _canon = _ck_pm(max(_aliases, key=lambda v: len(v.strip())))
+                if _canon is None:
+                    return dict(_unassessed)
+                _key = ('sym', str(_acct) if _acct is not None else None,
+                        _canon, str(getattr(_p.position_type, 'value', _p.position_type)))
+            else:
+                _key = ('anon', str(_acct) if _acct is not None else None,
+                        str(getattr(_p.position_type, 'value', _p.position_type)),
+                        float(_p.quantity), float(_p.current_price),
+                        getattr(_p, 'avg_price', None))
+            if _key in _seen_keys:
+                return dict(_unassessed)
+            _seen_keys.add(_key)
         # 有量无价(停牌/坏价=0)或EMPTY带量:市值未知,不得冒充零敞口assessed
         if any(p.quantity > 0 and (p.current_price <= 0 or p.position_type == getattr(PositionType,'EMPTY',None)) for p in positions):
             return {'long': None, 'short': None, 'net': None, 'assessed': False}

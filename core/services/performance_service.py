@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum, auto
 import statistics
+import uuid
 import numpy as np
 from loguru import logger
 
@@ -501,7 +502,7 @@ class PerformanceService(BaseService):
             cpu_usage = _sys.get("cpu_usage")
             if cpu_usage > adjusted_thresholds["cpu_usage"]["critical"]:
                 alert = PerformanceAlert(
-                    alert_id=f"cpu_critical_{int(current_time.timestamp())}",
+                    alert_id=f"cpu_critical_{int(current_time.timestamp())}_{uuid.uuid4().hex[:8]}",
                     metric_name="cpu_usage",
                     current_value=cpu_usage,
                     threshold_value=adjusted_thresholds["cpu_usage"]["critical"],
@@ -511,7 +512,7 @@ class PerformanceService(BaseService):
                 new_alerts.append(alert)
             elif cpu_usage > adjusted_thresholds["cpu_usage"]["warning"]:
                 alert = PerformanceAlert(
-                    alert_id=f"cpu_warning_{int(current_time.timestamp())}",
+                    alert_id=f"cpu_warning_{int(current_time.timestamp())}_{uuid.uuid4().hex[:8]}",
                     metric_name="cpu_usage",
                     current_value=cpu_usage,
                     threshold_value=adjusted_thresholds["cpu_usage"]["warning"],
@@ -524,7 +525,7 @@ class PerformanceService(BaseService):
             memory_usage = _sys.get("memory_usage")
             if memory_usage > adjusted_thresholds["memory_usage"]["critical"]:
                 alert = PerformanceAlert(
-                    alert_id=f"memory_critical_{int(current_time.timestamp())}",
+                    alert_id=f"memory_critical_{int(current_time.timestamp())}_{uuid.uuid4().hex[:8]}",
                     metric_name="memory_usage",
                     current_value=memory_usage,
                     threshold_value=adjusted_thresholds["memory_usage"]["critical"],
@@ -534,7 +535,7 @@ class PerformanceService(BaseService):
                 new_alerts.append(alert)
             elif memory_usage > adjusted_thresholds["memory_usage"]["warning"]:
                 alert = PerformanceAlert(
-                    alert_id=f"memory_warning_{int(current_time.timestamp())}",
+                    alert_id=f"memory_warning_{int(current_time.timestamp())}_{uuid.uuid4().hex[:8]}",
                     metric_name="memory_usage",
                     current_value=memory_usage,
                     threshold_value=adjusted_thresholds["memory_usage"]["warning"],
@@ -763,29 +764,37 @@ class PerformanceService(BaseService):
             ])
 
     def get_active_alerts(self) -> List[PerformanceAlert]:
-        """获取活跃的性能警报"""
+        """获取活跃的性能警报(深拷贝,活引用不得被外部篡改内部状态)"""
+        import copy as _copy
         with self._alerts_lock:
-            return [alert for alert in self._alerts if not alert.resolved]
+            return _copy.deepcopy(
+                [alert for alert in self._alerts if not alert.resolved])
 
     def resolve_alert(self, alert_id: str) -> bool:
-        """解决性能警报"""
+        """解决性能警报:同ID多条全解;已解决/不存在返False不报成功。"""
         with self._alerts_lock:
-            for alert in self._alerts:
-                if alert.alert_id == alert_id:
-                    alert.resolved = True
-                    logger.info(f"Alert {alert_id} resolved")
-                    return True
-        return False
+            _matched = [a for a in self._alerts if a.alert_id == alert_id]
+            _open = [a for a in _matched if not a.resolved]
+            if not _open:
+                if _matched:
+                    logger.info(f"Alert {alert_id} already resolved")
+                return False
+            for alert in _open:
+                alert.resolved = True
+            self.last_resolved_alert_count = len(_open)
+            logger.info(f"Alert {alert_id} resolved ({len(_open)}条)")
+            return True
 
     def get_optimization_history(self, hours: int = 24) -> List[OptimizationResult]:
         """获取优化历史"""
         hours = self._validate_hours(hours)
         cutoff_time = datetime.now() - timedelta(hours=hours)
+        import copy as _copy
         with self._metrics_lock:
-            return [
+            return _copy.deepcopy([
                 opt for opt in self._optimizations
                 if opt.timestamp >= cutoff_time
-            ]
+            ])
 
     def update_config(self, config_updates: Dict[str, Any]) -> None:
         """更新配置(白名单+范围校验,非法拒绝保留旧配置,迭代109:

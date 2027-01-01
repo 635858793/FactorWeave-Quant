@@ -125,6 +125,9 @@ class RealTimeBacktestMonitor:
         self.last_alerts_store_error = None
         self._store_count = 0
         self.last_start_error = None
+        self.failed_chunks = 0
+        self.monitor_failed = False
+        self.last_monitor_error = None
 
         # 预警阈值
         self.alert_thresholds = self._initialize_alert_thresholds()
@@ -292,6 +295,9 @@ class RealTimeBacktestMonitor:
             self._stop_event = threading.Event()
             _stop = self._stop_event
             self.is_monitoring = True
+            self.failed_chunks = 0
+            self.monitor_failed = False
+            self.last_monitor_error = None
             self.metrics_history.clear()
             self.alerts_history.clear()
             try:
@@ -323,10 +329,20 @@ class RealTimeBacktestMonitor:
             _lock.release()
 
     def stop_monitoring(self, timeout: float = 10.0) -> bool:
-        """停止监控;超时保留线程引用并返False,不得假报已停止/复活双开。"""
-        self._stop_event.set()
-        self.is_monitoring = False
-        thread_to_stop = self.monitor_thread
+        """停止监控;与 start 同锁串行:start 预检期 stop 等待其完成
+        后再停新线程,不得先返 True 后仍启动。超时保留线程引用返False。"""
+        _lock = getattr(self, '_start_lock', None)
+        if _lock is None:
+            _lock = self._start_lock = threading.Lock()
+        if threading.current_thread() is getattr(self, 'monitor_thread', None):
+            # 监控线程内自停:不持锁 join 自己
+            self._stop_event.set(); self.is_monitoring = False
+            return False
+        with _lock:
+            self._generation = getattr(self, '_generation', 0) + 1
+            self._stop_event.set()
+            self.is_monitoring = False
+            thread_to_stop = self.monitor_thread
         if thread_to_stop is None or not thread_to_stop.is_alive():
             self.monitor_thread = None
             return True
@@ -379,6 +395,9 @@ class RealTimeBacktestMonitor:
 
         try:
             chunk_size = max(100, len(data) // 100)  # 动态调整块大小
+            # 首chunk不低于引擎最小样本252:此前首块100行必被引擎
+            # 数据验证拒绝、整轮监控首chunk即死且无指标
+            _min_first_chunk = min(252, len(data))
             processed_rows = 0
 
             while not (_stop and _stop.is_set()) and processed_rows < len(data):
@@ -389,7 +408,8 @@ class RealTimeBacktestMonitor:
                 start_time = time.time()
 
                 # 处理数据块
-                end_row = min(processed_rows + chunk_size, len(data))
+                end_row = min(max(processed_rows + chunk_size,
+                                  _min_first_chunk), len(data))
                 chunk_data = data.iloc[:end_row].copy()
 
                 # 按引擎签名透传(allow_short/enforce_risk_limits/cost_model等不得静默丢弃);
@@ -402,9 +422,20 @@ class RealTimeBacktestMonitor:
                     raise ValueError(f"监控回测未知参数拒绝静默丢弃: {_unknown}")
                 filtered_kwargs = {k: v for k, v in kwargs.items() if k != 'progress_callback'}
 
-                # 运行回测
-                result = backtest_engine.run_backtest(
-                    chunk_data, **filtered_kwargs)
+                # 运行回测:单chunk失败计数续跑下一chunk,不整轮死;
+                # 全部chunk失败在循环结束明确标monitor_failed
+                try:
+                    result = backtest_engine.run_backtest(
+                        chunk_data, **filtered_kwargs)
+                except Exception as _chunk_err:
+                    self.failed_chunks = getattr(
+                        self, 'failed_chunks', 0) + 1
+                    self.last_monitor_error = (
+                        f"chunk {processed_rows}-{end_row} 回测失败: "
+                        f"{_chunk_err}")
+                    logger.warning(self.last_monitor_error)
+                    processed_rows = end_row
+                    continue
 
                 # 调用进度回调
                 progress_callback = kwargs.get('progress_callback')
@@ -473,7 +504,15 @@ class RealTimeBacktestMonitor:
         except Exception as e:
             logger.error(f"监控循环异常: {e}")
             self.last_monitor_error = str(e)
+            self.monitor_failed = True
         finally:
+            # 明确失败:有失败chunk且一条指标都没产出不得报no_data/
+            # stopped冒充正常结束
+            if getattr(self, 'failed_chunks', 0) and not self.metrics_history:
+                self.monitor_failed = True
+                if not self.last_monitor_error:
+                    self.last_monitor_error = (
+                        f"全部{self.failed_chunks}个chunk失败,无监控指标")
             if _gen is None or _gen == self._generation:
                 self.is_monitoring = False
 
@@ -524,9 +563,12 @@ class RealTimeBacktestMonitor:
                 
                 # DataFrame分支:能从returns实测的算,算不了=None未知,不硬编码全零假安全
                 from backtest.unified_backtest_engine import UnifiedRiskMetrics
-                _rets = (result_df['returns'].dropna().astype(float)
+                # 与累计收益同一有效行口径(有限且>=-1):<-100%行不得
+                # 只进Sharpe/波动/VaR不进累计,口径分裂假指标
+                _rets = (pd.to_numeric(result_df['returns'], errors='coerce')
                          if 'returns' in result_df.columns else pd.Series(dtype=float))
-                _rets = _rets[np.isfinite(_rets)]
+                _rets = _rets[np.isfinite(_rets.astype(float))
+                              & (_rets.astype(float) >= -1.0)]
                 _dvol = float(_rets.std()) if len(_rets) >= 2 else None
                 _vol = _dvol*(252**0.5) if _dvol is not None else None
                 _sharpe = (float(_rets.mean() / _dvol)*(252**0.5) if _dvol and _dvol > 0 else None)
@@ -543,7 +585,46 @@ class RealTimeBacktestMonitor:
                 trade_stats = {'total_trades': None}  # 无成交明细未知,不报0笔
                 
             elif isinstance(backtest_result, dict):
+                # 回执互核:失败/矛盾dict不得产正常指标;降级/部分完成
+                # 透传degraded,不洗白成正常
+                from core.bool_parsing import receipt_ok as _rok, strict_bool as _sb_rt, is_valid_bool_value as _ivb_rt, _negative_marker_bad as _nmb_rt
+                _markers = ('success','ok','status','degraded','partial','error',
+                            'errors','error_code','error_message','failed','stale')
+                _receipt_degraded = None
+                if any(_k in backtest_result for _k in _markers):
+                    _hard = False
+                    for _k in ('success','ok'):
+                        if _k in backtest_result and (not _ivb_rt(backtest_result.get(_k)) or not _sb_rt(backtest_result.get(_k))):
+                            _hard = True
+                    _st = backtest_result.get('status')
+                    _st = getattr(_st, 'value', _st)
+                    if isinstance(_st, str) and _st.strip().lower() in (
+                            'failed','failure','error','fail','cancelled','canceled','timeout','unhealthy','unavailable'):
+                        _hard = True
+                    elif 'status' in backtest_result and not isinstance(_st, str):
+                        _hard = True
+                    for _k in ('error','errors','error_code','error_message','failed','stale'):
+                        if _k in backtest_result and _nmb_rt(backtest_result.get(_k)):
+                            _hard = True
+                    if _hard:
+                        logger.error(f"回测回执失败/矛盾,拒绝产正常指标: { {k: backtest_result.get(k) for k in _markers if k in backtest_result} }")
+                        return None
+                    for _k in ('degraded','partial'):
+                        if _k in backtest_result and backtest_result.get(_k) is not None:
+                            _v = backtest_result.get(_k)
+                            if isinstance(_v, str) and _v.strip() and _v.strip().lower() not in ('false','0','none','null','no'):
+                                _receipt_degraded = f'{_k}:{_v}'
+                            elif not _ivb_rt(_v) or _sb_rt(_v):
+                                _receipt_degraded = _k
+                    if isinstance(_st, str) and _st.strip().lower() in ('degraded','partial','stale','unknown','pending','queued','processing','in_progress','submitted'):
+                        _receipt_degraded = _receipt_degraded or f'status:{_st}'
                 result_df = backtest_result.get('backtest_result', pd.DataFrame())
+                if not isinstance(result_df, pd.DataFrame):
+                    if result_df is None:
+                        result_df = pd.DataFrame()
+                    else:
+                        logger.error('backtest_result非DataFrame,拒绝产指标')
+                        return None
                 risk_metrics = backtest_result.get('risk_metrics', None)
                 trade_stats = backtest_result.get('trade_statistics') or {
                     'total_trades': backtest_result.get('total_trades')}
@@ -599,12 +680,29 @@ class RealTimeBacktestMonitor:
             if latest_return is not None:
                 try: latest_return=float(latest_return)
                 except Exception: latest_return=None
-                if latest_return is not None and not _m.isfinite(latest_return): latest_return=None
+                if latest_return is not None and (not _m.isfinite(latest_return) or latest_return < -1.0): latest_return=None
             _cov=None; _deg=False
+            _rd = locals().get('_receipt_degraded')
+            if _rd:
+                _deg = True
+            try:
+                _attrs = getattr(result_df, 'attrs', None) or {}
+                if isinstance(_attrs, dict):
+                    for _k in ('degraded','partial','error','failed'):
+                        _v = _attrs.get(_k)
+                        if _v is True or (isinstance(_v, str) and _v.strip()
+                                          and _v.strip().lower() not in ('false','0','none','null','no')):
+                            _deg = True
+                    if _attrs.get('assessed') is False:
+                        _deg = True
+            except Exception:
+                _deg = True
             try:
                 if 'returns' in result_df.columns and len(result_df):
                     _all=pd.to_numeric(result_df['returns'],errors='coerce')
-                    _cov=float(np.isfinite(_all.astype(float)).mean()); _deg=_cov<1.0
+                    _av=_all.astype(float)
+                    _cov=float((np.isfinite(_av) & (_av>=-1.0)).mean())
+                    _deg=_deg or _cov<1.0  # 任一剔除(NaN/Inf/<-100%)即degraded,不覆盖回执降级
             except Exception: pass
             execution_time = time.time() - start_time
             memory_usage = self._get_memory_usage()
@@ -1084,7 +1182,23 @@ class RealTimeBacktestMonitor:
     def get_monitoring_summary(self) -> Dict[str, Any]:
         """获取监控摘要"""
         try:
+            _store_err = (getattr(self, 'last_store_error', None)
+                          or getattr(self, 'last_metrics_store_error', None)
+                          or getattr(self, 'last_alerts_store_error', None))
             if not self.metrics_history:
+                if getattr(self, 'monitor_failed', False) \
+                        or (getattr(self, 'failed_chunks', 0)
+                            and not self.is_monitoring):
+                    return {"status": "failed",
+                            "message": "监控回测失败,无指标产出",
+                            "failed_chunks": getattr(
+                                self, 'failed_chunks', 0),
+                            "last_monitor_error": getattr(
+                                self, 'last_monitor_error', None),
+                            "degraded": True}
+                if _store_err:
+                    return {"status": "degraded", "message": "暂无监控数据且落盘失败未恢复",
+                            "store_error": str(_store_err), "degraded": True}
                 return {"status": "no_data", "message": "暂无监控数据"}
 
             latest = self.metrics_history[-1]
@@ -1099,8 +1213,19 @@ class RealTimeBacktestMonitor:
             _thread_alive = bool(self.monitor_thread and self.monitor_thread.is_alive())
             _stale = _age is None or _age < -60 or _age > max(60.0, 10*float(getattr(self,'update_interval',1.0) or 1.0))
             _status = "active" if (self.is_monitoring and _thread_alive and not _stale) else ("degraded" if self.is_monitoring else "stopped")
+            if _store_err or getattr(latest, 'degraded', False) \
+                    or getattr(self, 'failed_chunks', 0):
+                _status = "degraded"  # 未恢复落盘错误/降级指标/失败chunk不得报active
+            if getattr(self, 'monitor_failed', False):
+                _status = "failed"
             return {
                 "status": _status,
+                "degraded": bool(_store_err or getattr(latest, 'degraded', False)
+                                 or getattr(self, 'failed_chunks', 0)),
+                "failed_chunks": getattr(self, 'failed_chunks', 0),
+                "last_monitor_error": getattr(
+                    self, 'last_monitor_error', None),
+                "store_error": str(_store_err) if _store_err else None,
                 "thread_alive": _thread_alive,
                 "latest_age_seconds": _age,
                 "stale": _stale,

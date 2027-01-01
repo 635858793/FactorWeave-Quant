@@ -116,7 +116,10 @@ class BettaFishAgent(BaseService):
             
             _names = ['sentiment', 'news', 'technical', 'risk']
             _results = await asyncio.gather(*init_tasks, return_exceptions=True)
-            _ready = [n for n, r in zip(_names, _results) if not isinstance(r, Exception) and r is not False]
+            # 回执 strict 判定:"false"/error dict/0 不算 ready(None=void 成功)
+            from core.bool_parsing import receipt_ok
+            _ready = [n for n, r in zip(_names, _results)
+                      if not isinstance(r, Exception) and receipt_ok(r, none_ok=True)]
             _failed = [n for n in _names if n not in _ready]
             self._failed_agents = _failed
             self._degraded = bool(_failed)

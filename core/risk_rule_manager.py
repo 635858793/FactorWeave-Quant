@@ -85,6 +85,19 @@ class RiskAlert:
     dingtalk_webhook_url: str = ""
 
 class RiskRuleManager:
+    _RULE_COLUMNS = (
+        'id', 'name', 'rule_type', 'priority', 'enabled', 'description',
+        'metric_name', 'operator', 'threshold_value', 'threshold_unit',
+        'duration', 'check_interval', 'silence_period', 'max_alerts',
+        'email_notification', 'sms_notification', 'desktop_notification',
+        'sound_notification', 'webhook_notification',
+        'dingtalk_notification', 'message_template', 'email_recipients',
+        'sms_recipients', 'webhook_url', 'dingtalk_webhook_url',
+        'created_at', 'updated_at', 'last_triggered', 'trigger_count')
+    _ALERT_COLUMNS = (
+        'id', 'rule_id', 'rule_name', 'metric_name', 'metric_value',
+        'threshold_value', 'alert_level', 'message', 'status',
+        'created_at', 'acknowledged_at', 'resolved_at')
     """风险规则管理器"""
 
     def __init__(self, db_path: str = 'data/factorweave_system.sqlite'):
@@ -182,12 +195,33 @@ class RiskRuleManager:
                 columns = [column[1] for column in cursor.fetchall()]
                 
                 # 添加新字段（如果不存在）
+                # 旧 schema 缺列全补(ADD COLUMN 追加表尾,读取按列名
+                # 映射,不得按固定下标错位)
                 new_columns = {
+                    'rule_type': "TEXT DEFAULT ''", 'priority': "TEXT DEFAULT '中'",
+                    'enabled': 'BOOLEAN DEFAULT 1', 'description': "TEXT DEFAULT ''",
+                    'metric_name': "TEXT DEFAULT ''", 'operator': "TEXT DEFAULT '>'",
+                    'threshold_value': 'REAL DEFAULT 0',
+                    'threshold_unit': "TEXT DEFAULT '%'",
+                    'duration': 'INTEGER DEFAULT 60',
+                    'check_interval': 'INTEGER DEFAULT 60',
+                    'silence_period': 'INTEGER DEFAULT 300',
+                    'max_alerts': 'INTEGER DEFAULT 10',
+                    'email_notification': 'BOOLEAN DEFAULT 0',
+                    'sms_notification': 'BOOLEAN DEFAULT 0',
+                    'desktop_notification': 'BOOLEAN DEFAULT 1',
+                    'sound_notification': 'BOOLEAN DEFAULT 1',
+                    'webhook_notification': 'BOOLEAN DEFAULT 0',
                     'dingtalk_notification': 'BOOLEAN DEFAULT 0',
-                    'email_recipients': 'TEXT DEFAULT \'\'',
-                    'sms_recipients': 'TEXT DEFAULT \'\'',
-                    'webhook_url': 'TEXT DEFAULT \'\'',
-                    'dingtalk_webhook_url': 'TEXT DEFAULT \'\''
+                    'message_template': "TEXT DEFAULT ''",
+                    'email_recipients': "TEXT DEFAULT ''",
+                    'sms_recipients': "TEXT DEFAULT ''",
+                    'webhook_url': "TEXT DEFAULT ''",
+                    'dingtalk_webhook_url': "TEXT DEFAULT ''",
+                    'created_at': "TEXT DEFAULT ''",
+                    'updated_at': "TEXT DEFAULT ''",
+                    'last_triggered': "TEXT DEFAULT ''",
+                    'trigger_count': 'INTEGER DEFAULT 0',
                 }
                 
                 for column_name, column_def in new_columns.items():
@@ -316,13 +350,19 @@ class RiskRuleManager:
             with db.get_connection() as conn:
                 cursor = conn.cursor()
 
-                # 先删除相关的告警记录
+                # 删前确认规则存在:不存在不得先删孤儿告警带副作用
+                cursor.execute('SELECT id FROM risk_rules WHERE id = ?', (rule_id,))
+                if cursor.fetchone() is None:
+                    logger.warning(f"未找到要删除的风险规则: {rule_id}")
+                    return False
                 cursor.execute('DELETE FROM risk_alerts WHERE rule_id = ?', (rule_id,))
-
-                # 删除规则
                 cursor.execute('DELETE FROM risk_rules WHERE id = ?', (rule_id,))
-
-                if cursor.rowcount > 0:
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    logger.warning(f"删除风险规则行数异常回滚: {rule_id} rowcount={cursor.rowcount}")
+                    return False
+                conn.commit()
+                if True:
                     logger.info(f"风险规则已删除: {rule_id}")
                     return True
                 else:
@@ -342,7 +382,7 @@ class RiskRuleManager:
             with db.get_connection() as conn:
                 cursor = conn.cursor()
 
-                cursor.execute('SELECT * FROM risk_rules WHERE id = ?', (rule_id,))
+                cursor.execute(f"SELECT {', '.join(self._RULE_COLUMNS)} FROM risk_rules WHERE id = ?", (rule_id,))
                 row = cursor.fetchone()
 
                 if row:
@@ -360,10 +400,12 @@ class RiskRuleManager:
             with db.get_connection() as conn:
                 cursor = conn.cursor()
 
-                if enabled_only:
-                    cursor.execute("SELECT * FROM risk_rules WHERE enabled IN (1, '1', 'true', 'True', 'TRUE') ORDER BY priority DESC, name")
+                from core.bool_parsing import strict_bool as _sb_only
+                _cols = ', '.join(self._RULE_COLUMNS)
+                if _sb_only(enabled_only):
+                    cursor.execute(f"SELECT {_cols} FROM risk_rules WHERE enabled IN (1, '1', 'true', 'True', 'TRUE') ORDER BY priority DESC, name")
                 else:
-                    cursor.execute('SELECT * FROM risk_rules ORDER BY priority DESC, name')
+                    cursor.execute(f'SELECT {_cols} FROM risk_rules ORDER BY priority DESC, name')
 
                 rows = cursor.fetchall()
                 return [self._row_to_rule(row) for row in rows]
@@ -650,12 +692,12 @@ class RiskRuleManager:
 
                 if status:
                     cursor.execute(
-                        'SELECT * FROM risk_alerts WHERE status = ? ORDER BY created_at DESC LIMIT ?',
+                        f"SELECT {', '.join(self._ALERT_COLUMNS)} FROM risk_alerts WHERE status = ? ORDER BY created_at DESC LIMIT ?",
                         (status, limit)
                     )
                 else:
                     cursor.execute(
-                        'SELECT * FROM risk_alerts ORDER BY created_at DESC LIMIT ?',
+                        f"SELECT {', '.join(self._ALERT_COLUMNS)} FROM risk_alerts ORDER BY created_at DESC LIMIT ?",
                         (limit,)
                     )
 
@@ -710,35 +752,70 @@ class RiskRuleManager:
             logger.error(f"解决告警失败: {e}")
             return False
 
+    @staticmethod
+    def _row_dict(row, columns):
+        """按列名映射:dict/sqlite Row 用键名, tuple 按显式 SELECT
+        列序;旧 schema 迁移追加表尾不得固定下标错位。"""
+        if isinstance(row, dict):
+            return dict(row)
+        keys = getattr(row, 'keys', None)
+        if callable(keys):
+            try:
+                return {k: row[k] for k in keys()}
+            except Exception:
+                pass
+        return {c: (row[i] if len(row) > i else None)
+                for i, c in enumerate(columns)}
+
     def _row_to_rule(self, row) -> RiskRule:
-        """将数据库行转换为RiskRule对象"""
-        # 列序与建表一致:19 dingtalk,20 template,21/22 recipients,23/24 urls,25-28 元数据
+        """将数据库行转换为RiskRule对象(按列名,不按物理列序)"""
         from core.bool_parsing import strict_bool as _sb
-        def _g(i, d=None):
-            return row[i] if len(row) > i else d
+        d = self._row_dict(row, self._RULE_COLUMNS)
+        def _g(k, default=None):
+            v = d.get(k, default)
+            return default if v is None and default is not None else v
+        _tc = d.get('trigger_count')
         return RiskRule(
-            id=row[0], name=row[1], rule_type=row[2], priority=row[3], enabled=_sb(row[4]),
-            description=row[5], metric_name=row[6], operator=row[7], threshold_value=row[8],
-            threshold_unit=row[9], duration=row[10], check_interval=row[11], silence_period=row[12],
-            max_alerts=row[13], email_notification=_sb(row[14]), sms_notification=_sb(row[15]),
-            desktop_notification=_sb(row[16]), sound_notification=_sb(row[17]),
-            webhook_notification=_sb(row[18]), dingtalk_notification=_sb(_g(19, 0)),
-            message_template=_g(20, '') or '', email_recipients=_g(21, '') or '',
-            sms_recipients=_g(22, '') or '', webhook_url=_g(23, '') or '',
-            dingtalk_webhook_url=_g(24, '') or '',
-            created_at=_g(25, '') or '', updated_at=_g(26, '') or '',
-            last_triggered=_g(27, '') or '',
-            trigger_count=(int(_g(28)) if isinstance(_g(28), int) and not isinstance(_g(28), bool) and _g(28) >= 0
-                           else (0 if _g(28) is None else None))  # 坏计数=None未知,capped抑制不冒充0
+            id=d.get('id'), name=_g('name', ''), rule_type=_g('rule_type', ''),
+            priority=_g('priority', ''), enabled=_sb(d.get('enabled')),
+            description=_g('description', ''), metric_name=_g('metric_name', ''),
+            operator=_g('operator', ''), threshold_value=d.get('threshold_value'),
+            threshold_unit=_g('threshold_unit', ''), duration=d.get('duration'),
+            check_interval=d.get('check_interval'),
+            silence_period=d.get('silence_period'), max_alerts=d.get('max_alerts'),
+            email_notification=_sb(d.get('email_notification')),
+            sms_notification=_sb(d.get('sms_notification')),
+            desktop_notification=_sb(d.get('desktop_notification')),
+            sound_notification=_sb(d.get('sound_notification')),
+            webhook_notification=_sb(d.get('webhook_notification')),
+            dingtalk_notification=_sb(d.get('dingtalk_notification')),
+            message_template=_g('message_template', '') or '',
+            email_recipients=_g('email_recipients', '') or '',
+            sms_recipients=_g('sms_recipients', '') or '',
+            webhook_url=_g('webhook_url', '') or '',
+            dingtalk_webhook_url=_g('dingtalk_webhook_url', '') or '',
+            created_at=_g('created_at', '') or '',
+            updated_at=_g('updated_at', '') or '',
+            last_triggered=_g('last_triggered', '') or '',
+            trigger_count=(int(_tc) if isinstance(_tc, int)
+                           and not isinstance(_tc, bool) and _tc >= 0
+                           else (0 if _tc is None else None))
+            # 坏计数=None未知,capped抑制不冒充0
         )
 
     def _row_to_alert(self, row) -> RiskAlert:
-        """将数据库行转换为RiskAlert对象"""
+        """将数据库行转换为RiskAlert对象(按列名)"""
+        d = self._row_dict(row, self._ALERT_COLUMNS)
         return RiskAlert(
-            id=row[0], rule_id=row[1], rule_name=row[2], metric_name=row[3],
-            metric_value=row[4], threshold_value=row[5], alert_level=row[6],
-            message=row[7], status=row[8], created_at=row[9],
-            acknowledged_at=row[10], resolved_at=row[11]
+            id=d.get('id'), rule_id=d.get('rule_id'),
+            rule_name=d.get('rule_name') or '', metric_name=d.get('metric_name') or '',
+            metric_value=d.get('metric_value'),
+            threshold_value=d.get('threshold_value'),
+            alert_level=d.get('alert_level') or '',
+            message=d.get('message') or '', status=d.get('status') or '',
+            created_at=d.get('created_at') or '',
+            acknowledged_at=d.get('acknowledged_at') or '',
+            resolved_at=d.get('resolved_at') or ''
         )
 
 # 全局实例

@@ -101,6 +101,45 @@ class SentimentResponse:
             raise ValueError('success须真bool,字符串false不启用')
         if not isinstance(self.cache_used, bool) or not isinstance(self.has_real_data, bool):
             raise ValueError('cache_used/has_real_data须真bool')
+        # 有限量程/成功error互斥/未来戳/数据点复验(构造后被改也拦)
+        if self.error_message is None:
+            self.error_message = ''
+        if not isinstance(self.error_message, str):
+            raise ValueError('error_message须字符串')
+        if self.success and self.error_message.strip():
+            raise ValueError('success=True不得带error_message')
+        if not self.success and not self.error_message.strip():
+            self.error_message = 'sentiment_fetch_failed'
+        if not isinstance(self.data, list) or len(self.data) > 1000:
+            raise ValueError('data须<=1000项列表')
+        if self.success and not self.data:
+            raise ValueError('success=True不得空data')
+        if self.has_real_data and (not self.success or not self.data):
+            raise ValueError('has_real_data与success/data矛盾')
+        for _f, _lo, _hi in (('composite_score', -1.0, 1.0), ('quality_score', 0.0, 1.0)):
+            _v = getattr(self, _f)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float))
+                                   or not math.isfinite(float(_v)) or not (_lo <= float(_v) <= _hi)):
+                raise ValueError(f'{_f}须{_lo}..{_hi}有限数')
+        if not isinstance(self.update_time, datetime):
+            raise ValueError('update_time须datetime')
+        _now = datetime.now(self.update_time.tzinfo) if self.update_time.tzinfo else datetime.now()
+        if self.update_time > _now + timedelta(minutes=5):
+            raise ValueError('update_time在未来')
+        for _d in self.data:
+            if not isinstance(_d, SentimentData):
+                raise ValueError('data项须SentimentData')
+            for _f in ('value', 'change', 'score'):
+                _v = getattr(_d, _f)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(float(_v)):
+                    raise ValueError(f'data.{_f}须有限非bool数值')
+            if not (0.0 <= float(_d.score) <= 1.0):
+                raise ValueError('data.score须0..1')
+            if not isinstance(_d.timestamp, datetime):
+                raise ValueError('data.timestamp须datetime')
+            _ref = datetime.now(_d.timestamp.tzinfo) if _d.timestamp.tzinfo else datetime.now()
+            if _d.timestamp > _ref + timedelta(minutes=5):
+                raise ValueError('data.timestamp在未来')
 
 class ISentimentDataSource(ABC):
     """情绪数据源插件接口"""
@@ -218,6 +257,8 @@ class ISentimentDataSource(ABC):
             return None
         # 根据不同指标类型进行标准化
         if 'VIX' in indicator_name or '恐慌' in indicator_name:
+            if value <= 0:
+                return None  # VIX非正为坏数据,不归一成乐观
             # VIX类指标：高值表示恐慌（负面）
             if value >= 30:
                 return -0.8  # 极度恐慌
@@ -343,6 +384,55 @@ class BaseSentimentPlugin(ISentimentDataSource):
         self._enabled = False
         self._cleaned_up = True
 
+    @staticmethod
+    def _response_bad_reason(response):
+        """对齐加固版(base_sentiment_plugin):陈旧(最旧点>1天)/未来(>60s)/
+        error/degraded/stale/partial/composite非有限或越界/数据点非有限
+        一律标降级,不缓存为成功。返回原因字符串或None。"""
+        import math as _math
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if response is None or getattr(response, 'success', None) is not True:
+            return 'not_success'
+        if getattr(response, 'error_message', None) or getattr(response, 'error', None) \
+                or getattr(response, 'errors', None):
+            return 'error_message'
+        for _k in ('degraded', 'stale', 'partial'):
+            if hasattr(response, _k):
+                _v = getattr(response, _k)
+                if _v is not None and (not _ivb(_v) or _sb(_v)):
+                    return _k
+        if str(getattr(response, 'data_quality', '') or '').strip().lower() in (
+                'degraded', 'stale', 'error', 'failed', 'partial'):
+            return 'data_quality'
+        _cs = getattr(response, 'composite_score', None)
+        if _cs is not None and (isinstance(_cs, bool)
+                                 or not isinstance(_cs, (int, float))
+                                 or not _math.isfinite(float(_cs))
+                                 or not (-1.0 <= float(_cs) <= 1.0)):
+            return 'composite_invalid'
+        _data = getattr(response, 'data', None)
+        if not _data:
+            return 'empty'
+        _now = datetime.now()
+        for _d in _data:
+            for _f in ('value', 'change', 'score'):
+                _v = getattr(_d, _f, None)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _math.isfinite(float(_v)):
+                    return f'data_{_f}_invalid'
+            if not (0.0 <= float(_d.score) <= 1.0):
+                return 'data_score_range'
+            _ts = getattr(_d, 'timestamp', None)
+            if not isinstance(_ts, datetime):
+                return 'timestamp_invalid'
+            _ref = datetime.now(_ts.tzinfo) if _ts.tzinfo else _now
+            _age = (_ref - _ts).total_seconds()
+            if _age < -60:
+                return 'future'
+            if _age > 86400:
+                return 'stale'
+        return None
+
     def fetch_sentiment_data(self) -> SentimentResponse:
         """
         获取情绪数据（带缓存）
@@ -354,21 +444,51 @@ class BaseSentimentPlugin(ISentimentDataSource):
             self._cache.clear()
             return SentimentResponse(success=False, error_message='plugin_disabled')
         try:
-            # 检查缓存是否有效
+            # 检查缓存是否有效(命中亦复查陈旧/错误/降级,毒化缓存不交付)
             if self._is_cache_valid():
                 cached_response = self._cache.get('sentiment_data')
                 if cached_response:
-                    import copy as _copy
-                    _out = _copy.deepcopy(cached_response)  # 不改缓存对象本身
-                    _out.cache_used = True
-                    return _out
+                    if self._response_bad_reason(cached_response) is None:
+                        import copy as _copy
+                        _out = _copy.deepcopy(cached_response)  # 不改缓存对象本身
+                        _out.cache_used = True
+                        return _out
+                    self._cache.pop('sentiment_data', None)
+                    self._last_fetch_time = None
 
             # 获取新数据
             response = self._fetch_raw_sentiment_data()
+            if response is None:
+                self._cache.pop('sentiment_data', None)
+                return SentimentResponse(success=False, data=[],
+                                         composite_score=None,
+                                         error_message='raw_fetch_returned_none')
+
+            # 陈旧/未来/error/degraded/composite非有限:标降级不缓存为成功
+            _bad = self._response_bad_reason(response)
+            if _bad is not None and getattr(response, 'success', None) is True:
+                response.degraded = True
+                response.stale = _bad in ('stale', 'future')
+                if _bad == 'composite_invalid':
+                    response.composite_score = None  # 非有限分不交付
+                if not getattr(response, 'error_message', None):
+                    response.error_message = f'degraded:{_bad}'
+                response.has_real_data = False
+                self._cache.pop('sentiment_data', None)
+                self._last_fetch_error = response.error_message
+                return response
 
             # 计算综合评分(success须真bool,字符串'false'不启用)
             if response.success is True and response.data:
                 response.composite_score = self.calculate_composite_sentiment(response.data)
+                if response.composite_score is None:
+                    # 无可计算分量不冒充成功缓存
+                    response.degraded = True
+                    response.error_message = 'degraded:composite_unavailable'
+                    response.has_real_data = False
+                    self._cache.pop('sentiment_data', None)
+                    self._last_fetch_error = response.error_message
+                    return response
                 # 质量分另设字段, 不覆写子类来源标签(real/simulated/...)
                 try:
                     _q = self.validate_data_quality(response.data)

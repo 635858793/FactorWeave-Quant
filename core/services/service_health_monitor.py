@@ -92,6 +92,7 @@ class ServiceHealthMonitor(QObject):
         self._service_health: Dict[str, ServiceHealth] = {}
         self._service_metrics: Dict[str, ServiceMetrics] = {}
         self._health_history: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
+        self._current_health: Dict[str, Dict[str, Any]] = {}  # 当前状态+来源+时间,摘要以此为准
 
         # 告警管理
         self._alerts: Dict[str, HealthAlert] = {}
@@ -267,18 +268,17 @@ class ServiceHealthMonitor(QObject):
         services = health_report.get('services', {})
 
         for service_name, service_data in services.items():
+            if not isinstance(service_data, dict):
+                service_data = {'status': 'unknown', 'error_message': f'invalid container report: {service_data!r}'}
             status = service_data.get('status', 'unknown')
             error_message = service_data.get('error_message')
-
-            # 更新健康状态
-            self._update_service_health_status(service_name, status, error_message)
-
-            # 更新指标
-            if service_name in self._service_metrics:
-                metrics = self._service_metrics[service_name]
-                # initialization_time不是响应时间,不名实错位填充
-                if service_data:
-                    metrics.timestamp = datetime.now()
+            if service_name not in self._service_metrics:
+                self.register_service(service_name)
+            self._update_service_health_status(service_name, status, error_message, source='container')
+            # 失败/未知报告不刷新指标新鲜度(陈旧样本洗新鲜=假健康);
+            # 仅健康报告可刷新,且不冒充指标样本(request_count仍为0时摘要判unknown)
+            if self._normalize_health_status(status) == 'healthy':
+                self._service_metrics[service_name].timestamp = datetime.now()
 
     def _check_service_health(self, service_name: str, metrics: ServiceMetrics) -> None:
         """检查单个服务健康状态"""
@@ -288,16 +288,15 @@ class ServiceHealthMonitor(QObject):
             if _probe is not None:
                 try:
                     _r = _probe()
-                    _raw = _r.get('healthy', _r.get('is_healthy')) if isinstance(_r, dict) else _r
-                    _ok = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(_raw)
+                    _st = self._classify_probe_result(_r)
                     self._update_service_health_status(
-                        service_name,
-                        ServiceStatus.HEALTHY.value if _ok else ServiceStatus.FAILED.value,
-                        None if _ok else f"Custom probe reported unhealthy: {_r!r}")
+                        service_name, _st,
+                        None if _st == 'healthy' else f"Custom probe reported {_st}: {_r!r}",
+                        source='probe')
                 except Exception as _e:
                     self._update_service_health_status(
-                        service_name, ServiceStatus.FAILED.value,
-                        f"Custom probe raised: {_e}")
+                        service_name, 'unhealthy',
+                        f"Custom probe raised: {_e}", source='probe')
                 return
             # 检查服务是否在容器中注册
             if hasattr(self._container, 'is_registered'):
@@ -342,47 +341,82 @@ class ServiceHealthMonitor(QObject):
             _age = (datetime.now() - metrics.timestamp).total_seconds() if metrics.timestamp else None
             if _age is None or not is_fresh_age(_age, 300):
                 self._update_service_health_status(
-                    service_name, ServiceStatus.UNKNOWN.value,
-                    f"Metric sample stale/unverified age={_age}")
+                    service_name, 'stale',
+                    f"Metric sample stale/unverified age={_age}", source='metrics')
             # 无指标样本(request_count=0)不得判健康
             elif metrics.request_count <= 0:
                 self._update_service_health_status(
-                    service_name, ServiceStatus.UNKNOWN.value,
-                    "No metric samples, health unverified")
+                    service_name, 'unknown',
+                    "No metric samples, health unverified", source='metrics')
             elif not all(isinstance(v,(int,float)) and not isinstance(v,bool)
                          and __import__('math').isfinite(float(v)) and float(v) >= 0
                          for v in (metrics.response_time_ms, metrics.error_count,
                                    metrics.memory_usage_mb, metrics.request_count)):
                 self._update_service_health_status(
-                    service_name, ServiceStatus.UNKNOWN.value,
-                    "Metric values non-finite/negative, health unverified")
+                    service_name, 'unknown',
+                    "Metric values non-finite/negative, health unverified", source='metrics')
+            elif metrics.error_count > 0 or metrics.response_time_ms >= 5000 or metrics.memory_usage_mb >= 1000:
+                self._update_service_health_status(
+                    service_name, 'degraded',
+                    f"errors={metrics.error_count} rt={metrics.response_time_ms} mem={metrics.memory_usage_mb}",
+                    source='metrics')
             elif (metrics.response_time_ms < 5000 and
                 metrics.error_count == 0 and
                     metrics.memory_usage_mb < 1000):
-                self._update_service_health_status(service_name, ServiceStatus.HEALTHY.value)
+                self._update_service_health_status(service_name, 'healthy', source='metrics')
 
         except Exception as e:
             logger.error(f"Error checking health for service {service_name}: {e}")
             self._update_service_health_status(
-                service_name,
-                ServiceStatus.FAILED.value,
-                f"Health check failed: {str(e)}"
-            )
+                service_name, 'unhealthy',
+                f"Health check failed: {str(e)}", source='probe')
 
-    def _update_service_health_status(self, service_name: str, status: str, error_message: Optional[str] = None) -> None:
-        """更新服务健康状态"""
-        # 记录历史
-        status_entry = {
-            'timestamp': datetime.now().isoformat(),
-            'status': status,
-            'error_message': error_message
-        }
-        self._health_history[service_name].append(status_entry)
+    @staticmethod
+    def _normalize_health_status(status) -> str:
+        _v = str(getattr(status, 'value', status) or '').strip().lower()
+        if _v in ('healthy', 'ok', 'active', 'running', 'connected'):
+            return 'healthy'
+        if _v in ('failed', 'failure', 'error', 'unhealthy', 'down', 'critical'):
+            return 'unhealthy'
+        if _v in ('degraded', 'warning', 'warn', 'partial'):
+            return 'degraded'
+        if _v in ('stale', 'expired'):
+            return 'stale'
+        return 'unknown'
 
-        # 发出状态变化信号
-        self.health_status_changed.emit(service_name, status)
+    @staticmethod
+    def _classify_probe_result(result) -> str:
+        from core.bool_parsing import receipt_ok, strict_bool
+        if isinstance(result, dict):
+            if strict_bool(result.get('degraded')) or strict_bool(result.get('partial')):
+                return 'degraded'
+            _st = str(result.get('status') or '').strip().lower()
+            if _st in ('degraded', 'partial', 'warning'):
+                return 'degraded'
+            if _st in ('stale', 'expired'):
+                return 'stale'
+            if 'healthy' in result or 'is_healthy' in result:
+                _raw = result.get('healthy', result.get('is_healthy'))
+                return 'healthy' if strict_bool(_raw) and not result.get('error') else 'unhealthy'
+            return 'healthy' if receipt_ok(result) else 'unhealthy'
+        return 'healthy' if receipt_ok(result) else 'unhealthy'
 
-        logger.debug(f"Service {service_name} health status updated to {status}")
+    def _update_service_health_status(self, service_name: str, status: str,
+                                      error_message: Optional[str] = None,
+                                      source: str = 'unknown') -> None:
+        """保存当前状态与来源(摘要优先最近探针/容器),并记历史。"""
+        normalized = self._normalize_health_status(status)
+        now = datetime.now()
+        if not hasattr(self, '_current_health'):
+            self._current_health = {}
+        self._current_health[service_name] = {
+            'status': normalized, 'source': source,
+            'error_message': error_message, 'timestamp': now}
+        self._health_history[service_name].append({
+            'timestamp': now.isoformat(), 'status': normalized,
+            'source': source, 'error_message': error_message})
+        self.health_status_changed.emit(service_name, normalized)
+        logger.debug(f"Service {service_name} health status updated to {normalized} ({source})")
 
     def _setup_default_alert_rules(self) -> None:
         """设置默认告警规则"""
@@ -665,33 +699,53 @@ class ServiceHealthMonitor(QObject):
             logger.error(f"Web dashboard server error: {e}")
 
     def get_health_summary(self) -> Dict[str, Any]:
-        """获取健康状态摘要"""
-        total_services = len(self._service_metrics)
-        healthy_services = 0
-        unhealthy_services = 0
-
-        unknown_services = 0
+        """健康摘要:最近探针/容器状态优先,指标仅兜底;过期状态记stale不洗健康。"""
+        import math as _math
         _now = datetime.now()
-        for metrics in self._service_metrics.values():
-            _age = (_now - metrics.timestamp).total_seconds() if metrics.timestamp else None
-            if not metrics.request_count or _age is None or not is_fresh_age(_age, 2 * self._check_interval):
-                unknown_services += 1  # 零样本/陈旧未评估, 不计健康
-            elif (all(isinstance(v,(int,float)) and not isinstance(v,bool)
-                      and __import__('math').isfinite(float(v)) and float(v) >= 0
-                      for v in (metrics.error_count, metrics.response_time_ms))
-                  and metrics.error_count == 0 and metrics.response_time_ms < 5000):
-                healthy_services += 1
+        _names = set(self._service_metrics) | set(getattr(self, '_current_health', {}))
+        counts = {'healthy': 0, 'unhealthy': 0, 'unknown': 0, 'degraded': 0, 'stale': 0}
+        details = {}
+        for name in _names:
+            cur = getattr(self, '_current_health', {}).get(name)
+            metrics = self._service_metrics.get(name)
+            status = None; source = None
+            if cur is not None:
+                _age = (_now - cur['timestamp']).total_seconds() if cur.get('timestamp') else None
+                source = cur.get('source')
+                if _age is None or not is_fresh_age(_age, 2 * self._check_interval):
+                    status = 'stale'  # 状态本身过期,不沿用旧healthy
+                else:
+                    status = cur['status']
+            elif metrics is not None:
+                source = 'metrics'
+                _age = (_now - metrics.timestamp).total_seconds() if metrics.timestamp else None
+                if not metrics.request_count:
+                    status = 'unknown'
+                elif _age is None or not is_fresh_age(_age, 2 * self._check_interval):
+                    status = 'stale'
+                elif not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                             and _math.isfinite(float(v)) and float(v) >= 0
+                             for v in (metrics.error_count, metrics.response_time_ms)):
+                    status = 'unknown'
+                elif metrics.error_count == 0 and metrics.response_time_ms < 5000:
+                    status = 'healthy'
+                else:
+                    status = 'degraded'
             else:
-                unhealthy_services += 1
-
+                status = 'unknown'
+            counts[status] += 1
+            details[name] = {'status': status, 'source': source,
+                             'error_message': (cur or {}).get('error_message')}
         active_alerts = len([a for a in self._alerts.values() if not a.resolved])
-
         return {
-            'timestamp': datetime.now().isoformat(),
-            'total_services': total_services,
-            'healthy_services': healthy_services,
-            'unhealthy_services': unhealthy_services,
-            'unknown_services': unknown_services,
+            'timestamp': _now.isoformat(),
+            'total_services': len(_names),
+            'healthy_services': counts['healthy'],
+            'unhealthy_services': counts['unhealthy'],
+            'unknown_services': counts['unknown'],
+            'degraded_services': counts['degraded'],
+            'stale_services': counts['stale'],
+            'services': details,
             'active_alerts': active_alerts,
             'monitoring_active': self._monitoring_active
         }

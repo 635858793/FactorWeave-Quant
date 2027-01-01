@@ -49,7 +49,12 @@ def test_node_health_active_needs_heartbeat_model():
 
     with pytest.raises(Exception):
         NodeHealth(node_id="n1", node_name="n", status="active", last_heartbeat=None)
+    with pytest.raises(Exception):  # iter192: active须指标齐全,仅心跳不够
+        NodeHealth(node_id="n1", node_name="n", status="active",
+                   last_heartbeat=datetime.now())
     ok = NodeHealth(node_id="n1", node_name="n", status="active",
+                    cpu_percent=1.0, memory_percent=2.0, active_tasks=0,
+                    completed_tasks=0, failed_tasks=0, uptime_seconds=1.0,
                     last_heartbeat=datetime.now())
     assert ok.status == "active"
 

@@ -137,15 +137,24 @@ class MarketState:
 def _panel_ok(kdata) -> bool:
     """身份单标的+时间单调不未来;多标的拼接/倒序/未来不得报measured。"""
     try:
-        for _idc in ('symbol','stock_code','code','ts_code'):
-            if _idc in kdata.columns:
-                _vals=[str(v).strip().upper() for v in kdata[_idc]
-                       if str(v).strip() and str(v).strip().lower() not in ('nan','none','<na>')]
-                if len(_vals)!=len(kdata) or len(set(_vals))>1:
-                    from core.symbol_identity import symbols_match as _sm
-                    _u=list(set(_vals))
-                    if len(_vals)!=len(kdata) or any(not _sm(_u[0],x) for x in _u[1:]):
-                        return False
+        # 全身份列跨列互核(各列单值但彼此错票也拒绝)+attrs身份/降级标记互核
+        from core.symbol_identity import validate_identity_columns, identity_conflict
+        _attrs = getattr(kdata, 'attrs', {}) or {}
+        _attr_ids = [_attrs[k] for k in ('symbol','stock_code','code','ts_code')
+                     if _attrs.get(k) is not None and str(_attrs.get(k)).strip()]
+        if _attr_ids and identity_conflict(_attr_ids):
+            return False
+        if any(c in kdata.columns for c in ('symbol','stock_code','code','ts_code')):
+            validate_identity_columns(kdata, expected=_attr_ids[0] if _attr_ids else None)
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        for _k in ('degraded','partial','stale'):
+            if _k in _attrs and _attrs[_k] is not None and (not _ivb(_attrs[_k]) or _sb(_attrs[_k])):
+                return False
+        if 'complete' in _attrs and _attrs['complete'] is not None \
+                and (not _ivb(_attrs['complete']) or not _sb(_attrs['complete'])):
+            return False
+        if _attrs.get('error') or _attrs.get('errors'):
+            return False
         _tcol=next((c for c in ('date','timestamp','time','datetime') if c in kdata.columns),None)
         if _tcol is not None:
             _ts=pd.to_datetime(kdata[_tcol],errors='coerce')

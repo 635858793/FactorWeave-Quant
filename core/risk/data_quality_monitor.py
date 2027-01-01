@@ -191,6 +191,21 @@ class DataQualityMonitor:
             return {}
         return _out
 
+    @staticmethod
+    def _price_column_conflicts(df):
+        """规范名冲突(iter190):close/Close等同规范名多列并存返回
+        {规范名:[实际列...]},不得只取首列忽略其余假满分。"""
+        _groups = {}
+        try:
+            for _c in df.columns:
+                _k = str(_c).strip().lower()
+                if _k in ('open', 'high', 'low', 'close', 'volume',
+                          'price', 'last_price'):
+                    _groups.setdefault(_k, []).append(_c)
+        except Exception:
+            return {}
+        return {_k: _v for _k, _v in _groups.items() if len(_v) > 1}
+
     @classmethod
     def _has_full_ohlc(cls, df) -> bool:
         _cols = cls._price_columns(df)
@@ -281,6 +296,17 @@ class DataQualityMonitor:
                 QualityMetric.VALIDITY, "critical",
                 f"未知数据类型未评估: {data_type}", 0.0, 0.5,
                 "声明正确 data_type 后重新评估"))
+        _col_conflicts = self._price_column_conflicts(df)
+        if _col_conflicts:
+            # 规范名冲突整批封顶(iter190):来源不明的同名价格列
+            # 即使数值都为正也不得满分,须上游消歧后重评
+            data_info["degraded"] = "price_column_name_conflict"
+            data_info["price_column_conflicts"] = {
+                _k: [str(_c) for _c in _v] for _k, _v in _col_conflicts.items()}
+            issues.append(QualityIssue(
+                QualityMetric.VALIDITY, "critical",
+                f"价格列规范名冲突: {_col_conflicts}", 0.0, 0.5,
+                "合并/删除大小写变体列后重新评估"))
 
         if df.empty:
             return QualityReport(
@@ -369,8 +395,15 @@ class DataQualityMonitor:
         # 计算综合评分:准确性/有效性硬封顶——整表零价/OHLC倒挂时
         # accuracy=0,加权平均仍可达67-87分蒙混60分门,必须封顶。
         _caps = [accuracy_score, validity_score, uniqueness_score, completeness_score, consistency_score]
+        if _col_conflicts:
+            _caps.append(0.4)
+            metrics["accuracy"] = min(metrics["accuracy"], 0.4)
+            metrics["validity"] = min(metrics["validity"], 0.4)
         if timeliness_score is not None: _caps.append(timeliness_score)
         if _unknown_type: _caps.append(0.4)  # 未知类型未评估,不给通用满分/GOOD
+        _weighted = ('completeness','accuracy','consistency','timeliness','validity')
+        data_info["metric_coverage"] = sum(1 for _k in _weighted if _k in metrics) / len(_weighted)
+        data_info["unassessed_metrics"] = [_k for _k in _weighted if _k not in metrics]
         overall_score = min([self._calculate_overall_score(metrics)] + _caps)
         quality_level = self._determine_quality_level(overall_score)
         
@@ -410,11 +443,28 @@ class DataQualityMonitor:
         """价格列正价门:完整 OHLC 按 K 线口径,部分价格列逐列有限正数。
         无价格列返回 None(不叠加);坏行比例扣分,全零价=0。"""
         _view = self._ohlc_view(df)
-        if _view is not None:
+        if _view is not None and not self._price_column_conflicts(df):
             return self._assess_kline_accuracy(_view)
-        _cols = self._price_columns(df)
-        _price = [_cols[_k] for _k in ('open', 'high', 'low', 'close',
-                                       'price', 'last_price') if _k in _cols]
+        if _view is not None:
+            # 有冲突列时OHLC口径与逐列正价门取min(iter190)
+            _kline = self._assess_kline_accuracy(_view)
+            _price = [_c for _c in df.columns
+                      if str(_c).strip().lower() in
+                      ('open', 'high', 'low', 'close', 'price', 'last_price')]
+            _bad = pd.Series(False, index=df.index)
+            for _c in _price:
+                _pv = pd.to_numeric(df[_c], errors='coerce')
+                _bad = _bad | ~np.isfinite(_pv.astype(float)) | (_pv <= 0) \
+                    | df[_c].map(lambda x: isinstance(x, (bool, np.bool_)))
+                if str(df[_c].dtype) == 'bool':
+                    _bad = _bad | df[_c].notna()
+            _gate = max(0.0, 1.0 - int(_bad.sum()) / len(df)) if len(df) else 0.0
+            return min(_kline, _gate, 0.4)
+        # 逐列互核(iter190):同规范名大小写变体列全部进正价门,
+        # Close=0不得被close好值掩盖
+        _price = [_c for _c in df.columns
+                  if str(_c).strip().lower() in
+                  ('open', 'high', 'low', 'close', 'price', 'last_price')]
         if not _price or len(df) == 0:
             return None
         _bad = pd.Series(False, index=df.index)
@@ -630,40 +680,145 @@ class DataQualityMonitor:
             current_time = datetime.now()
             # 只认数据自身时间列;context 的 fetch_time 是取数时刻,
             # 此前优先用它算时效,十年前的旧数据刚抓回即 timeliness=1.0。
-            time_columns = ['datetime', 'timestamp', 'time', 'date',
-                            'trade_date', 'report_date', 'announcement_date']
-            # TET 变换把 datetime 挪进索引,索引时间同样是数据自身时间
-            _series = [df[col] for col in time_columns if col in df.columns]
-            if isinstance(df.index, pd.DatetimeIndex) or df.index.name in time_columns:
-                _series.append(pd.Series(df.index))
-            _scores=[]; _unassessed=False
-            for _s in _series:
-                latest_time = _s.max()
-                if pd.isna(latest_time):
-                    continue
-                time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
-                if time_diff < -300:
+            # 逐行互核全部 bar 时间轴 + 按 stale 比例评分:只看每列
+            # latest 会让行错配/99根陈旧+1根新鲜仍约1分 excellent
+            def _parse_axis(_vals):
+                import datetime as _dt
+                _out = []
+                for _v in _vals:
+                    try:
+                        if isinstance(_v, bool) or _v is None:
+                            _out.append(pd.NaT); continue
+                        if isinstance(_v, pd.Timestamp):
+                            _out.append(_v); continue
+                        if isinstance(_v, _dt.datetime):
+                            _out.append(pd.Timestamp(_v)); continue
+                        if isinstance(_v, _dt.date):
+                            _out.append(pd.Timestamp(_v)); continue
+                        if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+                            _f = float(_v)
+                            if not np.isfinite(_f) or _f != int(_f):
+                                _out.append(pd.NaT); continue
+                            _sv = str(int(_f))
+                            if len(_sv) == 8:
+                                _out.append(pd.Timestamp(_dt.datetime.strptime(_sv, '%Y%m%d')))
+                            elif len(_sv) == 14:
+                                _out.append(pd.Timestamp(_dt.datetime.strptime(_sv, '%Y%m%d%H%M%S')))
+                            elif len(_sv) in (10, 13):  # epoch 秒/毫秒
+                                _out.append(pd.Timestamp(_dt.datetime.fromtimestamp(
+                                    _f / 1000.0 if len(_sv) == 13 else _f)))
+                            else:
+                                _out.append(pd.NaT)
+                            continue
+                        _sv = str(_v).strip()
+                        if _sv.isdigit() and len(_sv) in (8, 10, 13, 14):
+                            _out.append(_parse_axis([int(_sv)])[0]); continue
+                        _ts = pd.to_datetime(_sv, errors='coerce')
+                        _out.append(pd.NaT if pd.isna(_ts) else pd.Timestamp(_ts))
+                    except Exception:
+                        _out.append(pd.NaT)
+                try:
+                    _idx = pd.DatetimeIndex(_out)
+                except Exception:
+                    return None
+                if _idx.tz is not None:
+                    _idx = _idx.tz_convert('UTC').tz_localize(None)
+                    # 与 UTC now 比较由调用方按 _utc 标记处理
+                    _idx = _idx.tz_localize('UTC').tz_convert(
+                        datetime.now().astimezone().tzinfo).tz_localize(None)
+                return _idx
+            _bar_cols = ['datetime', 'timestamp', 'time', 'date', 'trade_date']
+            _axes = []
+            for _c in _bar_cols:
+                if _c in df.columns:
+                    _ax = _parse_axis(list(df[_c]))
+                    if _ax is None:
+                        return 0.0
+                    _axes.append(_ax)
+            if isinstance(df.index, pd.DatetimeIndex) or df.index.name in _bar_cols:
+                _ax = _parse_axis(list(df.index))
+                if _ax is None:
+                    return 0.0
+                _axes.append(_ax)
+            # report/announcement 不是 bar 时间,不与 bar 轴逐行互核,
+            # 单独按 latest 参与取最差
+            _other_axes = []
+            for _c in ('report_date', 'announcement_date'):
+                if _c in df.columns:
+                    _ax = _parse_axis(list(df[_c]))
+                    if _ax is None:
+                        return 0.0
+                    _other_axes.append(_ax)
+            if not _axes and not _other_axes:
+                return 0.0  # 无时间字段未评估记0,不冒充高时效
+            if len(df) == 0:
+                return 0.0
+            from core.bool_parsing import strict_bool as _sb
+            _backfill = _sb(context.get('backfill'), default=False)
+            _expected = context.get('expected_end') or context.get('end_date')
+            if _backfill and _expected is None:
+                return None  # 回填无期望截止日=未评估,不编0分封顶
+            # 逐行互核:任一轴 NaT 或行内日期不一致/双日内不一致=坏行
+            _bad = np.zeros(len(df), dtype=bool)
+            for _ax in _axes:
+                _bad |= np.asarray(_ax.isna())
+            for _i in range(len(_axes)):
+                for _j in range(_i + 1, len(_axes)):
+                    _a, _b = _axes[_i], _axes[_j]
+                    _both = ~np.asarray(_a.isna()) & ~np.asarray(_b.isna())
+                    _mismatch = np.zeros(len(df), dtype=bool)
+                    if _both.any():
+                        _an, _bn = _a.normalize(), _b.normalize()
+                        _mismatch |= _both & np.asarray(_an != _bn)
+                        _a_day = np.asarray(_a == _an)
+                        _b_day = np.asarray(_b == _bn)
+                        _diff = np.abs((_a - _b).total_seconds())
+                        _mismatch |= _both & ~_a_day & ~_b_day & (_diff > 1)
+                    _bad |= _mismatch
+            _scores = []
+            if _axes:
+                # 行时间取各轴最大值(互核已保证一致),逐行年龄评分后
+                # 取均值=新鲜覆盖率,陈旧行按比例拉低
+                _row_time = _axes[0]
+                for _ax in _axes[1:]:
+                    _row_time = pd.DatetimeIndex(
+                        np.maximum(_row_time.values, _ax.values))
+                if _backfill:
+                    _exp_ax = _parse_axis([_expected])
+                    if _exp_ax is None or len(_exp_ax) == 0 or pd.isna(_exp_ax[0]):
+                        return 0.0
+                    _latest = _row_time[~_bad].max() if (~_bad).any() else pd.NaT
+                    if pd.isna(_latest):
+                        _scores.append(0.0)
+                    else:
+                        _gap = (_exp_ax[0] - _latest).days
+                        _base = 0.0 if _gap < 0 else max(0.0, 1.0 - _gap / 30.0)
+                        _scores.append(_base * float((~_bad).mean()))
+                else:
+                    _tc = self.thresholds.timeliness_critical
+                    import math as _m
+                    if isinstance(_tc, bool) or not isinstance(_tc, (int, float)) \
+                            or not _m.isfinite(_tc) or _tc <= 0:
+                        return 0.0
+                    _ages = (pd.Timestamp(current_time) - _row_time).total_seconds()
+                    _row_score = np.clip(1.0 - np.maximum(_ages, 0.0) / float(_tc), 0.0, 1.0)
+                    _row_score = np.where(_ages < -300, 0.0, _row_score)
+                    _row_score = np.where(_bad, 0.0, _row_score)
+                    _scores.append(float(np.mean(_row_score)))
+            for _ax in _other_axes:
+                if _ax.isna().all():
                     _scores.append(0.0); continue
-                from core.bool_parsing import strict_bool as _sb
-                if _sb(context.get('backfill'), default=False):
-                    expected = (context.get('expected_end') or context.get('end_date'))
-                    if expected is None:
-                        _unassessed=True; continue  # 回填无期望截止日=未评估,不编0分封顶
-                    _gap = (pd.to_datetime(expected) - pd.to_datetime(latest_time)).days
+                _latest = _ax.max()
+                if _backfill:
+                    _exp_ax = _parse_axis([_expected])
+                    _gap = (_exp_ax[0] - _latest).days
                     _scores.append(0.0 if _gap < 0 else max(0.0, 1.0 - _gap / 30.0))
-                    continue
-                _tc = self.thresholds.timeliness_critical
-                import math as _m
-                if isinstance(_tc,bool) or not isinstance(_tc,(int,float)) or not _m.isfinite(_tc) or _tc<=0:
-                    _scores.append(0.0); continue
-                _scores.append(max(0.0, min(1.0, 1.0 - min(max(time_diff, 0.0) / _tc, 1.0))))
-            if _scores:
-                return min(_scores)  # 多时间列冲突取最差,新鲜列不掩盖陈旧列
-            if _unassessed:
-                return None  # 未评估不进综合分/封顶
-            # 无时间字段未评估记0,不冒充高时效
-            return 0.0
-            
+                else:
+                    _diff = (current_time - _latest.to_pydatetime()).total_seconds()
+                    _tc = self.thresholds.timeliness_critical
+                    _scores.append(0.0 if _diff < -300 else
+                                   max(0.0, min(1.0, 1.0 - max(_diff, 0.0) / float(_tc))))
+            return min(_scores) if _scores else 0.0
         except Exception as e:
             self.logger.warning(f"时效性评估失败: {e}")
             return 0.0
@@ -845,23 +1000,28 @@ class DataQualityMonitor:
         }
         
         import math as _m
+        # 缺项计0不重归一:单指标满分不得冒充综合满分;任一缺项封顶0.84
+        # (低于GOOD线0.85,未评估维度不得判良好)。覆盖率由调用方 data_info 披露。
         total_score = 0.0
-        total_weight = 0.0
+        _missing = 0
         for metric, weight in weights.items():
-            if metric in metrics:
-                _v = metrics[metric]
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v):
-                    return 0.0  # NaN/Inf指标不进报告历史冒充评分
-                total_score += float(_v) * weight
-                total_weight += weight
+            if metric not in metrics:
+                _missing += 1
+                continue
+            _v = metrics[metric]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(_v) or not (0.0 <= float(_v) <= 1.0):
+                return 0.0  # NaN/Inf/越界指标不进报告历史冒充评分
+            total_score += float(_v) * weight
         if 'anomaly_score' in metrics:
             _av = metrics['anomaly_score']
-            if isinstance(_av, bool) or not isinstance(_av, (int, float)) or not _m.isfinite(_av):
+            if isinstance(_av, bool) or not isinstance(_av, (int, float)) \
+                    or not _m.isfinite(_av) or not (0.0 <= float(_av) <= 1.0):
                 return 0.0
             total_score = max(0.0, total_score - float(_av) * 0.1)
-        if total_weight <= 0:
-            return 0.0
-        _score = total_score / total_weight
+        _score = total_score / sum(weights.values())
+        if _missing:
+            _score = min(_score, 0.84)
         return _score if _m.isfinite(_score) else 0.0
     
     def _determine_quality_level(self, score: float) -> QualityLevel:
@@ -900,7 +1060,7 @@ class DataQualityMonitor:
             if metrics.get('accuracy', 1.0) < 0.9:
                 recommendations.append("检查K线数据的OHLC逻辑关系")
         
-        for _k in ('completeness','accuracy','consistency','validity'):
+        for _k in ('completeness','accuracy','consistency','timeliness','validity'):
             if _k not in metrics:
                 recommendations.append(f"{_k}未评估,不得判数据质量良好")
         # 基于问题严重性的建议
@@ -1101,7 +1261,8 @@ class DataQualityMonitor:
             _ts=_rec.get("timestamp")
             if not isinstance(_ts,datetime):
                 return False
-            _ts=_ts if _ts.tzinfo else _ts.replace(tzinfo=_tz.utc)
+            # naive按本地时区解释(iter190),不得当UTC使近期记录消失/未来化
+            _ts=_ts.astimezone(_tz.utc)
             return cutoff_time <= _ts <= _now_aware
         
         if data_type:

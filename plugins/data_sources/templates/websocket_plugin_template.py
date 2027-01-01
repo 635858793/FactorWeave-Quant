@@ -60,7 +60,20 @@ class WebSocketConnection:
         self.on_error = on_error
         self.on_close = on_close
         self.on_open = on_open
-        self.heartbeat_interval = heartbeat_interval
+        # heartbeat_interval='false'/False/0/None=禁用心跳(strict_bool,
+        # 真值字符串不得启用);其余须有限正数,NaN/负数/垃圾拒绝
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if heartbeat_interval is None or (_ivb(heartbeat_interval)
+                                          and not _sb(heartbeat_interval)):
+            self.heartbeat_interval = None
+        else:
+            import math as _math
+            if isinstance(heartbeat_interval, bool) or not isinstance(
+                    heartbeat_interval, (int, float)) or not _math.isfinite(
+                    heartbeat_interval) or heartbeat_interval <= 0:
+                raise ValueError(
+                    f'heartbeat_interval须有限正数或false禁用: {heartbeat_interval!r}')
+            self.heartbeat_interval = float(heartbeat_interval)
         self.heartbeat_message = heartbeat_message
 
         self.ws = None
@@ -396,7 +409,7 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         """
         # 先发送成功后登记:消息None/未连接/发送失败不报假成功不留本地记录
         subscribe_message = self._build_subscribe_message(channel, symbol)
-        if not subscribe_message:
+        if not isinstance(subscribe_message, (str, bytes)) or not subscribe_message:
             self.logger.warning(f"订阅消息未实现/为空拒绝假成功: {channel}/{symbol}")
             return False
         if not self._send_to_connection('main', subscribe_message):
@@ -442,14 +455,19 @@ class WebSocketPluginTemplate(BasePluginTemplate):
             channel: 频道
             symbol: 交易对
         """
+        if symbol not in self.subscriptions.get(channel, []):
+            self.logger.warning(f"未订阅退订拒绝假成功: {channel}/{symbol}")
+            return False
         unsubscribe_message = self._build_unsubscribe_message(channel, symbol)
-        if not unsubscribe_message:
+        if not isinstance(unsubscribe_message, (str, bytes)) or not unsubscribe_message:
             self.logger.warning(f"退订消息未实现/为空拒绝假成功: {channel}/{symbol}")
             return False
         if not self._send_to_connection('main', unsubscribe_message):
             return False  # 远端未确认保留本地记录待重试
-        if channel in self.subscriptions and symbol in self.subscriptions[channel]:
-            self.subscriptions[channel].remove(symbol)
+        self.subscriptions[channel].remove(symbol)
+        if not self.subscriptions[channel]:
+            del self.subscriptions[channel]
+            self.callbacks.pop(channel, None)  # 频道无订阅清callbacks防幽灵回调
         return True
 
     @abstractmethod
@@ -471,7 +489,9 @@ class WebSocketPluginTemplate(BasePluginTemplate):
     def _send_to_connection(self, connection_id: str, message: str) -> bool:
         """发送消息到指定连接"""
         if connection_id in self.connections:
-            return bool(self.connections[connection_id].send(message))
+            from core.bool_parsing import receipt_ok
+            # ws send void=None算已发送;"false"/失败dict/生成器/协程不算
+            return receipt_ok(self.connections[connection_id].send(message), none_ok=True)
         self.logger.warning(f"连接不存在: {connection_id}")
         return False
 

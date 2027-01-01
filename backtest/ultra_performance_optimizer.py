@@ -446,7 +446,8 @@ class UltraPerformanceOptimizer:
             result['returns'] = cp.asnumpy(returns_gpu)
             result['cumulative_returns'] = (
                 1 + result['returns']).cumprod() - 1
-
+            result.attrs['actual_backend'] = 'gpu'
+            self._last_actual_backend = 'gpu'
             return result
 
         except Exception as e:
@@ -476,7 +477,8 @@ class UltraPerformanceOptimizer:
             result['capital'] = capital
             result['returns'] = returns
             result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
-
+            result.attrs['actual_backend'] = 'cpu'
+            self._last_actual_backend = 'cpu'
             return result
 
         except Exception as e:
@@ -488,7 +490,11 @@ class UltraPerformanceOptimizer:
         (no state carry), so run serially; parallelism belongs to
         parameter sweeps, not bar slicing."""
         logger.warning("分布式分片回测会重置资金/持仓，已改串行CPU回测")
-        return self._cpu_optimized_backtest(data, **kwargs)
+        _r = self._cpu_optimized_backtest(data, **kwargs)
+        _r.attrs['actual_backend'] = 'cpu'
+        _r.attrs['degraded'] = 'distributed_serial_cpu_fallback'
+        self._last_actual_backend = 'cpu'
+        return _r
         try:
             if self.dask_client is None:
                 raise RuntimeError("Dask客户端未初始化")
@@ -525,7 +531,11 @@ class UltraPerformanceOptimizer:
     def _ray_distributed_backtest(self, data: pd.DataFrame, **kwargs) -> pd.DataFrame:
         """Ray分布式回测: same state-reset issue as dask partitions."""
         logger.warning("Ray分片回测会重置资金/持仓，已改串行CPU回测")
-        return self._cpu_optimized_backtest(data, **kwargs)
+        _r = self._cpu_optimized_backtest(data, **kwargs)
+        _r.attrs['actual_backend'] = 'cpu'
+        _r.attrs['degraded'] = 'distributed_serial_cpu_fallback'
+        self._last_actual_backend = 'cpu'
+        return _r
         try:
             if not self.ray_initialized:
                 raise RuntimeError("Ray未初始化")
@@ -567,8 +577,16 @@ class UltraPerformanceOptimizer:
 
                 cached_result = smart_cache.get(cache_key)
                 if cached_result is not None:
-                    logger.info("使用缓存的回测数据")
-                    return cached_result
+                    # smart_cache adapter 契约不保证拷贝(底层现虽 deepcopy),
+                    # 命中必须 deepcopy,调用方原地修改不得毒化缓存活引用
+                    try:
+                        _hit_copy = __import__('copy').deepcopy(cached_result)
+                    except Exception:
+                        logger.warning("缓存命中 deepcopy 失败,按未命中重算")
+                        _hit_copy = None
+                    if _hit_copy is not None:
+                        logger.info("使用缓存的回测数据")
+                        return _hit_copy
 
                 import uuid as _uuid
                 temp_file = Path(f"temp/backtest_data_{_uuid.uuid4().hex}.h5")
@@ -605,8 +623,13 @@ class UltraPerformanceOptimizer:
                 result['returns'] = returns
                 result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
 
-                # 缓存结果
-                smart_cache.put(cache_key, result, ttl=3600)  # 缓存1小时
+                # 缓存结果:存入 deepcopy,生产者事后原地修改不毒化缓存
+                try:
+                    smart_cache.put(cache_key,
+                                    __import__('copy').deepcopy(result),
+                                    ttl=3600)  # 缓存1小时
+                except Exception:
+                    logger.warning("缓存存入 deepcopy 失败,跳过缓存")
 
                 return result
 
@@ -718,9 +741,22 @@ class UltraPerformanceOptimizer:
                 result.attrs['comparable_to_gated'] = False
                 result.attrs['disclosure'] = 'NO market-rule gates (price limits/suspension/volume/T+1); benchmark only'
                 result.attrs['requested_backend'] = getattr(self, '_last_requested_backend', None)
-                result.attrs['actual_backend'] = getattr(self, '_last_actual_backend', 'cpu')
-                if result.attrs['requested_backend'] not in (None, result.attrs['actual_backend'], 'hybrid'):
-                    result.attrs['degraded'] = 'backend_unavailable_fallback_cpu'
+                _actual_done = result.attrs.get('actual_backend') or getattr(self, '_last_actual_backend', 'cpu')
+                result.attrs['actual_backend'] = _actual_done
+                result.attrs['intended_backend'] = _actual
+                # 输入降级披露随结果传播,不被后端披露覆盖
+                for _k in ('degraded', 'partial', 'stale', 'dropped_rows',
+                           'dropped_bad_rows', 'error', 'error_code'):
+                    _v = (getattr(processed_data, 'attrs', {}) or {}).get(_k)
+                    if _v:
+                        result.attrs.setdefault(_k, _v)
+                if result.attrs['actual_backend'] != _actual or \
+                        result.attrs['requested_backend'] not in (None, result.attrs['actual_backend'], 'hybrid'):
+                    _prev = result.attrs.get('degraded')
+                    _reason = f"backend_fallback:{_actual}->{result.attrs['actual_backend']}"
+                    result.attrs['degraded'] = (
+                        f"{_prev};{_reason}" if _prev and _reason not in str(_prev)
+                        else (_prev or _reason))
             except Exception:
                 pass
             return result, performance_metrics
@@ -741,7 +777,113 @@ class UltraPerformanceOptimizer:
             data.index, index=False).values.tobytes())
         h.update(pd.util.hash_pandas_object(
             data, index=False).values.tobytes())
+        # attrs 入键:同数据不同降级/来源披露不得命中干净缓存洗白
+        import json as _json
+        try:
+            h.update(_json.dumps(getattr(data, 'attrs', {}) or {},
+                                 sort_keys=True, default=str).encode())
+        except Exception:
+            h.update(repr(getattr(data, 'attrs', None)).encode())
         return h.hexdigest()
+
+    @staticmethod
+    def _parse_time_axis(values, name):
+        """统一严格解析时间轴:numeric/str YYYYMMDD 按 %Y%m%d
+        (裸 to_datetime 把 20240102 当纳秒变 1970),14 位
+        YYYYMMDDHHMMSS;其余 to_datetime 严格 coerce 后查 NaT。"""
+        import datetime as _dt
+        _out = []
+        for _v in values:
+            if isinstance(_v, bool) or _v is None:
+                raise ValueError(f'ultra backtest: {name} 非法日期 {_v!r}')
+            if isinstance(_v, pd.Timestamp):
+                if pd.isna(_v):
+                    raise ValueError(f'ultra backtest: {name} NaT拒绝')
+                _out.append(_v); continue
+            if isinstance(_v, _dt.datetime):
+                _out.append(pd.Timestamp(_v)); continue
+            if isinstance(_v, _dt.date):
+                _out.append(pd.Timestamp(_v)); continue
+            if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+                _f = float(_v)
+                if not np.isfinite(_f) or _f != int(_f):
+                    raise ValueError(f'ultra backtest: {name} 非法numeric日期 {_v!r}')
+                _s = str(int(_f))
+                try:
+                    if len(_s) == 8:
+                        _out.append(pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d')))
+                    elif len(_s) == 14:
+                        _out.append(pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d%H%M%S')))
+                    else:
+                        raise ValueError(f'ultra backtest: {name} numeric日期须YYYYMMDD: {_v!r}')
+                except ValueError:
+                    raise ValueError(f'ultra backtest: {name} 非法日历日期 {_v!r}')
+                continue
+            _s = str(_v).strip()
+            if not _s or _s.lower() in ('nan', 'none', 'nat', '<na>'):
+                raise ValueError(f'ultra backtest: {name} 非法日期 {_v!r}')
+            if _s.isdigit() and len(_s) in (8, 14):
+                _out.append(UltraPerformanceOptimizer._parse_time_axis(
+                    [int(_s)], name)[0]); continue
+            _ts = pd.to_datetime(_s, errors='coerce')
+            if pd.isna(_ts):
+                raise ValueError(f'ultra backtest: {name} 不可解析日期 {_v!r}')
+            _out.append(pd.Timestamp(_ts))
+        try:
+            return pd.DatetimeIndex(_out)
+        except Exception as _e:
+            raise ValueError(f'ultra backtest: {name} 时区混杂拒绝: {_e}') from _e
+
+    @classmethod
+    def _validate_time_axes(cls, df):
+        """全部时间列与 DatetimeIndex 逐行互核:未来/冲突/重复/
+        乱序拒绝,任一轴不得被另一轴掩盖。无时间轴保持既有契约。"""
+        _axes = []
+        for _tc in ('datetime', 'date', 'timestamp', 'time', 'trade_date'):
+            if _tc in df.columns:
+                _axes.append((_tc, cls._parse_time_axis(list(df[_tc]), _tc)))
+        if isinstance(df.index, pd.DatetimeIndex):
+            if df.index.isna().any():
+                raise ValueError('ultra backtest: 时间索引含NaT拒绝')
+            _axes.append(('index', df.index))
+        elif not _axes:
+            _iname = str(df.index.name or '').strip().lower()
+            _raw = list(df.index)
+            _looks = bool(_raw) and all(
+                (isinstance(_v, (int, float)) and not isinstance(_v, bool)
+                 and float(_v) == int(float(_v))
+                 and len(str(int(float(_v)))) in (8, 14))
+                or (isinstance(_v, str) and _v.strip().isdigit()
+                    and len(_v.strip()) in (8, 14)) for _v in _raw)
+            if _iname in ('datetime', 'date', 'timestamp', 'time', 'trade_date') or _looks:
+                _axes.append(('index', cls._parse_time_axis(_raw, 'index')))
+        for _name, _times in _axes:
+            if _times.isna().any() or _times.duplicated().any() \
+                    or not _times.is_monotonic_increasing:
+                raise ValueError(f'ultra backtest: {_name} 时间须可解析/唯一/单调递增')
+            if len(_times):
+                _mx = _times.max()
+                _now = pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx, 'tzinfo', None) \
+                    else pd.Timestamp.now()
+                if (_times > _now + pd.Timedelta(hours=1)).any():
+                    raise ValueError(f'ultra backtest: {_name} 未来bar拒绝')
+        for _i in range(len(_axes)):
+            for _j in range(_i + 1, len(_axes)):
+                _a, _b = _axes[_i][1], _axes[_j][1]
+                if (_a.tz is None) != (_b.tz is None):
+                    raise ValueError(
+                        f'ultra backtest: 时间轴冲突 {_axes[_i][0]} 与 {_axes[_j][0]} 时区不一致')
+                _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+                _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+                if (_an.normalize() != _bn.normalize()).any():
+                    raise ValueError(
+                        f'ultra backtest: 时间轴冲突 {_axes[_i][0]} 与 {_axes[_j][0]} 不一致')
+                _a_day = bool((_an == _an.normalize()).all()) if len(_an) else True
+                _b_day = bool((_bn == _bn.normalize()).all()) if len(_bn) else True
+                if not _a_day and not _b_day and bool(
+                        (np.abs((_an - _bn).total_seconds()) > 1).any()):
+                    raise ValueError(
+                        f'ultra backtest: 时间轴冲突 {_axes[_i][0]} 与 {_axes[_j][0]} 不一致')
 
     def _preprocess_data(self, data: pd.DataFrame) -> pd.DataFrame:
         """数据预处理"""
@@ -752,7 +894,16 @@ class UltraPerformanceOptimizer:
                 if data_hash in self.cache:
                     self.cache_stats["hits"] += 1
                     self.cache.move_to_end(data_hash)
-                    return self.cache[data_hash].copy()
+                    _hit = __import__('copy').deepcopy(self.cache[data_hash])
+                    # 命中合并披露:当前输入 attrs 覆盖/补齐缓存 attrs,
+                    # 降级披露不因命中丢失
+                    try:
+                        _merged = dict(getattr(_hit, 'attrs', {}) or {})
+                        _merged.update(getattr(data, 'attrs', {}) or {})
+                        _hit.attrs = _merged
+                    except Exception:
+                        pass
+                    return _hit
                 self.cache_stats["misses"] += 1
 
             # 数据清理和优化
@@ -796,24 +947,7 @@ class UltraPerformanceOptimizer:
                 _cl = processed['close'].astype(float)
                 if _cl.isna().any() or not _np.isfinite(_cl).all() or (_cl <= 0).any():
                     raise ValueError('ultra backtest: close须有限正数(NaN/Inf/零/负拒绝进无门控内核)')
-            _any_tcol = False
-            for _tc in ('datetime','date','timestamp','time','trade_date'):
-                if _tc in processed.columns:
-                    _any_tcol = True
-                    _times = pd.to_datetime(processed[_tc], errors='coerce')
-                    if _times.isna().any() or _times.duplicated().any() or not _times.is_monotonic_increasing:
-                        raise ValueError('ultra backtest: 时间须可解析/唯一/单调递增')
-                    import pandas as _pd
-                    _mx = _times.max()
-                    _now = _pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd.Timestamp.now()
-                    if (_times > _now+_pd.Timedelta(hours=1)).any():
-                        raise ValueError('ultra backtest: 未来bar拒绝')
-            if not _any_tcol:
-                if isinstance(processed.index, pd.DatetimeIndex):
-                    if processed.index.duplicated().any() or not processed.index.is_monotonic_increasing:
-                        raise ValueError('ultra backtest: 时间索引须唯一单调')
-                    if (processed.index > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
-                        raise ValueError('ultra backtest: 未来bar拒绝')
+            self._validate_time_axes(processed)
             for _c in ('symbol','code','stock_code','ts_code'):
                 if _c in processed.columns and (processed[_c].isna().any() or (processed[_c].astype(str).str.strip()=='').any()):
                     raise ValueError('ultra backtest: 身份列含空行拒绝进无门控内核')
@@ -829,7 +963,7 @@ class UltraPerformanceOptimizer:
                 if 0 < _nbytes <= _budget:
                     if data_hash in self.cache:
                         self._cache_bytes -= int(self.cache[data_hash].memory_usage(deep=True).sum())
-                    self.cache[data_hash] = processed.copy()
+                    self.cache[data_hash] = __import__('copy').deepcopy(processed)
                     self.cache.move_to_end(data_hash)
                     self._cache_bytes += _nbytes
                     while self.cache and (len(self.cache) > self.config["cache_size"]

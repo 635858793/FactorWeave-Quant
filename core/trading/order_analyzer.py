@@ -25,6 +25,63 @@ def _pct(v, digits=2):
     """None=未评估显--,不格式化崩溃也不假0%"""
     return "--" if v is None else f"{v:.{digits}%}"
 
+def _report_exportable(report):
+    """空/错误/未评估报告不得导出报成功。返回错误串或 None。"""
+    if not isinstance(report, dict) or not report:
+        return 'empty_report'
+    if report.get('error') or report.get('assessed') is False:
+        return f"report_not_assessed:{report.get('error') or 'assessed_false'}"
+    return None
+
+
+def _chart_section(report, section, keys, lo=None, hi=None, integer=False):
+    """图表组件齐全/有限/在域校验:缺失填0、NaN 照常出图一律拒绝。
+    返回 float 列表或 None。"""
+    import math as _m
+    if not isinstance(report, dict):
+        return None
+    if report.get('error') or report.get('assessed') is False:
+        return None
+    _sec = report.get(section)
+    if not isinstance(_sec, dict) or not _sec:
+        return None
+    if _sec.get('assessed') is False or _sec.get('degraded'):
+        return None
+    _vals = []
+    for _k in keys:
+        if _k not in _sec:
+            return None
+        _v = _sec[_k]
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _m.isfinite(_v):
+            return None
+        if integer and int(_v) != _v:
+            return None
+        if lo is not None and _v < lo:
+            return None
+        if hi is not None and _v > hi:
+            return None
+        _vals.append(float(_v))
+    return _vals
+
+
+def _atomic_write_text(file_path, text):
+    """同目录 tmp 写完再 os.replace:序列化/写入失败不截断旧文件假成功。"""
+    import os, tempfile
+    _dir = os.path.dirname(os.path.abspath(str(file_path)))
+    os.makedirs(_dir, exist_ok=True)
+    fd, _tmp = tempfile.mkstemp(dir=_dir, prefix='.tmp_export_', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        os.replace(_tmp, file_path)
+    except Exception:
+        try:
+            os.unlink(_tmp)
+        except OSError:
+            pass
+        raise
+
 class AnalysisPeriod(Enum):
     """分析周期"""
     HOUR = "hour"
@@ -52,7 +109,7 @@ class OrderExecutionAnalysis:
     avg_fill_value: float
     eligible_count: int = 0
     bad_count: int = 0
-    coverage: float = 1.0
+    coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -93,7 +150,8 @@ class SlippageAnalysis:
     assessed: bool = False
     eligible_count: int = 0
     bad_count: int = 0
-    coverage: float = 1.0
+    coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
+    weighting_basis: str = 'filled_notional'
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -112,7 +170,8 @@ class SlippageAnalysis:
             'assessed': self.assessed,
             'eligible_count': self.eligible_count,
             'bad_count': self.bad_count,
-            'coverage': self.coverage
+            'coverage': self.coverage,
+            'weighting_basis': self.weighting_basis
         }
 
 
@@ -130,7 +189,7 @@ class VolumeAnalysis:
     buy_sell_ratio: Optional[float]
     eligible_count: int = 0
     bad_count: int = 0
-    coverage: float = 1.0
+    coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -159,9 +218,9 @@ class OrderEfficiencyAnalysis:
     cost_efficiency: float
     time_efficiency: float
     overall_rating: str
-    assessed: bool = True
+    assessed: bool = False  # 默认未评估,成功路径显式True
     missing_components: tuple = ()
-    coverage: float = 1.0
+    coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
     eligible_count: int = 0
     bad_count: int = 0
     degraded: bool = False
@@ -217,15 +276,11 @@ class OrderAnalyzer:
                              end_time: Optional[datetime] = None, _orders=None) -> OrderExecutionAnalysis:
         """分析订单执行"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始分析订单执行: {period.value}")
 
             # 1. 确定时间范围
-            if start_time is None or end_time is None:
-                _ps, _pe = self._get_period_range(period)
-                start_time = _ps if start_time is None else start_time
-                end_time = _pe if end_time is None else end_time
+            start_time, end_time = self._get_period_range(period, start_time, end_time)
 
             # 2. 查询订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
@@ -303,7 +358,7 @@ class OrderAnalyzer:
                 avg_order_value=avg_order_value,
                 avg_fill_value=avg_fill_value,
                 eligible_count=total_orders, bad_count=_bad_n,
-                coverage=(total_orders-_bad_n)/total_orders if total_orders else 1.0
+                coverage=(total_orders-_bad_n)/total_orders if total_orders else 0.0
             )
 
             logger.info(f"订单执行分析完成: {analysis.to_dict()}")
@@ -317,15 +372,11 @@ class OrderAnalyzer:
                        end_time: Optional[datetime] = None, _orders=None) -> SlippageAnalysis:
         """分析滑点"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始分析滑点: {period.value}")
 
             # 1. 确定时间范围
-            if start_time is None or end_time is None:
-                _ps, _pe = self._get_period_range(period)
-                start_time = _ps if start_time is None else start_time
-                end_time = _pe if end_time is None else end_time
+            start_time, end_time = self._get_period_range(period, start_time, end_time)
 
             # 2. 查询已成交订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
@@ -337,33 +388,56 @@ class OrderAnalyzer:
                 logger.warning("时间范围内没有已成交订单")
                 return self._empty_slippage_analysis(period.value)
 
-            # 4. 计算滑点（假设滑点 = (成交价格 - 订单价格) / 订单价格）
+            # 4. 计算滑点(正=不利),按成交名义额(量*价*乘数)加权:
+            # 小单大滑点不得与大单等权扭曲均值
             def _slip(o):
-                raw=(o.filled_price-o.order_price)/o.order_price
-                return raw if o.order_type in (OrderType.BUY, OrderType.COVER) else -raw  # 正=不利;COVER买回同BUY
-            import math as _m; slippages=[s for s in (_slip(o) for o in period_orders if isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0 and isinstance(o.order_price,(int,float)) and not isinstance(o.order_price,bool) and isinstance(o.filled_price,(int,float)) and not isinstance(o.filled_price,bool) and _m.isfinite(o.order_price) and _m.isfinite(o.filled_price) and o.order_price>0 and o.filled_price>0) if _m.isfinite(s)]
-
+                raw = (o.filled_price - o.order_price) / o.order_price
+                return raw if o.order_type in (OrderType.BUY, OrderType.COVER) else -raw
+            import math as _m
+            _pairs = []
+            for o in period_orders:
+                if not (isinstance(o.filled_quantity, (int, float))
+                        and not isinstance(o.filled_quantity, bool)
+                        and o.filled_quantity > 0
+                        and isinstance(o.order_price, (int, float))
+                        and not isinstance(o.order_price, bool)
+                        and isinstance(o.filled_price, (int, float))
+                        and not isinstance(o.filled_price, bool)
+                        and _m.isfinite(o.order_price)
+                        and _m.isfinite(o.filled_price)
+                        and o.order_price > 0 and o.filled_price > 0):
+                    continue
+                _mult = getattr(o, 'contract_multiplier', 1)
+                if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) \
+                        or not _m.isfinite(float(_mult)) or float(_mult) <= 0:
+                    continue
+                _s = _slip(o)
+                _w = float(o.filled_quantity) * float(o.order_price) * float(_mult)
+                if _m.isfinite(_s) and _m.isfinite(_w) and _w > 0:
+                    _pairs.append((_s, _w))
+            slippages = [_s for _s, _w in _pairs]
             if not slippages:
                 logger.warning("没有可计算的滑点数据")
                 return self._empty_slippage_analysis(period.value)
-
-            # 5. 计算滑点统计
-            avg_slippage = statistics.mean(slippages)
+            _wsum = sum(_w for _s, _w in _pairs)
+            def _wavg(_sel):
+                _sub = [(_s, _w) for _s, _w in _pairs if _sel(_s)]
+                _ws = sum(_w for _s, _w in _sub)
+                return (sum(_s * _w for _s, _w in _sub) / _ws) if _ws > 0 else None
+            avg_slippage = _wavg(lambda _s: True)
             max_slippage = max(slippages)
             min_slippage = min(slippages)
-            slippage_std = statistics.stdev(slippages) if len(slippages) > 1 else None
-
-            # 6. 分类滑点
-            positive_slippages = [s for s in slippages if s > 0]
-            negative_slippages = [s for s in slippages if s < 0]
-
-            positive_slippage_count = len(positive_slippages)
-            negative_slippage_count = len(negative_slippages)
-
-            avg_positive_slippage = statistics.mean(positive_slippages) if positive_slippages else None
-            avg_negative_slippage = statistics.mean(negative_slippages) if negative_slippages else None
-
-            # 7. 生成分析结果
+            slippage_std = (_m.sqrt(sum(_w * (_s - avg_slippage) ** 2
+                                        for _s, _w in _pairs) / _wsum)
+                            if len(slippages) > 1 else None)
+            positive_slippage_count = sum(1 for _s in slippages if _s > 0)
+            negative_slippage_count = sum(1 for _s in slippages if _s < 0)
+            avg_positive_slippage = _wavg(lambda _s: _s > 0)
+            avg_negative_slippage = _wavg(lambda _s: _s < 0)
+            _eligible = sum(1 for o in period_orders
+                            if isinstance(o.filled_quantity, (int, float))
+                            and not isinstance(o.filled_quantity, bool)
+                            and o.filled_quantity > 0)
             analysis = SlippageAnalysis(
                 period=period.value,
                 avg_slippage=avg_slippage,
@@ -374,11 +448,13 @@ class OrderAnalyzer:
                 negative_slippage_count=negative_slippage_count,
                 avg_positive_slippage=avg_positive_slippage,
                 avg_negative_slippage=avg_negative_slippage,
-                avg_abs_slippage=statistics.mean([abs(x) for x in slippages]),
+                avg_abs_slippage=_wavg(lambda _s: True) if False else
+                    sum(abs(_s) * _w for _s, _w in _pairs) / _wsum,
                 sample_count=len(slippages), assessed=True,
-                eligible_count=sum(1 for o in period_orders if isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0),
-                bad_count=max(0,sum(1 for o in period_orders if isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0)-len(slippages)),
-                coverage=(len(slippages)/sum(1 for o in period_orders if isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0)) if any(isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0 for o in period_orders) else 1.0
+                eligible_count=_eligible,
+                bad_count=max(0, _eligible - len(slippages)),
+                coverage=(len(slippages) / _eligible) if _eligible else 0.0,
+                weighting_basis='filled_notional'
             )
 
             logger.info(f"滑点分析完成: {analysis.to_dict()}")
@@ -392,15 +468,11 @@ class OrderAnalyzer:
                     end_time: Optional[datetime] = None, _orders=None) -> VolumeAnalysis:
         """分析成交量"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始分析成交量: {period.value}")
 
             # 1. 确定时间范围
-            if start_time is None or end_time is None:
-                _ps, _pe = self._get_period_range(period)
-                start_time = _ps if start_time is None else start_time
-                end_time = _pe if end_time is None else end_time
+            start_time, end_time = self._get_period_range(period, start_time, end_time)
 
             # 2. 查询订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
@@ -454,7 +526,7 @@ class OrderAnalyzer:
                 sell_volume=sell_volume,
                 buy_sell_ratio=buy_sell_ratio,
                 eligible_count=_elig, bad_count=_bad_n,
-                coverage=(_elig-_bad_n)/_elig if _elig else 1.0
+                coverage=(_elig-_bad_n)/_elig if _elig else 0.0
             )
 
             logger.info(f"成交量分析完成: {analysis.to_dict()}")
@@ -468,8 +540,7 @@ class OrderAnalyzer:
                               end_time: Optional[datetime] = None, _orders=None) -> OrderEfficiencyAnalysis:
         """分析订单效率"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始分析订单效率: {period.value}")
 
             # 1. 获取订单执行分析
@@ -493,8 +564,14 @@ class OrderAnalyzer:
                 time_efficiency = min(1.0, max(0, 1 - execution_analysis.avg_execution_time / 300))
             else:
                 time_efficiency = None; _missing.append('execution_time')
-            _cov = min(float(getattr(execution_analysis, 'coverage', 1.0) or 0.0),
-                       float(getattr(slippage_analysis, 'coverage', 1.0) or 0.0))
+            def _cov_of(_a):
+                # 缺失/bool/非有限coverage按0 fail-closed,钳制[0,1]
+                _v = getattr(_a, 'coverage', 0.0)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)):
+                    return 0.0
+                import math as _mm
+                return min(1.0, max(0.0, float(_v))) if _mm.isfinite(_v) else 0.0
+            _cov = min(_cov_of(execution_analysis), _cov_of(slippage_analysis))
             _elig = int(getattr(slippage_analysis, 'eligible_count', 0) or 0)
             _bad = int(getattr(slippage_analysis, 'bad_count', 0) or 0)
             if _cov < 0.5:
@@ -530,7 +607,7 @@ class OrderAnalyzer:
                 fill_efficiency=fill_efficiency,
                 cost_efficiency=cost_efficiency,
                 time_efficiency=time_efficiency,
-                overall_rating=overall_rating,
+                overall_rating=overall_rating, assessed=True,
                 coverage=_cov, eligible_count=_elig, bad_count=_bad,
                 degraded=_cov < 0.9
             )
@@ -541,15 +618,16 @@ class OrderAnalyzer:
         except Exception as e:
             logger.error(f"分析订单效率异常: {e}"); raise
 
-    def generate_comprehensive_report(self, period: AnalysisPeriod = AnalysisPeriod.DAY) -> Dict[str, Any]:
+    def generate_comprehensive_report(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
+                                    start_time: Optional[datetime] = None,
+                                    end_time: Optional[datetime] = None) -> Dict[str, Any]:
         """生成综合分析报告"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始生成综合分析报告: {period.value}")
 
             # 1. 固定窗口单次取数:此前5次全量分页且窗口漂移,分项样本不一致
-            _st, _et = self._get_period_range(period)
+            _st, _et = self._get_period_range(period, start_time, end_time)
             _orders = self._query_orders_paged(_st, _et)
             execution_analysis = self.analyze_order_execution(period, _st, _et, _orders=_orders)
             slippage_analysis = self.analyze_slippage(period, _st, _et, _orders=_orders)
@@ -587,21 +665,50 @@ class OrderAnalyzer:
             logger.error(f"生成综合分析报告异常: {e}")
             return {'success':False,'error':str(e)}
 
-    def _get_period_range(self, period: AnalysisPeriod) -> Tuple[datetime, datetime]:
-        """获取时间范围"""
-        end_time = datetime.now()
+    @staticmethod
+    def _coerce_period(period) -> AnalysisPeriod:
+        """周期归一:枚举或其值字符串;未知值拒绝,不得静默变 DAY。"""
+        if isinstance(period, AnalysisPeriod):
+            return period
+        if isinstance(period, str):
+            try:
+                return AnalysisPeriod(period.strip().lower())
+            except ValueError:
+                raise ValueError(f'未知分析周期: {period!r}') from None
+        raise ValueError(f'未知分析周期: {period!r}')
 
-        if period == AnalysisPeriod.HOUR:
-            start_time = end_time - timedelta(hours=1)
-        elif period == AnalysisPeriod.DAY:
-            start_time = end_time - timedelta(days=1)
-        elif period == AnalysisPeriod.WEEK:
-            start_time = end_time - timedelta(weeks=1)
-        elif period == AnalysisPeriod.MONTH:
-            start_time = end_time - timedelta(days=30)
+    def _get_period_range(self, period, start_time: Optional[datetime] = None,
+                          end_time: Optional[datetime] = None) -> Tuple[datetime, datetime]:
+        """获取时间范围。CUSTOM 须显式起止,拒绝静默变 1 天;
+        固定周期单边显式时以显式端为锚补另一端。"""
+        period = self._coerce_period(period)
+        for _t in (start_time, end_time):
+            if _t is not None and not isinstance(_t, datetime):
+                raise ValueError(f'分析起止须为 datetime: {_t!r}')
+        if period is AnalysisPeriod.CUSTOM:
+            if start_time is None or end_time is None:
+                raise ValueError(
+                    'CUSTOM 周期须显式 start_time/end_time,拒绝静默变1天')
         else:
-            start_time = end_time - timedelta(days=1)
-
+            _delta = {
+                AnalysisPeriod.HOUR: timedelta(hours=1),
+                AnalysisPeriod.DAY: timedelta(days=1),
+                AnalysisPeriod.WEEK: timedelta(weeks=1),
+                AnalysisPeriod.MONTH: timedelta(days=30),
+            }[period]
+            if start_time is None and end_time is None:
+                end_time = datetime.now()
+                start_time = end_time - _delta
+            elif start_time is None:
+                start_time = end_time - _delta
+            elif end_time is None:
+                end_time = datetime.now()
+        try:
+            _inverted = start_time > end_time
+        except TypeError:
+            raise ValueError('分析起止时区口径不一致') from None
+        if _inverted:
+            raise ValueError(f'分析 start_time 晚于 end_time: {start_time} > {end_time}')
         return start_time, end_time
 
     def _empty_execution_analysis(self, period: str) -> OrderExecutionAnalysis:
@@ -619,7 +726,8 @@ class OrderAnalyzer:
             filled_value=0,
             total_commission=0,
             avg_order_value=None,
-            avg_fill_value=None
+            avg_fill_value=None,
+            eligible_count=0, bad_count=0, coverage=0.0
         )
 
     def _empty_slippage_analysis(self, period: str) -> SlippageAnalysis:
@@ -633,7 +741,8 @@ class OrderAnalyzer:
             positive_slippage_count=0,
             negative_slippage_count=0,
             avg_positive_slippage=None,
-            avg_negative_slippage=None
+            avg_negative_slippage=None,
+            eligible_count=0, bad_count=0, coverage=0.0
         )
 
     def _empty_volume_analysis(self, period: str) -> VolumeAnalysis:
@@ -647,7 +756,8 @@ class OrderAnalyzer:
             volume_std=None,
             buy_volume=0,
             sell_volume=0,
-            buy_sell_ratio=None
+            buy_sell_ratio=None,
+            eligible_count=0, bad_count=0, coverage=0.0
         )
 
     def _empty_efficiency_analysis(self, period: str) -> OrderEfficiencyAnalysis:
@@ -659,7 +769,8 @@ class OrderAnalyzer:
             cost_efficiency=None,
             time_efficiency=None,
             overall_rating="无数据", assessed=False,
-            missing_components=('orders',)
+            missing_components=('orders',),
+            coverage=0.0, eligible_count=0, bad_count=0, degraded=True
         )
 
     def _generate_recommendations(self, execution_analysis: OrderExecutionAnalysis,
@@ -695,15 +806,11 @@ class OrderAnalyzer:
                              end_time: Optional[datetime] = None, _orders=None) -> Dict[str, OrderExecutionAnalysis]:
         """按资产类型分析订单执行"""
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始按资产类型分析订单执行: {period.value}")
 
             # 1. 确定时间范围
-            if start_time is None or end_time is None:
-                _ps, _pe = self._get_period_range(period)
-                start_time = _ps if start_time is None else start_time
-                end_time = _pe if end_time is None else end_time
+            start_time, end_time = self._get_period_range(period, start_time, end_time)
 
             # 2. 查询订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
@@ -793,6 +900,7 @@ class OrderAnalyzer:
                                 end_time: Optional[datetime] = None, _orders=None) -> Dict[str, Any]:
         """对比不同资产类型的性能"""
         try:
+            period = self._coerce_period(period)
             logger.info(f"开始对比资产类型性能: {period.value}")
 
             # 1. 获取按资产类型的分析
@@ -846,13 +954,16 @@ class OrderAnalyzer:
             rankings['total_orders'][0] if rankings['total_orders'] else None)
         return rankings
 
-    def generate_multi_asset_report(self, period: AnalysisPeriod = AnalysisPeriod.DAY) -> Dict[str, Any]:
+    def generate_multi_asset_report(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
+                                  start_time: Optional[datetime] = None,
+                                  end_time: Optional[datetime] = None) -> Dict[str, Any]:
         """生成多资产综合分析报告"""
         try:
+            period = self._coerce_period(period)
             logger.info(f"开始生成多资产综合分析报告: {period.value}")
 
             # 1. 固定窗口单次取数(此前7次全量分页)
-            _st, _et = self._get_period_range(period)
+            _st, _et = self._get_period_range(period, start_time, end_time)
             _orders = self._query_orders_paged(_st, _et)
             execution_analysis = self.analyze_order_execution(period, _st, _et, _orders=_orders)
             slippage_analysis = self.analyze_slippage(period, _st, _et, _orders=_orders)
@@ -948,10 +1059,18 @@ class OrderAnalyzer:
         return recommendations
 
     def export_report_to_json(self, report: Dict[str, Any], file_path: str) -> bool:
-        """导出报告到JSON文件"""
+        """导出报告到JSON文件;空/错误报告显式失败不写文件"""
+        _err = _report_exportable(report)
+        if _err:
+            self.last_export_error = _err
+            logger.error(f"空/未评估报告拒绝导出JSON: {_err}")
+            return False
         try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
+            # 先 allow_nan=False 全序列化(NaN/不可序列化在此失败),
+            # 再 tmp+replace 原子落盘,不留半截文件冒充导出成功
+            _text = json.dumps(report, ensure_ascii=False, indent=2,
+                               allow_nan=False)
+            _atomic_write_text(file_path, _text)
             logger.info(f"报告已导出到: {file_path}")
             return True
         except Exception as e:
@@ -961,6 +1080,7 @@ class OrderAnalyzer:
     def generate_execution_chart(self, report: Dict[str, Any], chart_type: str = 'bar') -> Optional[str]:
         """生成订单执行图表"""
         try:
+            chart_type = str(chart_type).strip().lower()
             if chart_type not in {'bar','pie'}:
                 logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
@@ -970,20 +1090,20 @@ class OrderAnalyzer:
 
             logger.info("开始生成订单执行图表")
 
-            execution_analysis = report.get('execution_analysis', {})
-            if not execution_analysis:
-                logger.warning("没有订单执行分析数据")
+            values = _chart_section(
+                report, 'execution_analysis',
+                ('total_orders', 'filled_orders', 'cancelled_orders',
+                 'rejected_orders'), lo=0, integer=True)
+            if values is None or values[0] <= 0 \
+                    or sum(values[1:]) > values[0]:
+                logger.warning("订单执行分析数据缺失/非法/勾稽不符,拒绝出图")
+                return None
+            if chart_type == 'pie' and sum(values[1:]) <= 0:
+                logger.warning("饼图分量全零拒绝出图")
                 return None
 
             fig, ax = plt.subplots(figsize=(12, 6))
-
             categories = ['Total Orders', 'Filled', 'Cancelled', 'Rejected']
-            values = [
-                execution_analysis.get('total_orders', 0),
-                execution_analysis.get('filled_orders', 0),
-                execution_analysis.get('cancelled_orders', 0),
-                execution_analysis.get('rejected_orders', 0)
-            ]
 
             colors = ['#2ecc71', '#3498db', '#e74c3c', '#f39c12']
 
@@ -1026,6 +1146,7 @@ class OrderAnalyzer:
     def generate_slippage_chart(self, report: Dict[str, Any], chart_type: str = 'line') -> Optional[str]:
         """生成滑点分析图表"""
         try:
+            chart_type = str(chart_type).strip().lower()
             if chart_type not in {'line','bar'}:
                 logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
@@ -1035,19 +1156,16 @@ class OrderAnalyzer:
 
             logger.info("开始生成滑点分析图表")
 
-            slippage_analysis = report.get('slippage_analysis', {})
-            if not slippage_analysis:
-                logger.warning("没有滑点分析数据")
+            _raw = _chart_section(
+                report, 'slippage_analysis',
+                ('avg_slippage', 'max_slippage', 'min_slippage'))
+            if _raw is None or not (_raw[2] <= _raw[0] <= _raw[1]):
+                logger.warning("滑点分析数据缺失/非法/排序不符,拒绝出图")
                 return None
 
             fig, ax = plt.subplots(figsize=(12, 6))
-
             categories = ['Avg Slippage', 'Max Slippage', 'Min Slippage']
-            values = [
-                slippage_analysis.get('avg_slippage', 0) * 100,
-                slippage_analysis.get('max_slippage', 0) * 100,
-                slippage_analysis.get('min_slippage', 0) * 100
-            ]
+            values = [_v * 100 for _v in _raw]
 
             if chart_type == 'line':
                 ax.plot(categories, values, marker='o', linewidth=2, markersize=10, color='#3498db')
@@ -1096,6 +1214,7 @@ class OrderAnalyzer:
     def generate_volume_chart(self, report: Dict[str, Any], chart_type: str = 'bar') -> Optional[str]:
         """生成成交量分析图表"""
         try:
+            chart_type = str(chart_type).strip().lower()
             if chart_type not in {'bar'}:
                 logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
@@ -1105,20 +1224,21 @@ class OrderAnalyzer:
 
             logger.info("开始生成成交量分析图表")
 
-            volume_analysis = report.get('volume_analysis', {})
-            if not volume_analysis:
-                logger.warning("没有成交量分析数据")
+            values = _chart_section(
+                report, 'volume_analysis',
+                ('total_volume', 'avg_volume_per_order', 'max_volume',
+                 'min_volume', 'buy_volume', 'sell_volume'), lo=0)
+            if values is None or values[0] <= 0 \
+                    or not (values[3] <= values[1] <= values[2]) \
+                    or values[4] + values[5] <= 0 \
+                    or values[4] + values[5] > values[0] + 1e-6:
+                logger.warning("成交量分析数据缺失/非法/勾稽不符,拒绝出图")
                 return None
+            buy_volume, sell_volume = values[4], values[5]
+            values = values[:4]
 
             fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-
             categories = ['Total Volume', 'Avg Volume', 'Max Volume', 'Min Volume']
-            values = [
-                volume_analysis.get('total_volume', 0),
-                volume_analysis.get('avg_volume_per_order', 0),
-                volume_analysis.get('max_volume', 0),
-                volume_analysis.get('min_volume', 0)
-            ]
 
             colors = ['#3498db', '#2ecc71', '#e74c3c', '#f39c12']
 
@@ -1132,9 +1252,6 @@ class OrderAnalyzer:
                 ax1.text(bar.get_x() + bar.get_width() / 2., height,
                         f'{int(height)}',
                         ha='center', va='bottom', fontsize=10)
-
-            buy_volume = volume_analysis.get('buy_volume', 0)
-            sell_volume = volume_analysis.get('sell_volume', 0)
 
             ax2.pie([buy_volume, sell_volume], labels=['Buy Volume', 'Sell Volume'],
                    autopct='%1.1f%%', colors=['#2ecc71', '#e74c3c'])
@@ -1164,6 +1281,7 @@ class OrderAnalyzer:
     def generate_efficiency_chart(self, report: Dict[str, Any], chart_type: str = 'radar') -> Optional[str]:
         """生成订单效率图表"""
         try:
+            chart_type = str(chart_type).strip().lower()
             if chart_type not in {'radar','bar'}:
                 logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
@@ -1174,18 +1292,23 @@ class OrderAnalyzer:
 
             logger.info("开始生成订单效率图表")
 
-            efficiency_analysis = report.get('efficiency_analysis', {})
-            if not efficiency_analysis:
-                logger.warning("没有订单效率分析数据")
+            _raw = _chart_section(
+                report, 'efficiency_analysis',
+                ('fill_efficiency', 'cost_efficiency', 'time_efficiency'),
+                lo=0, hi=1)
+            if _raw is None:
+                logger.warning("效率分量缺失/未评估/越界,拒绝画假零图")
+                return None
+            efficiency_analysis = report['efficiency_analysis']
+            _es_raw = efficiency_analysis.get('efficiency_score')
+            if _es_raw is not None and (isinstance(_es_raw, bool)
+                    or not isinstance(_es_raw, (int, float))
+                    or _es_raw != _es_raw or not (0 <= _es_raw <= 1)):
+                logger.warning("efficiency_score非法拒绝出图")
                 return None
 
             fig, ax = plt.subplots(figsize=(10, 8))
-
             categories = ['Fill Efficiency', 'Cost Efficiency', 'Time Efficiency']
-            _raw = [efficiency_analysis.get(k) for k in
-                    ('fill_efficiency', 'cost_efficiency', 'time_efficiency')]
-            if any(v is None for v in _raw):
-                logger.warning("效率分量未评估,拒绝画假零图"); plt.close(fig); return None
             values = [v * 100 for v in _raw]
 
             if chart_type == 'radar':
@@ -1219,7 +1342,7 @@ class OrderAnalyzer:
                            ha='center', va='bottom', fontsize=10)
 
                 _es = efficiency_analysis.get('efficiency_score')
-                efficiency_score = _es * 100 if _es is not None else 0
+                efficiency_score = _es * 100 if _es is not None else sum(values) / len(values)
                 overall_rating = efficiency_analysis.get('overall_rating', 'No Data')
                 ax.text(0.5, 0.95, f'Overall Efficiency: {efficiency_score:.1f}% ({overall_rating})',
                        transform=ax.transAxes, ha='center', va='top', fontsize=12,
@@ -1254,10 +1377,26 @@ class OrderAnalyzer:
 
             logger.info(f"开始导出带图表的报告: {file_path}")
 
+            format = str(format).strip().lower()
+            if format not in ('pdf', 'html'):
+                logger.error(f"不支持的导出格式: {format}")
+                return False
             execution_chart = self.generate_execution_chart(report)
             slippage_chart = self.generate_slippage_chart(report)
             volume_chart = self.generate_volume_chart(report)
             efficiency_chart = self.generate_efficiency_chart(report)
+            _charts = [execution_chart, slippage_chart, volume_chart,
+                       efficiency_chart]
+            if not any(_charts):
+                # 图表全失败:不写无图报告假报带图表导出成功/假零
+                logger.error("图表全部生成失败,拒绝导出带图表报告")
+                self.last_export_error = 'all_charts_failed'
+                return False
+            _chart_degraded = (None if all(_charts) else
+                               f'charts_partial:{sum(1 for c in _charts if c)}/4')
+            if _chart_degraded:
+                logger.warning(f"图表部分失败披露: {_chart_degraded}")
+                self.last_export_error = _chart_degraded
 
             if format == 'pdf':
                 try:
@@ -1302,7 +1441,7 @@ class OrderAnalyzer:
 
                     summary_data = [
                         ['Metric', 'Value'],
-                        ['Total Orders', str(summary.get('total_orders', 0))],
+                        ['Total Orders', str(summary.get('total_orders', 'No Data'))],
                         ['Fill Rate', (_pct(summary.get('fill_rate')))],
                         ['Avg Slippage', (_pct(summary.get('avg_slippage'), 4))],
                         ['Efficiency Score', (_pct(summary.get('efficiency_score')))],
@@ -1346,6 +1485,10 @@ class OrderAnalyzer:
                         story.append(img)
                         story.append(Spacer(1, 12))
 
+                    if _chart_degraded:
+                        story.append(Paragraph(f"Degraded: {_chart_degraded}",
+                                               styles['Normal']))
+                        story.append(Spacer(1, 12))
                     recommendations = report.get('recommendations', [])
                     if recommendations:
                         story.append(Paragraph("Recommendations", heading_style))
@@ -1396,7 +1539,7 @@ class OrderAnalyzer:
                     <h2>Executive Summary</h2>
                     <table>
                         <tr><th>Metric</th><th>Value</th></tr>
-                        <tr><td>Total Orders</td><td>{summary.get('total_orders', 0)}</td></tr>
+                        <tr><td>Total Orders</td><td>{summary.get('total_orders', 'No Data')}</td></tr>
                         <tr><td>Fill Rate</td><td>{_pct(summary.get('fill_rate'))}</td></tr>
                         <tr><td>Avg Slippage</td><td>{_pct(summary.get('avg_slippage'), 4)}</td></tr>
                         <tr><td>Efficiency Score</td><td>{_pct(summary.get('efficiency_score'))}</td></tr>
@@ -1424,10 +1567,11 @@ class OrderAnalyzer:
                         html_content += f'<li>{rec}</li>'
                     html_content += '</ul>'
 
+                if _chart_degraded:
+                    html_content += f'<p>Degraded: {_chart_degraded}</p>'
                 html_content += '</body></html>'
 
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(html_content)
+                _atomic_write_text(file_path, html_content)
 
                 logger.info(f"带图表的HTML报告导出成功: {file_path}")
                 return True
@@ -1722,7 +1866,9 @@ class OrderAnalyzer:
             logger.error(f"分析订单成本失败: {e}")
             return {'error': str(e), 'assessed': False}
 
-    def analyze_order_timing(self, period: AnalysisPeriod = AnalysisPeriod.DAY, _orders=None) -> Dict[str, Any]:
+    def analyze_order_timing(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
+                           start_time: Optional[datetime] = None,
+                           end_time: Optional[datetime] = None, _orders=None) -> Dict[str, Any]:
         """
         分析订单时间特征
 
@@ -1733,12 +1879,11 @@ class OrderAnalyzer:
             Dict[str, Any]: 订单时间分析
         """
         try:
-            if isinstance(period, str):
-                period = AnalysisPeriod(period)
+            period = self._coerce_period(period)
             logger.info(f"开始分析订单时间特征: {period.value}")
 
             # 1. 确定时间范围
-            start_time, end_time = self._get_period_range(period)
+            start_time, end_time = self._get_period_range(period, start_time, end_time)
 
             # 2. 查询订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
@@ -2015,8 +2160,32 @@ class OrderAnalyzer:
             }
 
     def export_report_to_csv(self, report: Dict[str, Any], file_path: str) -> bool:
-        """导出报告到CSV文件"""
+        """导出报告到CSV文件;空/错误报告显式失败"""
+        _err = _report_exportable(report)
+        if _err:
+            self.last_export_error = _err
+            logger.error(f"空/未评估报告拒绝导出CSV: {_err}")
+            return False
+        _overall = report.get('overall_analysis')
+        _assets = report.get('asset_type_analysis')
+        if not (isinstance(_overall, dict) and _overall) \
+                and not (isinstance(_assets, dict) and _assets):
+            self.last_export_error = 'empty_report_sections'
+            logger.error("报告无overall/asset分析段拒绝导出CSV假成功")
+            return False
         try:
+            import math as _m_csv
+            def _finite_cells(_obj):
+                if isinstance(_obj, dict):
+                    return all(_finite_cells(_v) for _v in _obj.values())
+                if isinstance(_obj, (list, tuple)):
+                    return all(_finite_cells(_v) for _v in _obj)
+                if isinstance(_obj, float):
+                    return _m_csv.isfinite(_obj)
+                return True
+            if not _finite_cells(report):
+                self.last_export_error = 'non_finite_report_values'
+                return False
             import csv
 
             def _cell(v):
@@ -2024,8 +2193,10 @@ class OrderAnalyzer:
                 if isinstance(_s,str) and _s[:1] in ('=','+','-','@','\t','\r'):
                     return "'" + _s
                 return _s
-            with open(file_path, 'w', newline='', encoding='utf-8') as f:
-                _raw_writer = csv.writer(f)
+            import io as _io
+            _buf = _io.StringIO(newline='')
+            if True:
+                _raw_writer = csv.writer(_buf)
                 class _SafeWriter:
                     def writerow(self, row):
                         return _raw_writer.writerow([_cell(v) for v in row])
@@ -2057,6 +2228,7 @@ class OrderAnalyzer:
                 for i, rec in enumerate(recommendations, 1):
                     writer.writerow([i, rec])
 
+            _atomic_write_text(file_path, _buf.getvalue())
             logger.info(f"报告已导出到: {file_path}")
             return True
         except Exception as e:

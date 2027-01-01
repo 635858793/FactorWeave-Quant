@@ -10,11 +10,11 @@ def test_fundamental_bare_code_mismatch_dropped_and_no_live_mutation():
         [{'symbol': '600000', 'roe': 1}, {'symbol': '000001', 'roe': 2}],
         'p', '000001.SZ', 'income_statement'))
     assert out is not None and len(out) == 1 and out.iloc[0]['roe'] == 2
-    raw = [{'symbol': '600000', 'title': 'x'}, {'title': 'y'}]
+    raw = [{'symbol': '600000', 'title': 'x'}, {'symbol': '000001.SZ', 'title': 'y'}, {'title': 'z'}]
     m.announcement_parser = types.SimpleNamespace(
         parse_announcement=lambda t, c: types.SimpleNamespace())
     anns = asyncio.run(m._process_announcement_data(raw, 'p', '000001.SZ'))
-    assert len(anns) == 1 and 'symbol' not in raw[1]  # 活引用未被改写
+    assert len(anns) == 1 and 'symbol' not in raw[2]  # 无身份丢弃且活引用未被改写
 
 def test_ctp_snapshot_first_sight_age_bounded_by_session():
     from core.trading.interfaces.ctp_trading_interface import CTPTradingInterface

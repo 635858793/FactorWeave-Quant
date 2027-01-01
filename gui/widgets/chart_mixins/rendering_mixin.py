@@ -42,6 +42,11 @@ from core.indicator_adapter import get_indicator_english_name
 from utils.theme import parse_color_for_matplotlib
 # R292 涨跌停精确判定（按板块计算涨/跌停价，替代固定 4.8% 阈值）
 from core.rendering.limit_price import classify_limit_up_down, extract_symbol, is_limit_up_down
+from core.bool_parsing import strict_bool as _strict_bool
+
+def _strict_bool_array(series):
+    import numpy as _np
+    return _np.array([_strict_bool(v) for v in series], dtype=bool)
 
 
 class IndicatorPerformanceOptimizer:
@@ -842,8 +847,8 @@ class RenderingMixin:
         # 记录旧类别（更新前末根）：blit 只重画末根相关集合，类别迁移时旧+新集合都要画
         old_close = float(kdata['close'].iloc[i])
         old_open = float(kdata['open'].iloc[i])
-        old_lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
-        old_ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+        old_lu = _strict_bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+        old_ld = _strict_bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
 
         # 1) 更新数据框（当前降采样视图 + 全量数据保持一致）
         # HV6 修复：视图(≤1200根)与全量(5万根)不等长——分桶采样视图末根=全量末根，
@@ -920,8 +925,8 @@ class RenderingMixin:
                 return ('limit_down', 'shadow_limit_down')
             return ('up', 'shadow_up') if close_v >= open_v else ('down', 'shadow_down')
 
-        new_lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
-        new_ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+        new_lu = _strict_bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+        new_ld = _strict_bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
         k_keys = set(_cat_keys(new_lu, new_ld, price, open_)) | \
                  set(_cat_keys(old_lu, old_ld, old_close, old_open))
         # HV6.2：draw 对象取末根 overlay（每集合仅 1 根 bar → 光栅化 <1ms）；
@@ -1015,8 +1020,8 @@ class RenderingMixin:
         try:
             # 末根类别判定（列优先，与渲染链同规则）
             i = len(kdata) - 1
-            lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
-            ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+            lu = _strict_bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+            ld = _strict_bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
             up = (not lu and not ld
                   and kdata['close'].iloc[i] >= kdata['open'].iloc[i])
             down = not lu and not ld and not up
@@ -1145,9 +1150,9 @@ class RenderingMixin:
         if not overlay or renderer is None or not hasattr(renderer, 'build_candle_groups'):
             return False
         i = len(kdata) - 1
-        lu = (np.array([bool(kdata['limit_up'].iloc[i])])
+        lu = (np.array([_strict_bool(kdata['limit_up'].iloc[i])])
               if 'limit_up' in kdata.columns else np.array([False]))
-        ld = (np.array([bool(kdata['limit_down'].iloc[i])])
+        ld = (np.array([_strict_bool(kdata['limit_down'].iloc[i])])
               if 'limit_down' in kdata.columns else np.array([False]))
         try:
             (vu, vd, vlu, vld, su, sd, slu, sld) = renderer.build_candle_groups(
@@ -1191,9 +1196,9 @@ class RenderingMixin:
         renderer = getattr(self, 'renderer', None)
         if not colls or renderer is None or not hasattr(renderer, 'build_candle_groups'):
             return False
-        lu = (kdata['limit_up'].to_numpy(dtype=bool)
+        lu = (_strict_bool_array(kdata['limit_up'])
               if 'limit_up' in kdata.columns else np.zeros(len(kdata), dtype=bool))
-        ld = (kdata['limit_down'].to_numpy(dtype=bool)
+        ld = (_strict_bool_array(kdata['limit_down'])
               if 'limit_down' in kdata.columns else np.zeros(len(kdata), dtype=bool))
         try:
             (vu, vd, vlu, vld, su, sd, slu, sld) = renderer.build_candle_groups(kdata, xvals, lu, ld)
@@ -1327,8 +1332,8 @@ class RenderingMixin:
             close_p = data['close'].to_numpy(dtype=float)
             # R292-HV：四色分类（列优先；无 limit 列时回退内部按板块判定）
             if 'limit_up' in data.columns and 'limit_down' in data.columns:
-                is_limit_up = data['limit_up'].to_numpy(dtype=bool)
-                is_limit_down = data['limit_down'].to_numpy(dtype=bool)
+                is_limit_up = _strict_bool_array(data['limit_up'])
+                is_limit_down = _strict_bool_array(data['limit_down'])
             else:
                 is_limit_up, is_limit_down = classify_limit_up_down(
                     close_p, high_p, low_p, extract_symbol(data))

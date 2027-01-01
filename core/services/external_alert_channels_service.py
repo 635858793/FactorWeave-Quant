@@ -60,6 +60,18 @@ class AlertSeverity:
     CRITICAL = "critical"
 
 
+def _usable_str(v) -> bool:
+    return isinstance(v, str) and v.strip().lower() not in ('', 'false', '0', 'none', 'null', 'no')
+
+
+def _usable_url(v) -> bool:
+    if not _usable_str(v):
+        return False
+    from urllib.parse import urlparse
+    _p = urlparse(v.strip())
+    return _p.scheme in ('http', 'https') and bool(_p.netloc)
+
+
 class ExternalAlertChannel(ABC):
     """外部告警渠道基类"""
 
@@ -99,7 +111,9 @@ class EmailAlertChannel(ExternalAlertChannel):
         from_email: str,
         from_name: str = "BettaFish监控系统",
         to_emails: List[str] = None,
-        use_tls: bool = True
+        use_tls: bool = True,
+        allow_plaintext_smtp: bool = False,
+        smtp_timeout: float = 10.0
     ):
         self.smtp_server = smtp_server
         self.smtp_port = smtp_port
@@ -108,13 +122,27 @@ class EmailAlertChannel(ExternalAlertChannel):
         self.from_email = from_email
         self.from_name = from_name
         self.to_emails = [to_emails] if isinstance(to_emails,str) and to_emails else list(to_emails or [])
-        self.use_tls = use_tls
+        from core.bool_parsing import strict_bool as _sb
+        # "false"字符串不得真值启用TLS;歧义值按安全默认True
+        self.use_tls = _sb(use_tls, default=True)
+        self.allow_plaintext_smtp = _sb(allow_plaintext_smtp, default=False)
+        import math as _m
+        self.smtp_timeout = float(smtp_timeout) if isinstance(smtp_timeout, (int, float)) \
+            and not isinstance(smtp_timeout, bool) and _m.isfinite(float(smtp_timeout)) \
+            and 0 < float(smtp_timeout) <= 120 else 10.0
+        self.last_refused: Dict[str, Any] = {}
+        self.last_partial: bool = False
+        self.last_send_error: Optional[str] = None
 
     def get_channel_name(self) -> str:
         return "邮件"
 
     def is_available(self) -> bool:
-        return bool(self.smtp_server and self.username and self.password and self.to_emails)
+        return bool(_usable_str(self.smtp_server) and _usable_str(self.username)
+                    and _usable_str(self.password) and self.to_emails
+                    and all(_usable_str(x) and '@' in x for x in self.to_emails)
+                    and isinstance(self.smtp_port, int) and not isinstance(self.smtp_port, bool)
+                    and 1 <= self.smtp_port <= 65535)
 
     async def send_alert(self, alert: AlertMessage) -> bool:
         """通过邮件发送告警"""
@@ -137,27 +165,46 @@ class EmailAlertChannel(ExternalAlertChannel):
             text_part = MIMEText(body, 'plain', 'utf-8')
             msg.attach(text_part)
 
-            # 发送邮件
-            await asyncio.get_event_loop().run_in_executor(
+            # 发送邮件:部分拒收不得报成功,记拒收名单标partial
+            refused = await asyncio.get_event_loop().run_in_executor(
                 None,
                 self._send_smtp,
                 msg
             )
-
+            self.last_refused = dict(refused or {})
+            self.last_partial = bool(self.last_refused)
+            if self.last_refused:
+                self.last_send_error = f"partial_refused:{sorted(self.last_refused)}"
+                logger.error(
+                    f"邮件告警部分/全部拒收: {alert.alert_id} refused={sorted(self.last_refused)}")
+                return False
+            self.last_send_error = None
             logger.info(f"邮件告警发送成功: {alert.alert_id}")
             return True
 
+        except smtplib.SMTPRecipientsRefused as e:
+            self.last_refused = dict(getattr(e, 'recipients', {}) or {})
+            self.last_partial = True
+            self.last_send_error = f"all_refused:{sorted(self.last_refused)}"
+            logger.error(f"邮件告警全部拒收: {sorted(self.last_refused)}")
+            return False
         except Exception as e:
+            self.last_send_error = str(e)
             logger.error(f"邮件告警发送失败: {e}")
             return False
 
     def _send_smtp(self, msg: MIMEMultipart):
-        """发送SMTP邮件"""
-        with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
+        """发送SMTP邮件;有限timeout防挂死,返回拒收dict(空=全送达)。"""
+        from .smtp_tls import starttls_verified, plaintext_login_allowed
+        if not plaintext_login_allowed(self.use_tls, self.allow_plaintext_smtp,
+                                       self.username, self.password):
+            raise PermissionError('SMTP明文登录未显式放行,拒绝发送凭据')
+        with smtplib.SMTP(self.smtp_server, self.smtp_port,
+                          timeout=self.smtp_timeout) as server:
             if self.use_tls:
-                server.starttls()
+                starttls_verified(server)
             server.login(self.username, self.password)
-            server.send_message(msg)
+            return server.send_message(msg) or {}
 
     def _format_email_body(self, alert: AlertMessage) -> str:
         """格式化邮件正文"""
@@ -281,7 +328,7 @@ class WebhookAlertChannel(ExternalAlertChannel):
         return "Webhook"
 
     def is_available(self) -> bool:
-        return bool(self.webhook_url)
+        return _usable_url(self.webhook_url)
 
     async def send_alert(self, alert: AlertMessage) -> bool:
         """通过Webhook发送告警"""
@@ -347,14 +394,15 @@ class DingTalkAlertChannel(ExternalAlertChannel):
     ):
         self.webhook_url = webhook_url
         self.secret = secret
-        self.at_mobiles = at_mobiles or []
-        self.is_at_all = is_at_all
+        self.at_mobiles = [at_mobiles] if isinstance(at_mobiles, str) and at_mobiles else list(at_mobiles or [])
+        from core.bool_parsing import strict_bool as _sb
+        self.is_at_all = _sb(is_at_all, default=False)  # "false"不得@所有人
 
     def get_channel_name(self) -> str:
         return "钉钉"
 
     def is_available(self) -> bool:
-        return bool(self.webhook_url)
+        return _usable_url(self.webhook_url)
 
     async def send_alert(self, alert: AlertMessage) -> bool:
         """通过钉钉发送告警"""
@@ -406,7 +454,8 @@ class DingTalkAlertChannel(ExternalAlertChannel):
             if _status == 200:
                 import json as _json
                 result = _json.loads(_body.decode('utf-8'))
-                if result.get('errcode') == 0:
+                _ec = result.get('errcode') if isinstance(result, dict) else None
+                if type(_ec) is int and _ec == 0:
                     logger.info(f"钉钉告警发送成功: {alert.alert_id}")
                     return True
                 else:
@@ -483,7 +532,10 @@ class ExternalAlertManager:
         self._channels.append(channel)
         if config:
             self._channel_configs[channel.get_channel_name()] = config
-        logger.info(f"注册告警渠道: {channel.get_channel_name()}")
+        from core.bool_parsing import strict_bool as _sbr
+        _avail = _sbr(channel.is_available()) if hasattr(channel, 'is_available') else False
+        self.last_register_degraded = not _avail
+        logger.info(f"注册告警渠道: {channel.get_channel_name()} available={_avail}")
         return True
 
     def unregister_channel(self, channel_name: str):
@@ -518,7 +570,7 @@ class ExternalAlertManager:
             return False
 
         return any(
-            c.get_channel_name() == channel_name and c.is_available()
+            c.get_channel_name() == channel_name and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(c.is_available())
             for c in self._channels
         )
 
@@ -619,8 +671,9 @@ class ExternalAlertManager:
                 logger.error(f"加载渠道配置失败: {self._config_persistence.last_load_error}")
                 self.last_load_result = {'registered': 0, 'failed': ['load_error']}
                 return False
-            if configs is None:
-                self.last_load_result = {'registered': 0, 'failed': ['no_configs']}
+            if not isinstance(configs, dict) or not configs:
+                self.last_load_result = {'registered': 0, 'failed': ['no_configs'],
+                                         'degraded': True}
                 return False
 
             # 对账重载:配置中已删除的渠道同步注销内存,防删后继续发送
@@ -655,6 +708,13 @@ class ExternalAlertManager:
             config: 配置
         """
         try:
+            if not isinstance(config, dict) or not config:
+                logger.error(f"告警渠道配置为空拒绝注册: {channel_type}")
+                return False
+            from core.bool_parsing import strict_bool as _sbc, is_valid_bool_value as _ivbc
+            if 'enabled' in config and (not _ivbc(config.get('enabled')) or not _sbc(config.get('enabled'))):
+                logger.info(f"告警渠道已禁用不注册: {channel_type}")
+                return False
             if channel_type == 'email':
                 channel = EmailAlertChannel(
                     smtp_server=config.get('smtp_server', ''),
@@ -664,7 +724,9 @@ class ExternalAlertManager:
                     from_email=config.get('from_email', ''),
                     from_name=config.get('from_name', 'BettaFish监控系统'),
                     to_emails=config.get('to_emails', []),
-                    use_tls=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('use_tls', True), default=True)
+                    use_tls=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('use_tls', True), default=True),
+                    allow_plaintext_smtp=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('allow_plaintext_smtp', False), default=False),
+                    smtp_timeout=config.get('smtp_timeout', 10.0)
                 )
                 return self.register_channel(channel, config)
 
@@ -717,14 +779,15 @@ class ExternalAlertManager:
         results = {}
 
         for channel in self._channels:
-            if not channel.is_available():
+            if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(channel.is_available()):
                 logger.warning(f"告警渠道不可用: {channel.get_channel_name()}")
                 results[channel.get_channel_name()] = False
                 continue
 
             try:
+                from core.bool_parsing import receipt_ok as _rok
                 success = await channel.send_alert(alert)
-                results[channel.get_channel_name()] = success
+                results[channel.get_channel_name()] = bool(_rok(success))
             except Exception as e:
                 logger.error(f"发送告警到渠道失败: {channel.get_channel_name()}, 错误: {e}")
                 results[channel.get_channel_name()] = False
@@ -748,12 +811,13 @@ class ExternalAlertManager:
         """
         for channel in self._channels:
             if channel.get_channel_name() == channel_name:
-                if not channel.is_available():
+                if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(channel.is_available()):
                     logger.warning(f"告警渠道不可用: {channel_name}")
                     return False
 
                 try:
-                    return await channel.send_alert(alert)
+                    from core.bool_parsing import receipt_ok as _rok2
+                    return bool(_rok2(await channel.send_alert(alert)))
                 except Exception as e:
                     logger.error(f"发送告警到渠道失败: {channel_name}, 错误: {e}")
                     return False
@@ -766,7 +830,7 @@ class ExternalAlertManager:
         return [
             channel.get_channel_name()
             for channel in self._channels
-            if channel.is_available()
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(channel.is_available())
         ]
 
     def get_channel_configs(self) -> Dict[str, Dict[str, Any]]:

@@ -278,7 +278,7 @@ class AsyncIOManager:
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 写前预算门:先算字节再deepcopy,大数组不先物化(OOM面)
-        if self._entry_bytes(data) > self._cache_max_bytes:
+        if self._entry_bytes(data, limit=self._cache_max_bytes) > self._cache_max_bytes:
             raise ValueError(f'HDF5写入数据超预算{self._cache_max_bytes}拒绝')
         import copy as _copy
         _data_snapshot = _copy.deepcopy(data)  # 调用方后续改data不写新值
@@ -463,25 +463,54 @@ class AsyncIOManager:
         return result
 
     @staticmethod
-    def _entry_bytes(data) -> int:
+    def _entry_bytes(data, limit=None) -> int:
+        """缓存记账字节数;pickle 流式计数,超 limit 即停(返回 limit+1)。
+
+        不再全量 pickle.dumps 后才判预算——大对象记账本身先 OOM。
+        计数 writer 只累计不保存,内存 O(单次 write 块)。
+        不可 pickle 时返回超预算哨兵,不以 getsizeof 低估冒充记账。
+        """
         if isinstance(data, (bytes, bytearray)):
             return len(data)
         _nb = getattr(data, 'nbytes', None)
         _dt = getattr(data, 'dtype', None)
-        if isinstance(_nb, int) and getattr(_dt, 'kind', None) != 'O':
+        if isinstance(_nb, int) and not isinstance(_nb, bool) and _nb >= 0 \
+                and getattr(_dt, 'kind', None) != 'O':
             return _nb
-        # object dtype nbytes只算指针,走pickle真实记账
+        # object dtype nbytes只算指针,走pickle真实记账(流式)
+        import pickle as _pk
+
+        class _OverBudget(Exception):
+            pass
+
+        class _CountingWriter:
+            def __init__(self, cap):
+                self.total = 0
+                self.cap = cap
+
+            def write(self, chunk):
+                self.total += len(chunk)
+                if self.cap is not None and self.total > self.cap:
+                    raise _OverBudget()
+                return len(chunk)
+
+            def writelines(self, lines):
+                for _line in lines:
+                    self.write(_line)
+
+        _writer = _CountingWriter(limit)
         try:
-            import pickle as _pk
-            return len(_pk.dumps(data, protocol=4))
+            _pk.Pickler(_writer, protocol=4).dump(data)
+        except _OverBudget:
+            return (limit + 1) if isinstance(limit, int) else _writer.total
         except Exception:
-            import sys as _sys
-            return _sys.getsizeof(data)
+            return (limit + 1) if isinstance(limit, int) else 1 << 62
+        return _writer.total
 
     def _put_to_cache(self, key: str, data: Any):
         """存入缓存:条数+字节双上限,单条超预算不入缓存"""
         if getattr(self,'_disposed',False): return
-        _size = self._entry_bytes(data)
+        _size = self._entry_bytes(data, limit=self._cache_max_bytes)
         if _size > self._cache_max_bytes:
             return
         import copy as _copy
@@ -585,11 +614,15 @@ class SmartDataCache:
 
     def put(self, key: str, data: Any, ttl: Optional[int] = None):
         """存入缓存"""
+        try:
+            hash(key)
+        except Exception:
+            return False  # 不可哈希key拒绝,不崩调用方
         key = (type(key).__name__, key)  # 1/True/'1'不碰撞串号
         with self.lock:
             if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl != ttl or ttl in (float('inf'), float('-inf')) or ttl < 0 or ttl > 7*86400):
                 return False
-            data_size = self._calculate_size(data)
+            data_size = self._calculate_size(data, limit=int(self.max_memory_bytes))
             if data_size < 0 or data_size > self.max_memory_bytes:
                 return False
             import copy as _copy
@@ -609,8 +642,9 @@ class SmartDataCache:
             if ttl is not None:
                 expire_time = time.time() + ttl  # ttl=0立即过期,不得变永生
 
-            import copy as _copy
-            self.cache[key] = _copy.deepcopy(data)
+            # 复用探活副本单次拷贝:第二次deepcopy失败曾在删旧条目后
+            # 抛错毁旧值,此处绝不再拷贝
+            self.cache[key] = _copied
             self.cache_info[key] = {
                 'size': data_size,
                 'access_time': time.time(),
@@ -622,6 +656,10 @@ class SmartDataCache:
 
     def get(self, key: str) -> Optional[Any]:
         """从缓存获取数据"""
+        try:
+            hash(key)
+        except Exception:
+            return None  # 不可哈希key未评估,不崩
         key = (type(key).__name__, key)
         with self.lock:
             if key not in self.cache:
@@ -640,20 +678,30 @@ class SmartDataCache:
             import copy as _copy
             return _copy.deepcopy(self.cache[key])
 
-    def _calculate_size(self, data: Any) -> int:
-        """计算数据大小"""
+    def _calculate_size(self, data: Any, limit: int = None) -> int:
+        """计算数据大小:流式 counting cap,超 limit 提前中止返回
+        limit+1,不先全量 pickle 再判预算(大对象记账本身先 OOM)。"""
         try:
-            if isinstance(data, np.ndarray):
-                if data.dtype == object:
-                    return len(pickle.dumps(data))
-                return data.nbytes
-            elif isinstance(data, pd.DataFrame):
+            if limit is None:
+                limit = int(getattr(self, 'max_memory_bytes', 0) or 0) or None
+            if isinstance(data, np.ndarray) and data.dtype != object:
+                return int(data.nbytes)
+            if isinstance(data, pd.DataFrame):
                 _sz = int(data.memory_usage(deep=True).sum())
+                if limit is not None and _sz > limit:
+                    return limit + 1
                 if getattr(data, 'attrs', None):
-                    _sz += len(pickle.dumps(data.attrs))  # attrs不绕字节预算
+                    _asz = AsyncIOManager._entry_bytes(
+                        data.attrs, limit=(limit - _sz) if limit is not None else None)
+                    if limit is not None and _asz > limit - _sz:
+                        return limit + 1
+                    _sz += _asz
                 return _sz
-            else:
-                return len(pickle.dumps(data))
+            _sz = AsyncIOManager._entry_bytes(data, limit=limit)
+            # _entry_bytes 不可 pickle 时返超预算哨兵;无 limit 时哨兵过大按未知处理
+            if limit is None and _sz >= (1 << 62):
+                return -1
+            return int(_sz)
         except Exception:
             return -1  # 大小未知拒绝入缓存,防绕过内存上限
 

@@ -103,7 +103,8 @@ class RiskManager:
 
     def check_trade(self, signal: float, price: float, current_equity: float,
                     is_closing: bool = False,
-                    stock_code: str = 'backtest', amount: float = None) -> bool:
+                    stock_code: str = 'backtest', amount: float = None,
+                    external_position_amount: float = None) -> bool:
         """回测引擎集成的交易风险检查（简化接口）
 
         Args:
@@ -116,31 +117,84 @@ class RiskManager:
         """
         try:
             is_closing = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(is_closing)  # 字符串'false'不得冒充平仓放行
-            # 代码身份规范化:裸码与带后缀同标的合并查持仓/限额,错市场不合并
-            from core.symbol_identity import symbols_match as _sm
-            _matched=[_k for _k in list(self.current_positions) if _sm(str(_k),str(stock_code))]
-            if len(_matched)==1:
-                stock_code=_matched[0]
-            elif len(_matched)>1:
+            # 身份入口门:空/None/bool/数值/NaN字符串不得当合法标的放行
+            # (含平仓路径,平仓复用同一身份校验);默认占位'backtest'为
+            # 非空规范字符串仍合法,不误杀无代码回测调用方。
+            if not isinstance(stock_code, str) or not stock_code.strip() \
+                    or stock_code.strip().lower() in ('nan', 'none', '<na>', 'nat', 'true', 'false'):
                 return False
+            from core.symbol_identity import canonical_key as _ck
+            if _ck(stock_code) is None:
+                return False
+            stock_code = stock_code.strip()
+            # 代码身份规范化:裸码与带后缀同标的聚合查持仓/限额,错市场不合并;
+            # 重复身份键(600000+600000.SH)聚合后判平仓,不阻断平仓
+            from core.symbol_identity import symbols_match as _sm
+            _matched=[_k for _k in list(self.current_positions)
+                      if isinstance(_k, str) and _sm(_k, stock_code)]
             import math as _mv
-            for _v in (signal, price, current_equity):
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _mv.isfinite(_v):
+            import numbers as _num
+            # 信号只接受精确 -1/0/1:分数信号(0.001)不得当买入开仓,
+            # bool/字符串强转一律拒绝;numpy 数值标量合法。
+            if isinstance(signal, bool) or type(signal).__name__ == 'bool_' \
+                    or not isinstance(signal, _num.Real) \
+                    or not _mv.isfinite(float(signal)) \
+                    or float(signal) not in (-1.0, 0.0, 1.0):
+                return False
+            signal = int(float(signal))
+            for _v in (price, current_equity):
+                if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                        or not isinstance(_v, _num.Real) or not _mv.isfinite(float(_v)):
                     return False
             if amount is not None and (isinstance(amount, bool) or not isinstance(amount, (int, float))
                                        or not _mv.isfinite(amount) or amount <= 0):
+                return False
+            if external_position_amount is not None and (
+                    isinstance(external_position_amount, bool)
+                    or not isinstance(external_position_amount, (int, float))
+                    or not _mv.isfinite(external_position_amount)
+                    or external_position_amount == 0):
                 return False
             if signal != 0 and price <= 0:
                 return False  # 负价/零价平仓豁免不放行
             if signal == 0:
                 return True
-
+            # 聚合本地持仓(同标的多形式键求和);任一量未知=聚合未知
+            _agg_amt = None; _agg_bad = False
+            if _matched:
+                _agg_amt = 0.0
+                for _k in _matched:
+                    _p = self.current_positions.get(_k)
+                    _pa = _p.get('amount') if isinstance(_p, dict) else _p
+                    if isinstance(_pa, bool) or not isinstance(_pa, (int, float)) \
+                            or not _mv.isfinite(_pa):
+                        _agg_bad = True; break
+                    _agg_amt += float(_pa)
+                if _agg_bad:
+                    _agg_amt = None
+            def _close_dir(_pos_amt):
+                return _pos_amt is not None and _pos_amt != 0 and \
+                    ((signal < 0 and _pos_amt > 0) or (signal > 0 and _pos_amt < 0))
+            _local_close = _close_dir(_agg_amt) and \
+                (amount is None or amount <= abs(_agg_amt) * 1.000001)
+            # 无本地持仓的明示平仓:amount必填+可核验外部持仓量+权益为正,
+            # 否则开仓单可借 is_closing 无量放行。本地聚合平仓不误杀。
+            _ext_close = False; _ext_excess = None
+            if is_closing and not _matched:
+                if amount is None or current_equity <= 0 \
+                        or not _close_dir(external_position_amount):
+                    return False
+                if amount <= abs(float(external_position_amount)) * 1.000001:
+                    _ext_close = True
+                else:
+                    _ext_excess = amount - abs(float(external_position_amount))
+            _verified_close = _local_close or _ext_close
             if getattr(self, '_disposed', False):
-                return bool(is_closing)  # dispose 终态不复活,平仓放行
+                return bool(_verified_close)  # dispose终态不复活,已核验平仓放行
             if not self.initialized:
                 # 未初始化先真初始化(加载校验参数),失败拒绝开仓
                 if not self.initialize():
-                    return bool(is_closing)
+                    return bool(_verified_close)
 
             import math as _mf
             if isinstance(current_equity,(int,float)) and not isinstance(current_equity,bool) and _mf.isfinite(float(current_equity)):
@@ -151,18 +205,28 @@ class RiskManager:
             # Q32: risk rules gate OPENING only. Blocking a close
             # (drawdown/stop-loss checks returning False on a sell)
             # traps the position in exactly the loss it must exit.
-            if signal < 0 and stock_code in self.current_positions:
-                _pos = self.current_positions.get(stock_code)
-                _pos_amt = _pos.get('amount') if isinstance(_pos, dict) else _pos
-                if isinstance(_pos_amt, bool) or not isinstance(_pos_amt, (int, float)) \
-                        or not _mv.isfinite(_pos_amt) or _pos_amt <= 0:
-                    return False  # 持仓量未知不得把卖单当平仓全放行
-                if amount is None or amount <= _pos_amt * 1.000001:
+            _closing_offset = 0.0  # 平仓抵消的存量敞口,投后限额不双计
+            if _matched and signal != 0:
+                if _agg_amt is None or _agg_amt == 0:
+                    # 持仓量未知/聚合为零:冲突只拦开仓;明示平仓且外部量
+                    # 可核验时按外部量判,否则拒绝(不把未知当平仓全放行)
+                    if is_closing and amount is not None and current_equity > 0 \
+                            and _close_dir(external_position_amount) \
+                            and amount <= abs(float(external_position_amount)) * 1.000001:
+                        return True
+                    return False
+                if _close_dir(_agg_amt):
+                    _close_amt = abs(float(_agg_amt))
+                    if amount is None or amount <= _close_amt * 1.000001:
+                        return True
+                    _closing_offset = _close_amt
+                    amount = amount - _close_amt
+            elif is_closing and signal != 0:
+                if _ext_close:
                     return True
-                # 超量部分是开空,按开仓限额核 excess
-                amount = amount - _pos_amt
-            elif is_closing and signal < 0:
-                return True  # 调用方明示平仓且无本地持仓记录(外部持仓)
+                # 超外部持仓部分按开仓核 excess(已在上方校验 amount/权益/外部量)
+                _closing_offset = abs(float(external_position_amount))
+                amount = _ext_excess
 
             # signal<0 且无多头持仓 = 开空, 按 short 受限额 (旧版当 sell 全放行)
             if amount is None:
@@ -181,7 +245,8 @@ class RiskManager:
                 'price': price
             }
 
-            if not self._check_position_limit(signal_dict):
+            if not self._check_position_limit(signal_dict,
+                                              closing_offset=_closing_offset):
                 return False
 
             if not self._check_stop_loss(signal_dict):
@@ -196,7 +261,7 @@ class RiskManager:
             logger.error(f"回测交易风险检查失败: {str(e)}")
             return False
 
-    def _check_position_limit(self, signal: Dict) -> bool:
+    def _check_position_limit(self, signal: Dict, closing_offset: float = 0.0) -> bool:
         """投后仓位检查 (批次7): 总仓含本单、开空同受限额。
 
         旧版: 总仓只看存量不含本单 (首笔/临界单全放行), 且只查
@@ -220,16 +285,20 @@ class RiskManager:
             if not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(amount)):
                 return False
             for _lim in (self.max_position_size, self.max_single_position):
-                if isinstance(_lim,bool) or not isinstance(_lim,(int,float)) or not _m.isfinite(float(_lim)) or float(_lim)<=0:
-                    return False  # 限额NaN比较恒假不得放行
+                if isinstance(_lim,bool) or not isinstance(_lim,(int,float)) or not _m.isfinite(float(_lim)) or not (0 < float(_lim) <= 1):
+                    return False  # 限额NaN/越域比较恒假不得放行
+            if isinstance(closing_offset, bool) or not isinstance(closing_offset, (int, float)) \
+                    or not _m.isfinite(float(closing_offset)) or closing_offset < 0:
+                return False
+            # 投后敞口:平仓抵消存量后加 excess,不得存量+excess 双计
             total_existing = sum(_amt(pos) for pos in self.current_positions.values())
-            if (total_existing + amount) / self.current_equity > self.max_position_size:
+            if (max(total_existing - closing_offset, 0.0) + amount) / self.current_equity > self.max_position_size:
                 logger.warning("投后总仓超过最大持仓比例限制")
                 return False
             stock_code = signal['stock_code']
             from core.symbol_identity import symbols_match as _sm2
             current_amount = sum(_amt(_p) for _k,_p in self.current_positions.items() if _sm2(str(_k),str(stock_code)))
-            if (current_amount + amount) / self.current_equity > self.max_single_position:
+            if (max(current_amount - closing_offset, 0.0) + amount) / self.current_equity > self.max_single_position:
                 logger.warning("投后单股超过最大持仓比例限制")
                 return False
             return True
@@ -247,21 +316,33 @@ class RiskManager:
         try:
             if signal['type'] in ('sell', 'cover'):
                 return True
+            import math as _mt
+            if isinstance(self.stop_loss, bool) or not isinstance(self.stop_loss, (int, float)) \
+                    or not _mt.isfinite(float(self.stop_loss)) \
+                    or not (0 < float(self.stop_loss) <= 1):
+                logger.warning("stop_loss阈值非有限/越域,拒绝开仓")
+                return False
             stock_code = signal['stock_code']
             from core.symbol_identity import symbols_match as _sm3
             _mk=[_k for _k in self.current_positions if _sm3(str(_k),str(stock_code))]
             if not _mk:
                 return True
-            if len(_mk)>1:
-                return False
-            pos_data = self.current_positions[_mk[0]]
-            if isinstance(pos_data, dict):
-                avg_cost = pos_data.get('avg_cost', 0)
-                pos_amount = pos_data.get('amount', 0)
-            else:
-                # 数值型持仓兼容旧格式: 数值即均价
-                avg_cost = float(pos_data) if pos_data else 0
-                pos_amount = avg_cost
+            # 重复身份键聚合:量求和、成本按量加权;任一未知拒绝加仓
+            _amt_sum = 0.0; _cost_num = 0.0; _cost_den = 0.0
+            for _k in _mk:
+                _pd = self.current_positions[_k]
+                if isinstance(_pd, dict):
+                    _ac, _pa = _pd.get('avg_cost', 0), _pd.get('amount', 0)
+                else:
+                    _ac = float(_pd) if _pd else 0; _pa = _ac
+                if isinstance(_ac,bool) or not isinstance(_ac,(int,float)) or not _mt.isfinite(float(_ac)) \
+                        or isinstance(_pa,bool) or not isinstance(_pa,(int,float)) or not _mt.isfinite(float(_pa)):
+                    return False
+                _amt_sum += float(_pa)
+                if float(_pa) != 0 and float(_ac) > 0:
+                    _cost_num += float(_ac) * abs(float(_pa)); _cost_den += abs(float(_pa))
+            pos_amount = _amt_sum
+            avg_cost = (_cost_num / _cost_den) if _cost_den > 0 else 0
             import math as _m
             if isinstance(avg_cost,bool) or not isinstance(avg_cost,(int,float)) or not _m.isfinite(float(avg_cost)) or not isinstance(pos_amount,(int,float)) or isinstance(pos_amount,bool) or not _m.isfinite(float(pos_amount)) or avg_cost <= 0:
                 logger.warning(f"持仓成本未知,拒绝加仓: {stock_code}")
@@ -289,7 +370,13 @@ class RiskManager:
         """检查回撤"""
         try:
             import math as _m
-            if not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(self.peak_equity)):
+            if isinstance(self.max_drawdown, bool) or not isinstance(self.max_drawdown, (int, float)) \
+                    or not _m.isfinite(float(self.max_drawdown)) \
+                    or not (0 < float(self.max_drawdown) <= 1):
+                logger.warning("max_drawdown阈值非有限/越域,拒绝开仓")
+                return False
+            if isinstance(self.current_equity, bool) or isinstance(self.peak_equity, bool) \
+                    or not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(self.peak_equity)):
                 logger.warning("权益/峰值非有限,回撤未知拒绝开仓")
                 return False
             if self.current_equity > self.peak_equity:

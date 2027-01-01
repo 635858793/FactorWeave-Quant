@@ -54,6 +54,11 @@ class UnifiedCacheProvider:
             cache_service: 缓存服务实例（可选，如果不提供则从服务容器获取）
         """
         _new_service = cache_service
+        if _new_service is not None:
+            if not isinstance(_new_service, CacheService):
+                raise TypeError(f'cache_service须CacheService实例: {type(_new_service).__name__}')
+            if getattr(_new_service,'disposed',False) or getattr(_new_service,'_disposed',False):
+                raise ValueError('cache_service已dispose,拒绝接受')
         if not _new_service:
             try:
                 from core.containers import get_service_container
@@ -72,6 +77,10 @@ class UnifiedCacheProvider:
     
     def get_cache_service(self) -> CacheService:
         """获取缓存服务实例"""
+        if self._cache_service is not None and (not isinstance(self._cache_service,CacheService)
+                or getattr(self._cache_service,'disposed',False) or getattr(self._cache_service,'_disposed',False)):
+            with type(self)._lock:
+                self._cache_service=None; self._adapters.clear()
         if self._cache_service is None:
             self.initialize()
         return self._cache_service

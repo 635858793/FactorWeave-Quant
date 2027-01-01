@@ -63,14 +63,15 @@ class SentimentMonitorPanel(QWidget):
         
         # 舆情数据
         self._sentiment_data = {
-            'market_sentiment': 0.0,
-            'social_sentiment': 0.0,
-            'news_sentiment': 0.0,
-            'overall_sentiment': 0.0,
+            'market_sentiment': None,
+            'social_sentiment': None,
+            'news_sentiment': None,
+            'overall_sentiment': None,
             'sentiment_trend': [],
             'key_events': [],
             'sentiment_sources': {},
             '_data_loaded': False,
+            '_data_state': 'unevaluated',
         }
         
         # 定时器用于刷新舆情数据
@@ -189,7 +190,8 @@ class SentimentMonitorPanel(QWidget):
         # 进度条显示
         progress_bar = QProgressBar()
         progress_bar.setRange(0, 100)
-        progress_bar.setValue(50)
+        progress_bar.setValue(0)
+        progress_bar.setVisible(False)  # 无数据隐藏指针,不假中性50
         progress_bar.setTextVisible(False)
         
         # 颜色样式取决于值
@@ -204,7 +206,7 @@ class SentimentMonitorPanel(QWidget):
         gauge_layout.addWidget(progress_bar)
         
         # 数值标签
-        value_label = QLabel("--")  # R7: no data yet, not 0.5
+        value_label = QLabel("未评估")
         value_label.setAlignment(Qt.AlignCenter)
         value_label.setStyleSheet("font-size: 12px; font-weight: bold;")
         
@@ -310,37 +312,51 @@ class SentimentMonitorPanel(QWidget):
         # 连接信号
         self.events_list.itemSelectionChanged.connect(self._on_event_selection_changed)
 
+    @staticmethod
+    def _valid_sentiment_value(value):
+        """舆情值契约 0..1 有限非 bool;其余(缺失/NaN/越界)未评估。"""
+        return isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and value == value and abs(value) != float('inf') \
+            and 0.0 <= float(value) <= 1.0
+
     def _update_sentiment_data(self):
-        """更新舆情数据"""
+        """更新舆情数据:无数据/全 None/data_available=False 记未评估,
+        异常记加载失败,指针隐藏不冒充中性零。"""
         try:
             _fresh = False
             if self._bettafish_agent and hasattr(self._bettafish_agent, 'get_sentiment_analysis'):
                 sentiment_data = self._bettafish_agent.get_sentiment_analysis()
-                if sentiment_data:
+                if isinstance(sentiment_data, dict) and sentiment_data:
                     self._sentiment_data = dict(sentiment_data)
-                    self._sentiment_data['_data_loaded'] = True
-                    _fresh = True
+                    _has_value = any(
+                        self._valid_sentiment_value(sentiment_data.get(_k))
+                        for _k in ('overall_sentiment', 'market_sentiment',
+                                   'social_sentiment', 'news_sentiment'))
+                    _available = sentiment_data.get('data_available', True)
+                    _fresh = bool(_has_value and _available is not False
+                                  and str(_available).lower() != 'false')
+                    self._sentiment_data['_data_loaded'] = _fresh
+                    self._sentiment_data['_data_state'] = \
+                        'loaded' if _fresh else 'unevaluated'
                 else:
-                    self._sentiment_data = {'_data_loaded': False}
+                    self._sentiment_data = {'_data_loaded': False,
+                                            '_data_state': 'unevaluated'}
             else:
-                self._sentiment_data = {'_data_loaded': False}
-
+                self._sentiment_data = {'_data_loaded': False,
+                                        '_data_state': 'unevaluated'}
             self._update_gauges()
-
             if CHARTS_AVAILABLE:
                 self._update_chart()
-
             self._update_key_events()
-
             self._check_sentiment_alerts()
-
             self._data_stale = not _fresh
             self._last_refresh_error = None if _fresh else 'no_sentiment_data'
             if _fresh:
                 self.sentiment_update.emit(self._sentiment_data)
         except Exception as e:
             logger.error(f"更新舆情数据失败: {e}")
-            self._sentiment_data = {'_data_loaded': False}
+            self._sentiment_data = {'_data_loaded': False,
+                                    '_data_state': 'load_failed'}
             self._data_stale = True; self._last_refresh_error = str(e)
             try: self._update_gauges()
             except Exception: pass
@@ -348,38 +364,26 @@ class SentimentMonitorPanel(QWidget):
             except Exception: pass
 
     def _update_gauges(self):
-        """更新舆情仪表盘"""
-        if not self._sentiment_data.get('_data_loaded', False):
-            for name in ['\u6574\u4f53\u8206\u60c5', '\u5e02\u573a\u60c5\u7eea', '\u793e\u4ea4\u8206\u60c5', '\u65b0\u95fb\u8206\u60c5']:
-                gauge_widgets = getattr(self, f"{name.replace(' ', '_').lower()}_gauge", None)
-                if gauge_widgets:
-                    gauge_widgets[0].setValue(0)
-                    gauge_widgets[1].setText("\u6570\u636e\u52a0\u8f7d\u4e2d...")
-            return
-
-        _v=self._sentiment_data.get('overall_sentiment')
-        overall_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
-        overall_gauge, overall_label = getattr(self, '\u6574\u4f53\u8206\u60c5_gauge')
-        overall_gauge.setValue(overall_value)
-        overall_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
-
-        _v=self._sentiment_data.get('market_sentiment')
-        market_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
-        market_gauge, market_label = getattr(self, '\u5e02\u573a\u60c5\u7eea_gauge')
-        market_gauge.setValue(market_value)
-        market_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
-
-        _v=self._sentiment_data.get('social_sentiment')
-        social_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
-        social_gauge, social_label = getattr(self, '\u793e\u4ea4\u8206\u60c5_gauge')
-        social_gauge.setValue(social_value)
-        social_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
-
-        _v=self._sentiment_data.get('news_sentiment')
-        news_value = int(max(-100,min(100,_v*100))) if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf') else 0
-        news_gauge, news_label = getattr(self, '\u65b0\u95fb\u8206\u60c5_gauge')
-        news_gauge.setValue(news_value)
-        news_label.setText(f"{_v:.2f}" if isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float("inf") else "N/A")
+        """更新舆情仪表盘:未评估/加载失败隐藏指针并明示,不置中性零。"""
+        _fields = [('overall_sentiment', '整体舆情'),
+                   ('market_sentiment', '市场情绪'),
+                   ('social_sentiment', '社交舆情'),
+                   ('news_sentiment', '新闻舆情')]
+        _state = self._sentiment_data.get('_data_state') or (
+            'loaded' if self._sentiment_data.get('_data_loaded') else 'unevaluated')
+        for _key, _name in _fields:
+            _widgets = getattr(self, f"{_name}_gauge", None)
+            if not _widgets:
+                continue
+            _bar, _label = _widgets
+            _v = self._sentiment_data.get(_key)
+            if _state == 'loaded' and self._valid_sentiment_value(_v):
+                _bar.setVisible(True)
+                _bar.setValue(int(round(float(_v) * 100)))
+                _label.setText(f"{float(_v):.2f}")
+            else:
+                _bar.setVisible(False)  # 指针量程外隐藏,不假中性
+                _label.setText("加载失败" if _state == 'load_failed' else "未评估")
 
     def _update_chart(self):
         """更新舆情图表"""
@@ -389,12 +393,17 @@ class SentimentMonitorPanel(QWidget):
         if not trend_data:
             return
         
-        # 提取时间戳和数值
-        timestamps = [item.get('timestamp') for item in trend_data]
-        market_values = [item.get('market_sentiment') for item in trend_data]
-        social_values = [item.get('social_sentiment') for item in trend_data]
-        news_values = [item.get('news_sentiment') for item in trend_data]
-        overall_values = [item.get('overall_sentiment') for item in trend_data]
+        # 提取时间戳和数值:坏值置 NaN 断线,不填中性零
+        def _series(_k):
+            return [float(item.get(_k)) if isinstance(item, dict)
+                    and self._valid_sentiment_value(item.get(_k))
+                    else float('nan') for item in trend_data]
+        timestamps = [item.get('timestamp') if isinstance(item, dict) else None
+                      for item in trend_data]
+        market_values = _series('market_sentiment')
+        social_values = _series('social_sentiment')
+        news_values = _series('news_sentiment')
+        overall_values = _series('overall_sentiment')
         
         # 更新线条数据
         self.line_market.set_data(range(len(market_values)), market_values)
@@ -427,7 +436,9 @@ class SentimentMonitorPanel(QWidget):
             event_title = event.get('title', '未知事件')
             event_sentiment = event.get('sentiment_score')
             
-            # 根据情绪值设置颜色; 缺失不填中性0.5
+            # 根据情绪值设置颜色; 缺失/坏值不填中性0.5
+            if not self._valid_sentiment_value(event_sentiment):
+                event_sentiment = None
             if event_sentiment is None:
                 pass
             elif event_sentiment > 0.7:
@@ -438,7 +449,7 @@ class SentimentMonitorPanel(QWidget):
                 item.setBackground(QColor(241, 196, 15, 100))  # 黄色
             
             # 设置文本
-            _es=f"{event_sentiment:.2f}" if event_sentiment is not None else "N/A"
+            _es=f"{event_sentiment:.2f}" if event_sentiment is not None else "未评估"
             item.setText(f"{event_time.strftime('%H:%M:%S') if hasattr(event_time,'strftime') else '--'} - {event_title} (情绪: {_es})")
             
             # 存储事件数据
@@ -454,8 +465,8 @@ class SentimentMonitorPanel(QWidget):
         
         # 检查整体舆情
         overall_sentiment = self._sentiment_data.get('overall_sentiment')
-        if overall_sentiment is None:
-            return  # R7: no sentiment data wired; 0.5 default fired fake alerts
+        if not self._valid_sentiment_value(overall_sentiment):
+            return  # 无数据/坏值不发假告警
         
         if overall_sentiment < threshold:
             # 负面舆情告警
@@ -482,7 +493,7 @@ class SentimentMonitorPanel(QWidget):
             # 更新详情标签
             detail_text = f"时间: {event_time.strftime('%Y-%m-%d %H:%M:%S') if hasattr(event_time,'strftime') else '--'}\n"
             detail_text += f"事件: {event_title}\n"
-            detail_text += f"情绪值: {event_sentiment:.2f}\n" if event_sentiment is not None else "情绪值: 未接入\n"
+            detail_text += f"情绪值: {event_sentiment:.2f}\n" if self._valid_sentiment_value(event_sentiment) else "情绪值: 未评估\n"
             detail_text += f"描述: {event_description}"
             
             self.event_detail_label.setText(detail_text)

@@ -21,6 +21,7 @@ import random
 from loguru import logger
 from core.plugin_types import AssetType, DataType
 from core.cache_freshness import is_fresh_dt, is_fresh_age
+from core.bool_parsing import strict_bool
 
 logger = logger.bind(module=__name__)
 
@@ -420,6 +421,7 @@ class TETRouterEngine:
             success: 请求是否成功
             response_time: 响应时间
         """
+        success = strict_bool(success)  # 'false'字符串不得计成功
         try:
             with self._lock:
                 if plugin_id not in self.plugin_health:
@@ -627,7 +629,7 @@ class TETRouterEngine:
         # 计算最近性能指标
         recent_history = history[-20:]  # 最近20次请求
 
-        success_count = sum(1 for record in recent_history if record.get('success', False))
+        success_count = sum(1 for record in recent_history if strict_bool(record.get('success', False)))
         success_rate = success_count / len(recent_history)
 
         avg_response_time = sum(record.get('response_time', 1.0) for record in recent_history) / len(recent_history)
@@ -723,8 +725,8 @@ class TETRouterEngine:
                     older_10 = history[-20:-10] if len(history) >= 20 else []
 
                     if older_10:
-                        recent_success_rate = sum(1 for r in recent_10 if r.get('success', False)) / len(recent_10)
-                        older_success_rate = sum(1 for r in older_10 if r.get('success', False)) / len(older_10)
+                        recent_success_rate = sum(1 for r in recent_10 if strict_bool(r.get('success', False))) / len(recent_10)
+                        older_success_rate = sum(1 for r in older_10 if strict_bool(r.get('success', False))) / len(older_10)
 
                         # 如果最近表现比之前好，给予奖励
                         trend = recent_success_rate - older_success_rate
@@ -787,6 +789,7 @@ class TETRouterEngine:
 
     def _record_strategy_usage(self, strategy: RoutingStrategy, success: bool) -> None:
         """记录策略使用情况"""
+        success = strict_bool(success)
         if strategy not in self.strategy_performance:
             self.strategy_performance[strategy] = {
                 'success_rate': None, 'avg_response_time': None, 'usage_count': 0
@@ -812,6 +815,7 @@ class TETRouterEngine:
             response_time: 响应时间
             context: 请求上下文
         """
+        success = strict_bool(success)
         try:
             # 更新基础健康状态
             self.update_plugin_health(plugin_id, success, response_time)

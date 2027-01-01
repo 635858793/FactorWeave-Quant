@@ -3056,9 +3056,52 @@ class DatabaseService(BaseService):
         Args:
             results: 选股结果列表
         """
+        if isinstance(results,(str,bytes,dict)) or not isinstance(results,(list,tuple)):
+            raise ValueError('AI选股结果须list[dict]')
         if not results:
-            return
-            
+            return True
+        if len(results)>10000:
+            raise ValueError('AI选股结果超10000行拒绝')
+        # 整批校验后落盘:重复ID/重复标的/坏值/未来日期拒绝,不静默覆盖
+        import math as _m
+        _seen_ids=set(); _seen_stock=set()
+        for _r in results:
+            if not isinstance(_r,dict):
+                raise ValueError('AI选股结果行须dict')
+            _id=_r.get('id')
+            if _id is not None:
+                if not isinstance(_id,str) or not _id.strip() or len(_id)>36:
+                    raise ValueError(f'AI选股结果id非法: {_id!r}')
+                if _id in _seen_ids:
+                    raise ValueError(f'AI选股结果重复id拒绝覆盖: {_id}')
+                _seen_ids.add(_id)
+            for _req in ('strategy_id','selection_date','stock_code'):
+                if _r.get(_req) is None or (isinstance(_r.get(_req),str) and not _r[_req].strip()):
+                    raise ValueError(f'AI选股结果缺{_req}')
+            _sk=(str(_r['strategy_id']),str(_r['selection_date'])[:10],str(_r['stock_code']).strip().upper())
+            if _sk in _seen_stock:
+                raise ValueError(f'AI选股结果同策略同日重复标的: {_sk}')
+            _seen_stock.add(_sk)
+            try:
+                from datetime import datetime as _dt
+                _sd=_r['selection_date']
+                _sd=_sd.date() if hasattr(_sd,'date') and not isinstance(_sd,str) else _dt.fromisoformat(str(_sd)[:10]).date()
+                if _sd>_dt.now().date():
+                    raise ValueError('AI选股selection_date未来拒绝')
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError(f"AI选股selection_date不可解析: {_r['selection_date']!r}")
+            for _nf,_lo,_hi in (('score',None,None),('weight',0,1),('confidence',0,1),('expected_return',None,None),('volatility',0,None),('sharpe_ratio',None,None),('max_drawdown',None,None),('market_cap',0,None),('pe_ratio',None,None),('pb_ratio',None,None),('turnover_rate',0,None)):
+                _v=_r.get(_nf)
+                if _v is None: continue
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)):
+                    raise ValueError(f'AI选股{_nf}须有限数值: {_v!r}')
+                if _lo is not None and _v<_lo: raise ValueError(f'AI选股{_nf}低于{_lo}')
+                if _hi is not None and _v>_hi: raise ValueError(f'AI选股{_nf}高于{_hi}')
+            if 'backtested' in _r and not isinstance(_r['backtested'],bool):
+                raise ValueError('AI选股backtested须bool,字符串false不启用')
+
         def convert_to_serializable(obj):
             """将不可序列化的对象转换为可序列化的格式"""
             if isinstance(obj, datetime):
@@ -3073,7 +3116,7 @@ class DatabaseService(BaseService):
                 return obj
         
         sql = """
-        INSERT OR REPLACE INTO ai_selection_results (
+        INSERT INTO ai_selection_results (
             id, strategy_id, selection_date, stock_code, stock_name, industry,
             selection_reason, score, weight, confidence, risk_level,
             expected_return, volatility, sharpe_ratio, max_drawdown,
@@ -3117,6 +3160,7 @@ class DatabaseService(BaseService):
             conn.executemany(sql, params_list)
                 
         logger.info(f"Saved {len(results)} AI selection results")
+        return True
 
     def get_ai_strategies(self, active_only: bool = True, limit: int = 10000) -> List[Dict[str, Any]]:
         limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
@@ -4137,76 +4181,99 @@ class DatabaseService(BaseService):
             return None
 
     def save_strategy_parameters(self, strategy_id: int, parameters: Dict[str, Any]) -> bool:
-        """
-        保存策略参数
+        """保存策略参数(全量替换,事务原子)。
 
-        Args:
-            strategy_id: 策略ID
-            parameters: 参数字典
-
-        Returns:
-            是否保存成功
+        先全量校验+预序列化再 DELETE:序列化失败不得先删旧参数;
+        数量/单值/总量设上限,超限整批拒绝保留旧值。
         """
         try:
+            if isinstance(strategy_id, bool) or not isinstance(strategy_id, int) or strategy_id <= 0:
+                logger.error(f"strategy_id须正整数拒绝存参数: {strategy_id!r}")
+                return False
             if not isinstance(parameters, dict):
                 logger.error("策略参数非dict拒绝保存")
                 return False
+            if len(parameters) > 1000:
+                logger.error(f"策略参数数量超上限1000拒绝: {len(parameters)}")
+                return False
+            import math as _math
+            _rows = []
+            _total = 0
+            for param_name, param_value in parameters.items():
+                if not isinstance(param_name, str) or not param_name.strip() or len(param_name) > 128:
+                    logger.error(f"参数名非法拒绝整批: {param_name!r}")
+                    return False
+                if isinstance(param_value, float) and not _math.isfinite(param_value):
+                    logger.error(f"参数值非有限拒绝整批: {param_name}")
+                    return False
+                if not isinstance(param_value, (type(None), bool, int, float, str, list, dict)):
+                    logger.error(f"参数值类型不支持拒绝字符串化造假: {param_name}={type(param_value).__name__}")
+                    return False
+                if isinstance(param_value, (list, dict)):
+                    json.dumps(param_value, allow_nan=False)  # 预检可序列化
+                _serialized = self._serialize_value(param_value)
+                _size = len(_serialized.encode('utf-8'))
+                if _size > 65536:
+                    logger.error(f"参数值超64KB上限拒绝整批: {param_name}={_size}")
+                    return False
+                _total += _size
+                if _total > 1_000_000:
+                    logger.error("策略参数总量超1MB上限拒绝整批")
+                    return False
+                _rows.append((strategy_id, param_name, _serialized, type(param_value).__name__))
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT 1 FROM strategies WHERE id = ?", (strategy_id,))
-                if not cursor.fetchone():
-                    logger.error(f"策略不存在拒绝存参数: {strategy_id}")
-                    return False
-                # 全量替换:已移除参数不得残留(空dict=清空)
-                cursor.execute("DELETE FROM strategy_parameters WHERE strategy_id = ?", (strategy_id,))
-                for param_name, param_value in parameters.items():
-                    param_type = type(param_value).__name__
-                    param_value_str = self._serialize_value(param_value)
-
-                    sql = """
-                    INSERT INTO strategy_parameters (strategy_id, param_name, param_value, param_type)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(strategy_id, param_name) DO UPDATE SET
-                        param_value = excluded.param_value,
-                        param_type = excluded.param_type
-                    """
-                    cursor.execute(sql, (strategy_id, param_name, param_value_str, param_type))
-
-                conn.commit()
+                try:
+                    cursor.execute("BEGIN IMMEDIATE")
+                    cursor.execute("SELECT 1 FROM strategies WHERE id = ?", (strategy_id,))
+                    if not cursor.fetchone():
+                        conn.rollback()
+                        logger.error(f"策略不存在拒绝存参数: {strategy_id}")
+                        return False
+                    cursor.execute("DELETE FROM strategy_parameters WHERE strategy_id = ?", (strategy_id,))
+                    cursor.executemany(
+                        "INSERT INTO strategy_parameters (strategy_id, param_name, param_value, param_type) VALUES (?, ?, ?, ?)",
+                        _rows)
+                    if cursor.rowcount != len(_rows):
+                        conn.rollback()
+                        logger.error(f"策略参数写入行数不符回滚: {cursor.rowcount}/{len(_rows)}")
+                        return False
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
                 logger.info(f"策略参数保存成功: strategy_id={strategy_id}, 参数数={len(parameters)}")
                 return True
-
         except Exception as e:
             logger.error(f"保存策略参数失败: {e}")
             return False
 
     def get_strategy_parameters(self, strategy_id: int) -> Dict[str, Any]:
-        """
-        获取策略参数
-
-        Args:
-            strategy_id: 策略ID
-
-        Returns:
-            参数字典
-        """
+        """获取策略参数;LIMIT 1001 探截断,超限返 None 不交付残缺参数冒充完整。"""
+        self.last_strategy_parameters_truncated = False
+        self.last_strategy_parameters_degraded = False
         try:
-            sql = "SELECT param_name, param_value, param_type FROM strategy_parameters WHERE strategy_id = ?"
-
+            if isinstance(strategy_id, bool) or not isinstance(strategy_id, int) or strategy_id <= 0:
+                raise ValueError(f'strategy_id须正整数: {strategy_id!r}')
+            sql = ("SELECT param_name, param_value, param_type FROM strategy_parameters "
+                   "WHERE strategy_id = ? ORDER BY param_name LIMIT 1001")
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
                 cursor.execute(sql, (strategy_id,))
                 results = cursor.fetchall()
-
+            if len(results) > 1000:
+                self.last_strategy_parameters_truncated = True
+                self.last_strategy_parameters_degraded = True
+                logger.error(f"策略参数超1000上限截断拒绝交付残缺集: strategy_id={strategy_id}")
+                return None
             parameters = {}
             for result in results:
                 param_name, param_value_str, param_type = result
                 parameters[param_name] = self._deserialize_value(param_value_str, param_type)
-
             return parameters
-
         except Exception as e:
             logger.error(f"获取策略参数失败: {e}")
+            self.last_strategy_parameters_degraded = True
             return None  # 失败与真无参数区分,调用方不得以默认参数冒充
 
     def delete_strategy_parameters(self, strategy_id: int, param_names: Optional[List[str]] = None) -> bool:
@@ -4452,49 +4519,75 @@ class DatabaseService(BaseService):
             return -1  # 故障与导入0个区分
 
     def export_strategies(self, strategy_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
-        """
-        导出策略数据
+        """导出策略数据。
 
-        Args:
-            strategy_ids: 策略ID列表，None表示导出所有策略
-
-        Returns:
-            策略数据列表
+        []=空导出(不扩大为全量);只有 None=全量;LIMIT 1001 探截断并
+        以 last_export_strategies_truncated/degraded 披露;参数读取失败
+        (None)标 degraded,不以空参数假成功。
         """
+        self.last_export_strategies_truncated = False
+        self.last_export_strategies_degraded = False
+        self.last_export_strategies_missing_ids = []
+        self.last_export_strategies_error = None
         try:
+            if strategy_ids is not None:
+                if isinstance(strategy_ids, (str, bytes)) or not isinstance(strategy_ids, (list, tuple)):
+                    raise ValueError('strategy_ids须列表或None')
+                if len(strategy_ids) == 0:
+                    return []
+                if len(strategy_ids) > 1000:
+                    raise ValueError('strategy_ids须<=1000列表')
+                for _sid in strategy_ids:
+                    if isinstance(_sid, bool) or not isinstance(_sid, int) or _sid <= 0:
+                        raise ValueError(f'strategy_id须正整数: {_sid!r}')
+                strategy_ids = list(dict.fromkeys(strategy_ids))  # 去重保序
             sql = """SELECT id, name, strategy_type, version, author, description,
                            category, created_at, updated_at, is_active, metadata, class_path
                     FROM strategies WHERE 1=1"""
             params = []
-
-            if strategy_ids is not None and (isinstance(strategy_ids,(str,bytes)) or not isinstance(strategy_ids,(list,tuple)) or len(strategy_ids)>1000):
-                raise ValueError('strategy_ids须<=1000列表')
             if strategy_ids:
                 placeholders = ','.join(['?' for _ in strategy_ids])
                 sql += f" AND id IN ({placeholders})"
                 params.extend(strategy_ids)
-
-            sql += " LIMIT 1000"
+            sql += " ORDER BY id LIMIT 1001"
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
                 cursor.execute(sql, params)
                 results = cursor.fetchall()
+            if len(results) > 1000:
+                self.last_export_strategies_truncated = True
+                self.last_export_strategies_degraded = True
+                results = results[:1000]
+                logger.warning("策略导出超1000截断,已标truncated/degraded")
             strategies = []
             for result in results:
                 result_dict = dict(result)
+                _params = self.get_strategy_parameters(result_dict['id'])
+                _deg = _params is None
+                if _deg:
+                    self.last_export_strategies_degraded = True
                 strategies.append({
                     'id': result_dict['id'],'name': result_dict['name'],'strategy_type': result_dict['strategy_type'],
                     'version': result_dict['version'],'author': result_dict['author'],'description': result_dict['description'],
                     'category': result_dict['category'],'created_at': result_dict['created_at'],'updated_at': result_dict['updated_at'],
                     'is_active': result_dict['is_active'],'metadata': self._safe_json_parse(result_dict['metadata']),
-                    'class_path': result_dict['class_path'],'parameters': self.get_strategy_parameters(result_dict['id'])})
-
+                    'class_path': result_dict['class_path'],'parameters': _params,
+                    'degraded': _deg,
+                    **({'parameters_error': 'parameters_unavailable'} if _deg else {})})
+            if strategy_ids:
+                _got = {st['id'] for st in strategies}
+                _missing = [i for i in strategy_ids if i not in _got]
+                if _missing:
+                    self.last_export_strategies_missing_ids = _missing
+                    self.last_export_strategies_degraded = True
+                _order = {sid: idx for idx, sid in enumerate(strategy_ids)}
+                strategies.sort(key=lambda st: _order.get(st['id'], len(_order)))
             logger.info(f"策略导出成功: {len(strategies)}个策略")
             return strategies
-
         except Exception as e:
             logger.error(f"导出策略失败: {e}")
             self.last_export_strategies_error = str(e)
+            self.last_export_strategies_degraded = True
             return None  # 故障与导出0个区分
 
     def cleanup_old_data(self, days: int = 30) -> int:
@@ -4508,6 +4601,11 @@ class DatabaseService(BaseService):
             清理的记录数
         """
         try:
+            if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 3650):
+                # 负数/0/True 会把 cutoff 推到未来大面积删除,非法拒绝不删
+                self.last_cleanup_error = f'days须整数[1,3650]: {days!r}'
+                logger.error(f"清理旧数据拒绝非法days: {days!r}")
+                return -1
             # 与 strategy_database.cleanup_old_data 同口径(迭代109):
             # 新行本地naive带T,存量UTC空格格式,分段cutoff;孤儿信号回收
             from datetime import timezone as _tz

@@ -833,10 +833,15 @@ class TradingEngine:
         Returns:
             交易信号列表
         """
+        # None=全部;空/空白/非字符串 symbol 拒绝,不得扩大为全部信号
+        if symbol is not None and (not isinstance(symbol, str)
+                                   or not symbol.strip()):
+            logger.warning(f"get_signals symbol无效拒绝扩大作用域: {symbol!r}")
+            return []
         signals = self.signals
 
-        if symbol:
-            signals = [s for s in signals if s.symbol == symbol]
+        if symbol is not None:
+            signals = [s for s in signals if s.symbol == symbol.strip()]
 
         # 按时间倒序排列
         signals = sorted(signals, key=lambda x: x.timestamp, reverse=True)

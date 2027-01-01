@@ -37,6 +37,17 @@ def _validate_enhanced_params(p):
         raise ValueError("rsi_buy_threshold 须<rsi_sell_threshold")
     if not isinstance(p.get('ml_features',[]),(list,tuple)):
         raise ValueError("ml_features 须为列表")
+    _mf = p.get('ml_features', [])
+    if len(_mf) > 256 or any(not isinstance(_x, str) or not _x.strip()
+                              for _x in _mf) \
+            or len(set(_mf)) != len(_mf):
+        raise ValueError("ml_features 须唯一非空字符串列表(<=256)")
+    from core.bool_parsing import is_valid_bool_value as _ivb_ep
+    if 'enable_ml' in p and not _ivb_ep(p['enable_ml']):
+        raise ValueError(f"enable_ml须合法bool拒绝歧义值: {p['enable_ml']!r}")
+    _mp = p.get('ml_model_path')
+    if _mp is not None and (not isinstance(_mp, str) or not _mp.strip()):
+        raise ValueError(f"ml_model_path须非空字符串或None: {_mp!r}")
 from core.services.enhanced_indicator_service import EnhancedIndicatorService
 from loguru import logger
 
@@ -116,6 +127,10 @@ class EnhancedSignal(BaseSignal):
         }
         
         if params and 'enable_ml' in params:
+            from core.bool_parsing import is_valid_bool_value as _ivb_init
+            if not _ivb_init(params['enable_ml']):
+                raise ValueError(
+                    f"enable_ml须合法bool拒绝歧义值: {params['enable_ml']!r}")
             params = dict(params); params['enable_ml'] = strict_bool(params['enable_ml'])
         if params:
             unknown = set(params) - set(default_params)
@@ -160,6 +175,9 @@ class EnhancedSignal(BaseSignal):
         if name not in self._ALLOWED_PARAMS:
             raise ValueError(f"EnhancedSignal 未知参数: {name}")
         if name=='enable_ml':
+            from core.bool_parsing import is_valid_bool_value as _ivb_sp
+            if not _ivb_sp(value):
+                raise ValueError(f"enable_ml须合法bool拒绝歧义值: {value!r}")
             value=strict_bool(value)
         _merged=dict(getattr(self,'_params',{}) or {})
         # 初始化阶段参数未齐时只校验已知键的单值域,齐后全量校验
@@ -382,7 +400,13 @@ class EnhancedSignal(BaseSignal):
         # market regime 当根计算 (close vs ma_slow), 实时/批量一致
         rel = ((close - ma_slow) / ma_slow).values
         ts = self.get_param("trend_strength", 0.02)
-        mult = np.where(rel > ts, 1.2, np.where(rel < -ts, 0.8, 1.0))
+        # regime 乘数方向对齐:顺势信号放大、逆势信号抑制。
+        # 此前 bullish 无条件1.2放大卖出信号,bearish 0.8抑制卖出
+        mult = np.ones(n, dtype=np.float64)
+        _bull = rel > ts
+        _bear = rel < -ts
+        mult[_bull] = np.where(base[_bull] >= 0, 1.2, 0.8)
+        mult[_bear] = np.where(base[_bear] <= 0, 1.2, 0.8)
         mult = np.where(np.isnan(rel), 1.0, mult)
         ml_w = float(self.get_param("ml_weight", 0.2))
         final = base * (1 - ml_w) * mult
@@ -393,6 +417,30 @@ class EnhancedSignal(BaseSignal):
         self._last_regime = ("bullish" if rel[-1] > ts else
                              "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "unknown"
         return final
+
+    @staticmethod
+    def _last_bar_timestamp(data):
+        """已校验时间轴末值:DatetimeIndex 或日期列解析末值;
+        无时间轴/轴冲突/不可解析返回 None,不得用 RangeIndex 冒充。"""
+        try:
+            if data is None or len(data) == 0:
+                return None
+            _axes = []
+            if isinstance(data.index, pd.DatetimeIndex):
+                if data.index.isna().any():
+                    return None
+                _axes.append(pd.Series(data.index))
+            for _dc in ('timestamp', 'datetime', 'date', 'trade_date'):
+                if _dc in data.columns:
+                    _ax = _parse_axis(data, _dc)
+                    if _ax.isna().any():
+                        return None
+                    _axes.append(_ax)
+            if not _axes or _axes_conflict(_axes):
+                return None
+            return pd.Timestamp(_axes[0].iloc[-1])
+        except Exception:
+            return None
 
     def _calculate(self, data: pd.DataFrame, record=None) -> float:
         if data is None or data.empty:
@@ -406,7 +454,7 @@ class EnhancedSignal(BaseSignal):
             self.degraded = True; self.partial = True
             if not getattr(self, 'last_error', None):
                 self.last_error = f"volatility_unassessed:{getattr(self, 'last_volatility_error', None)}"
-        timestamp = data.index[-1]
+        timestamp = self._last_bar_timestamp(data)
         thr = float(self.get_param("min_signal_strength", 0.4))
         # 状态跃迁才记录; 回到中性重置 last_signal (旧版不重置, 一次买入后
         # 同方向信号被永久吞掉直到反向信号出现)
@@ -523,14 +571,14 @@ class EnhancedSignal(BaseSignal):
             self.degraded = True; self.last_error = _err
             return {"signal": 0.0, "degraded": True, "last_error": _err,
                     "volatility": None, "info": {"current_signal": 0.0,
-                    "timestamp": data.index[-1], "data_points": len(data),
+                    "timestamp": self._last_bar_timestamp(data), "data_points": len(data),
                     "market_regime": "unknown", "symbol": symbol,
                     "min_signal_strength": self.get_param("min_signal_strength")}}
         if not self._close_guard(data):
             self.degraded = True; self.last_error = 'non_finite_or_nonpositive_close'
             return {"signal": 0.0, "degraded": True, "last_error": self.last_error,
                     "volatility": None, "info": {"current_signal": 0.0,
-                    "timestamp": data.index[-1], "data_points": len(data),
+                    "timestamp": self._last_bar_timestamp(data), "data_points": len(data),
                     "market_regime": "unknown",
                     "min_signal_strength": self.get_param("min_signal_strength")}}
         import math as _m
@@ -538,7 +586,7 @@ class EnhancedSignal(BaseSignal):
         if isinstance(_thr,bool) or not isinstance(_thr,(int,float)) or not _m.isfinite(_thr) or not (0<_thr<=1):
             self.degraded=True; self.last_error='invalid_threshold'
             return {"signal": 0.0, "degraded": True, "last_error": self.last_error,
-                    "volatility": None, "info": {"current_signal":0.0,"timestamp":data.index[-1],
+                    "volatility": None, "info": {"current_signal":0.0,"timestamp":self._last_bar_timestamp(data),
                     "data_points":len(data),"market_regime":"unknown","min_signal_strength":_thr}}
         value = self._calculate(data)
         self._refresh_ml_degraded()
@@ -550,7 +598,7 @@ class EnhancedSignal(BaseSignal):
                 "partial": bool(getattr(self, 'partial', False)),
                 "last_error": getattr(self, 'last_error', None),
                 "volatility": self.volatility,
-                "info": {"current_signal": value, "timestamp": data.index[-1],
+                "info": {"current_signal": value, "timestamp": self._last_bar_timestamp(data),
                          "data_points": len(data), "market_regime": self.market_regime,
                          "min_signal_strength": self.get_param("min_signal_strength")}}
 
@@ -558,6 +606,8 @@ class EnhancedSignal(BaseSignal):
         """批量信号序列, 与逐根 _calculate(data.iloc[:i+1]) 末值等价 (ML 除外:
         ML 只对最后一根预测, 历史根不回填)。"""
         if data is None or data.empty:
+            self.degraded = True; self.partial = True
+            self.last_error = 'insufficient_data'
             return np.array([], dtype=np.float64)
         _sym, _err = self._entry_guard(data, symbol)
         if _err is not None:
@@ -678,18 +728,35 @@ class EnhancedSignal(BaseSignal):
         return out
 
     def update_params(self, **params):
+        # 整批先校验后应用原子:任一参数非法(含 enable_ml='maybe'/
+        # object())整批拒绝,已校验参数不先行落盘
         unknown = set(params) - self._ALLOWED_PARAMS
         if unknown:
             raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
         import math as _m
-        _merged=dict(self._params); _merged.update(params); _validate_enhanced_params(_merged)
+        from core.bool_parsing import is_valid_bool_value as _ivb_up
+        _prepared = {}
         for key, value in params.items():
-            if isinstance(value,bool) and not isinstance(self._params.get(key),bool):
+            if key == 'enable_ml':
+                if not _ivb_up(value):
+                    raise ValueError(
+                        f"enable_ml须合法bool拒绝歧义值: {value!r}")
+                _prepared[key] = strict_bool(value)
+                continue
+            if isinstance(value, bool) \
+                    and not isinstance(self._params.get(key), bool):
                 raise ValueError(f"EnhancedSignal 参数类型非法: {key}")
-            if isinstance(value,(int,float)) and not _m.isfinite(value):
+            if isinstance(value, (int, float)) and not _m.isfinite(value):
                 raise ValueError(f"EnhancedSignal 参数非有限: {key}={value!r}")
-        for key, value in params.items():
-            self._params[key] = strict_bool(value) if key == 'enable_ml' else __import__('copy').deepcopy(value)
+            _prepared[key] = __import__('copy').deepcopy(value)
+        _merged = dict(self._params); _merged.update(_prepared)
+        _validate_enhanced_params(_merged)
+        _old_params = self._params
+        try:
+            self._params = _merged
+        except Exception:
+            self._params = _old_params
+            raise
         if "ml_model_path" in params or "enable_ml" in params:
             if strict_bool(self._params.get('enable_ml')):
                 self._load_ml_model()

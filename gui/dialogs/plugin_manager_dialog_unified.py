@@ -1207,8 +1207,9 @@ class PluginManagerDialogUnified(BaseDialog):
                 QApplication.processEvents()
 
                 try:
-                    if not self.plugin_manager.enable_plugin(plugin_name):
-                        raise RuntimeError('插件管理器启用失败')
+                    from core.bool_parsing import receipt_ok as _rok_pm
+                    if not _rok_pm(self.plugin_manager.enable_plugin(plugin_name)):
+                        raise RuntimeError('插件管理器启用回执非成功')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         if self.db_service.update_plugin_status(
@@ -1258,8 +1259,9 @@ class PluginManagerDialogUnified(BaseDialog):
                 QApplication.processEvents()
 
                 try:
-                    if not self.plugin_manager.disable_plugin(plugin_name):
-                        raise RuntimeError('插件管理器禁用失败')
+                    from core.bool_parsing import receipt_ok as _rok_pm
+                    if not _rok_pm(self.plugin_manager.disable_plugin(plugin_name)):
+                        raise RuntimeError('插件管理器禁用回执非成功')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         if self.db_service.update_plugin_status(
@@ -1354,11 +1356,12 @@ class PluginManagerDialogUnified(BaseDialog):
 
             if hasattr(adapter, 'health_check'):
                 health_result = adapter.health_check()
-                if hasattr(health_result, 'is_healthy') and health_result.is_healthy:
+                from core.bool_parsing import strict_bool as _strict_bool
+                if _strict_bool(getattr(health_result, 'is_healthy', False)):
                     is_connected = True
                     status_text = "\u6d3b\u8dc3"
                 else:
-                    status_text = getattr(health_result, 'error_message', "\u5065\u5eb7\u68c0\u67e5\u5931\u8d25")
+                    status_text = getattr(health_result, 'error_message', None) or "\u5065\u5eb7\u68c0\u67e5\u5931\u8d25"
 
             # 插件名称
             self.data_source_table.setItem(row, 0, QTableWidgetItem(name))
@@ -1378,12 +1381,21 @@ class PluginManagerDialogUnified(BaseDialog):
 
             # 健康分数
             health_score = "未实测"  # 连接状态不等于健康分,不编造0.85/0.10
-            if hasattr(adapter, 'health_score'):
-                health_score = f"{adapter.health_score:.2f}"
+            _hs = getattr(adapter, 'health_score', None)
+            import math as _math_hs
+            if isinstance(_hs, (int, float)) and not isinstance(_hs, bool) \
+                    and _math_hs.isfinite(float(_hs)):
+                health_score = f"{float(_hs):.2f}"
             self.data_source_table.setItem(row, 3, QTableWidgetItem(health_score))
 
             # 优先级
-            self.data_source_table.setItem(row, 4, QTableWidgetItem(str(row + 1)))
+            # 优先级:无真实配置值显未配置,不用row+1编造
+            _prio = getattr(adapter, 'priority', None)
+            if _prio is None and plugin_info is not None:
+                _prio = getattr(plugin_info, 'priority', None)
+            _prio_text = str(_prio) if (isinstance(_prio, int)
+                                        and not isinstance(_prio, bool)) else "未配置"
+            self.data_source_table.setItem(row, 4, QTableWidgetItem(_prio_text))
 
             # 操作按钮
             btn_widget = QWidget()
@@ -1416,7 +1428,8 @@ class PluginManagerDialogUnified(BaseDialog):
                     adapter = ds_plugins[source_id]
                     if hasattr(adapter, 'health_check'):
                         result = adapter.health_check()
-                        if hasattr(result, 'is_healthy') and result.is_healthy:
+                        from core.bool_parsing import strict_bool as _strict_bool2
+                        if _strict_bool2(getattr(result, 'is_healthy', False)):
                             QMessageBox.information(self, "\u6d4b\u8bd5\u6210\u529f", f"\u6570\u636e\u6e90 {source_id} \u8fde\u63a5\u6b63\u5e38")
                         else:
                             QMessageBox.warning(self, "\u6d4b\u8bd5\u5931\u8d25", f"\u6570\u636e\u6e90 {source_id} \u8fde\u63a5\u5f02\u5e38:\n{getattr(result, 'error_message', '')}")

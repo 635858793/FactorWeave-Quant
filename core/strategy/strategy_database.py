@@ -23,8 +23,26 @@ from .base_strategy import BaseStrategy, StrategySignal, StrategyParameter
 ALLOWED_CLASS_PREFIXES=('core.strategy.','strategies.','plugins.strategies.')
 def is_allowed_class_path(class_path):
     return bool(class_path) and '.' in class_path and class_path.startswith(ALLOWED_CLASS_PREFIXES)
+def _strict_json_loads(text):
+    """拒 NaN/Infinity 常量与溢出浮点(1e999),不把非有限 metadata 洗进导出。"""
+    import math as _m
+    def _bad_const(_c):
+        raise ValueError(f'非严格JSON常量拒绝: {_c}')
+    def _finite_float(_x):
+        _v = float(_x)
+        if not _m.isfinite(_v):
+            raise ValueError(f'非有限浮点拒绝: {_x}')
+        return _v
+    return json.loads(text, parse_constant=_bad_const,
+                      parse_float=_finite_float)
+
+
 class StrategyDatabaseManager:
     """策略数据库管理器 - 统一接入DatabaseService"""
+
+    # 导出总参数行预算:单策略10001行x5000策略无总量上限会物化数千万行
+    _EXPORT_MAX_PARAMETER_ROWS = 100000
+    _EXPORT_MAX_STRATEGIES = 5000
 
     def __init__(self, database_service):
         """
@@ -147,7 +165,7 @@ class StrategyDatabaseManager:
                 conn.row_factory = sqlite3.Row
                 try:
                     yield conn
-                    if auto_commit:
+                    if strict_bool(auto_commit):  # "false" 不得提交
                         conn.commit()
                 except Exception as e:
                     conn.rollback()
@@ -207,7 +225,7 @@ class StrategyDatabaseManager:
                         UPDATE strategies SET
                             strategy_type = ?, version = ?, author = ?, description = ?,
                             category = ?, updated_at = CURRENT_TIMESTAMP, metadata = ?, class_path = ?
-                        WHERE id = ?
+                        WHERE id = ? AND is_active = 1
                     ''', (
                         metadata.get('strategy_type', 'CUSTOM'),
                         metadata.get('version', '1.0.0'),
@@ -218,6 +236,9 @@ class StrategyDatabaseManager:
                         class_path,
                         strategy_id
                     ))
+                    if cursor.rowcount != 1:
+                        raise ValueError(
+                            f"策略并发禁用/不存在,注册CAS拒绝: {strategy_name}")
                     self.logger.info(
                         f"更新策略: {strategy_name} (ID: {strategy_id})")
                 else:
@@ -276,17 +297,23 @@ class StrategyDatabaseManager:
 
                 if row:
                     strategy_info = dict(row)
-                    strategy_info['metadata'] = json.loads(
+                    strategy_info['metadata'] = _strict_json_loads(
                         strategy_info['metadata'])
 
-                    # 获取参数信息
+                    # 获取参数信息:多取1行探截断,超上限必须披露
+                    # parameters_truncated,不得静默少参数冒充完整
                     cursor.execute('''
                         SELECT param_name, param_value, param_type, description, min_value, max_value
-                        FROM strategy_parameters WHERE strategy_id = ? LIMIT 10001
+                        FROM strategy_parameters WHERE strategy_id = ?
+                        ORDER BY param_name LIMIT 10002
                     ''', (strategy_info['id'],))
+                    _param_rows = cursor.fetchall()
+                    _params_truncated = len(_param_rows) > 10001
+                    if _params_truncated:
+                        _param_rows = _param_rows[:10001]
 
                     parameters = {}
-                    for param_row in cursor.fetchall():
+                    for param_row in _param_rows:
                         param_dict = dict(param_row)
                         param_name = param_dict['param_name']
                         parameters[param_name] = {
@@ -298,6 +325,12 @@ class StrategyDatabaseManager:
                         }
 
                     strategy_info['parameters'] = parameters
+                    strategy_info['parameters_truncated'] = _params_truncated
+                    if _params_truncated:
+                        strategy_info['parameters_limit'] = 10001
+                        self.last_parameters_truncated = True
+                    else:
+                        self.last_parameters_truncated = False
                     self.last_get_strategy_error = None
                     return strategy_info
 
@@ -347,7 +380,7 @@ class StrategyDatabaseManager:
                 for row in _rows[:_lim]:
                     strategy_info = dict(row)
                     try:
-                        strategy_info['metadata'] = json.loads(
+                        strategy_info['metadata'] = _strict_json_loads(
                             strategy_info['metadata']) if strategy_info.get('metadata') else {}
                     except Exception:
                         # 一行坏JSON不毒化整批:保留行并标记
@@ -387,6 +420,13 @@ class StrategyDatabaseManager:
                     raise ValueError("空参数集拒绝整表替换删光参数")
 
                 strategy_id = row['id']
+
+                # 跨进程CAS:写入带 is_active=1 条件,禁用并发发生则整批拒绝
+                cursor.execute(
+                    'UPDATE strategies SET updated_at = CURRENT_TIMESTAMP '
+                    'WHERE id = ? AND is_active = 1', (strategy_id,))
+                if cursor.rowcount != 1:
+                    raise ValueError(f"已禁用策略拒绝改参数(CAS): {strategy_name}")
 
                 # 删除现有参数
                 cursor.execute(
@@ -440,12 +480,23 @@ class StrategyDatabaseManager:
         success = strict_bool(success)
         if isinstance(execution_time,bool) or not isinstance(execution_time,(int,float)) or not _m.isfinite(execution_time) or execution_time<0:
             raise ValueError('execution_time非法')
+        if signals is None:
+            signals = []
+        if not isinstance(signals, (list, tuple)):
+            raise ValueError('signals须列表')
+        signals = list(signals)
+        if len(signals) > 100000:
+            raise ValueError(f'signals超100000上限拒绝落盘: {len(signals)}')
         from datetime import datetime as _dt, timedelta as _td
-        for _s in signals or []:
-            for _f in ('price','confidence'):
-                _v=getattr(_s,_f,None)
-                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
-                    raise ValueError(f'信号{_f}非有限拒绝落盘')
+        for _s in signals:
+            _price = getattr(_s, 'price', None)
+            if isinstance(_price, bool) or not isinstance(_price, (int, float)) \
+                    or not _m.isfinite(_price) or _price <= 0:
+                raise ValueError(f'信号price须有限正数拒绝落盘: {_price!r}')
+            _conf = getattr(_s, 'confidence', None)
+            if isinstance(_conf, bool) or not isinstance(_conf, (int, float)) \
+                    or not _m.isfinite(_conf) or not (0 <= _conf <= 1):
+                raise ValueError(f'信号confidence须[0,1]拒绝落盘: {_conf!r}')
             _ts=getattr(_s,'timestamp',None)
             if _ts is not None and _ts > _dt.now(_ts.tzinfo)+_td(seconds=60):
                 raise ValueError('信号timestamp在未来拒绝落盘')
@@ -460,6 +511,12 @@ class StrategyDatabaseManager:
                 if not strict_bool(row['is_active']):
                     raise ValueError(f"已禁用策略拒绝保存执行结果: {strategy_name}")
                 strategy_id = row['id']
+                # 跨进程CAS:写入带 is_active=1 条件,禁用并发发生则拒绝
+                cursor.execute(
+                    'UPDATE strategies SET updated_at = CURRENT_TIMESTAMP '
+                    'WHERE id = ? AND is_active = 1', (strategy_id,))
+                if cursor.rowcount != 1:
+                    raise ValueError(f"已禁用策略拒绝保存执行结果(CAS): {strategy_name}")
                 # 插入执行记录
                 cursor.execute('''
                     INSERT INTO strategy_executions
@@ -478,10 +535,10 @@ class StrategyDatabaseManager:
 
                 execution_id = cursor.lastrowid
 
-                # 插入信号记录
-                if signals:
+                # 插入信号记录(分批,上限100000已在落盘门校验)
+                for _off in range(0, len(signals), 1000):
                     signal_data = []
-                    for signal in signals:
+                    for signal in signals[_off:_off + 1000]:
                         signal_data.append((
                             execution_id,
                             signal.timestamp.isoformat(),
@@ -494,9 +551,8 @@ class StrategyDatabaseManager:
                             json.dumps(signal.metadata if hasattr(
                                 signal, 'metadata') else {}, allow_nan=False)
                         ))
-
                     cursor.executemany('''
-                        INSERT INTO strategy_signals 
+                        INSERT INTO strategy_signals
                         (execution_id, timestamp, signal_type, price, confidence, reason, stop_loss, take_profit, metadata)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''', signal_data)
@@ -569,11 +625,24 @@ class StrategyDatabaseManager:
                     vals=(strategy_data.get('strategy_type','CUSTOM'),strategy_data.get('version','1.0.0'),
                           strategy_data.get('author',''),strategy_data.get('description',''),
                           strategy_data.get('category',''),json.dumps(strategy_data.get('metadata',{}), allow_nan=False),class_path)
-                    if row and not strict_bool(row['is_active'] if hasattr(row,'keys') else row[1]):
+                    _cur_active = strict_bool(row['is_active'] if hasattr(row,'keys') else row[1]) if row else None
+                    _explicit_active = 'is_active' in strategy_data
+                    if _explicit_active:
+                        from core.bool_parsing import is_valid_bool_value as _ivb_sd
+                        if not _ivb_sd(strategy_data.get('is_active')):
+                            raise ValueError(f"is_active非法拒绝导入: {strategy_data.get('is_active')!r}")
+                    if row and not _cur_active and not _explicit_active:
                         raise ValueError('已禁用策略拒绝导入改写')
                     if row:
                         sid=row['id'] if hasattr(row,'keys') else row[0]
-                        cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",vals+(sid,))  # 导入不复活已禁用
+                        if _explicit_active:
+                            # 显式迁移:可禁用已启用/启用已禁用,CAS 核当前态+rowcount
+                            _target = 1 if strict_bool(strategy_data.get('is_active')) else 0
+                            cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,is_active=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_active=?",vals+(_target,sid,1 if _cur_active else 0))
+                        else:
+                            cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_active=1",vals+(sid,))  # 无显式字段导入不复活已禁用/不禁用
+                        if cur.rowcount != 1:
+                            raise ValueError('策略导入状态迁移CAS失败(rowcount!=1)')
                     else:
                         cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path,is_active) VALUES (?,?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals+(1 if strict_bool(strategy_data.get('is_active', False)) else 0,))
                         sid=cur.lastrowid
@@ -606,6 +675,10 @@ class StrategyDatabaseManager:
         Returns:
             策略数据列表
         """
+        self.last_export_truncated = False
+        self.last_parameters_truncated = False
+        self.last_export_error = None
+        self.last_export_missing = []
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -639,36 +712,97 @@ class StrategyDatabaseManager:
                     if len(strategies) > 5000:
                         self.last_export_error = '策略数超5000导出上限,请分批指定strategy_names'
                         return None
+                if len(strategies) > self._EXPORT_MAX_STRATEGIES:
+                    self.last_export_error = (
+                        f'export_strategies_exceeded:{len(strategies)}>'
+                        f'{self._EXPORT_MAX_STRATEGIES},请分批指定strategy_names')
+                    return None
+                # 总参数行预算预检:超限整体拒绝(last_export_error披露),
+                # 不截断成部分导出冒充全量
+                _budget = self._EXPORT_MAX_PARAMETER_ROWS
+                _ids = [dict(_r).get('id') for _r in strategies]
+                _total_param_rows = 0
+                for _i in range(0, len(_ids), 500):
+                    _chunk_ids = _ids[_i:_i + 500]
+                    _ph = ','.join(['?' for _ in _chunk_ids])
+                    cursor.execute(
+                        f'SELECT COUNT(*) FROM strategy_parameters '
+                        f'WHERE strategy_id IN ({_ph})', _chunk_ids)
+                    _total_param_rows += int(cursor.fetchone()[0])
+                    if _total_param_rows > _budget:
+                        self.last_export_error = (
+                            f'export_parameter_rows_exceeded:'
+                            f'{_total_param_rows}>{_budget},请分批导出')
+                        self.last_export_truncated = True
+                        return None
                 exported_data = []
-
+                self.last_export_missing = []
+                if strategy_names:
+                    _found = {dict(_r).get('name') for _r in strategies}
+                    self.last_export_missing = [_n for _n in strategy_names
+                                                if _n not in _found]
+                    if self.last_export_missing:
+                        # 部分缺失披露,不静默少导出报全量成功
+                        self.last_export_error = (
+                            f"missing_strategies:{self.last_export_missing}")
+                        self.logger.warning(
+                            f"导出缺失策略: {self.last_export_missing}")
+                _fetched_param_rows = 0
                 for strategy in strategies:
                     strategy_data = dict(strategy)
 
-                    # 获取参数
+                    # 获取参数:多取1行探截断(LIMIT 10002),超限披露不静默少参数
                     cursor.execute('''
                         SELECT param_name, param_value, param_type, description, min_value, max_value
                         FROM strategy_parameters WHERE strategy_id = ?
+                        ORDER BY param_name LIMIT 10002
                     ''', (strategy['id'],))
                     parameters = cursor.fetchall()
+                    _fetched_param_rows += len(parameters)
+                    if _fetched_param_rows > _budget + len(strategies):
+                        # 预检后并发新增突破预算:整体拒绝不部分导出
+                        self.last_export_error = (
+                            f'export_parameter_rows_exceeded:'
+                            f'{_fetched_param_rows}>{_budget},请分批导出')
+                        self.last_export_truncated = True
+                        return None
+                    _exp_params_truncated = len(parameters) > 10001
+                    if _exp_params_truncated:
+                        parameters = parameters[:10001]
 
-                    strategy_data['parameters'] = {
-                        param['param_name']: {
+                    _params, _dup_params = {}, []
+                    for param in parameters:
+                        if param['param_name'] in _params:
+                            _dup_params.append(param['param_name'])
+                            continue  # 冲突保留首行并披露,不静默覆盖
+                        _params[param['param_name']] = {
                             'value': self._deserialize_value(param['param_value'], param['param_type']),
                             'type': param['param_type'],
                             'description': param['description'],
                             'min_value': self._deserialize_value(param['min_value'], param['param_type']) if param['min_value'] else None,
                             'max_value': self._deserialize_value(param['max_value'], param['param_type']) if param['max_value'] else None
                         }
-                        for param in parameters
-                    }
+                    strategy_data['parameters'] = _params
+                    if _exp_params_truncated:
+                        strategy_data['parameters_truncated'] = True
+                        strategy_data['parameters_limit'] = 10001
+                        self.last_export_truncated = True
+                        self.last_parameters_truncated = True
+                        self.last_export_error = (
+                            f"parameters_truncated:{strategy_data.get('name')}")
+                    if _dup_params:
+                        strategy_data['parameters_error'] = (
+                            f'duplicate_param_rows:{sorted(set(_dup_params))}')
+                        self.last_export_error = strategy_data['parameters_error']
 
                     # 解析元数据
                     try:
-                        strategy_data['metadata'] = json.loads(
+                        strategy_data['metadata'] = _strict_json_loads(
                             strategy_data['metadata'])
-                    except (json.JSONDecodeError, TypeError) as _me:
+                    except (json.JSONDecodeError, TypeError, ValueError) as _me:
                         strategy_data['metadata'] = {}
                         strategy_data['metadata_error'] = str(_me)
+                        self.last_export_error = f"metadata_error:{strategy_data.get('name')}:{_me}"
 
                     exported_data.append(strategy_data)
 
@@ -699,6 +833,18 @@ class StrategyDatabaseManager:
                 return False
 
             strategy_info = strategy_data[0]
+            if (getattr(self, 'last_export_missing', None)
+                    or getattr(self, 'last_export_truncated', False)
+                    or getattr(self, 'last_parameters_truncated', False)
+                    or strategy_info.get('metadata_error')
+                    or strategy_info.get('parameters_error')
+                    or strategy_info.get('parameters_truncated')
+                    or getattr(self, 'last_export_error', None)):
+                self.logger.error(
+                    f"策略导出不完整拒绝报成功: {strategy_name} "
+                    f"missing={getattr(self,'last_export_missing',None)} "
+                    f"error={getattr(self,'last_export_error',None)}")
+                return False
 
             if not output_path:
                 self.last_export_error = 'output_path_required'
@@ -707,10 +853,23 @@ class StrategyDatabaseManager:
                 # 保存到文件
                 output_file = Path(output_path)
                 output_file.parent.mkdir(parents=True, exist_ok=True)
-
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    json.dump(strategy_info, f, ensure_ascii=False,
-                              indent=2, default=str)
+                # 先 allow_nan=False 序列化(metadata/参数 NaN 在此失败),
+                # 再同目录 tmp+replace 原子落盘
+                _text = json.dumps(strategy_info, ensure_ascii=False,
+                                   indent=2, default=str, allow_nan=False)
+                import os as _os, tempfile as _tf
+                _fd, _tmp = _tf.mkstemp(dir=str(output_file.parent),
+                                        prefix='.tmp_export_', suffix='.tmp')
+                try:
+                    with _os.fdopen(_fd, 'w', encoding='utf-8') as f:
+                        f.write(_text)
+                    _os.replace(_tmp, output_file)
+                except Exception:
+                    try:
+                        _os.unlink(_tmp)
+                    except OSError:
+                        pass
+                    raise
 
                 self.logger.info(f"策略已导出到文件: {output_path}")
 
@@ -816,7 +975,7 @@ class StrategyDatabaseManager:
             return None
 
         try:
-            value = json.loads(value_str)
+            value = _strict_json_loads(value_str)
 
             # 类型转换
             if param_type == 'int':

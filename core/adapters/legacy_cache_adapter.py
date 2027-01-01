@@ -16,6 +16,20 @@ from loguru import logger
 from core.services.cache_service import CacheService
 
 
+def _ttl_delta(ttl, default=None):
+    """ttl 语义:None=默认(default,None表示永不过期由CacheService决定);
+    0=立即过期(返回0哨兵,调用方删键不存);负数/bool/非有限拒绝。"""
+    import math as _math
+    if ttl is None:
+        return timedelta(seconds=default) if default is not None else None
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
+            or not _math.isfinite(ttl) or ttl < 0:
+        raise ValueError(f"ttl非法(须>=0秒): {ttl!r}")
+    if ttl == 0:
+        return 0
+    return timedelta(seconds=float(ttl))
+
+
 class LegacyCacheAdapter(ABC):
     """
     遗留缓存适配器基类
@@ -112,13 +126,6 @@ class SmartDataCacheAdapter(LegacyCacheAdapter):
                 self._stats['hits'] += 1
             else:
                 self._stats['misses'] += 1
-                # 条目已过期/淘汰:分组表摘除幽灵键防长跑无界
-                for _g in list(self._strategy_groups):
-                    if key in self._strategy_groups[_g]:
-                        self._strategy_groups[_g].remove(key)
-                    if not self._strategy_groups[_g]:
-                        del self._strategy_groups[_g]
-            
             return value
 
     def put(self, key: str, data: Any, ttl: Optional[int] = None):
@@ -131,15 +138,20 @@ class SmartDataCacheAdapter(LegacyCacheAdapter):
             ttl: 过期时间（秒）
         """
         with self._lock:
-            ttl_delta = timedelta(seconds=ttl) if ttl else None
-            
-            self._cache_service.set(
-                key, data, 
-                ttl=ttl_delta, 
+            ttl_delta = _ttl_delta(ttl)  # ttl=0立即过期,不得变永不过期
+            if ttl_delta == 0:
+                self._cache_service.delete(key, namespace=self._namespace)
+                return False
+            _ok = self._cache_service.set(
+                key, data,
+                ttl=ttl_delta,
                 namespace=self._namespace,
                 group="smart_cache"
             )
+            if _ok is False:
+                return False
             self._stats['puts'] += 1
+            return True
 
     def delete(self, key: str) -> bool:
         """
@@ -176,10 +188,12 @@ class SmartDataCacheAdapter(LegacyCacheAdapter):
             ns_stats = self._cache_service.get_namespace_stats(self._namespace)
             
             return {
-                'cache_size': ns_stats.get('key_count', 0),
-                'memory_usage_mb': 0,
+                'cache_size': ns_stats.get('key_count'),
+                # 命名空间统计无内存度量:标None未测,不报0冒充空闲
+                'memory_usage_mb': None,
+                'memory_measured': False,
                 'max_memory_mb': self._max_memory_mb,
-                'memory_usage_percent': 0,
+                'memory_usage_percent': None,
                 'hits': self._stats['hits'],
                 'misses': self._stats['misses'],
                 'puts': self._stats['puts'],
@@ -251,7 +265,15 @@ class StrategyCacheAdapter(LegacyCacheAdapter):
             priority: 优先级（0-10）
         """
         with self._lock:
-            ttl_delta = timedelta(seconds=ttl or self._default_ttl)
+            ttl_delta = _ttl_delta(ttl, default=self._default_ttl)
+            if ttl_delta == 0:  # 立即过期:删键+摘分组幽灵键
+                self._cache_service.delete(key, namespace=self._namespace)
+                for _g in list(self._strategy_groups):
+                    if key in self._strategy_groups[_g]:
+                        self._strategy_groups[_g].remove(key)
+                    if not self._strategy_groups[_g]:
+                        del self._strategy_groups[_g]
+                return False
             group = strategy_name if strategy_name else None
             
             self._cache_service.set(
@@ -299,7 +321,9 @@ class StrategyCacheAdapter(LegacyCacheAdapter):
             清除的条目数
         """
         with self._lock:
-            return self._cache_service.clear_group(self._namespace, strategy_name)
+            _n = self._cache_service.clear_group(self._namespace, strategy_name)
+            self._strategy_groups.pop(strategy_name, None)  # 不留幽灵键
+            return _n
 
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -395,15 +419,20 @@ class AsyncIOManagerAdapter:
             ttl: 过期时间（秒）
         """
         with self._lock:
-            ttl_delta = timedelta(seconds=ttl) if ttl else None
-            
-            self._cache_service.set(
+            ttl_delta = _ttl_delta(ttl)
+            if ttl_delta == 0:
+                self._cache_service.delete(key, namespace=self._namespace)
+                return False
+            _ok = self._cache_service.set(
                 key, data,
                 ttl=ttl_delta,
                 namespace=self._namespace,
                 group="async_io_cache"
             )
+            if _ok is False:
+                return False
             self._stats['writes'] += 1
+            return True
 
     def invalidate_cache(self, key: str) -> bool:
         """

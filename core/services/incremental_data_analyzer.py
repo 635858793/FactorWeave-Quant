@@ -257,24 +257,53 @@ class IncrementalDataAnalyzer:
                     missing_dates=set(),
                     skip_download=False,
                     skip_reason="",
-                    estimated_records=252,  # ~252 trading days in a year
-                    confidence_level=1.0,
+                    estimated_records=252,
+                    confidence_level=0.9,
                     analysis_timestamp=datetime.now()
                 )
 
-            # Check if data is recent enough to skip
-            if latest_date.date() >= end_date.date() and strategy == DownloadStrategy.LATEST_ONLY:
+            if latest_date.date() > end_date.date():
+                raise ValueError(f"{symbol}最新bar在未来 {latest_date} > {end_date},隔离拒绝当已最新")
+            if latest_date.date() == end_date.date() and strategy == DownloadStrategy.LATEST_ONLY:
+                # skip前核覆盖/中间洞/身份:完整性未核实不skip、不给1.0
+                _checker = self.completeness_checker
+                if _checker is None or not hasattr(_checker, 'check_completeness'):
+                    return IncrementalAnalysisResult(
+                        symbol=symbol, download_strategy=strategy,
+                        download_range=(latest_date, end_date), missing_dates=set(),
+                        skip_download=False,
+                        skip_reason="latest==end但完整性未核实,保守重下末日",
+                        estimated_records=1, confidence_level=0.5,
+                        analysis_timestamp=datetime.now())
+                _window = await self._gap_window_start(symbol, end_date)
+                _comp = await _checker.check_completeness(
+                    symbol, _window, end_date, skip_weekends, skip_holidays)
+                _comp_symbol = getattr(_comp, 'symbol', None)
+                from core.symbol_identity import symbols_match as _sm
+                if _comp_symbol is not None and not _sm(_comp_symbol, symbol):
+                    raise ValueError(f"完整性结果身份{_comp_symbol}与{symbol}不一致")
+                _missing = set(getattr(_comp, 'missing_dates', set()) or set())
+                _evaluated = getattr(_comp, 'evaluated', None)
+                if _evaluated is None:
+                    _evaluated = getattr(_comp, 'status', None) == 'complete'
+                if _missing or not _evaluated or getattr(_comp, 'degraded', False):
+                    _start = min(_missing) if _missing else latest_date
+                    return IncrementalAnalysisResult(
+                        symbol=symbol, download_strategy=strategy,
+                        download_range=(_start, end_date), missing_dates=_missing,
+                        skip_download=False,
+                        skip_reason=f"latest==end但中间洞/未评估 status={getattr(_comp,'status',None)} missing={len(_missing)}",
+                        estimated_records=max(1, len(_missing)),
+                        confidence_level=0.6 if _missing else 0.5,
+                        download_segments=self._segments_from_missing(_missing) or [(_start, end_date)],
+                        analysis_timestamp=datetime.now())
                 return IncrementalAnalysisResult(
-                    symbol=symbol,
-                    download_strategy=strategy,
-                    download_range=(latest_date, latest_date),
-                    missing_dates=set(),
+                    symbol=symbol, download_strategy=strategy,
+                    download_range=(latest_date, latest_date), missing_dates=set(),
                     skip_download=True,
-                    skip_reason="Data is already up to date",
-                    estimated_records=0,
-                    confidence_level=1.0,
-                    analysis_timestamp=datetime.now()
-                )
+                    skip_reason="Data is already up to date (completeness verified)",
+                    estimated_records=0, confidence_level=0.95,
+                    analysis_timestamp=datetime.now())
 
             # Determine download range based on strategy
             download_range, missing_dates, download_segments = await self._calculate_download_range(

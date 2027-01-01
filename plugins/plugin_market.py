@@ -37,6 +37,17 @@ except Exception as _ssrf_exc:  # fail-closed: 校验器不可用时拒绝下载
         raise SSRFBlockedError(f"SSRF校验器不可用,拒绝下载: {_ssrf_import_error}")
 
 
+def _check_response_receipt(data):
+    """市场响应回执互核:带success/error/degraded等标记时须receipt_ok,
+    success=True带error/degraded不得当正常数据交付。无标记载荷放行。"""
+    if isinstance(data, dict) and any(k in data for k in
+            ('success', 'ok', 'status', 'error', 'errors', 'degraded', 'partial')):
+        from core.bool_parsing import receipt_ok
+        if not receipt_ok(data, payload_ok=True):
+            raise Exception(f"插件市场响应回执失败/矛盾: { {k: data.get(k) for k in ('success','status','error','degraded','partial') if k in data} }")
+    return data
+
+
 def _assert_download_url_safe(url: str) -> bool:
     """插件下载 URL 安全校验 (R240-P0, plugin_market.py:323 sink 接入)
 
@@ -278,7 +289,11 @@ class PluginMarketAPI:
             raise ValueError(f'per_page须1..100正整数: {per_page!r}')
         if sort_by not in ('popularity','rating','updated','name'):
             raise ValueError(f'sort_by非法: {sort_by!r}')
-        params = {'q': str(query)[:200], 'sort': sort_by,
+        if not isinstance(query, str):
+            raise ValueError(f'query须字符串: {type(query).__name__}')
+        if len(query) > 200:
+            raise ValueError(f'query超200字符拒绝静默截断: {len(query)}')
+        params = {'q': query, 'sort': sort_by,
                   'page': page, 'per_page': per_page}
 
         if category:
@@ -287,21 +302,33 @@ class PluginMarketAPI:
             params['type'] = plugin_type.value
 
         try:
-            data = self._request_json('GET', '/search', params=params)
+            data = _check_response_receipt(self._request_json('GET', '/search', params=params))
             _items=data.get('plugins') if isinstance(data,dict) else None
             if not isinstance(_items,list): raise Exception('插件市场响应格式无效')
-            plugins=[]; _seen=set()
-            for item in _items[:100]:
-                if not isinstance(item,dict): continue
+            plugins=[]; _seen=set(); _dropped=0; _mismatch=0; _dup=0
+            _excess=max(0, len(_items)-per_page)
+            for item in _items[:per_page]:
+                if not isinstance(item,dict): _dropped+=1; continue
                 try: _pi=PluginInfo.from_dict(item)
-                except Exception: continue
-                if category is not None and getattr(_pi.metadata,'category',None) is not None and str(getattr(_pi.metadata.category,'value',_pi.metadata.category)) != category.value: continue
-                if plugin_type is not None and getattr(_pi.metadata,'plugin_type',None) is not None and str(getattr(_pi.metadata.plugin_type,'value',_pi.metadata.plugin_type)) != plugin_type.value: continue
+                except Exception: _dropped+=1; continue
+                if category is not None and str(getattr(getattr(_pi.metadata,'category',None),'value',getattr(_pi.metadata,'category',None))) != category.value:
+                    _mismatch+=1; continue
+                if plugin_type is not None and str(getattr(getattr(_pi.metadata,'plugin_type',None),'value',getattr(_pi.metadata,'plugin_type',None))) != plugin_type.value:
+                    _mismatch+=1; continue
                 _k=(_pi.metadata.name,str(_pi.metadata.version))
-                if _k in _seen: continue
+                if _k in _seen: _dup+=1; continue
                 _seen.add(_k); plugins.append(_pi)
-            _total=data.get('total')
-            _total=_total if isinstance(_total,int) and not isinstance(_total,bool) and _total>=0 else len(plugins)
+            _total_raw=data.get('total')
+            _total_ok=isinstance(_total_raw,int) and not isinstance(_total_raw,bool) and _total_raw>=0
+            _total=_total_raw if _total_ok else len(plugins)
+            self.last_search_dropped=_dropped
+            self.last_search_mismatch=_mismatch
+            self.last_search_duplicates=_dup
+            self.last_search_excess=_excess
+            self.last_search_truncated=bool(_excess)
+            self.last_search_degraded=bool(_dropped or _mismatch or _dup or _excess or not _total_ok)
+            if self.last_search_degraded:
+                logger.warning(f"插件市场搜索degraded: dropped={_dropped} mismatch={_mismatch} dup={_dup} excess={_excess} total_ok={_total_ok}")
             return plugins, max(_total,len(plugins))
 
         except Exception as e:
@@ -318,7 +345,7 @@ class PluginMarketAPI:
             插件信息
         """
         try:
-            data = self._request_json('GET', f"/{_urlquote(str(plugin_id),safe='')}")
+            data = _check_response_receipt(self._request_json('GET', f"/{_urlquote(str(plugin_id),safe='')}"))
             if not isinstance(data,dict): raise Exception('插件详情响应格式无效')
             _info=PluginInfo.from_dict(data)
             if _info.metadata.name!=str(plugin_id):
@@ -336,18 +363,21 @@ class PluginMarketAPI:
             精选插件列表
         """
         try:
-            data = self._request_json('GET', '/featured')
+            data = _check_response_receipt(self._request_json('GET', '/featured'))
             _items=data.get('plugins') if isinstance(data,dict) else None
             if not isinstance(_items,list): raise Exception('精选插件响应格式无效')
-            _out=[]; _seen=set()
+            _out=[]; _seen=set(); _drop_f=0
+            _excess_f=max(0,len(_items)-100)
             for item in _items[:100]:
-                if not isinstance(item,dict): continue
+                if not isinstance(item,dict): _drop_f+=1; continue
                 try: _pi=PluginInfo.from_dict(item)
-                except Exception: continue
-                if _pi.featured is not True: continue  # 服务端塞非精选不照单展示
+                except Exception: _drop_f+=1; continue
+                if _pi.featured is not True: _drop_f+=1; continue
                 _k=(_pi.metadata.name,str(_pi.metadata.version))
-                if _k in _seen: continue
+                if _k in _seen: _drop_f+=1; continue
                 _seen.add(_k); _out.append(_pi)
+            self.last_featured_dropped=_drop_f+_excess_f
+            self.last_featured_degraded=bool(_drop_f or _excess_f)
             return _out
 
         except Exception as e:
@@ -361,10 +391,13 @@ class PluginMarketAPI:
             分类列表
         """
         try:
-            data = self._request_json('GET', '/categories')
+            data = _check_response_receipt(self._request_json('GET', '/categories'))
             _cats=data.get('categories') if isinstance(data,dict) else None
             if not isinstance(_cats,list): raise Exception('插件分类响应格式无效')
-            return [c for c in _cats[:200] if isinstance(c,dict)]
+            _out_c=[c for c in _cats[:200] if isinstance(c,dict)]
+            self.last_categories_dropped=len(_cats)-len(_out_c)
+            self.last_categories_degraded=bool(self.last_categories_dropped)
+            return _out_c
 
         except Exception as e:
             raise Exception(f"获取分类失败: {e}")
@@ -389,7 +422,7 @@ class PluginMarketAPI:
 
         try:
             _data = self._request_json('POST', f"/{_urlquote(str(plugin_id),safe='')}/rate", json_body=data)
-            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_data.get('success') if isinstance(_data,dict) else False)
+            return __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_data) if isinstance(_data,dict) else False
 
         except Exception as e:
             raise Exception(f"评分失败: {e}")
@@ -413,7 +446,7 @@ class PluginMarketAPI:
 
         try:
             _data = self._request_json('POST', f"/{_urlquote(str(plugin_id),safe='')}/report", json_body=data)
-            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_data.get('success') if isinstance(_data,dict) else False)
+            return __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_data) if isinstance(_data,dict) else False
 
         except Exception as e:
             raise Exception(f"举报失败: {e}")
@@ -563,6 +596,22 @@ class PluginInstaller:
             raise Exception(f"非法插件名称: {raw_name!r} (CWE-22 路径逃逸拦截)")
         return name
 
+
+    @staticmethod
+    def _duplicate_members(zip_ref) -> list:
+        """重复成员(归一路径后)拒绝:元数据读首个/解压落末个会身份错位。"""
+        seen = {}
+        dups = []
+        for info in zip_ref.infolist():
+            name = info.filename.replace('\\', '/')
+            parts = [seg for seg in name.split('/') if seg not in ('', '.')]
+            norm = '/'.join(parts)
+            if norm in seen:
+                dups.append(norm)
+            else:
+                seen[norm] = info
+        return dups
+
     def install_plugin(self, plugin_file: str, expected_sha256: str = None,
                        require_hash: bool = True, expected_name: str = None,
                        expected_version: str = None, delete_source: bool = False) -> bool:
@@ -570,6 +619,12 @@ class PluginInstaller:
         import tempfile
         staging=None; backup=None
         try:
+            # require_hash/delete_source strict_bool:'false'不得真值强转删源/歧义拒绝
+            from core.bool_parsing import strict_bool as _sb_pm, is_valid_bool_value as _ivb_pm
+            if not _ivb_pm(require_hash) or not _ivb_pm(delete_source):
+                raise Exception(f'require_hash/delete_source须布尔: {require_hash!r}/{delete_source!r}')
+            require_hash = _sb_pm(require_hash)
+            delete_source = _sb_pm(delete_source)
             if require_hash and not expected_sha256:
                 raise Exception('缺少 expected_sha256, 拒绝安装(信任门禁)')
             if expected_sha256 and _sha256_file(plugin_file)!=expected_sha256.strip().lower():
@@ -595,6 +650,11 @@ class PluginInstaller:
                 raise Exception('暂存验证失败: 缺 plugin.json')
             if not any(f.endswith('.py') for _,_,fs in os.walk(staging) for f in fs):
                 raise Exception('暂存验证失败: 缺 .py')
+            with open(os.path.join(staging,'plugin.json'), encoding='utf-8') as _fh:
+                _staged = json.load(_fh)
+            if not isinstance(_staged, dict) or str(_staged.get('name')) != str(metadata.name) \
+                    or str(_staged.get('version')) != str(metadata.version):
+                raise Exception('暂存验证失败: 解压后plugin.json身份与包内元数据不一致')
             if os.path.exists(plugin_dir):
                 backup=tempfile.mkdtemp(prefix=f'.backup-{plugin_name}-',dir=self.plugins_dir)
                 os.rmdir(backup); os.replace(plugin_dir,backup)
@@ -669,6 +729,8 @@ class PluginInstaller:
 
             # 检查必要文件
             with zipfile.ZipFile(plugin_file, 'r') as zip_ref:
+                if self._duplicate_members(zip_ref):
+                    return False
                 file_list = zip_ref.namelist()
 
                 # 必须包含plugin.json
@@ -696,6 +758,9 @@ class PluginInstaller:
             插件元数据
         """
         try:
+            _dups = self._duplicate_members(zip_ref)
+            if _dups:
+                raise Exception(f'插件包含重复成员,拒绝解析: {_dups}')
             _info=zip_ref.getinfo('plugin.json')
             if _info.file_size>1024*1024:
                 raise Exception(f'plugin.json 过大 {_info.file_size} 字节,拒绝解析')
@@ -868,18 +933,27 @@ class PluginMarket:
         Returns:
             已安装插件名称列表
         """
-        installed = []
-
+        installed = []; self.last_installed_bad=[]
         if os.path.exists(self.plugins_dir):
             for item in os.listdir(self.plugins_dir):
                 if item.startswith('.'): continue
                 plugin_dir = os.path.join(self.plugins_dir, item)
                 if os.path.isdir(plugin_dir):
-                    # 检查是否有plugin.json文件
                     plugin_json = os.path.join(plugin_dir, 'plugin.json')
-                    if os.path.exists(plugin_json):
-                        installed.append(item)
-
+                    if not os.path.exists(plugin_json):
+                        continue
+                    try:
+                        if os.path.getsize(plugin_json)>1024*1024: raise ValueError('plugin.json过大')
+                        with open(plugin_json) as _fh: _meta=json.load(_fh)
+                        _md=_metadata_from_dict(_meta)
+                        if _md.name!=item:
+                            raise ValueError(f'metadata身份不符:{_md.name}!={item}')
+                        if not any(fn.endswith('.py') for _,_,_fs in os.walk(plugin_dir) for fn in _fs):
+                            raise ValueError('缺.py模块')
+                    except Exception as _e:
+                        self.last_installed_bad.append((item,str(_e)))
+                        continue  # 坏metadata不算已安装
+                    installed.append(item)
         return installed
 
     def is_plugin_installed(self, plugin_name: str) -> bool:

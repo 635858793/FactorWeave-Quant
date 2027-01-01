@@ -137,6 +137,103 @@ class StrategyEngine:
             self.logger.warning(f"无法获取DatabaseService: {e}")
             self.database_service = None
 
+    @staticmethod
+    def _attrs_degraded(data):
+        """data.attrs 降级披露:degraded/partial/stale/error/error_code/
+        complete=False/status异常/dropped_rows>0 任一命中返原因串。
+        降级数据算出的信号不得报 success/入正缓存(与 last_degraded 同口径)。"""
+        _attrs = getattr(data, 'attrs', None)
+        if not isinstance(_attrs, dict) or not _attrs:
+            return None
+        _reasons = []
+        try:
+            from core.cache_freshness import attrs_cacheable as _ac
+            if not _ac(_attrs):
+                _reasons.append('attrs_not_cacheable')
+        except Exception:
+            _reasons.append('attrs_unverifiable')
+        for _k in ('degraded', 'partial', 'stale', 'is_degraded', '_degraded',
+                   'error', 'errors', 'error_code', 'dropped_rows',
+                   'dropped_bad_rows'):
+            if _k in _attrs:
+                _v = _attrs.get(_k)
+                from core.bool_parsing import _negative_marker_bad as _nmb
+                if _nmb(_v):
+                    _reasons.append(f'{_k}={_v!r}')
+        return ';'.join(dict.fromkeys(_reasons)) or None
+
+    @staticmethod
+    def _signals_valid(signals, strategy_name) -> bool:
+        """交付/入缓存前逐项校验:须 list[StrategySignal](鸭子 dict
+        {'error':'boom','signal_type':'buy'} 不得计 success)、复验
+        __post_init__(构造后篡改)、策略身份一致、metadata 无
+        error/degraded/partial 失败标记。空表合法(真无信号)。"""
+        try:
+            if not isinstance(signals, list) or len(signals) > 100000:
+                return False
+            from core.bool_parsing import _negative_marker_bad as _nmb
+            for _sig in signals:
+                if not isinstance(_sig, StrategySignal):
+                    return False
+                _sig.__post_init__()
+                if str(getattr(_sig, 'strategy_name', '')) != str(strategy_name):
+                    return False
+                _md = getattr(_sig, 'metadata', None)
+                if not isinstance(_md, dict):
+                    return False
+                for _k in ('error', 'errors', 'error_code', 'degraded',
+                           'partial', 'failed', 'stale'):
+                    if _k in _md and _nmb(_md.get(_k)):
+                        return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _cached_signals_valid(cached, strategy_name, data) -> bool:
+        """缓存须非空 list[StrategySignal],策略身份一致,信号时间在
+        数据窗口内(不未来/不早于窗口),metadata 标的与数据身份一致。"""
+        try:
+            if not isinstance(cached, list) or not cached or len(cached) > 100000:
+                return False
+            _data_ids = []
+            for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
+                if _c in data.columns:
+                    _data_ids += [str(v) for v in data[_c].dropna().unique()]
+            _lo = _hi = None
+            for _c in ('date', 'trade_date', 'datetime', 'timestamp'):
+                if _c in data.columns:
+                    _ts = pd.to_datetime(data[_c], errors='coerce')
+                    if _ts.notna().any():
+                        _lo, _hi = _ts.min(), _ts.max()
+                    break
+            if _lo is None and isinstance(data.index, pd.DatetimeIndex) and len(data.index):
+                _lo, _hi = data.index.min(), data.index.max()
+            from core.symbol_identity import symbols_match as _sm_se
+            for _sig in cached:
+                if not isinstance(_sig, StrategySignal):
+                    return False
+                if str(getattr(_sig, 'strategy_name', '')) != str(strategy_name):
+                    return False
+                _t = getattr(_sig, 'timestamp', None)
+                if not isinstance(_t, datetime):
+                    return False
+                _tn = _t.replace(tzinfo=None)
+                if (_tn - datetime.now()).total_seconds() > 300:
+                    return False
+                if _hi is not None and (_tn.date() > _hi.date()
+                                        or _tn.date() < _lo.date()):
+                    return False
+                _md = getattr(_sig, 'metadata', None) or {}
+                if isinstance(_md, dict) and _data_ids:
+                    for _k in ('symbol', 'code', 'stock_code', 'ts_code'):
+                        if _md.get(_k) not in (None, '') and not any(
+                                _sm_se(str(_md[_k]), _d) for _d in _data_ids):
+                            return False
+            return True
+        except Exception:
+            return False
+
     def execute_strategy(self, strategy_name: str, data: pd.DataFrame,
                          use_cache: bool = True, save_to_db: bool = True,
                          params: Optional[Dict[str, Any]] = None) -> Tuple[List[StrategySignal], Dict[str, Any]]:
@@ -191,8 +288,25 @@ class StrategyEngine:
             # auto_submit 有下单副作用: 缓存命中不得跳过待提交信号
             use_cache = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(use_cache)
             save_to_db = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(save_to_db)
-            if use_cache and not self._auto_submit_orders:
+            _data_degraded = self._attrs_degraded(data)
+            if _data_degraded:
+                execution_info['degraded'] = _data_degraded
+                execution_info['data_degraded'] = _data_degraded
+            if use_cache and not self._auto_submit_orders and not _data_degraded:
                 cached_result = self.cache.get(cache_key)
+                if cached_result is not None and not self._cached_signals_valid(
+                        cached_result, strategy_name, data):
+                    # 缓存形态/元素/身份/新鲜不合格:删缓存重算,不报 success
+                    execution_info['cache_invalid'] = True
+                    for _del in ('delete', 'remove', 'invalidate', 'pop'):
+                        _fn = getattr(self.cache, _del, None)
+                        if callable(_fn):
+                            try:
+                                _fn(cache_key)
+                            except Exception:
+                                pass
+                            break
+                    cached_result = None
                 if cached_result is not None:
                     execution_info['cache_hit'] = True
                     execution_info['persisted'] = False
@@ -224,15 +338,23 @@ class StrategyEngine:
                 with self.performance_monitor.measure_time(f"strategy_execution_{strategy_name}"):
                     signals = strategy_instance.generate_signals(data.copy(deep=True))
 
-            # 验证信号
+            # 验证信号:逐项校验后才交付/入缓存/落库,error 键信号
+            # 不得计 success(鸭子策略返 [{'error':'boom'}] 假成功)
             if not isinstance(signals, list):
                 raise ValueError("策略必须返回信号列表")
+            if not self._signals_valid(signals, strategy_name):
+                raise ValueError(
+                    f"策略信号逐项校验失败拒绝交付: "
+                    f"{[type(_s).__name__ for _s in signals[:3]]}")
 
             # 缓存结果 - 传递策略名称用于分组管理
-            _degraded=getattr(strategy_instance,'last_degraded',None)
+            _parts=[str(_x) for _x in (getattr(strategy_instance,'last_degraded',None),
+                                       _data_degraded) if _x]
+            _degraded=';'.join(_parts) or None
             if _degraded:
                 execution_info['degraded']=_degraded
-            if use_cache and signals and not _degraded:
+            if use_cache and signals and not _degraded \
+                    and self._cached_signals_valid(signals, strategy_name, data):
                 # 空信号不入正缓存(degraded空与真无信号不可区分)
                 # 根据策略重要性设置优先级（可根据实际情况调整）
                 priority = 5  # 默认优先级
@@ -241,6 +363,9 @@ class StrategyEngine:
                 
                 self.cache.put(cache_key, __import__('copy').deepcopy(signals), strategy_name=strategy_name, priority=priority)
 
+            if use_cache and signals and not _degraded \
+                    and not self._cached_signals_valid(signals, strategy_name, data):
+                execution_info['cache_skipped_invalid'] = True
             # 更新执行信息
             execution_info['success'] = not bool(_degraded)
             if _degraded:
@@ -851,8 +976,11 @@ class StrategyEngine:
         if isinstance(value, (list, tuple)):
             return [StrategyEngine._normalize_for_hash(v) for v in value]
         if isinstance(value, (set, frozenset)):
-            return sorted((StrategyEngine._normalize_for_hash(v) for v in value),
-                          key=lambda v: json.dumps(v, sort_keys=True, default=str))
+            # 类型标记(iter190):set{1,2}与list[1,2]不得同哈希串号;
+            # set/frozenset亦区分
+            return {'__set__' if isinstance(value, set) else '__frozenset__':
+                    sorted((StrategyEngine._normalize_for_hash(v) for v in value),
+                           key=lambda v: json.dumps(v, sort_keys=True, default=str))}
         if isinstance(value, bool):
             return {'__bool__': value}
         if isinstance(value, float):
@@ -886,16 +1014,35 @@ class StrategyEngine:
             json.dumps(normalized, sort_keys=True, default=str).encode()
         ).hexdigest()
 
+    _CODE_FINGERPRINT_MAX_BYTES = 16 * 1024 * 1024
+
     def _code_fingerprint(self, strategy_instance: Any) -> str:
-        """策略代码指纹：所在模块文件内容哈希（覆盖类外 helper），
-        按 (mtime, size) 备忘；取不到文件时退到类源码/qualname。"""
+        """策略代码指纹：所在模块文件内容哈希（覆盖类外 helper）。
+
+        流式分块哈希,单文件超上限返回 uncacheable(不截断哈希冒充全量);
+        不再写只写不读的 (mtime,size) 备忘——内容哈希为准,同尺寸同
+        mtime 改码不得陈旧命中。取不到文件时退到类源码。
+        """
         cls = type(strategy_instance)
+
+        def _hash_file(_h, _path):
+            _total = 0
+            with open(_path, 'rb') as _fh:
+                while True:
+                    _chunk = _fh.read(65536)
+                    if not _chunk:
+                        break
+                    _total += len(_chunk)
+                    if _total > self._CODE_FINGERPRINT_MAX_BYTES:
+                        raise ValueError(
+                            f'code file too large for fingerprint: {_path}')
+                    _h.update(_chunk)
+            return _total
+
         try:
             path = inspect.getfile(cls)
-            st = os.stat(path)
             _h = hashlib.sha256()
-            with open(path, 'rb') as fh:
-                _h.update(fh.read())  # 内容哈希为准,同尺寸同mtime改码不得陈旧命中
+            _hash_file(_h, path)
             # 依赖一层:模块全局中函数/类所在文件变更也改指纹,防helper改动陈旧命中
             _mod = __import__('sys').modules.get(getattr(cls, '__module__', ''), None)
             _dep_paths = set()
@@ -908,15 +1055,16 @@ class StrategyEngine:
                     _dep_paths.add(_f)
             for _f in sorted(_dep_paths)[:256]:
                 try:
-                    with open(_f, 'rb') as _fh2:
-                        _h.update(_f.encode()); _h.update(_fh2.read())
+                    _h.update(_f.encode())
+                    _hash_file(_h, _f)
+                except ValueError:
+                    raise
                 except Exception:
                     _h.update(f"{_f}:missing".encode())
-            digest = _h.hexdigest()
-            while len(self._code_fingerprint_cache) >= 1024 and path not in self._code_fingerprint_cache:
-                self._code_fingerprint_cache.pop(next(iter(self._code_fingerprint_cache)), None)
-            self._code_fingerprint_cache[path] = (st.st_mtime_ns, st.st_size, digest)
-            return digest
+            return _h.hexdigest()
+        except ValueError:
+            # 超上限:必 miss,不退到 getsource 整读绕过上限
+            return f"uncacheable:{__import__('uuid').uuid4().hex}"
         except Exception:
             pass
         try:
@@ -925,10 +1073,36 @@ class StrategyEngine:
             # 源码不可得指纹与代码无关,改代码后陈旧命中(迭代102):必miss
             return f"uncacheable:{__import__('uuid').uuid4().hex}"
 
+    def _registry_cache_identity(self) -> str:
+        """registry/namespace 身份令牌:同一 registry 对象稳定不变,
+        不同 registry(哪怕同名策略)互不串号。令牌挂在 registry 对象上,
+        避免 id() 在对象回收后被复用撞键;挂不上时退回 id(对象存活期稳定)。"""
+        registry = getattr(self, 'registry', None)
+        if registry is None:
+            return 'registry:none'
+        token = getattr(registry, '_xiami_cache_identity', None)
+        if isinstance(token, str) and token:
+            return token
+        token = __import__('uuid').uuid4().hex
+        try:
+            registry._xiami_cache_identity = token
+        except Exception:
+            return f'registry:id:{id(registry)}'
+        # 回读确认真挂上(只读/代理对象可能静默吞写)
+        if getattr(registry, '_xiami_cache_identity', None) != token:
+            return f'registry:id:{id(registry)}'
+        return token
+
     def _generate_cache_key(self, strategy_name: str, strategy_instance: Any,
                             data_hash: str,
                             overrides: Optional[Dict[str, Any]] = None) -> str:
+        # 类身份必须进键:同名同模块不同类(同文件代码指纹相同、参数相同)
+        # 跨 registry 时旧键完全相同,会把另一策略的信号当缓存命中串号。
+        _cls = type(strategy_instance)
+        _class_identity = f"{_cls.__module__}.{_cls.__qualname__}"
         return (f"{strategy_name}:"
+                f"{_class_identity}:"
+                f"{self._registry_cache_identity()}:"
                 f"{self._params_fingerprint(strategy_instance, overrides)}:"
                 f"{self._code_fingerprint(strategy_instance)}:"
                 f"{data_hash}")
@@ -995,6 +1169,12 @@ class StrategyEngine:
         h.update(json.dumps([str(c) for c in data.columns]).encode())
         h.update(json.dumps([str(d) for d in data.dtypes]).encode())
         h.update(np.ascontiguousarray(row_hashes.to_numpy()).tobytes())
+        # attrs 入哈希:同数据不同降级/来源披露不得共用缓存键
+        try:
+            h.update(json.dumps(getattr(data, 'attrs', {}) or {},
+                                sort_keys=True, default=str).encode())
+        except Exception:
+            h.update(repr(getattr(data, 'attrs', None)).encode())
         return h.hexdigest()
 
     def _calculate_performance_metrics(self, signals: List[StrategySignal]) -> Dict[str, Any]:
@@ -1031,55 +1211,132 @@ class StrategyEngine:
             avg_sell_confidence = np.mean(sell_confidences) if sell_confidences else None
 
             sorted_signals = sorted(signals, key=lambda s: s.timestamp)
-            buy_queues = {}  # 迭代128: 按标的+账户分组配对,防跨标的假收益
-            returns = []
+            # 按标的+账户FIFO配对,股数(position_size)参与货币盈亏;
+            # 此前 returns 直接相加:仓位大小不影响总收益且回撤失真
+            buy_queues = {}
+            trades = []  # {return_pct, pnl_money, capital}
+            _net_outflow = 0.0
+            _peak_capital = 0.0
+            _unmatched_sell_qty = 0.0
+            def _qty_of(sig):
+                _q = getattr(sig, 'position_size', None)
+                if isinstance(_q, bool) or not isinstance(_q, (int, float)) \
+                        or not _mf.isfinite(float(_q)) or float(_q) <= 0:
+                    return None
+                return float(_q)
             for s in sorted_signals:
-                _md = s.metadata or {}
+                _md = getattr(s, 'metadata', None) or {}
                 _key = (str(_md.get('symbol') or _md.get('stock_code') or ''),
                         str(_md.get('account_id') or ''))
-                if _sv(s) in ('buy','strong_buy') and _fin(s.price) and s.price > 0:
-                    buy_queues.setdefault(_key, []).append(s.price)
-                elif _sv(s) in ('sell','strong_sell') and _fin(s.price) and s.price > 0:
-                    _q = buy_queues.get(_key) or []
-                    if _q:
-                        buy_price = _q.pop(0)
-                        returns.append((s.price - buy_price) / buy_price)
-            paired_trades = len(returns)
-
+                if _sv(s) in ('buy', 'strong_buy') and _fin(s.price) and s.price > 0:
+                    _q = _qty_of(s)
+                    buy_queues.setdefault(_key, []).append(
+                        {'price': float(s.price), 'qty': _q,
+                         'remaining': _q})
+                    if _q is not None:
+                        _net_outflow += float(s.price) * _q
+                        _peak_capital = max(_peak_capital, _net_outflow)
+                elif _sv(s) in ('sell', 'strong_sell') and _fin(s.price) and s.price > 0:
+                    _sell_remaining = _qty_of(s)
+                    _q_queue = buy_queues.get(_key) or []
+                    while _q_queue and (_sell_remaining is None
+                                        or _sell_remaining > 0):
+                        _lot = _q_queue[0]
+                        if _lot['remaining'] is None or _sell_remaining is None:
+                            _matched = None
+                            _q_queue.pop(0)
+                            if _sell_remaining is not None:
+                                _sell_remaining = 0.0
+                        else:
+                            _matched = min(_lot['remaining'], _sell_remaining)
+                            _lot['remaining'] -= _matched
+                            _sell_remaining -= _matched
+                            if _lot['remaining'] <= 0:
+                                _q_queue.pop(0)
+                        _ret = (float(s.price) - _lot['price']) / _lot['price']
+                        trades.append({
+                            'return_pct': _ret,
+                            'pnl_money': (_matched * (float(s.price) - _lot['price']))
+                            if _matched is not None else None,
+                            'capital': (_matched * _lot['price'])
+                            if _matched is not None else None,
+                        })
+                        if _matched is not None:
+                            _net_outflow -= float(s.price) * _matched
+                    if _sell_remaining:
+                        _unmatched_sell_qty += _sell_remaining
+            returns = [_t['return_pct'] for _t in trades]
+            paired_trades = len(trades)
+            _open_lots = sum(len(_q) for _q in buy_queues.values())
             winning_trades = sum(1 for r in returns if r > 0)
             losing_trades = sum(1 for r in returns if r < 0)
             flat_trades = sum(1 for r in returns if r == 0)
-
-            total_return = sum(returns) if returns else None
-            avg_return = total_return / len(returns) if returns else None
-
+            _money_basis = bool(trades) and all(
+                _t['pnl_money'] is not None for _t in trades) \
+                and _peak_capital > 0
+            if _money_basis:
+                # 权益=峰值占用资本+累计货币盈亏,总收益/回撤同口径
+                _total_pnl = sum(_t['pnl_money'] for _t in trades)
+                total_return = _total_pnl / _peak_capital
+                _equity = _peak_capital
+                _peak_equity = _peak_capital
+                max_drawdown = 0.0
+                for _t in trades:
+                    _equity += _t['pnl_money']
+                    _peak_equity = max(_peak_equity, _equity)
+                    if _peak_equity > 0:
+                        max_drawdown = max(
+                            max_drawdown,
+                            (_peak_equity - max(_equity, 0.0)) / _peak_equity)
+                _return_basis = 'money_pnl_peak_capital'
+                _assessed = True
+                _degraded = bool(_open_lots or _unmatched_sell_qty)
+                gross_profit = sum(_t['pnl_money'] for _t in trades
+                                   if _t['pnl_money'] > 0)
+                gross_loss = abs(sum(_t['pnl_money'] for _t in trades
+                                     if _t['pnl_money'] < 0))
+            elif trades:
+                # 无仓位信息:等权逐笔复利(非相加),降级标注未评估
+                _equity = 1.0
+                _peak_equity = 1.0
+                max_drawdown = 0.0
+                for r in returns:
+                    _equity *= (1.0 + r)
+                    _peak_equity = max(_peak_equity, _equity)
+                    if _peak_equity > 0:
+                        max_drawdown = max(
+                            max_drawdown,
+                            (_peak_equity - max(_equity, 0.0)) / _peak_equity)
+                total_return = _equity - 1.0
+                _return_basis = 'equal_weight_compounded_no_position_size'
+                _assessed = False
+                _degraded = True
+                gross_profit = sum(r for r in returns if r > 0)
+                gross_loss = abs(sum(r for r in returns if r < 0))
+            else:
+                total_return = None
+                max_drawdown = None
+                _return_basis = 'no_paired_trades'
+                _assessed = False
+                _degraded = False
+                gross_profit = gross_loss = 0.0
+            avg_return = (sum(returns) / len(returns)) if returns else None
             avg_win = sum(r for r in returns if r > 0) / winning_trades if winning_trades > 0 else None
             avg_loss = sum(r for r in returns if r < 0) / losing_trades if losing_trades > 0 else None
-
-            gross_profit = sum(r for r in returns if r > 0) if returns else 0.0
-            gross_loss = abs(sum(r for r in returns if r < 0)) if returns else 0.0
             profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
-
-            # 胜率分母=wins+losses(保本flat单列披露,不稀释);全flat未评估
             _wl = winning_trades + losing_trades
             win_rate = winning_trades / _wl if _wl else None
-
-            peak = 0.0
-            cumulative = 0.0
-            max_drawdown = 0.0
-            for r in returns:
-                cumulative += r
-                peak = max(peak, cumulative)
-                drawdown = peak - cumulative
-                max_drawdown = max(max_drawdown, drawdown)
-
             return_std = float(np.std(returns)) if len(returns) > 1 else 0.0
             sharpe_ratio = (avg_return / return_std) if (return_std > 0 and avg_return is not None) else None
 
             metrics = {
                 'total_trades': paired_trades,
                 'flat_trades': flat_trades,
-                'assessed': bool(returns),
+                'assessed': _assessed,
+                'degraded': _degraded,
+                'return_basis': _return_basis,
+                'open_lots': _open_lots,
+                'unmatched_sell_qty': _unmatched_sell_qty,
                 'winning_trades': winning_trades,
                 'losing_trades': losing_trades,
                 'total_return': round(total_return, 6) if total_return is not None else None,
@@ -1094,10 +1351,10 @@ class StrategyEngine:
                 'buy_signals': len(buy_signals),
                 'sell_signals': len(sell_signals),
                 'hold_signals': len(hold_signals),
-                'avg_buy_price': round(avg_buy_price, 4) if avg_buy_price is not None else None,
-                'avg_sell_price': round(avg_sell_price, 4) if avg_sell_price is not None else None,
-                'avg_buy_confidence': round(avg_buy_confidence, 4) if avg_buy_confidence is not None else None,
-                'avg_sell_confidence': round(avg_sell_confidence, 4) if avg_sell_confidence is not None else None,
+                'avg_buy_price': round(float(avg_buy_price), 4) if avg_buy_price is not None else None,
+                'avg_sell_price': round(float(avg_sell_price), 4) if avg_sell_price is not None else None,
+                'avg_buy_confidence': round(float(avg_buy_confidence), 4) if avg_buy_confidence is not None else None,
+                'avg_sell_confidence': round(float(avg_sell_confidence), 4) if avg_sell_confidence is not None else None,
             }
 
             return metrics

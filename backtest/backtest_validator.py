@@ -624,11 +624,18 @@ class ProfessionalBacktestValidator:
                         score -= 10
 
         # 交易量为0边界检测
-        if "volume" in data.columns:
-            zero_vol_count = (data["volume"] == 0).sum()
+        if "volume" in data.columns and len(data):
+            _vol_num = pd.to_numeric(data["volume"], errors='coerce')
+            zero_vol_count = int((_vol_num == 0).sum())
             if zero_vol_count > 0:
                 zero_vol_pct = zero_vol_count / len(data)
-                if zero_vol_pct > 0.05:
+                if zero_vol_pct > 0.5:
+                    # 过半零量(全零量价格照涨)不可交易,升error并封顶,
+                    # 不得 valid 高分冒充可成交数据
+                    errors.append(
+                        f"零成交量占比过高（{zero_vol_pct:.1%}），过半日期无法正常交易,数据未评估")
+                    score = min(score - 40, 40.0)
+                elif zero_vol_pct > 0.05:
                     warnings.append(
                         f"发现 {zero_vol_count} 个交易量为0的日期（{zero_vol_pct:.1%}），无法正常交易"
                     )
@@ -654,21 +661,24 @@ class ProfessionalBacktestValidator:
         """生成改进建议"""
         suggestions = []
 
-        # 基于分数生成建议
-        if metrics.get("structure_score", 0) < 90:
-            suggestions.append("建议检查数据结构和必需列")
-
-        if metrics.get("quality_score", 0) < 90:
-            suggestions.append("建议进行数据清洗，处理缺失值和异常值")
-
-        if metrics.get("signal_score", 0) < 90:
-            suggestions.append("建议优化交易信号的生成逻辑")
-
-        if metrics.get("timeseries_score", 100) < 90:
-            suggestions.append("建议检查时间序列的连续性和准确性")
-
-        if metrics.get("market_score", 100) < 90:
-            suggestions.append("建议验证市场数据的OHLC关系和成交量")
+        # 缺指标=未评估(iter190):不得默认满分100静默无建议
+        def _score(_k):
+            _v = metrics.get(_k) if isinstance(metrics, dict) else None
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or _v != _v or abs(_v) == float('inf'):
+                return None
+            return float(_v)
+        for _k, _label, _advice in (
+                ("structure_score", "数据结构", "建议检查数据结构和必需列"),
+                ("quality_score", "数据质量", "建议进行数据清洗，处理缺失值和异常值"),
+                ("signal_score", "信号", "建议优化交易信号的生成逻辑"),
+                ("timeseries_score", "时间序列", "建议检查时间序列的连续性和准确性"),
+                ("market_score", "市场数据", "建议验证市场数据的OHLC关系和成交量")):
+            _v = _score(_k)
+            if _v is None:
+                suggestions.append(f"{_label}指标缺失未评估，不得按满分处理")
+            elif _v < 90:
+                suggestions.append(_advice)
 
         # 基于错误和警告生成建议
         if len(errors) > 0:
@@ -708,13 +718,58 @@ class ProfessionalBacktestValidator:
             if results is not None and len(results) < 2:
                 errors.append("权益样本不足2行未评估")
             # trades 内容校验:空dict凑数不得满分
-            _bad_trades=0; _seen_trades=set()
+            _bad_trades=0; _seen_trades=set(); _trade_identities=[]; _trade_times=[]
             for _t in (trades or []):
                 if not isinstance(_t, dict) or not _t:
                     _bad_trades+=1; continue
-                _px=_t.get('price', _t.get('exec_price'))
-                _qty=_t.get('quantity', _t.get('volume', _t.get('amount')))
-                _tm=_t.get('timestamp', _t.get('date', _t.get('time')))
+                # 别名字段全互核:price/exec_price、quantity/volume/
+                # amount、timestamp/date/time、side/action 任一冲突
+                # 计坏记录,不取首列掩盖冲突账本
+                _px_vals=[_t[_k] for _k in ('price','exec_price') if _k in _t]
+                _qty_vals=[_t[_k] for _k in ('quantity','volume','amount')
+                           if _k in _t]
+                _tm_vals=[_t[_k] for _k in ('timestamp','date','time')
+                          if _k in _t]
+                _px=_px_vals[0] if _px_vals else None
+                _qty=_qty_vals[0] if _qty_vals else None
+                _tm=_tm_vals[0] if _tm_vals else None
+                _alias_bad=False
+                import math as _ma
+                import numbers as _na
+                for _vals in (_px_vals, _qty_vals):
+                    if any(_v is None or isinstance(_v,bool)
+                           or type(_v).__name__=='bool_'
+                           or not isinstance(_v,_na.Real)
+                           or not _ma.isfinite(float(_v))
+                           for _v in _vals):
+                        _alias_bad=True
+                    elif len({float(_v) for _v in _vals}) > 1:
+                        _alias_bad=True
+                _tm_parsed=[]
+                for _v in _tm_vals:
+                    _p=pd.to_datetime(_v,errors='coerce') \
+                        if not isinstance(_v,bool) else pd.NaT
+                    if pd.isna(_p):
+                        _alias_bad=True
+                    else:
+                        _tm_parsed.append(pd.Timestamp(_p))
+                if len(_tm_parsed) > 1:
+                    if len({_p.normalize() for _p in _tm_parsed}) > 1:
+                        _alias_bad=True
+                    _intra=[_p for _p in _tm_parsed
+                            if _p != _p.normalize()]
+                    if len(set(_intra)) > 1:
+                        _alias_bad=True
+                _side_vals=[str(_t[_k]).strip().lower()
+                            for _k in ('side','action')
+                            if _k in _t and _t[_k] is not None
+                            and str(_t[_k]).strip() != '']
+                _side_norm=[{'b':'buy','买入':'buy','s':'sell',
+                             '卖出':'sell'}.get(_v,_v) for _v in _side_vals]
+                if len(set(_side_norm)) > 1:
+                    _alias_bad=True
+                if _alias_bad:
+                    _bad_trades+=1; continue
                 _id_vals=[_t[_k] for _k in ('symbol','code','ts_code','stock_code') if _k in _t]
                 _sym=_id_vals[0] if _id_vals else None
                 # 身份列全列两两互核:任一列空/无效或与其它列冲突(裸码桥接
@@ -740,6 +795,8 @@ class ProfessionalBacktestValidator:
                     _ts=pd.to_datetime(_tm,errors='coerce')
                     if pd.isna(_ts) or _ts>pd.Timestamp.now()+pd.Timedelta(days=1):
                         _bad_trades+=1; continue
+                    _trade_identities.append(list(_id_vals))
+                    _trade_times.append(pd.Timestamp(_ts))
                     _key=(str(_ts),float(_px),float(_qty),str(_t.get('side') or _t.get('action') or ''),str(_t.get('symbol') or _t.get('code') or ''))
                     if _key in _seen_trades:
                         _bad_trades+=1; continue
@@ -754,8 +811,22 @@ class ProfessionalBacktestValidator:
 
             if results is None or len(results) == 0:
                 errors.append("回测结果为空,未评估不得满分")
+            _equity_bool = (
+                results is not None and len(results) > 0
+                and 'equity' in results.columns
+                and (results['equity'].dtype == bool
+                     or (results['equity'].dtype == object
+                         and results['equity'].map(
+                             lambda v: isinstance(v, bool)
+                             or type(v).__name__ == 'bool_').any())))
+            if _equity_bool:
+                errors.append("equity含bool值,权益未评估")
+            if results is None or len(results) == 0:
+                pass  # 上方已报空
             elif 'equity' not in results.columns:
                 errors.append("回测结果缺equity列")
+            elif _equity_bool:
+                pass  # 上方已报bool equity
             elif not np.isfinite(pd.to_numeric(results['equity'], errors='coerce')).all():
                 errors.append("equity含非有限值")
             elif (pd.to_numeric(results['equity'], errors='coerce') <= 0).any():
@@ -815,8 +886,71 @@ class ProfessionalBacktestValidator:
                             _u = list(set(_vals))
                             if any(not _sm(_u[0], x) for x in _u[1:]):
                                 errors.append(f'结果身份列{_idc}多标的混排')
-            # 验证回测结果的合理性
-            if results is not None and 'equity' in results.columns:
+            # trades↔results 互核:错票/远古成交不得与本结果拼满分valid
+            if _trade_identities or _trade_times:
+                _res_id_vals = []
+                if results is not None and len(results):
+                    for _idc in ('symbol', 'code', 'stock_code', 'ts_code'):
+                        if _idc in results.columns:
+                            for _v in results[_idc]:
+                                if _v is not None and str(_v).strip() and \
+                                        str(_v).strip().lower() not in ('nan', 'none', '<na>'):
+                                    _res_id_vals.append(_v)
+                if not _res_id_vals:
+                    errors.append('结果无身份列,trades身份未评估不得满分')
+                else:
+                    from core.symbol_identity import symbols_match as _sm3
+                    _uniq_res = list(dict.fromkeys(str(_v) for _v in _res_id_vals))
+                    _mismatch = 0
+                    for _id_vals in _trade_identities:
+                        for _tv in _id_vals:
+                            if any(not _sm3(_tv, _rv) for _rv in _uniq_res):
+                                _mismatch += 1
+                                break
+                    if _mismatch:
+                        errors.append(
+                            f'trades含{_mismatch}条与results身份不符的错票成交')
+                # 时间范围:成交须落 results 时间区间内(全轴取并集边界,
+                # 轴冲突已另行报错);无时间轴已报错,不重复刷
+                try:
+                    _axes_all = locals().get('_axes') or {}
+                except Exception:
+                    _axes_all = {}
+                if _trade_times and _axes_all:
+                    _mins, _maxs, _tz_bad = [], [], False
+                    for _ax in _axes_all.values():
+                        _axv = pd.DatetimeIndex(_ax)
+                        if _axv.isna().any():
+                            continue
+                        _mins.append(_axv.min()); _maxs.append(_axv.max())
+                    if _mins:
+                        def _norm_ts(_t):
+                            _t = pd.Timestamp(_t)
+                            return (_t.tz_convert('UTC').tz_localize(None)
+                                    if _t.tzinfo is not None else _t)
+                        _lo = min(_norm_ts(_t) for _t in _mins)
+                        _hi = max(_norm_ts(_t) for _t in _maxs)
+                        _res_tz = any(pd.Timestamp(_t).tzinfo is not None
+                                      for _t in _mins + _maxs)
+                        _out_range = 0
+                        for _tt in _trade_times:
+                            if (pd.Timestamp(_tt).tzinfo is not None) != _res_tz:
+                                _tz_bad = True
+                                continue
+                            _tn = _norm_ts(_tt)
+                            if _tn < _lo or _tn > _hi:
+                                _out_range += 1
+                        if _tz_bad:
+                            errors.append('trades时间时区与results不一致,时间未评估')
+                        if _out_range:
+                            errors.append(
+                                f'trades含{_out_range}条落在results时间区间外的成交')
+            # 验证回测结果的合理性(bool equity不算指标冒充评估)
+            if _equity_bool:
+                metrics['max_drawdown']=None
+                metrics['sharpe_ratio']=None
+            if results is not None and 'equity' in results.columns \
+                    and not _equity_bool:
                 equity_series = results['equity']
 
                 # 计算最大回撤
@@ -830,9 +964,17 @@ class ProfessionalBacktestValidator:
                 if len(equity_series)>2:
                     _r=equity_series.pct_change().dropna(); _sd=float(_r.std()) if len(_r)>1 else 0
                     _sharpe=float(_r.mean()/_sd*np.sqrt(252)) if _sd>0 else None
-                    metrics['sharpe_ratio']=_sharpe
-                    if _sharpe is None: errors.append('夏普未评估(收益方差为0)')
-                    elif _sharpe < rules['min_sharpe_threshold']: errors.append(f"夏普过低: {_sharpe:.2f}")
+                    if _sharpe is not None and (not np.isfinite(_sharpe)
+                                                or abs(_sharpe) > 20.0):
+                        # 常数收益std≈0吹出天文夏普:极端判未评估,
+                        # 不交付1e14级假指标(封顶披露亦可,此处更严)
+                        metrics['sharpe_ratio']=None
+                        metrics['sharpe_unevaluated']='extreme_std_near_zero'
+                        errors.append('夏普极端未评估(收益方差近0,指标不可信)')
+                    else:
+                        metrics['sharpe_ratio']=_sharpe
+                        if _sharpe is None: errors.append('夏普未评估(收益方差为0)')
+                        elif _sharpe < rules['min_sharpe_threshold']: errors.append(f"夏普过低: {_sharpe:.2f}")
 
                 # 计算收益率波动
                 if len(equity_series) > 1:
@@ -855,7 +997,10 @@ class ProfessionalBacktestValidator:
                 errors=errors,
                 warnings=warnings,
                 suggestions=suggestions,
-                metrics={**{k: (v if v is None or np.isfinite(v) else None)
+                metrics={**{k: (v if v is None or isinstance(v, str)
+                                 or (isinstance(v, (int, float))
+                                     and not isinstance(v, bool)
+                                     and np.isfinite(v)) else None)
                              for k, v in metrics.items()},
                          "result_score": result_score,
                          "trade_count": trade_count},

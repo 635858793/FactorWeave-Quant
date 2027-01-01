@@ -23,7 +23,7 @@ from collections import defaultdict
 import joblib
 
 # 机器学习库
-from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV, TimeSeriesSplit
 from sklearn.metrics import mean_squared_error, mean_absolute_error, precision_score, recall_score, f1_score
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.linear_model import LinearRegression, Ridge, Lasso
@@ -497,10 +497,8 @@ class RecommendationModelTrainer:
                 # 内容特征
                 feature_row.update({
                     'item_type': content_item.item_type.value,
-                    'item_view_count': content_item.view_count,
-                    'item_like_count': content_item.like_count,
-                    'item_share_count': content_item.share_count,
-                    'item_rating': content_item.rating,
+                    # view/like/share/rating 是当前累计值,对历史交互行是未来信息
+                    # (PIT泄漏),删除不入特征;tags/categories 为静态属性保留
                     'item_tags_count': len(content_item.tags),
                     'item_categories_count': len(content_item.categories),
                 })
@@ -519,9 +517,19 @@ class RecommendationModelTrainer:
             # 特征工程
             self.training_data = self._feature_engineering(self.training_data)
 
-            # 确定特征列和目标列
+            # 时间序:temporal split 前提是按交互时间升序,原顺序不可信
+            if 'timestamp' in self.training_data.columns:
+                self.training_data = self.training_data.sort_values(
+                    'timestamp', kind='mergesort').reset_index(drop=True)
+            # 用户画像为当前快照(非交互时点 PIT),标注降级不冒充时点特征
+            self.last_pit_note = 'user_profile_snapshot_not_point_in_time'
+            # 确定特征列:interaction_type 是标签来源(隐式评分由其导出)入特征即
+            # 目标泄漏;timestamp 原始纪元秒不入特征(仅 hour/dow 周期特征)
             self.feature_columns = [col for col in self.training_data.columns
-                                    if col not in ['user_id', 'item_id', 'rating']]
+                                    if col not in ['user_id', 'item_id', 'rating',
+                                                   'interaction_type',
+                                                   'interaction_type_encoded',
+                                                   'timestamp']]
             self.target_column = 'rating'
 
             logger.info(f"训练数据准备完成: {len(self.training_data)} 条记录, {len(self.feature_columns)} 个特征")
@@ -617,6 +625,8 @@ class RecommendationModelTrainer:
             # 训练集评估
             y_train_pred = model.predict(X_train)
             job.training_metrics = self._calculate_metrics(y_train, y_train_pred, job.model_config.evaluation_metrics)
+            job.training_metrics = {**job.training_metrics,
+                                    '_scope': 'in_sample_not_generalization'}
 
             # 验证集评估
             y_val_pred = model.predict(X_val)
@@ -897,17 +907,20 @@ class RecommendationModelTrainer:
                 if not await self.prepare_training_data():
                     raise Exception("训练数据准备失败")
 
-            X = self.training_data[self.feature_columns]
-            y = self.training_data[self.target_column]
+            _td = self.training_data.sort_values('timestamp', kind='mergesort') \
+                if 'timestamp' in self.training_data.columns else self.training_data
+            X = _td[self.feature_columns]
+            y = _td[self.target_column]
 
             # 创建基础模型
             base_model = await self._create_base_model(config)
 
             # 网格搜索
+            _n_splits = max(2, min(int(config.cross_validation_folds), len(X) - 1))
             grid_search = GridSearchCV(
                 base_model,
                 param_grid,
-                cv=config.cross_validation_folds,
+                cv=TimeSeriesSplit(n_splits=_n_splits),  # 时序CV,普通KFold泄漏未来
                 scoring='neg_mean_squared_error',
                 n_jobs=-1
             )
@@ -922,6 +935,7 @@ class RecommendationModelTrainer:
 
             return {
                 'best_params': best_params,
+                'cv_scope': 'time_series_split',
                 'best_score': -grid_search.best_score_,
                 'cv_results': grid_search.cv_results_
             }
@@ -967,13 +981,16 @@ class RecommendationModelTrainer:
                 if not await self.prepare_training_data():
                     raise Exception("训练数据准备失败")
 
-            X = self.training_data[self.feature_columns]
-            y = self.training_data[self.target_column]
+            _td = self.training_data.sort_values('timestamp', kind='mergesort') \
+                if 'timestamp' in self.training_data.columns else self.training_data
+            X = _td[self.feature_columns]
+            y = _td[self.target_column]
 
-            # 交叉验证
+            # 交叉验证:时序划分,普通KFold把未来行混入训练折
+            _n_splits = max(2, min(int(config.cross_validation_folds), len(X) - 1))
             cv_scores = await asyncio.to_thread(
                 cross_val_score, model, X, y,
-                cv=config.cross_validation_folds,
+                cv=TimeSeriesSplit(n_splits=_n_splits),
                 scoring='neg_mean_squared_error')
 
             # 预测
@@ -984,6 +1001,9 @@ class RecommendationModelTrainer:
 
             evaluation_result = {
                 'model_id': model_id,
+                # metrics 为全量样本内拟合指标,非泛化估计;泛化看 cv_*
+                'metrics_scope': 'in_sample_not_generalization',
+                'cv_scope': 'time_series_split',
                 'metrics': metrics,
                 'cross_validation_scores': -cv_scores,
                 'cv_mean': -cv_scores.mean(),
@@ -1106,14 +1126,7 @@ class RecommendationModelTrainer:
             data['hour'] = timestamp_dt.dt.hour
             data['day_of_week'] = timestamp_dt.dt.dayofweek
 
-            # 交互类型编码
-            interaction_mapping = {
-                'view': 1, 'like': 2, 'share': 3, 'bookmark': 4, 'comment': 5
-            }
-            _unknown_i = int((~data['interaction_type'].isin(interaction_mapping)).sum())
-            if _unknown_i:
-                self.last_unknown_categories = getattr(self, 'last_unknown_categories', 0) + _unknown_i
-            data['interaction_type_encoded'] = data['interaction_type'].map(interaction_mapping).fillna(-1)  # 未知独立编码不与合法混同
+            # interaction_type 不编码入特征:隐式评分标签由它导出,入特征=目标泄漏
 
             # 内容类型编码
             item_type_mapping = {
@@ -1125,7 +1138,7 @@ class RecommendationModelTrainer:
             data['item_type_encoded'] = data['item_type'].map(item_type_mapping).fillna(-1)
 
             # 删除原始分类列
-            data = data.drop(['interaction_type', 'item_type'], axis=1)
+            data = data.drop(['interaction_type', 'item_type'], axis=1, errors='ignore')
 
             return data
 

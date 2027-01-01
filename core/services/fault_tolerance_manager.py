@@ -62,12 +62,20 @@ class RecoveryPlan:
     priority: int
     dependencies: List[str] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
+    status: str = 'pending'  # pending/succeeded/failed/degraded
+    action_results: Dict[str, bool] = field(default_factory=dict)
 
 class HealthMonitor:
     """健康监控器"""
     
     def __init__(self, check_interval: float = 30.0):
-        self.check_interval = check_interval
+        import math as _m
+        if isinstance(check_interval, bool) or not isinstance(check_interval, (int, float)) \
+                or not _m.isfinite(float(check_interval)) \
+                or not (0.1 <= float(check_interval) <= 86400):
+            raise ValueError(f"check_interval须有限正数(0.1..86400秒): {check_interval!r}")
+        self.check_interval = float(check_interval)
+        self._cpu_primed = False  # psutil首调cpu_percent恒0.0无意义,须预热
         self.health_history: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
         self.health_thresholds = {
             'cpu_usage': {'warning': 70.0, 'critical': 90.0},
@@ -150,19 +158,49 @@ class HealthMonitor:
             self.stop_event.wait(self.check_interval)
     
     def _collect_health_metrics(self):
-        """Collect real local-node metrics via psutil (unknowns stay None)."""
+        """逐项采集本地指标:单项失败只该项unknown(None),不整组丢弃。
+
+        CPU首调cpu_percent(interval=None)恒返回0.0(无基线),标None预热,
+        次调起才报真值,禁止0%冒充最健康。
+        """
+        import math as _m
+        def _pct(v):
+            return float(v) if isinstance(v, (int, float)) and _m.isfinite(float(v)) \
+                and 0 <= float(v) <= 100 else None
         try:
             import psutil
-            metrics = HealthMetrics(
-                cpu_usage=float(psutil.cpu_percent(interval=None)),
-                memory_usage=float(psutil.virtual_memory().percent),
-                disk_usage=float(psutil.disk_usage("/").percent),
-                active_connections=len(psutil.net_connections(kind="inet")),
-            )
-            self.update_health_metrics("local", metrics)
         except Exception as e:
-            logger.warning(f"本地健康指标收集失败: {e}")
-    
+            logger.warning(f"psutil不可用,本地健康指标全unknown: {e}")
+            self.update_health_metrics("local", HealthMetrics())
+            return
+        cpu = memory = disk = None
+        conns = None
+        try:
+            _raw_cpu = psutil.cpu_percent(interval=None)
+            if not self._cpu_primed:
+                self._cpu_primed = True
+                cpu = None
+            else:
+                cpu = _pct(_raw_cpu)
+        except Exception as e:
+            logger.warning(f"CPU指标采集失败unknown: {e}")
+        try:
+            memory = _pct(psutil.virtual_memory().percent)
+        except Exception as e:
+            logger.warning(f"内存指标采集失败unknown: {e}")
+        try:
+            disk = _pct(psutil.disk_usage("/").percent)
+        except Exception as e:
+            logger.warning(f"磁盘指标采集失败unknown: {e}")
+        try:
+            _n = len(psutil.net_connections(kind="inet"))
+            conns = _n if isinstance(_n, int) and _n >= 0 else None
+        except Exception as e:
+            logger.warning(f"连接数采集失败unknown: {e}")
+        self.update_health_metrics("local", HealthMetrics(
+            cpu_usage=cpu, memory_usage=memory, disk_usage=disk,
+            active_connections=conns))
+
     def update_health_metrics(self, node_id: str, metrics: HealthMetrics):
         """更新节点健康指标"""
         try:
@@ -194,13 +232,22 @@ class HealthMonitor:
             unknown_count = 0
             assessed_count = 0
 
-            # 检查各项指标 (None=未测量, 不以0冒充最健康)
+            # 未来戳指标不可信,整体unknown不报平安
+            _ts = getattr(metrics, 'timestamp', None)
+            if not isinstance(_ts, datetime) or _ts > datetime.now() + timedelta(seconds=300):
+                return HealthStatus.UNKNOWN
+            _domains = {'cpu_usage': (0, 100), 'memory_usage': (0, 100),
+                        'disk_usage': (0, 100), 'network_latency': (0, 1e9),
+                        'error_rate': (0, 1), 'response_time': (0, 1e9)}
+            # 检查各项指标 (None/NaN/越域=未测量, 不以0冒充最健康)
             for metric_name, thresholds in self.health_thresholds.items():
                 value = getattr(metrics, metric_name, None)
                 import math as _m
+                _lo, _hi = _domains.get(metric_name, (0, float('inf')))
                 if value is None or isinstance(value, bool) \
                         or not isinstance(value, (int, float)) \
-                        or not _m.isfinite(float(value)):
+                        or not _m.isfinite(float(value)) \
+                        or not (_lo <= float(value) <= _hi):
                     unknown_count += 1
                     continue
                 assessed_count += 1
@@ -286,6 +333,7 @@ class FailureDetector:
         self.lock = Lock()
         self.last_detection_error: Optional[str] = None
         self.last_detection_unknown: List[str] = []
+        self.last_detection_degraded: bool = False
     
     def detect_failures(self, node_id: str, metrics: HealthMetrics) -> List[FailureEvent]:
         """检测故障"""
@@ -297,38 +345,46 @@ class FailureDetector:
                 failures = []
                 
                 unknown = []
-                # 高错误率检测 (None=未测量, 不当0%健康)
-                if metrics.error_rate is None:
+                import math as _m
+                def _valid(v, lo, hi):
+                    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+                        and _m.isfinite(float(v)) and lo <= float(v) <= hi
+                # 时间戳:未来/过旧/非datetime进unknown degraded,不报平安
+                _ts = getattr(metrics, 'timestamp', None)
+                _now = datetime.now()
+                if not isinstance(_ts, datetime) or _ts > _now + timedelta(seconds=60) \
+                        or _ts < _now - timedelta(hours=1):
+                    unknown.append('timestamp')
+                # 高错误率检测 (None/NaN/越域=未测量, 不当0%健康)
+                if not _valid(metrics.error_rate, 0, 1):
                     unknown.append('error_rate')
                 elif metrics.error_rate > self.failure_patterns['high_error_rate']['threshold']:
                     failures.append(self._create_failure_event(
                         node_id, 'high_error_rate', 'critical',
                         f"错误率过高: {metrics.error_rate:.2%}", metrics
                     ))
-                
+
                 # 响应时间过慢检测
-                if metrics.response_time is None:
+                if not _valid(metrics.response_time, 0, 1e9):
                     unknown.append('response_time')
                 elif metrics.response_time > self.failure_patterns['slow_response']['threshold']:
                     failures.append(self._create_failure_event(
                         node_id, 'slow_response', 'warning',
                         f"响应时间过慢: {metrics.response_time:.0f}ms", metrics
                     ))
-                
-                # 资源耗尽检测(NaN=未知不报平安)
-                import math as _m
-                def _fin(v): return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(float(v))
-                if not _fin(metrics.cpu_usage):
+
+                # 资源耗尽检测(NaN/负值/超100=未知不报平安)
+                if not _valid(metrics.cpu_usage, 0, 100):
                     unknown.append('cpu_usage')
-                if not _fin(metrics.memory_usage):
+                if not _valid(metrics.memory_usage, 0, 100):
                     unknown.append('memory_usage')
-                if ((_fin(metrics.cpu_usage) and metrics.cpu_usage > self.failure_patterns['resource_exhaustion']['cpu']) or
-                    (_fin(metrics.memory_usage) and metrics.memory_usage > self.failure_patterns['resource_exhaustion']['memory'])):
+                if ((_valid(metrics.cpu_usage, 0, 100) and metrics.cpu_usage > self.failure_patterns['resource_exhaustion']['cpu']) or
+                    (_valid(metrics.memory_usage, 0, 100) and metrics.memory_usage > self.failure_patterns['resource_exhaustion']['memory'])):
                     failures.append(self._create_failure_event(
                         node_id, 'resource_exhaustion', 'critical',
                         f"资源耗尽: CPU {metrics.cpu_usage}%, 内存 {metrics.memory_usage}%", metrics
                     ))
-                
+
                 # 过滤重复故障
                 for failure in failures:
                     failure_key = f"{failure.failure_type}_{failure.severity}"
@@ -349,11 +405,13 @@ class FailureDetector:
 
                 self.last_detection_error = None
                 self.last_detection_unknown = unknown
+                self.last_detection_degraded = bool(unknown)
                 return detected_failures
                 
         except Exception as e:
             logger.error(f"故障检测失败: {e}")
             self.last_detection_error = str(e)
+            self.last_detection_degraded = True
             return []
     
     def _create_failure_event(self, node_id: str, failure_type: str, severity: str, 
@@ -368,27 +426,43 @@ class FailureDetector:
             metrics=metrics
         )
     
-    def resolve_failure(self, node_id: str, failure_type: str, severity: str):
-        """标记故障已解决"""
+    def resolve_failure(self, node_id: str, failure_type: str, severity: str) -> Dict[str, Any]:
+        """标记故障已解决,返回结构化回执。
+
+        无匹配活跃故障不记已解决:status=not_found/already_resolved;
+        异常 status=error。只有真有活跃故障被解决才 status=resolved。"""
         try:
             with self.lock:
                 failure_key = f"{failure_type}_{severity}"
-                self.active_failures[node_id].discard(failure_key)
-                
-                # 更新历史记录中的解决状态
-                for failure in self.detection_history[node_id]:
-                    if (failure.failure_type == failure_type and 
-                        failure.severity == severity and 
-                        not failure.resolved):
-                        failure.resolved = True
-                        failure.resolution_time = datetime.now()
-                        break
-                        
-                logger.info(f"故障已解决: 节点 {node_id}, 类型 {failure_type}")
-                
+                _active = self.active_failures.get(node_id) or set()
+                _history = self.detection_history.get(node_id) or []
+                _open = [f for f in _history
+                         if f.failure_type == failure_type
+                         and f.severity == severity and not f.resolved]
+                if failure_key not in _active and not _open:
+                    _already = any(
+                        f.failure_type == failure_type
+                        and f.severity == severity and f.resolved
+                        for f in _history)
+                    return {'status': 'already_resolved' if _already else 'not_found',
+                            'resolved': False, 'node_id': node_id,
+                            'failure_type': failure_type, 'severity': severity,
+                            'resolved_count': 0}
+                _active.discard(failure_key)
+                _now = datetime.now()
+                for failure in _open:
+                    failure.resolved = True
+                    failure.resolution_time = _now
+                logger.info(f"故障已解决: 节点 {node_id}, 类型 {failure_type} ({len(_open)}条)")
+                return {'status': 'resolved', 'resolved': True,
+                        'node_id': node_id, 'failure_type': failure_type,
+                        'severity': severity, 'resolved_count': len(_open)}
         except Exception as e:
             logger.error(f"标记故障解决失败: {e}")
-    
+            return {'status': 'error', 'resolved': False, 'error': str(e),
+                    'node_id': node_id, 'failure_type': failure_type,
+                    'severity': severity, 'resolved_count': 0}
+
     def get_failure_statistics(self, node_id: Optional[str] = None) -> Dict[str, Any]:
         """获取故障统计信息"""
         try:
@@ -476,6 +550,32 @@ class RecoveryEngine:
                 priority=3
             )
     
+    @staticmethod
+    def _run_recovery_callback(callback, event) -> bool:
+        """回调回执strict判定;协程await、生成器消费核结果,"false"/失败dict不算恢复。"""
+        import asyncio as _aio, inspect as _ins
+        from core.bool_parsing import receipt_ok as _rok
+        result = callback(event)
+        if _ins.iscoroutine(result):
+            try:
+                _aio.get_running_loop()
+            except RuntimeError:
+                result = _aio.run(result)
+            else:
+                result.close()
+                return False  # 同步上下文无法await,不假报恢复
+            return _rok(result)
+        if _ins.isgenerator(result):
+            _last = None; _yielded = False
+            for _v in result:
+                _yielded = True; _last = _v
+                if isinstance(_v, (bool, dict, str)) and not _rok(_v):
+                    return False
+            return _rok(_last) if _yielded else False
+        if _ins.isasyncgen(result):
+            return False
+        return _rok(result)
+
     def execute_recovery_plan(self, recovery_plan: RecoveryPlan) -> bool:
         """执行恢复计划"""
         try:
@@ -489,29 +589,36 @@ class RecoveryEngine:
             logger.info(f"开始执行恢复计划: {plan_id}")
             
             success = bool(recovery_plan.actions)  # 空计划未执行不得报成功
+            recovery_plan.action_results = {}
             for action in recovery_plan.actions:
                 try:
                     if action in self.recovery_callbacks:
-                        callback_success = self.recovery_callbacks[action](recovery_plan.failure_event)
+                        callback_success = self._run_recovery_callback(
+                            self.recovery_callbacks[action], recovery_plan.failure_event)
+                        recovery_plan.action_results[action.value] = bool(callback_success)
                         if not callback_success:
                             success = False
                             logger.warning(f"恢复动作失败: {action.value}")
                     else:
                         logger.warning(f"未找到恢复动作回调: {action.value}")
+                        recovery_plan.action_results[action.value] = False
                         success = False
                         
                 except Exception as e:
                     logger.error(f"执行恢复动作 {action.value} 失败: {e}")
+                    recovery_plan.action_results[action.value] = False
                     success = False
             
             # 清理活跃恢复记录
             with self.lock:
                 self.active_recoveries.pop(plan_id, None)
             
+            _any_ok = any(recovery_plan.action_results.values())
+            recovery_plan.status = 'succeeded' if success else ('degraded' if _any_ok else 'failed')
             if success:
                 logger.info(f"恢复计划执行成功: {plan_id}")
             else:
-                logger.error(f"恢复计划执行失败: {plan_id}")
+                logger.error(f"恢复计划执行失败/degraded: {plan_id} {recovery_plan.action_results}")
             
             return success
             

@@ -600,6 +600,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
 
             # 记录交易历史
             self.trade_history.append(trade_result)
+            del self.trade_history[:-10000]  # 历史有界
 
             logger.info(f"自定义策略交易执行: {action.value} {signal.symbol} {position_size}@{signal.price}")
             return trade_result
@@ -707,6 +708,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
         """清理资源"""
         try:
             self.current_positions.clear()
+            if hasattr(self,'positions'): self.positions.clear()
             self.trade_history.clear()
             self.strategy_instance = None
 

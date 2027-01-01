@@ -15,6 +15,18 @@ from utils.manager_factory import get_manager_factory, get_data_manager
 from core.utils.user_error import show_user_error
 
 
+def _finite_or_none_gui(value):
+    """缺失/NaN/inf/bool -> None(未统计),不填0。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        _f = float(value)
+    except (TypeError, ValueError):
+        return None
+    import math as _m
+    return _f if _m.isfinite(_f) else None
+
+
 class SectorFlowAnalysisThread(QThread):
     """板块资金流分析线程"""
 
@@ -498,19 +510,19 @@ class SectorFlowTabPro(BaseAnalysisTab):
         stats_layout = QHBoxLayout()
 
         # 总流入
-        inflow_card = self._create_stat_card("总流入", "0.00亿", "#28a745")
+        inflow_card = self._create_stat_card("总流入", "--", "#28a745")  # 未统计不假0
         stats_layout.addWidget(inflow_card)
 
         # 总流出
-        outflow_card = self._create_stat_card("总流出", "0.00亿", "#dc3545")
+        outflow_card = self._create_stat_card("总流出", "--", "#dc3545")
         stats_layout.addWidget(outflow_card)
 
         # 净流入
-        net_card = self._create_stat_card("净流入", "0.00亿", "#007bff")
+        net_card = self._create_stat_card("净流入", "--", "#007bff")
         stats_layout.addWidget(net_card)
 
         # 活跃板块
-        active_card = self._create_stat_card("活跃板块", "0个", "#ffc107")
+        active_card = self._create_stat_card("活跃板块", "--", "#ffc107")
         stats_layout.addWidget(active_card)
 
         layout.addLayout(stats_layout)
@@ -1339,7 +1351,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     if realtime_data:
                         message = f"实时监控完成，检测到 {len(realtime_data)} 个事件:\n\n"
                         for i, data in enumerate(realtime_data[:5]):  # 只显示前5个
-                            message += f"{i+1}. {data.get('sector_name', '未知')}: 主力净流入 {data.get('main_net_inflow', 0)/10000:.0f}万 ({data.get('flow_status', '')})\n"
+                            _v = _finite_or_none_gui(data.get('main_net_inflow'))
+                            _amt = f"{_v/10000:.0f}万" if _v is not None else "未统计"
+                            message += f"{i+1}. {data.get('sector_name', '未知')}: 主力净流入 {_amt} ({data.get('flow_status', '')})\n"
                         if len(realtime_data) > 5:
                             message += f"... 还有 {len(realtime_data) - 5} 个事件"
                         QMessageBox.information(self, "实时监控结果", message)
@@ -1385,10 +1399,10 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.monitor_table.setItem(i, 0, QTableWidgetItem(data.get('trade_date', '')))
                 self.monitor_table.setItem(i, 1, QTableWidgetItem(data.get('sector_name', '')))
                 self.monitor_table.setItem(i, 2, QTableWidgetItem(data.get('sector_id', '')))
-                _v = data.get('main_net_inflow')
-                self.monitor_table.setItem(i, 3, QTableWidgetItem(f"{_v / 10000:.0f}" if isinstance(_v,(int,float)) else "--"))
-                _fs = data.get('flow_strength')
-                self.monitor_table.setItem(i, 4, QTableWidgetItem(f"{_fs:.0f}" if isinstance(_fs,(int,float)) else "--"))
+                _v = _finite_or_none_gui(data.get('main_net_inflow'))
+                self.monitor_table.setItem(i, 3, QTableWidgetItem(f"{_v / 10000:.0f}" if _v is not None else "--"))
+                _fs = _finite_or_none_gui(data.get('flow_strength'))
+                self.monitor_table.setItem(i, 4, QTableWidgetItem(f"{_fs:.0f}" if _fs is not None else "--"))
                 self.monitor_table.setItem(i, 5, QTableWidgetItem(data.get('flow_status', '')))
 
         except Exception as e:
@@ -1761,7 +1775,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                             'inflow_intensity': intensity,
                             'activity': activity,
                             'change_pct': change_pct,
-                            'leading_stock': f'{sector_name}龙头',  # 简化处理
+                            'leading_stock': (row.get('leading_stock') or row.get('龙头股') or '未评估'),
                             'status': status
                         })
 
@@ -1876,7 +1890,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 if smart_money_data:
                     message = f"聪明资金检测完成，发现 {len(smart_money_data)} 个活跃资金:\n\n"
                     for i, data in enumerate(smart_money_data[:5]):  # 只显示前5个
-                        message += f"{i+1}. {data.get('sector', '未知')}: {data.get('money_type', '未知类型')} {data.get('direction', '未知方向')} ({data.get('amount', 0):.0f}万)\n"
+                        _amt_v = _finite_or_none_gui(data.get('amount'))
+                        _amt = f"{_amt_v:.0f}万" if _amt_v is not None else "未统计"
+                        message += f"{i+1}. {data.get('sector', '未知')}: {data.get('money_type', '未知类型')} {data.get('direction', '未知方向')} ({_amt})\n"
                     if len(smart_money_data) > 5:
                         message += f"... 还有 {len(smart_money_data) - 5} 个资金"
                     QMessageBox.information(self, "聪明资金检测结果", message)
@@ -2283,8 +2299,10 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
                 for i, (_, row) in enumerate(intraday_data.iterrows()):
                     table.setItem(i, 0, QTableWidgetItem(str(row.get('trade_time', ''))))
-                    table.setItem(i, 1, QTableWidgetItem(f"{row.get('net_inflow', 0)/10000:.2f}"))
-                    table.setItem(i, 2, QTableWidgetItem(f"{row.get('cumulative_inflow', 0)/10000:.2f}"))
+                    _nv = _finite_or_none_gui(row.get('net_inflow'))
+                    _cv = _finite_or_none_gui(row.get('cumulative_inflow'))
+                    table.setItem(i, 1, QTableWidgetItem(f"{_nv/10000:.2f}" if _nv is not None else "--"))
+                    table.setItem(i, 2, QTableWidgetItem(f"{_cv/10000:.2f}" if _cv is not None else "--"))
 
                 table.resizeColumnsToContents()
                 intraday_layout.addWidget(table)

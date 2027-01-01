@@ -19,6 +19,39 @@ import base64
 from core.bool_parsing import receipt_ok as _receipt_ok
 
 
+
+def _validate_cloud_api_url(api_url) -> str:
+    """api_url 强制 https(loopback 除外),拒 userinfo/查询/片段/空白。"""
+    if not isinstance(api_url, str) or not api_url.strip() or api_url != api_url.strip():
+        raise ValueError('api_url须非空字符串无首尾空白')
+    if any(c.isspace() or ord(c) < 32 for c in api_url) or '\\' in api_url:
+        raise ValueError('api_url含空白/反斜杠拒绝')
+    from urllib.parse import urlparse
+    _u = urlparse(api_url)
+    if _u.scheme not in ('http', 'https'):
+        raise ValueError(f'api_url scheme须http/https: {_u.scheme!r}')
+    if _u.username or _u.password or '@' in _u.netloc:
+        raise ValueError('api_url不得带userinfo')
+    if not _u.hostname:
+        raise ValueError('api_url须带host')
+    if _u.query or _u.fragment:
+        raise ValueError('api_url不得带query/fragment')
+    try:
+        _port = _u.port
+    except ValueError:
+        raise ValueError('api_url端口非法')
+    _host = _u.hostname.lower()
+    _loopback = _host == 'localhost' or _host.endswith('.localhost')
+    if not _loopback:
+        try:
+            import ipaddress
+            _loopback = ipaddress.ip_address(_host).is_loopback
+        except ValueError:
+            _loopback = False
+    if _u.scheme != 'https' and not _loopback:
+        raise ValueError('api_url非loopback强制https,明文http拒绝')
+    return api_url.rstrip('/')
+
 @dataclass
 class CloudConfig:
     """云端配置"""
@@ -34,8 +67,7 @@ class CloudConfig:
         if not is_valid_bool_value(self.enable_ssl):
             raise ValueError('enable_ssl须布尔')
         self.enable_ssl = strict_bool(self.enable_ssl)
-        if not isinstance(self.api_url, str) or not self.api_url.strip():
-            raise ValueError('api_url须非空字符串')
+        self.api_url = _validate_cloud_api_url(self.api_url)
     def get_auth_headers(self, method: str, path: str, timestamp: str) -> Dict[str, str]:
         """生成认证头"""
         message = f"{method.upper()}{path}{timestamp}"
@@ -118,7 +150,12 @@ class CloudAPIClient:
         """
         # urljoin with a leading-slash endpoint discards any path prefix in
         # api_url (e.g. https://host/prefix + /api/v1 -> https://host/api/v1).
-        url = self.config.api_url.rstrip('/') + '/' + endpoint.lstrip('/')
+        _base = _validate_cloud_api_url(self.config.api_url)  # 防事后改写绕过
+        if not isinstance(endpoint, str) or not endpoint.strip() or '://' in endpoint \
+                or endpoint.startswith('//') or '\\' in endpoint \
+                or any(c.isspace() for c in endpoint):
+            raise ValueError(f'endpoint非法拒绝: {endpoint!r}')
+        url = _base + '/' + endpoint.lstrip('/')
 
         _rc=self.config.retry_count
         if isinstance(_rc,bool) or not isinstance(_rc,int) or not (1<=_rc<=10):
@@ -135,21 +172,30 @@ class CloudAPIClient:
                 headers = self.config.get_auth_headers(method, endpoint, str(int(time.time())))
                 if _idem:
                     headers['Idempotency-Key'] = _idem
-                if method.upper() == 'GET':
-                    response = self.session.get(
-                        url, headers=headers, params=params, timeout=self.config.timeout)
-                elif method.upper() == 'POST':
-                    response = self.session.post(
-                        url, headers=headers, json=data, timeout=self.config.timeout)
-                elif method.upper() == 'PUT':
-                    response = self.session.put(
-                        url, headers=headers, json=data, timeout=self.config.timeout)
-                elif method.upper() == 'DELETE':
-                    response = self.session.delete(
-                        url, headers=headers, timeout=self.config.timeout)
-                else:
+                _fn = getattr(self.session, method.lower(), None)
+                if _fn is None:
                     raise ValueError(f"不支持的HTTP方法: {method}")
+                _kw = {'headers': headers, 'allow_redirects': False,
+                       'stream': True, 'timeout': self.config.timeout}
+                if method.upper() == 'GET':
+                    _kw['params'] = params
+                elif method.upper() in ('POST', 'PUT'):
+                    _kw['json'] = data
+                # 兼容自定义 session 包装器:仅传其签名支持的参数
+                # (真实 requests.Session 支持全部,重定向/流式封顶生效)
+                try:
+                    import inspect as _inspect
+                    _sig = _inspect.signature(_fn)
+                    if not any(_pp.kind == _inspect.Parameter.VAR_KEYWORD
+                               for _pp in _sig.parameters.values()):
+                        _kw = {k: v for k, v in _kw.items() if k in _sig.parameters}
+                except (TypeError, ValueError):
+                    pass
+                response = _fn(url, **_kw)
 
+                if 300 <= response.status_code < 400:
+                    response.close()
+                    raise ValueError(f'云端API重定向拒绝: HTTP {response.status_code}')
                 response.raise_for_status()
                 _clen = response.headers.get('Content-Length') if response.headers else None
                 try:

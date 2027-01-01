@@ -108,11 +108,10 @@ class StockDataWorker(QThread):
                 provider = get_real_data_provider()
                 quote = provider.get_real_quote(self.stock_code)
                 if quote:
-                    _qid=quote.get('code') or quote.get('symbol') or quote.get('stock_code')
-                    if _qid is not None:
-                        from core.symbol_identity import symbols_match as _smq
-                        if not _smq(str(_qid), str(self.stock_code)):
-                            quote=None
+                    _qids=[quote.get(k) for k in ('code','symbol','stock_code','ts_code') if k in quote] if isinstance(quote,dict) else []
+                    from core.symbol_identity import symbols_match as _smq
+                    if not _qids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _smq(str(v), str(self.stock_code)) for v in _qids) or any(not _smq(str(a),str(b)) for i,a in enumerate(_qids) for b in _qids[i+1:]):
+                        quote=None
                 if quote:
                     info['name'] = quote.get('name', '')
                     info['price'] = quote.get('price')
@@ -129,11 +128,10 @@ class StockDataWorker(QThread):
             if self.data_manager and hasattr(self.data_manager, 'get_stock_info'):
                 real_info = self.data_manager.get_stock_info(self.stock_code)
                 if real_info:
-                    _rid = real_info.get('code') or real_info.get('symbol') or real_info.get('stock_code')
-                    if _rid is not None:
-                        from core.symbol_identity import symbols_match as _sm
-                        if not _sm(str(_rid), str(self.stock_code)):
-                            real_info = {}
+                    _rids=[real_info.get(k) for k in ('code','symbol','stock_code','ts_code') if k in real_info] if isinstance(real_info,dict) else []
+                    from core.symbol_identity import symbols_match as _sm
+                    if not _rids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _sm(str(v), str(self.stock_code)) for v in _rids) or any(not _sm(str(a),str(b)) for i,a in enumerate(_rids) for b in _rids[i+1:]):
+                        real_info = {}
                     for key, value in real_info.items():
                         if value is not None and value != '':
                             info[key] = value
@@ -174,10 +172,13 @@ class StockDataWorker(QThread):
                             self.stock_code, period)
                         if kdata is not None and not kdata.empty:
                             _idcols=[c for c in ('symbol','code','stock_code','ts_code') if c in kdata.columns]
-                            if _idcols:
-                                from core.symbol_identity import symbols_match as _smk
-                                if any(not _smk(str(v), str(self.stock_code)) for c in _idcols for v in kdata[c].dropna().unique()):
-                                    continue
+                            _attr_ids=[kdata.attrs[k] for k in ('symbol','code','stock_code','ts_code') if k in (kdata.attrs or {})]
+                            from core.symbol_identity import symbols_match as _smk
+                            if not _idcols and not _attr_ids:
+                                continue
+                            _all_ids=[v for c in _idcols for v in kdata[c].tolist()] + _attr_ids
+                            if any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _smk(str(v), str(self.stock_code)) for v in _all_ids):
+                                continue
                             result[period] = {
                                 'count': len(kdata),
                                 'start_date': str(kdata.index[0]) if len(kdata) > 0 else '',
@@ -365,8 +366,10 @@ class StockDetailDialog(BaseDialog):
         self.logger = logger.bind(module=__name__)
         self.stock_data = {}
 
-        # 工作线程
+        # 工作线程+请求序号:旧请求晚到不得覆盖新请求/留旧值
         self.data_worker = None
+        self._request_seq = 0
+        self._workers = []
 
         self.init_ui()
         self.load_data()
@@ -699,32 +702,55 @@ class StockDetailDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"创建底部按钮失败: {e}")
 
+    def _clear_displayed_data(self):
+        """异常/新请求时清旧值,不让上一标的/上一轮数据冒充当前。"""
+        self.stock_data = {}
+        for _t in ('finance_table', 'indicator_table', 'statistics_table', 'related_table'):
+            _w = getattr(self, _t, None)
+            if _w is not None:
+                _w.setRowCount(0)
+        for _l, _txt in (('name_label', '--'), ('price_label', '--'),
+                         ('change_label', '--'), ('market_label', '市场: --'),
+                         ('industry_label', '行业: --'), ('listing_label', '上市日期: --'),
+                         ('market_cap_label', '市值: --'), ('pe_label', 'PE: --'),
+                         ('pb_label', 'PB: --')):
+            _w = getattr(self, _l, None)
+            if _w is not None:
+                _w.setText(_txt)
+        for _label in (getattr(self, 'basic_info_labels', {}) or {}).values():
+            _label.setText('--')
+
     def load_data(self):
-        """加载股票数据"""
+        """加载股票数据(请求序号防竞态)"""
+        self._request_seq = getattr(self, '_request_seq', 0) + 1
+        _seq = self._request_seq
         try:
-            # 显示进度条
+            self._clear_displayed_data()
             self.progress_bar.setVisible(True)
             self.progress_bar.setValue(0)
             self.refresh_btn.setEnabled(False)
-
-            # 创建工作线程
-            self.data_worker = StockDataWorker(
-                self.stock_code, self.data_manager)
-            self.data_worker.data_loaded.connect(self.on_data_loaded)
-            self.data_worker.error_occurred.connect(self.on_error_occurred)
-            self.data_worker.progress_updated.connect(
-                self.progress_bar.setValue)
-            self.data_worker.finished.connect(self.on_loading_finished)
-
-            # 启动线程
-            self.data_worker.start()
-
+            worker = StockDataWorker(self.stock_code, self.data_manager)
+            worker.request_seq = _seq
+            self.data_worker = worker
+            self._workers = [w for w in getattr(self, '_workers', []) if w.isRunning()] + [worker]
+            worker.data_loaded.connect(
+                lambda data, _s=_seq: self.on_data_loaded(data, _s))
+            worker.error_occurred.connect(
+                lambda msg, _s=_seq: self.on_error_occurred(msg, _s))
+            worker.progress_updated.connect(
+                lambda v, _s=_seq: self.progress_bar.setValue(v)
+                if _s == self._request_seq else None)
+            worker.finished.connect(
+                lambda _s=_seq, _w=worker: self.on_loading_finished(_s, _w))
+            worker.start()
         except Exception as e:
             self.logger.error(f"加载数据失败: {e}")
-            self.on_error_occurred(str(e))
+            self.on_error_occurred(str(e), _seq)
 
-    def on_data_loaded(self, data: Dict[str, Any]):
-        """数据加载完成事件"""
+    def on_data_loaded(self, data: Dict[str, Any], request_seq=None):
+        """数据加载完成事件:过期请求丢弃"""
+        if request_seq is not None and request_seq != getattr(self, '_request_seq', None):
+            return
         try:
             self.stock_data = data
 
@@ -741,27 +767,35 @@ class StockDetailDialog(BaseDialog):
             self.logger.info("股票数据更新完成")
 
         except Exception as e:
+            self._clear_displayed_data()
             self.logger.error(f"处理数据失败: {e}")
 
-    def on_error_occurred(self, error_msg: str):
-        """错误发生事件:清旧表不冒充当前标的数据"""
+    def on_error_occurred(self, error_msg: str, request_seq=None):
+        """错误发生事件:清全部旧值不冒充当前标的数据;过期请求错误丢弃"""
+        if request_seq is not None and request_seq != getattr(self, '_request_seq', None):
+            return
         try:
-            for _t in ('finance_table','indicator_table','statistics_table','related_table'):
-                _w = getattr(self, _t, None)
-                if _w is not None: _w.setRowCount(0)
-            for _l in ('name_label','price_label','market_cap_label','pe_label','pb_label'):
-                _w = getattr(self, _l, None)
-                if _w is not None: _w.setText('--/加载失败')
+            self._clear_displayed_data()
+            _w = getattr(self, 'name_label', None)
+            if _w is not None:
+                _w.setText('--/加载失败')
         except Exception:
             pass
         QMessageBox.warning(self, "错误", f"加载数据失败: {error_msg}")
         self.logger.error(f"数据加载错误: {error_msg}")
 
-    def on_loading_finished(self):
-        """加载完成事件"""
+    def on_loading_finished(self, request_seq=None, worker=None):
+        """加载完成事件:仅当前请求可恢复按钮/进度条"""
+        if worker is not None:
+            self._workers = [w for w in getattr(self, '_workers', []) if w is not worker]
+            worker.deleteLater()
+            if self.data_worker is worker:
+                self.data_worker = None
+        if request_seq is not None and request_seq != getattr(self, '_request_seq', None):
+            return
         self.progress_bar.setVisible(False)
         self.refresh_btn.setEnabled(True)
-        if self.data_worker:
+        if worker is None and self.data_worker:
             self.data_worker.deleteLater()
             self.data_worker = None
 
@@ -769,6 +803,12 @@ class StockDetailDialog(BaseDialog):
     def _fin_pos(v):
         import math
         return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0
+
+    @staticmethod
+    def _fin_nonzero(v):
+        # 负PE/PB是真实亏损/负净资产信号,有限非零原样显示不隐藏为--
+        import math
+        return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v!=0
 
     def update_header(self, basic_info: Dict[str, Any]):
         """更新头部信息"""
@@ -800,10 +840,10 @@ class StockDetailDialog(BaseDialog):
                     self.market_cap_label.setText("市值: --")
 
                 pe_ratio = basic_info.get('pe_ratio', 0)
-                self.pe_label.setText(f"PE: {pe_ratio:.2f}" if self._fin_pos(pe_ratio) else "PE: --")
+                self.pe_label.setText(f"PE: {pe_ratio:.2f}" if self._fin_nonzero(pe_ratio) else "PE: --")
 
                 pb_ratio = basic_info.get('pb_ratio', 0)
-                self.pb_label.setText(f"PB: {pb_ratio:.2f}" if self._fin_pos(pb_ratio) else "PB: --")
+                self.pb_label.setText(f"PB: {pb_ratio:.2f}" if self._fin_nonzero(pb_ratio) else "PB: --")
 
         except Exception as e:
             self.logger.error(f"更新头部信息失败: {e}")

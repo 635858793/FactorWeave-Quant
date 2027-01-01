@@ -57,8 +57,39 @@ class Signal:
                 raise ValueError(f"Signal metadata身份与symbol冲突: {_md_syms!r} vs {self.symbol!r}")
         if not isinstance(self.reason, str):
             raise ValueError("Signal reason须字符串")
-        from core.bool_parsing import strict_bool as _sb
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb_sig
+        if not _ivb_sig(self.confidence_calibrated):
+            raise ValueError(
+                f'confidence_calibrated须合法bool: {self.confidence_calibrated!r}')
         self.confidence_calibrated = _sb(self.confidence_calibrated)
+        # 来源白名单+交叉核对:calibrated=True 只认真校准来源,
+        # 'uncalibrated' 等未校准来源不得冒充已校准概率
+        _src = self.confidence_source
+        if not isinstance(_src, str) or not _src.strip():
+            raise ValueError(f'confidence_source须非空字符串: {_src!r}')
+        _src = _src.strip().lower()
+        self.confidence_source = _src
+        _calibrated_sources = {'platt_calibrated', 'isotonic_calibrated',
+                               'temperature_calibrated',
+                               'conformal_calibrated', 'calibrated'}
+        _uncalibrated_ok = (
+            _src == 'uncalibrated'
+            or _src.endswith(('_uncalibrated', '_unvalidated',
+                              '_unmeasured')))
+        if self.confidence_calibrated:
+            if _src not in _calibrated_sources:
+                raise ValueError(
+                    f'confidence_calibrated=True但来源未校准/不在白名单: {_src!r}')
+        elif not _uncalibrated_ok:
+            raise ValueError(
+                f'confidence_source不在未校准白名单: {_src!r}')
+        _md_src = self.metadata.get('confidence_source')
+        if _md_src is not None and str(_md_src).strip().lower() != _src:
+            raise ValueError('metadata.confidence_source与字段冲突')
+        if 'confidence_calibrated' in self.metadata:
+            _md_cal = self.metadata['confidence_calibrated']
+            if not _ivb_sig(_md_cal) or _sb(_md_cal) != self.confidence_calibrated:
+                raise ValueError('metadata.confidence_calibrated与字段冲突')
         for _k in ('strength','confidence','price'):
             _v=getattr(self,_k)
             if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)):
@@ -140,7 +171,14 @@ class BaseSignal:
         self.last_error = None
         self.degraded = False
         self.partial = False
-        self._buy_signals.clear(); self._sell_signals.clear()  # 失败路径不留旧信号残留
+        self._buy_signals.clear(); self._sell_signals.clear()
+        self._buy_signal_times.clear(); self._sell_signal_times.clear()  # 时间表同步清,失败路径不留旧残留
+        if not isinstance(symbol, str) or not symbol.strip():
+            # 空symbol(iter190):返[]须标degraded,不得冒充无信号正常
+            self.last_error = 'missing_symbol'
+            self.degraded = True
+            return []
+        symbol = symbol.strip()
         try:
             # 数据验证和标准化
             if data is None or len(data) == 0:
@@ -166,9 +204,11 @@ class BaseSignal:
                 self.degraded = True
                 return []
                 
-            # 清空之前的信号
+            # 清空之前的信号(时间表同步)
             self._buy_signals.clear()
             self._sell_signals.clear()
+            self._buy_signal_times.clear()
+            self._sell_signal_times.clear()
             
             # 计算技术指标
             indicators = self._calculate_indicators(standardized_data)
@@ -259,36 +299,45 @@ class BaseSignal:
                     self.last_error = 'non_finite_close'
                     continue
                 
-                # 评估买入信号
-                buy_signal = self._check_buy_signal(data, indicators, i)
-                if buy_signal and self._valid_unit(buy_signal.get('strength')) is not None \
-                        and self._valid_unit(buy_signal.get('confidence')) is not None:
+                # 同bar买卖双发冲突消解:先双评估再按强度(次置信)保留
+                # 一方并标degraded;强度置信全等则双弃,不双发假信号
+                _cands = {}; _conflict = False
+                for _kind, _checker in (('buy', self._check_buy_signal),
+                                        ('sell', self._check_sell_signal)):
+                    _sig = _checker(data, indicators, i)
+                    if _sig and self._valid_unit(_sig.get('strength')) is not None \
+                            and self._valid_unit(_sig.get('confidence')) is not None:
+                        _cands[_kind] = _sig
+                if len(_cands) == 2:
+                    _conflict = True
+                    self.degraded = True; self.partial = True
+                    _bs = (float(_cands['buy']['strength']),
+                           float(_cands['buy']['confidence']))
+                    _ss = (float(_cands['sell']['strength']),
+                           float(_cands['sell']['confidence']))
+                    if _bs == _ss:
+                        self.last_error = 'same_bar_buy_sell_conflict_tie_both_dropped'
+                        _cands = {}
+                    else:
+                        _winner = 'buy' if _bs > _ss else 'sell'
+                        self.last_error = (
+                            f'same_bar_buy_sell_conflict_resolved_by_strength:{_winner}')
+                        _cands = {_winner: _cands[_winner]}
+                for _kind, _sig in _cands.items():
+                    _meta = __import__('copy').deepcopy(_sig.get('metadata', {}))
+                    if isinstance(_meta, dict) and _conflict:
+                        _meta.setdefault('conflict_resolved', True)
                     signals.append(Signal(
                         symbol=symbol,
                         timestamp=timestamp,
-                        signal_type='buy',
+                        signal_type=_kind,
                         price=current_price,
-                        strength=self._valid_unit(buy_signal.get('strength')),
-                        confidence=self._valid_unit(buy_signal.get('confidence')),
-                        metadata=__import__('copy').deepcopy(buy_signal.get('metadata', {})),
-                        reason=buy_signal.get('reason', '')
+                        strength=self._valid_unit(_sig.get('strength')),
+                        confidence=self._valid_unit(_sig.get('confidence')),
+                        metadata=_meta,
+                        reason=_sig.get('reason', '')
                     ))
-                
-                # 评估卖出信号
-                sell_signal = self._check_sell_signal(data, indicators, i)
-                if sell_signal and self._valid_unit(sell_signal.get('strength')) is not None \
-                        and self._valid_unit(sell_signal.get('confidence')) is not None:
-                    signals.append(Signal(
-                        symbol=symbol,
-                        timestamp=timestamp,
-                        signal_type='sell',
-                        price=current_price,
-                        strength=self._valid_unit(sell_signal.get('strength')),
-                        confidence=self._valid_unit(sell_signal.get('confidence')),
-                        metadata=__import__('copy').deepcopy(sell_signal.get('metadata', {})),
-                        reason=sell_signal.get('reason', '')
-                    ))
-                    
+
         except Exception as e:
             logger.error(f"信号生成失败: {str(e)}")
             self.last_error = str(e)
@@ -319,8 +368,10 @@ class BaseSignal:
             _rec = __import__('copy').deepcopy(signal)
             if _rec.signal_type == 'buy':
                 self._buy_signals.append(_rec)
+                self._buy_signal_times.append(_rec.timestamp)
             elif _rec.signal_type == 'sell':
                 self._sell_signals.append(_rec)
+                self._sell_signal_times.append(_rec.timestamp)
 
     # 参数管理方法
     def set_param(self, name: str, value: Any):
@@ -378,6 +429,16 @@ class BaseSignal:
         _times_attr = f'_{kind}_signal_times'
         if not hasattr(self, _times_attr):
             setattr(self, _times_attr, [])
+        # 未来时间戳入表拒绝(iter190):Signal构造后被改时间同样拦截;
+        # 容忍1天时区/盘后口径与Signal.__post_init__一致
+        from datetime import datetime as _dt190, timedelta as _td190
+        _ts190 = when.timestamp if isinstance(when, Signal) else when
+        if isinstance(_ts190, _date):
+            _ts_dt = _ts190 if isinstance(_ts190, _dt190) else _dt190(
+                _ts190.year, _ts190.month, _ts190.day)
+            _now190 = _dt190.now(_ts_dt.tzinfo) if _ts_dt.tzinfo else _dt190.now()
+            if _ts_dt > _now190 + _td190(days=1):
+                raise ValueError(f"add_{kind}_signal 未来时间戳拒绝入表: {_ts190!r}")
         if isinstance(when, Signal):
             if when.signal_type != kind:
                 raise ValueError(f"add_{kind}_signal 收到 {when.signal_type} 信号,方向冲突拒绝记录")

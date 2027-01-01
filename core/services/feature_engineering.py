@@ -432,8 +432,15 @@ class FeatureEngineer:
             self.selected_features = []
             self.last_selection_error = f'unknown_method:{method}'
             raise ValueError(f"未知特征选择方法: {method}")
-        self.last_selection_error = None
-        
+        # n_features>列数/选中不足:保留交付但披露partial,不静默冒充选满
+        if len(selected) < n_features:
+            self.last_selection_error = (
+                f'partial_selection:requested={n_features},'
+                f'selected={len(selected)},available={len(X.columns)}')
+            logger.warning(f"特征选择未选满: {self.last_selection_error}")
+        else:
+            self.last_selection_error = None
+
         self.selected_features = selected
         logger.info(f"特征选择完成，选中 {len(selected)} 个特征")
         return selected

@@ -515,7 +515,7 @@ class PortfolioDialog(BaseDialog):
             # 缺价持仓不按0估值冒充全损:汇总只含已评估并明示未评估数
             def _priced(h):
                 _p = h.get('current_price')
-                return isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p == _p and _p > 0
+                return isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p == _p and abs(_p)!=float('inf') and _p > 0
             def _costed(h):
                 _c = h.get('cost_price'); _q = h.get('quantity')
                 return (isinstance(_c,(int,float)) and not isinstance(_c,bool)

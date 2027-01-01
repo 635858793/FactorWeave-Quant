@@ -8,6 +8,8 @@ Level-2 数据面板（增强版）
 
 import asyncio
 import csv
+import math
+import os
 import json
 import re
 import pandas as pd
@@ -202,6 +204,8 @@ class PriceAlertDialog(QDialog):
         try:
             alert_type = self.alert_type_combo.currentText()
             alert_price = float(self.alert_price_edit.text())
+            if not math.isfinite(alert_price) or alert_price <= 0:
+                raise ValueError("预警价格须为有限正数")
 
             row = self.alert_table.rowCount()
             self.alert_table.insertRow(row)
@@ -1196,12 +1200,12 @@ class Level2DataPanel(QWidget):
 
                 for data in tick_data:
                     timestamp = data.get('timestamp', '')
-                    time_str = timestamp.split('T')[1][:8] if 'T' in timestamp else timestamp
+                    time_str = timestamp.isoformat() if hasattr(timestamp, 'isoformat') else str(timestamp)
                     writer.writerow([
                         time_str,
                         data.get('price', ''),
                         data.get('volume', ''),
-                        data.get('type', ''),
+                        data.get('direction', ''),
                         data.get('type', '')
                     ])
 
@@ -1217,6 +1221,8 @@ class Level2DataPanel(QWidget):
         try:
             tick_data = self.tick_data_cache.get(self.current_symbol, [])
 
+            if not tick_data:
+                raise ValueError("无逐笔数据可导出")
             df = pd.DataFrame(tick_data)
             df.to_excel(file_path, index=False)
 
@@ -1239,8 +1245,13 @@ class Level2DataPanel(QWidget):
                 'historical_data': self.historical_data[-100:]
             }
 
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
+            text = json.dumps(export_data, ensure_ascii=False, indent=2,
+                              allow_nan=False,
+                              default=lambda o: o.isoformat() if hasattr(o, 'isoformat') else str(o))
+            tmp_path = file_path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            os.replace(tmp_path, file_path)
 
             if self.isVisible(): QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
             logger.info(f"数据已导出到 {file_path}")

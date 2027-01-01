@@ -48,6 +48,34 @@ class StrategyLifecycleEvent:
     success: bool = False
     error_message: Optional[str] = None
 
+_STAGE_ORDER = [LifecycleStage.CREATED, LifecycleStage.CONFIGURED,
+                LifecycleStage.VALIDATED, LifecycleStage.DEPLOYED,
+                LifecycleStage.RUNNING, LifecycleStage.PAUSED,
+                LifecycleStage.OPTIMIZING, LifecycleStage.MONITORING]
+_ALLOWED_BACK = {(LifecycleStage.PAUSED, LifecycleStage.RUNNING),
+                 (LifecycleStage.OPTIMIZING, LifecycleStage.RUNNING),
+                 (LifecycleStage.MONITORING, LifecycleStage.RUNNING),
+                 (LifecycleStage.RUNNING, LifecycleStage.PAUSED)}
+
+
+def _stage_transition_allowed(old, new) -> bool:
+    """同一转移表:add_event 与 update_strategy_stage 共用,
+    直跳 RUNNING/终态复活/非法回退一律不允许。"""
+    if old in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
+        return new == old
+    if new in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
+        return True
+    if old in _STAGE_ORDER and new in _STAGE_ORDER:
+        if _STAGE_ORDER.index(new) > _STAGE_ORDER.index(old) + 1 \
+                and not (new == LifecycleStage.MONITORING
+                         and old == LifecycleStage.RUNNING):
+            return False
+        if _STAGE_ORDER.index(new) < _STAGE_ORDER.index(old) \
+                and (old, new) not in _ALLOWED_BACK:
+            return False
+    return True
+
+
 @dataclass
 class StrategyInstance:
     """策略实例信息"""
@@ -71,6 +99,18 @@ class StrategyInstance:
         success = _sb(success)
         if not isinstance(stage, LifecycleStage):
             stage = LifecycleStage(str(stage).strip().lower())
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError('event_type须非空字符串')
+        if details is not None and not isinstance(details, dict):
+            raise ValueError('details须dict')
+        # 成功事件执行同一转移表:非法迁移记失败事件、阶段不变、返False
+        _illegal = success and not _stage_transition_allowed(
+            self.current_stage, stage)
+        if _illegal:
+            success = False
+            error_message = error_message or (
+                f'illegal_stage_transition:{self.current_stage.value}'
+                f'->{stage.value}')
         event = StrategyLifecycleEvent(
             timestamp=datetime.now(),
             stage=stage,
@@ -86,9 +126,9 @@ class StrategyInstance:
         self.last_updated = datetime.now()
 
         if success:
-            if self.current_stage in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
-                return  # 终态实例不被add_event复活
             self.current_stage = stage
+            return True
+        return False
 
 class StrategyLifecycleManager:
     """策略生命周期管理器 - 完整的策略生命周期管理"""
@@ -232,24 +272,10 @@ class StrategyLifecycleManager:
                     return False
 
                 _old = instance.current_stage
-                _order = [LifecycleStage.CREATED, LifecycleStage.CONFIGURED, LifecycleStage.VALIDATED,
-                          LifecycleStage.DEPLOYED, LifecycleStage.RUNNING, LifecycleStage.PAUSED,
-                          LifecycleStage.OPTIMIZING, LifecycleStage.MONITORING]
                 from core.bool_parsing import strict_bool as _sb
                 success = _sb(success)
-                _allowed_back = {(LifecycleStage.PAUSED, LifecycleStage.RUNNING),
-                                 (LifecycleStage.OPTIMIZING, LifecycleStage.RUNNING),
-                                 (LifecycleStage.MONITORING, LifecycleStage.RUNNING),
-                                 (LifecycleStage.RUNNING, LifecycleStage.PAUSED)}
-                if (success and _old in _order and stage in _order
-                        and ((_order.index(stage) > _order.index(_old) + 1
-                              and not (stage == LifecycleStage.MONITORING and _old == LifecycleStage.RUNNING))
-                             or (_order.index(stage) < _order.index(_old)
-                                 and (_old, stage) not in _allowed_back))):
+                if success and not _stage_transition_allowed(_old, stage):
                     self.logger.warning(f"策略阶段非法迁移拒绝: {strategy_name} {_old.value}->{stage.value}")
-                    return False
-                if _old in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED) and stage != _old:
-                    self.logger.warning(f"终态策略不可复活: {strategy_name} {_old.value}->{stage.value}")
                     return False
                 instance.add_event(
                     stage,

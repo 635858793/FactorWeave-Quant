@@ -274,9 +274,11 @@ def build_select_query(table_name: str, columns: Optional[List[str]] = None,
             _validate_identifier(order_by, ALLOWED_TABLE_NAME_PATTERN, "order by column")
             query += f' ORDER BY "{order_by}"'
 
-        if limit:
-            query += f' LIMIT ?'
-            params.append(limit)
+        if limit is not None:
+            # limit=0 须真发 LIMIT 0(此前 falsy 跳过=全表);负/超限抛错
+            from core.limit_validation import validate_limit
+            query += ' LIMIT ?'
+            params.append(validate_limit(limit))
 
         return query, params
 

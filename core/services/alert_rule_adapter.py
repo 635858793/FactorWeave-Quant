@@ -18,11 +18,19 @@ def dict_to_db_rule(data: Dict[str, Any]):
     notif = data.get("notifications") or {}
 
     def pick(*keys, default=None):
+        # 别名/嵌套冲突互核:多处给不同值报错,不取首值静默丢弃
+        _vals = []
         for src in (data, cond, notif):
+            if not isinstance(src, dict):
+                raise ValueError("告警规则conditions/notifications须为dict")
             for k in keys:
                 if src.get(k) not in (None, ""):
-                    return src[k]
-        return default
+                    _vals.append(src[k])
+        if not _vals:
+            return default
+        if any(v != _vals[0] for v in _vals[1:]):
+            raise ValueError(f"告警规则别名冲突 {keys}: {_vals!r}")
+        return _vals[0]
 
     def _strict_bool(v, default=False):
         if v is None:
@@ -30,13 +38,24 @@ def dict_to_db_rule(data: Dict[str, Any]):
         if isinstance(v, bool):
             return v
         if isinstance(v, str):
-            return v.strip().lower() in ("true", "1", "yes", "on")
+            _s = v.strip().lower()
+            if _s in ("true", "1", "yes", "on"):
+                return True
+            if _s in ("false", "0", "no", "off"):
+                return False
+            raise ValueError(f"bool字段非法: {v!r}")
         if isinstance(v, (int, float)):
-            return v == 1
-        return default
+            if v == 1:
+                return True
+            if v == 0:
+                return False
+            raise ValueError(f"bool字段非法: {v!r}")
+        raise ValueError(f"bool字段非法: {v!r}")
 
     def _finite_float(v, default=0.0):
         import math
+        if isinstance(v, bool):
+            raise ValueError(f"阈值bool拒绝冒充数值: {v!r}")
         try:
             f = float(v)
         except (TypeError, ValueError):
@@ -45,6 +64,23 @@ def dict_to_db_rule(data: Dict[str, Any]):
             raise ValueError(f"阈值非有限: {v!r}")
         return f
 
+    def _pos_int(v, name, allow_zero=False):
+        if isinstance(v, bool):
+            raise ValueError(f"{name} bool拒绝")
+        try:
+            _f = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name}非法: {v!r}")
+        import math as _m
+        if not _m.isfinite(_f) or _f != int(_f) or _f < 0 or (_f == 0 and not allow_zero):
+            raise ValueError(f"{name}须{'非负' if allow_zero else '正'}整数: {v!r}")
+        return int(_f)
+
+    _op = pick("operator", default=">")
+    if _op not in (">", ">=", "<", "<=", "==", "!="):
+        raise ValueError(f"未知告警operator落库前拒绝: {_op!r}")
+    if _strict_bool(pick("sms_notification", "sms_notify", default=False)):
+        raise ValueError("短信告警渠道未接入,拒绝保存后以LOG冒充短信通知")
     if data.get("id") and pick("enabled") is None:
         raise ValueError("编辑已有告警规则缺失enabled,拒绝默认启用复活")
     name = str(pick("name", default="") or "").strip()
@@ -58,13 +94,13 @@ def dict_to_db_rule(data: Dict[str, Any]):
         enabled=_strict_bool(pick("enabled", default=True)),
         description=pick("description", default="") or "",
         metric_name=pick("metric_name", "metric_type", default="") or "",
-        operator=pick("operator", default=">"),
+        operator=_op,
         threshold_value=_finite_float(pick("threshold_value", default=0)),
         threshold_unit=pick("threshold_unit", default="%"),
-        duration=int(pick("duration", default=60) or 60),
-        check_interval=int(pick("check_interval", default=60) or 60),
-        silence_period=int(pick("silence_period", default=300) or 300),
-        max_alerts=int(pick("max_alerts", default=10) or 10),
+        duration=_pos_int(pick("duration", default=60), "duration", allow_zero=False),
+        check_interval=_pos_int(pick("check_interval", default=60), "check_interval", allow_zero=False),
+        silence_period=_pos_int(pick("silence_period", default=300), "silence_period", allow_zero=True),
+        max_alerts=_pos_int(pick("max_alerts", default=10), "max_alerts", allow_zero=False),
         email_notification=_strict_bool(pick("email_notification", "email_notify", default=False)),
         sms_notification=_strict_bool(pick("sms_notification", "sms_notify", default=False)),
         webhook_notification=_strict_bool(pick("webhook_notification", "webhook_notify", default=False)),
@@ -90,31 +126,53 @@ def _get_db(db_path: Optional[str] = None):
     return AlertConfigDatabase(db_path) if db_path else get_alert_config_database()
 
 
-def reload_engine_from_db(db=None, engine=None) -> int:
-    """把 DB 全部规则热加载进引擎，返回规则数"""
+def reload_engine_from_db(db=None, engine=None) -> Dict[str, Any]:
+    """把 DB 全部规则热加载进引擎，返回引擎逐条回执(不再只报条数)。"""
     from core.services.alert_rule_engine import get_alert_rule_engine
     db = db or _get_db()
     engine = engine or get_alert_rule_engine()
     rules = db.load_alert_rules()
-    engine.reload_rules_sync(rules)
-    return len(rules)
+    _receipt = engine.reload_rules_sync(rules)
+    if not isinstance(_receipt, dict) or 'applied_ids' not in _receipt:
+        raise RuntimeError(f"告警引擎热加载回执形态非法: {_receipt!r}")
+    _receipt = dict(_receipt); _receipt['total_rules'] = len(rules)
+    return _receipt
+
+
+def _engine_has(engine, rule_id) -> bool:
+    _rules = getattr(engine, '_rules', None)
+    return isinstance(_rules, dict) and str(rule_id) in _rules
 
 
 def save_rule_dict_status(data: Dict[str, Any], db_path: Optional[str] = None,
                           engine=None, reload_engine: bool = True) -> Dict[str, Any]:
-    """保存规则并区分落库/热加载生效;热加载失败applied=False不报生效"""
+    """保存规则并区分落库/热加载生效;核对规则id真在引擎才报applied。"""
+    from core.services.alert_rule_engine import get_alert_rule_engine
     db = _get_db(db_path)
     rule = dict_to_db_rule(data)
     rule_id = db.save_alert_rule(rule)
-    if rule_id is None:
+    if rule_id is None or isinstance(rule_id, bool) or not isinstance(rule_id, int) or rule_id <= 0:
         logger.error(f"告警规则落库失败: {rule.name}")
         return {"id": None, "saved": False, "applied": False, "error": "落库失败"}
     if reload_engine:
+        engine = engine or get_alert_rule_engine()
         try:
-            reload_engine_from_db(db, engine)
+            _receipt = reload_engine_from_db(db, engine)
         except Exception as e:
             logger.error(f"告警规则已落库但引擎热加载失败: {e}")
             return {"id": rule_id, "saved": True, "applied": False, "error": str(e)}
+        _applied = str(rule_id) in (_receipt.get('applied_ids') or []) and _engine_has(engine, rule_id)
+        _failed = _receipt.get('failed') or []
+        if not _applied:
+            _err = next((f.get('error') for f in _failed
+                         if str(f.get('id')) == str(rule_id)), '规则未进入引擎')
+            logger.error(f"告警规则已落库但未生效 id={rule_id}: {_err}")
+            return {"id": rule_id, "saved": True, "applied": False,
+                    "degraded": True, "failed_rules": _failed, "error": _err}
+        if _failed:
+            return {"id": rule_id, "saved": True, "applied": True,
+                    "degraded": True, "failed_rules": _failed,
+                    "error": f"本规则已生效,但{len(_failed)}条其他规则热加载失败"}
     logger.info(f"告警规则已保存并生效: {rule.name} (id={rule_id})")
     return {"id": rule_id, "saved": True, "applied": True, "error": None}
 
@@ -122,7 +180,6 @@ def save_rule_dict_status(data: Dict[str, Any], db_path: Optional[str] = None,
 def save_rule_dict(data: Dict[str, Any], db_path: Optional[str] = None,
                    engine=None, reload_engine: bool = True) -> Optional[int]:
     return save_rule_dict_status(data, db_path, engine, reload_engine)["id"]
-
 
 def list_rule_dicts(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     db = _get_db(db_path)
@@ -132,15 +189,23 @@ def list_rule_dicts(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
 def delete_rule_status(rule_id: int, db_path: Optional[str] = None, engine=None) -> Dict[str, Any]:
     """删除规则;热加载失败时引擎仍可能触发,applied=False明示"""
     db = _get_db(db_path)
+    from core.bool_parsing import receipt_ok
     ok = db.delete_alert_rule(int(rule_id))
-    if not ok:
+    if not receipt_ok(ok):
         return {"deleted": False, "applied": False, "error": "删除失败"}
+    from core.services.alert_rule_engine import get_alert_rule_engine
+    engine = engine or get_alert_rule_engine()
     try:
-        reload_engine_from_db(db, engine)
+        _receipt = reload_engine_from_db(db, engine)
     except Exception as e:
         logger.error(f"告警规则已删除但引擎热加载失败,引擎可能继续触发: {e}")
         return {"deleted": True, "applied": False, "error": str(e)}
-    return {"deleted": True, "applied": True, "error": None}
+    if _engine_has(engine, rule_id):
+        return {"deleted": True, "applied": False, "degraded": True,
+                "error": "规则仍在引擎中,删除未生效"}
+    _failed = _receipt.get('failed') or []
+    return {"deleted": True, "applied": True, "degraded": bool(_failed),
+            "failed_rules": _failed, "error": None}
 
 
 def delete_rule(rule_id: int, db_path: Optional[str] = None, engine=None) -> bool:

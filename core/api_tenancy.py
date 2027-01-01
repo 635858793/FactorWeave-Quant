@@ -28,6 +28,31 @@ def hash_key(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _parse_used(value) -> int:
+    """usage.used 解析:损坏文本/负数/小数/NULL 抛 ValueError。
+
+    此前解析失败重置 0(fail-open 续满配额);调用方须 fail-closed
+    (按 used=quota 拒绝,且不得把损坏行覆写成 0/1)。"""
+    if isinstance(value, bool):
+        raise ValueError(f'corrupt usage.used: {value!r}')
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f'corrupt usage.used: {value!r}')
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    raise ValueError(f'corrupt usage.used: {value!r}')
+
+
+# 启动加载遇损坏 used 时的内存哨兵(>=任一 plan 配额);DB 路径仍以
+# check_quota/meter 的 fail-closed 解析为准。
+_CORRUPT_USED = max(p["monthly_requests"] for p in PLANS.values())
+
+
 @dataclass
 class Tenant:
     tenant_id: str
@@ -63,9 +88,10 @@ class TenantStore:
                 usage_by_tenant: Dict[str, Dict[str, int]] = {}
                 for tid, month, used in c.execute("SELECT tenant_id, month, used FROM usage"):
                     try:
-                        used_i = max(0, int(used))
-                    except (TypeError, ValueError):
-                        continue
+                        used_i = _parse_used(used)
+                    except ValueError:
+                        logger.error(f"usage.used 损坏 tenant={tid} month={month}: {used!r},按配额耗尽处理")
+                        used_i = _CORRUPT_USED
                     usage_by_tenant.setdefault(tid, {})[month] = used_i
                 c.execute("DELETE FROM usage WHERE month < strftime('%Y-%m','now','-13 months')")
                 for tid, plan, kh, adm in c.execute(
@@ -155,7 +181,8 @@ class TenantStore:
         if not self._db_path:
             return {}
         with self._conn() as c:
-            return {month: max(0, int(used)) for month, used in c.execute(
+            # 损坏 used 抛错 fail-closed,不重置 0 续满配额
+            return {month: _parse_used(used) for month, used in c.execute(
                 "SELECT month, used FROM usage WHERE tenant_id=?", (tenant_id,))}
 
     def revoke(self, tenant_id: str) -> bool:
@@ -343,7 +370,15 @@ class TenantStore:
                 row = c.execute(
                     "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                     (tenant.tenant_id, month)).fetchone()
-            used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
+            if row is None:
+                used = 0
+            else:
+                try:
+                    used = _parse_used(row[0])
+                except ValueError:
+                    # 损坏 used fail-closed:按配额耗尽,不得重置 0 放行
+                    logger.error(f"usage.used 损坏 tenant={tenant.tenant_id} month={month}: {row[0]!r}")
+                    used = PLANS[tenant.plan]["monthly_requests"]
         else:
             with self._lock:
                 used = tenant.usage.get(month, 0)
@@ -388,7 +423,16 @@ class TenantStore:
                         row = c.execute(
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
-                        used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
+                        if row is None:
+                            used = 0
+                        else:
+                            try:
+                                used = _parse_used(row[0])
+                            except ValueError:
+                                # 损坏 used fail-closed:按配额耗尽拒绝,
+                                # 且不覆写损坏行(下方超额分支不写 DB)
+                                logger.error(f"usage.used 损坏 tenant={tenant.tenant_id} month={month}: {row[0]!r}")
+                                used = quota
                         if used + units > quota:
                             c.execute("COMMIT")
                             tenant.usage[month] = used
@@ -427,7 +471,15 @@ class TenantStore:
                         row = c.execute(
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
-                        used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
+                        if row is None:
+                            used = 0
+                        else:
+                            try:
+                                used = _parse_used(row[0])
+                            except ValueError:
+                                # 损坏 used:退款不得把损坏行重置 0 续满配额
+                                logger.error(f"usage.used 损坏 tenant={tenant.tenant_id} month={month}: {row[0]!r},退款跳过")
+                                c.execute("COMMIT"); return
                         new_used = max(0, used - units)
                         if row is not None:
                             c.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)",

@@ -17,21 +17,95 @@ import re
 import hashlib
 import ast
 import tempfile
+import stat as _stat
 
 from ..plugin_interface import PluginType, PluginCategory, PluginMetadata
 
 _MAX_PLUGIN_JSON_BYTES = 1 * 1024 * 1024
 _MAX_PLUGIN_PY_BYTES = 5 * 1024 * 1024
+_MAX_PLUGIN_FILES = 2000
+_MAX_PLUGIN_ENTRIES = 5000
+_MAX_PLUGIN_FILE_BYTES = 50 * 1024 * 1024
+_MAX_PLUGIN_TOTAL_BYTES = 200 * 1024 * 1024
+_BUILD_SKIP = {'.git', '__pycache__', 'dist', 'build', 'tests'}
+_VALIDATE_SKIP = {'.git', '__pycache__', 'dist', 'build'}
 
 def _read_text_bounded(path, max_bytes):
     _p = Path(path)
-    if _p.stat().st_size > max_bytes:
+    _st = _p.lstat()  # symlink/非常规文件拒绝,不跟随读项目外内容
+    if _stat.S_ISLNK(_st.st_mode) or not _stat.S_ISREG(_st.st_mode):
+        raise ValueError(f"拒绝symlink/非常规文件: {_p}")
+    if _st.st_size > max_bytes:
         raise ValueError(f"文件超过大小上限{max_bytes}: {_p} ({_p.stat().st_size})")
     with open(_p, 'rb') as _f:
         _raw = _f.read(max_bytes + 1)
     if len(_raw) > max_bytes:
         raise ValueError(f"文件超过大小上限{max_bytes}: {_p}")
     return _raw.decode('utf-8')
+
+
+def _walk_regular(root, skip_names, max_entries=_MAX_PLUGIN_ENTRIES):
+    """逐项 lstat 遍历:拒 symlink/非常规,resolved 须在 root 内,条目数上限。
+    返回 [(path, rel_path, size)] 仅普通文件;目录本身也逐项核。"""
+    root = Path(root).resolve()
+    out = []
+    entries = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as _it:
+            children = sorted(_it, key=lambda e: e.name)
+        for entry in children:
+            entries += 1
+            if entries > max_entries:
+                raise ValueError(f"项目条目数超过上限{max_entries}")
+            if entry.name in skip_names and cur == root:
+                continue
+            if entry.name.startswith('.') and cur == root:
+                continue
+            _p = Path(entry.path)
+            _st = _p.lstat()
+            if _stat.S_ISLNK(_st.st_mode):
+                raise ValueError(f"拒绝symlink打包/校验: {_p.relative_to(root)}")
+            if _stat.S_ISDIR(_st.st_mode):
+                stack.append(_p)
+            elif _stat.S_ISREG(_st.st_mode):
+                _resolved = _p.resolve()
+                if root not in _resolved.parents and _resolved != root:
+                    raise ValueError(f"文件resolve在项目外拒绝: {_p}")
+                out.append((_p, _p.relative_to(root), _st.st_size))
+            else:
+                raise ValueError(f"拒绝非常规文件: {_p.relative_to(root)}")
+    return out
+
+
+def _copy_regular_bounded(src, dst, budget):
+    """O_NOFOLLOW 打开+流式拷贝;budget=[剩余总字节],超限抛错。"""
+    _flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    _fd = os.open(src, _flags)
+    try:
+        _st = os.fstat(_fd)
+        if not _stat.S_ISREG(_st.st_mode):
+            raise ValueError(f"拒绝非常规文件: {src}")
+        if _st.st_size > _MAX_PLUGIN_FILE_BYTES:
+            raise ValueError(f"单文件超过上限{_MAX_PLUGIN_FILE_BYTES}: {src}")
+        if _st.st_size > budget[0]:
+            raise ValueError("插件总大小超过上限")
+        budget[0] -= _st.st_size
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.dup(_fd), 'rb') as _fin, open(dst, 'wb') as _fout:
+            shutil.copyfileobj(_fin, _fout, length=1024 * 1024)
+        shutil.copymode(src, dst, follow_symlinks=False)
+    finally:
+        os.close(_fd)
+
+
+def _sha256_streaming(path):
+    _h = hashlib.sha256()
+    with open(path, 'rb') as _f:
+        for _chunk in iter(lambda: _f.read(1024 * 1024), b''):
+            _h.update(_chunk)
+    return _h.hexdigest()
 
 
 class PluginTemplate:
@@ -524,6 +598,30 @@ class PluginSDK:
             'warnings': []
         }
 
+        # 全树逐项审计:symlink/非常规/条目数/文件数/总量上限(防rglob无界+跟随外链)
+        _walked = []
+        try:
+            if not project_path.is_dir():
+                raise ValueError(f"项目目录不存在: {project_dir}")
+            _walked = _walk_regular(project_path, _VALIDATE_SKIP)
+            _total = sum(_s for _, _, _s in _walked)
+            result['files_checked'] = len(_walked)
+            result['total_bytes'] = _total
+            if len(_walked) > _MAX_PLUGIN_FILES:
+                result['valid'] = False
+                result['errors'].append(f"文件数超过上限{_MAX_PLUGIN_FILES}: {len(_walked)}")
+            if _total > _MAX_PLUGIN_TOTAL_BYTES:
+                result['valid'] = False
+                result['errors'].append(f"总大小超过上限{_MAX_PLUGIN_TOTAL_BYTES}: {_total}")
+            for _fp, _rel, _sz in _walked:
+                if _sz > _MAX_PLUGIN_FILE_BYTES:
+                    result['valid'] = False
+                    result['errors'].append(f"单文件超过上限: {_rel}")
+                    break
+        except Exception as e:
+            result['valid'] = False
+            result['errors'].append(f"项目树审计失败: {e}")
+
         # 检查必要文件
         required_files = ['plugin.json']
         for file_name in required_files:
@@ -586,7 +684,12 @@ class PluginSDK:
                     result['valid']=False;result['errors'].append(f"主类不存在: {cfg.get('main_class')}")
         except Exception as e:
             result['valid']=False;result['errors'].append(f"主类校验失败: {e}")
-        for py_file in project_path.rglob("*.py"):
+        _py_files = [_fp for _fp, _rel, _sz in _walked
+                     if _rel.suffix.lower() == '.py']
+        if len(_py_files) > _MAX_PLUGIN_FILES:
+            result['valid'] = False
+            result['errors'].append(f"Python文件数超过上限{_MAX_PLUGIN_FILES}")
+        for py_file in _py_files[:_MAX_PLUGIN_FILES]:
             if not self._check_python_syntax(py_file):
                 result['valid'] = False
                 result['errors'].append(f"Python语法错误: {py_file.name}")
@@ -634,20 +737,34 @@ class PluginSDK:
 
         output_dir.mkdir(exist_ok=True)
 
+        safe_name=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_name)).strip('._') or 'plugin'
+        safe_ver=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_version))
+        zip_path = output_dir / f"{safe_name}-{safe_ver}.zip"
+        for _target in (zip_path, Path(str(zip_path) + '.sha256')):
+            try:
+                _tst = _target.lstat()
+            except FileNotFoundError:
+                continue
+            if _stat.S_ISLNK(_tst.st_mode) or not _stat.S_ISREG(_tst.st_mode):
+                raise ValueError(f"输出目标为symlink/非常规拒绝覆盖: {_target}")
+        # 逐项lstat审计后才拷贝:顶层白名单文件+resources子树,拒symlink/项目外
+        _walked = _walk_regular(project_path, _BUILD_SKIP)
+        _to_copy = [(_fp, _rel) for _fp, _rel, _sz in _walked
+                    if (len(_rel.parts) == 1
+                        and _rel.suffix.lower() in ('.py', '.json', '.md', '.txt'))
+                    or _rel.parts[0] == 'resources']
+        if len(_to_copy) > _MAX_PLUGIN_FILES:
+            raise ValueError(f"打包文件数超过上限{_MAX_PLUGIN_FILES}: {len(_to_copy)}")
+        if sum(_sz for _fp, _rel, _sz in _walked
+               if (_fp, _rel) in _to_copy) > _MAX_PLUGIN_TOTAL_BYTES:
+            raise ValueError("打包总大小超过上限")
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
-            for item in project_path.iterdir():
-                if item.name in ['.git','__pycache__','dist','build','tests'] or item.name.startswith('.'):
-                    continue
-                if item.is_file() and item.suffix.lower() in ('.py','.json','.md','.txt'):
-                    shutil.copy2(item, temp_path / item.name)
-                elif item.is_dir() and item.name=='resources':
-                    shutil.copytree(item, temp_path / item.name)
-            safe_name=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_name)).strip('._') or 'plugin'
-            safe_ver=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_version))
-            zip_path = output_dir / f"{safe_name}-{safe_ver}.zip"
+            _budget = [_MAX_PLUGIN_TOTAL_BYTES]
+            for _fp, _rel in _to_copy:
+                _copy_regular_bounded(_fp, temp_path / _rel, _budget)
             shutil.make_archive(str(zip_path.with_suffix('')), 'zip', temp_dir)
-            digest=hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            digest = _sha256_streaming(zip_path)  # 流式哈希,不整包物化
             Path(str(zip_path)+'.sha256').write_text(f"{digest}  {zip_path.name}\n",encoding='utf-8')
         return str(zip_path)
 

@@ -36,6 +36,7 @@ from core.network.universal_network_config import INetworkConfigurable, NetworkE
 from plugins.plugin_interface import PluginLifecycle
 from core.cache_freshness import is_fresh_dt
 
+from plugins.http_response_cap import response_json_capped
 logger = logger.bind(module=__name__)
 
 # 默认配置集中
@@ -100,6 +101,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
     def connect(self, **kwargs) -> bool:
         """连接数据源"""
         try:
+            if getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                return False
             if not self.session:
                 self.session = requests.Session()
                 self.session.headers.update({
@@ -108,12 +112,12 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
             # 测试连接
             test_url = f"{self.config['base_url']}/api/qt/clist/get"
-            response = self.session.get(test_url, timeout=10, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'})
+            response = self.session.get(test_url, timeout=10, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'}, stream=True)
 
             if response.status_code == 200:
                 # 200 不等于可用: 校验 payload 真有 data
                 try:
-                    payload = response.json()
+                    payload = response_json_capped(response)  # 流式封顶10MiB
                 except Exception:
                     payload = None
                 if not payload or not isinstance(payload.get('data'),dict) or not payload['data'].get('diff'):
@@ -170,17 +174,50 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
         """获取支持的资产类型"""
         return [AssetType.STOCK_A]
 
-    def initialize(self, config: Dict[str, Any]) -> bool:
+    _CONFIG_KEYS = frozenset({
+        'enabled', 'base_url', 'api_urls', 'timeout', 'max_retries',
+        'priority', 'weight'})
+
+    def initialize(self, config: Dict[str, Any] = None) -> bool:
         """
         同步初始化插件（快速，不做网络连接）
+        未知键拒绝,enabled strict_bool,无参重初始化不复活显式禁用。
         网络测试已移至 _do_connect() 方法，在后台线程中执行
         """
         try:
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                raise ValueError(f"config须dict/None: {type(config).__name__}")
+            _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
+            if _unknown:
+                raise ValueError(f"config_unknown_keys:{_unknown}")
+            from core.bool_parsing import strict_bool, is_valid_bool_value
+            if 'enabled' in config:
+                if not is_valid_bool_value(config['enabled']):
+                    raise ValueError("config_enabled_invalid")
+                _enabled = strict_bool(config['enabled'], default=False)
+            elif getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                self.initialized = False
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                logger.warning("东方财富插件已显式禁用,无参重初始化不复活")
+                return False
+            else:
+                _enabled = True
+            if not _enabled:
+                self._enabled = False
+                self.enabled = False
+                self.initialized = False
+                self.last_error = "config_disabled"
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                logger.warning("东方财富插件配置enabled=false,不初始化")
+                return False
             self.plugin_state = PluginLifecycle.INITIALIZING
 
             # 合并配置:先校验转换,成功才原子赋值+换session(失败不半应用)
             merged = __import__('copy').deepcopy(DEFAULT_CONFIG)
-            merged.update(config or {})
+            merged.update(config)
             def _pos_int(v, name, allow_zero=False):
                 if isinstance(v, bool) or int(v) != v or int(v) < (0 if allow_zero else 1):
                     raise ValueError(f"{name}须为{'非负' if allow_zero else '正'}整数: {v!r}")
@@ -203,6 +240,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 except Exception: pass
 
             # 标记初始化完成（不做网络测试）
+            self._enabled = True
+            self.enabled = True
             self.initialized = True
             self.plugin_state = PluginLifecycle.INITIALIZED
             logger.info("东方财富插件同步初始化完成（<100ms，网络连接将在后台进行）")
@@ -221,6 +260,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
         将原来在 initialize() 中的网络测试移到这里
         """
         try:
+            if getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                return False
             logger.info("东方财富插件开始连接测试...")
 
             # 网络测试（原来在 initialize 中的代码）
@@ -239,10 +281,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11'
             }
 
-            response = self.session.get(test_url, params=params, timeout=self.timeout)
+            response = self.session.get(test_url, params=params, timeout=self.timeout, stream=True)
 
             if response.status_code == 200:
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
                 if data and 'data' in data and data['data']:
                     logger.info("东方财富插件连接成功，网络正常")
                     self.plugin_state = PluginLifecycle.CONNECTED
@@ -284,11 +326,11 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             test_url = f"{base_url}{api['stock_list']}"
             params = {'pn': '1', 'pz': '1', 'np': '1', 'fltt': '2', 'invt': '2'}
 
-            response = self.session.get(test_url, params=params, timeout=10)
+            response = self.session.get(test_url, params=params, timeout=10, stream=True)
             response_time = (time.time() - start_time) * 1000
 
             if response.status_code == 200:
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
                 if data and isinstance(data.get('data'),dict) and data['data'].get('diff'):
                     from datetime import datetime as _dt
                     self._probe_ok_at = _dt.now()
@@ -429,9 +471,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 '_': str(int(time.time() * 1000))
             }
 
-            response = self.session.get(url, params=params, timeout=self.timeout)
+            response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
             if response.status_code == 200:
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
                 if data.get('data') and data['data'].get('diff'):
                     df = pd.DataFrame(data['data']['diff'])
                     # 身份互核:f12代码+f13市场须在请求集内,错票整批拒绝
@@ -493,10 +535,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81',  # +北交所段
                     'fields': 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
                 }
-                response = self.session.get(url, params=params, timeout=self.timeout)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
                 if response.status_code != 200:
                     raise Exception(f"API请求失败: {response.status_code}")
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
                 payload = (data or {}).get('data') or {}
                 diff = payload.get('diff') or []
                 if total is None:
@@ -504,7 +546,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 rows.extend(diff)
                 if not diff or len(diff) < page_size:
                     break
-                if total is not None and len(rows) >= int(total):
+                # total 非法不 int() 崩成空表,留待下方标 partial
+                _total_int = total if isinstance(total, int) and not isinstance(total, bool) else None
+                if _total_int is not None and len(rows) >= _total_int:
                     break
                 page += 1
                 if page > 50:  # 防死循环上限, 截断明示
@@ -548,14 +592,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             _dup = int(df.duplicated(subset=['symbol']).sum())
             df = df.drop_duplicates(subset=['symbol'], keep='first')
             _partial = _dropped > 0 or _dup > 0 or page > 50
-            if total is not None:
-                try:
-                    if len(df) < int(total):
-                        _partial = True
-                        logger.warning(
-                            f"股票列表不完整: {len(df)}/{total} (分页未取全/垃圾行剔除)")
-                except (TypeError, ValueError):
-                    _partial = True
+            # 分页截断/total 未知或非法一律标 partial/degraded,
+            # 不得把未知完整性冒充全量列表
+            if total is None or isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                _partial = True
+                logger.warning(f"股票列表 total 未知/非法({total!r}),完整性未证标partial")
+            elif len(df) < total:
+                _partial = True
+                logger.warning(
+                    f"股票列表不完整: {len(df)}/{total} (分页未取全/垃圾行剔除)")
             if _partial:
                 df.attrs['partial'] = True
                 df.attrs['degraded'] = True
@@ -655,10 +700,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 'end': end_date or '20500101'
             }
 
-            response = self.session.get(url, params=params, timeout=self.timeout)
+            response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
 
             if response.status_code == 200:
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
                 if data and 'data' in data and data['data']:
                     klines = data['data']['klines']
 
@@ -870,6 +915,23 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             time.sleep(1.0)
 
             fundamental_data = {}
+            def _fund_float(_v, _scale=1.0):
+                # float 转换前拒 bool/非有限:True 不得变 1.0 股本/ROE
+                if _v is None or (isinstance(_v, str) and _v.strip() in ('', '-')):
+                    return None
+                if isinstance(_v, bool) or (isinstance(_v, str) and _v.strip().lower() in ('nan', 'inf', '-inf')):
+                    fundamental_data['degraded'] = 'bool_or_invalid_fundamental_value'
+                    return None
+                try:
+                    import math as _mf
+                    _f = float(_v) / _scale
+                except (ValueError, TypeError):
+                    fundamental_data['degraded'] = 'bool_or_invalid_fundamental_value'
+                    return None
+                if not _mf.isfinite(_f):
+                    fundamental_data['degraded'] = 'bool_or_invalid_fundamental_value'
+                    return None
+                return _f
 
             # 标准化股票代码
             normalized_code = self._normalize_stock_code(symbol)
@@ -889,9 +951,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'ps': '500'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
                 response.raise_for_status()
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
 
                 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(data.get('success'), default=False) and data.get('result') and data['result'].get('data'):
                     items = data['result']['data']
@@ -902,8 +964,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         from core.symbol_identity import symbols_match as _sm
                         from datetime import date as _date
                         def _ok_item(_it):
-                            _sec=_it.get('SECUCODE') or _it.get('SECURITY_CODE') or _it.get('CODE')
-                            if _sec and not _sm(str(_sec), symbol): return False
+                            _ids=[_it.get(k) for k in ('SECUCODE','SECURITY_CODE','CODE','symbol','code','stock_code','ts_code') if k in _it]
+                            if not _ids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _sm(str(v), symbol) for v in _ids): return False
+                            if any(not _sm(str(a),str(b)) for i,a in enumerate(_ids) for b in _ids[i+1:]): return False
                             for _dk in ('REPORT_DATE','REPORTDATE','NOTICE_DATE','NOTICEDATE'):
                                 _dv=str(_it.get(_dk) or '')[:10]
                                 if _dv:
@@ -924,31 +987,19 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         
                         # 提取总股本
                         if 'TOTAL_SHARES' in item:
-                            try:
-                                fundamental_data['total_shares'] = float(item['TOTAL_SHARES'])
-                            except (ValueError, TypeError):
-                                fundamental_data['total_shares'] = None
+                            fundamental_data['total_shares'] = _fund_float(item['TOTAL_SHARES'])
 
                         # 提取流通股本
                         if 'FLOAT_SHARES' in item:
-                            try:
-                                fundamental_data['circulating_shares'] = float(item['FLOAT_SHARES'])
-                            except (ValueError, TypeError):
-                                fundamental_data['circulating_shares'] = None
+                            fundamental_data['circulating_shares'] = _fund_float(item['FLOAT_SHARES'])
 
                         # 提取总市值
                         if 'TOTAL_MARKET_CAP' in item:
-                            try:
-                                fundamental_data['total_market_cap'] = float(item['TOTAL_MARKET_CAP'])
-                            except (ValueError, TypeError):
-                                fundamental_data['total_market_cap'] = None
+                            fundamental_data['total_market_cap'] = _fund_float(item['TOTAL_MARKET_CAP'])
 
                         # 提取流通市值
                         if 'FLOAT_MARKET_CAP' in item:
-                            try:
-                                fundamental_data['circulating_market_cap'] = float(item['FLOAT_MARKET_CAP'])
-                            except (ValueError, TypeError):
-                                fundamental_data['circulating_market_cap'] = None
+                            fundamental_data['circulating_market_cap'] = _fund_float(item['FLOAT_MARKET_CAP'])
 
                         # 提取行业信息
                         _ind=item.get('INDUSTRY')
@@ -977,9 +1028,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'ps': '500'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
                 response.raise_for_status()
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
 
                 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(data.get('success'), default=False) and data.get('result') and data['result'].get('data'):
                     items = data['result']['data']
@@ -990,8 +1041,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         from core.symbol_identity import symbols_match as _sm
                         from datetime import date as _date
                         def _ok_item(_it):
-                            _sec=_it.get('SECUCODE') or _it.get('SECURITY_CODE') or _it.get('CODE')
-                            if _sec and not _sm(str(_sec), symbol): return False
+                            _ids=[_it.get(k) for k in ('SECUCODE','SECURITY_CODE','CODE','symbol','code','stock_code','ts_code') if k in _it]
+                            if not _ids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _sm(str(v), symbol) for v in _ids): return False
+                            if any(not _sm(str(a),str(b)) for i,a in enumerate(_ids) for b in _ids[i+1:]): return False
                             for _dk in ('REPORT_DATE','REPORTDATE','NOTICE_DATE','NOTICEDATE'):
                                 _dv=str(_it.get(_dk) or '')[:10]
                                 if _dv:
@@ -1012,24 +1064,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                         
                         # 提取净资产收益率
                         if 'ROE' in item:
-                            try:
-                                fundamental_data['roe'] = float(item['ROE']) / 100
-                            except (ValueError, TypeError):
-                                self.logger.debug(f"字段解析失败: ROE={item['ROE']}")
+                            fundamental_data['roe'] = _fund_float(item['ROE'], 100.0)
 
                         # 提取总资产收益率
                         if 'ROA' in item:
-                            try:
-                                fundamental_data['roa'] = float(item['ROA']) / 100
-                            except (ValueError, TypeError):
-                                self.logger.debug(f"字段解析失败: ROA={item['ROA']}")
+                            fundamental_data['roa'] = _fund_float(item['ROA'], 100.0)
 
                         # 提取资产负债率
                         if 'DEBT_RATIO' in item:
-                            try:
-                                fundamental_data['debt_ratio'] = float(item['DEBT_RATIO']) / 100
-                            except (ValueError, TypeError):
-                                self.logger.debug(f"字段解析失败: DEBT_RATIO={item['DEBT_RATIO']}")
+                            fundamental_data['debt_ratio'] = _fund_float(item['DEBT_RATIO'], 100.0)
 
                         self.logger.debug(f"成功获取财务指标数据: {symbol}")
             except Exception as e:
@@ -1048,15 +1091,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'fields': 'f43,f57,f58,f169,f170,f46,f60,f162,f167,f168,f169,f170'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
                 response.raise_for_status()
-                data = response.json()
+                data = response_json_capped(response)  # 流式封顶10MiB
 
                 if data.get('data') and data.get('data'):
                     item = data['data']
                     from core.symbol_identity import symbols_match as _sm2
-                    if item.get('f57') and not _sm2(str(item.get('f57')), symbol):
-                        raise ValueError('估值接口错票拒绝')
+                    if not item.get('f57') or isinstance(item.get('f57'), bool) or not _sm2(str(item.get('f57')), symbol):
+                        raise ValueError('估值接口无身份/错票拒绝')
                     
                     # 提取市盈率/市净率:f162=市盈率(动) f167=市净率,东财x100缩放;
                     # f43是最新价 f57是代码,旧版读错冒充估值
@@ -1136,193 +1179,287 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             return float('nan')
         return _f if _m.isfinite(_f) else float('nan')
 
+    @staticmethod
+    def _fund_as_of(raw):
+        """东财 f124 更新戳(epoch s/ms) -> ISO 字符串;缺失/非法/未来>300s 返 None。"""
+        import math as _m
+        if raw is None or isinstance(raw, bool) or raw == '-':
+            return None
+        try:
+            _v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not _m.isfinite(_v) or _v <= 0:
+            return None
+        if abs(_v) >= 1e11:
+            _v /= 1000.0
+        if _v > time.time() + 300:
+            return None
+        return datetime.fromtimestamp(_v).strftime('%Y-%m-%d %H:%M:%S')
+
+    def _ensure_fund_session(self):
+        if not hasattr(self, 'session') or self.session is None:
+            self.session = requests.Session()
+            self.session.headers.update({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'application/json, text/plain, */*',
+                'Referer': 'http://data.eastmoney.com/',
+            })
+        return self.session
+
     def get_sector_fund_flow_data(self, symbol: str = "sector", **kwargs) -> pd.DataFrame:
-        """
-        获取板块资金流数据
-
-        Args:
-            symbol: 板块代码或"sector"表示获取所有板块
-            **kwargs: 其他参数
-
-        Returns:
-            板块资金流数据DataFrame
-        """
+        """板块资金流:按 total 分页拉全(pz=100 只取首页会漏板块),
+        去重/坏行计数披露,as_of 取 f124 源戳,缺失标 degraded。"""
         try:
             self.logger.info("获取东方财富板块资金流数据")
-            
-            # 添加保守的请求延迟，避免触发反爬虫机制
-            import time
-            time.sleep(1.0)  # 保守延迟
-
-            # 东方财富板块资金流API
+            time.sleep(1.0)  # 保守延迟,避免触发反爬
             url = f"{self.config['base_url']}/api/qt/clist/get"
-            params = {
-                'pn': 1,
-                'pz': 100,
-                'po': 1,
-                'np': 1,
-                'ut': 'bd1d9ddb04089700cf9c27f6f7426281',
-                'fltt': 2,
-                'invt': 2,
-                'fid': 'f62',
-                'fs': 'm:90+t:2',
-                'fields': 'f12,f14,f2,f3,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87'
-            }
-
-            # 确保session已初始化
-            if not hasattr(self, 'session') or self.session is None:
-                import requests
-                self.session = requests.Session()
-                # 使用更保守的请求头，避免触发反爬虫机制
-                self.session.headers.update({
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                    'Accept-Encoding': 'gzip, deflate',
-                    'Connection': 'keep-alive',
-                    'Referer': 'http://data.eastmoney.com/',
-                    'Cache-Control': 'no-cache'
-                })
-
-            response = self.session.get(url, params=params, timeout=self.config.get('timeout', 30))
-            response.raise_for_status()
-
-            data = response.json()
-            if not data.get('data') or not data['data'].get('diff'):
-                self.logger.warning("未获取到板块资金流数据")
-                return _empty_marked()
-
-            # 解析数据
-            records = []
-            for item in data['data']['diff']:
-                record = {
-                    'sector_code': item.get('f12', ''),
-                    'sector_name': item.get('f14', ''),
-                    'change_pct': self._safe_float(item.get('f3'), 100),
-                    'main_net_inflow': self._safe_float(item.get('f62')),
-                    'main_net_inflow_pct': self._safe_float(item.get('f184'), 100),
-                    'super_large_net_inflow': self._safe_float(item.get('f66')),
-                    'super_large_net_inflow_pct': self._safe_float(item.get('f69'), 100),
-                    'large_net_inflow': self._safe_float(item.get('f72')),
-                    'large_net_inflow_pct': self._safe_float(item.get('f75'), 100),
-                    'medium_net_inflow': self._safe_float(item.get('f78')),
-                    'medium_net_inflow_pct': self._safe_float(item.get('f81'), 100),
-                    'small_net_inflow': self._safe_float(item.get('f84')),
-                    'small_net_inflow_pct': self._safe_float(item.get('f87'), 100)
+            self._ensure_fund_session()
+            _timeout = self.config.get('timeout', 30)
+            if isinstance(_timeout, bool) or not isinstance(_timeout, (int, float)) or not (0 < _timeout <= 300):
+                _timeout = 30
+            records, _seen = [], set()
+            _total, _pages, _bad, _dup, _no_asof = None, 0, 0, 0, 0
+            _page, _max_pages = 1, 50
+            while _page <= _max_pages:
+                params = {
+                    'pn': _page, 'pz': 100, 'po': 1, 'np': 1,
+                    'ut': 'bd1d9ddb04089700cf9c27f6f7426281',
+                    'fltt': 2, 'invt': 2, 'fid': 'f62', 'fs': 'm:90+t:2',
+                    'fields': 'f12,f14,f2,f3,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87,f124'
                 }
-                records.append(record)
-
+                try:
+                    response = self.session.get(url, params=params, timeout=_timeout, stream=True)
+                    response.raise_for_status()
+                    data = response_json_capped(response)
+                except Exception as _e:
+                    if records:
+                        self.logger.warning(f"板块资金流第{_page}页失败,已取{len(records)}条标 partial: {_e}")
+                        break
+                    raise
+                _pages += 1
+                _payload = data.get('data') if isinstance(data, dict) else None
+                if not isinstance(_payload, dict) or not isinstance(_payload.get('diff'), list):
+                    if records:
+                        break
+                    self.logger.warning("未获取到板块资金流数据")
+                    return _empty_marked('sector_fund_flow_empty')
+                if _total is None:
+                    _t = _payload.get('total')
+                    if isinstance(_t, bool):
+                        _total = None
+                    else:
+                        try:
+                            _total = int(_t)
+                            if _total < 0:
+                                _total = None
+                        except (TypeError, ValueError):
+                            _total = None
+                _diff = _payload['diff']
+                if not _diff:
+                    break
+                for item in _diff:
+                    if not isinstance(item, dict):
+                        _bad += 1
+                        continue
+                    _code = str(item.get('f12') or '').strip()
+                    _name = str(item.get('f14') or '').strip()
+                    if not _code or not _name:
+                        _bad += 1
+                        continue
+                    if _code in _seen:
+                        _dup += 1
+                        continue
+                    _seen.add(_code)
+                    _as_of = self._fund_as_of(item.get('f124'))
+                    if _as_of is None:
+                        _no_asof += 1
+                    records.append({
+                        'sector_code': _code, 'sector_name': _name,
+                        'change_pct': self._safe_float(item.get('f3'), 100),
+                        'main_net_inflow': self._safe_float(item.get('f62')),
+                        'main_net_inflow_pct': self._safe_float(item.get('f184'), 100),
+                        'super_large_net_inflow': self._safe_float(item.get('f66')),
+                        'super_large_net_inflow_pct': self._safe_float(item.get('f69'), 100),
+                        'large_net_inflow': self._safe_float(item.get('f72')),
+                        'large_net_inflow_pct': self._safe_float(item.get('f75'), 100),
+                        'medium_net_inflow': self._safe_float(item.get('f78')),
+                        'medium_net_inflow_pct': self._safe_float(item.get('f81'), 100),
+                        'small_net_inflow': self._safe_float(item.get('f84')),
+                        'small_net_inflow_pct': self._safe_float(item.get('f87'), 100),
+                        'as_of': _as_of,
+                    })
+                if _total is not None and len(_seen) + _bad + _dup >= _total:
+                    break
+                if len(_diff) < 100:
+                    break
+                _page += 1
+            if not records:
+                return _empty_marked('sector_fund_flow_no_valid_rows')
             df = pd.DataFrame(records)
-            self.logger.info(f"成功获取板块资金流数据，共 {len(df)} 条记录")
+            _partial = bool((_total is not None
+                             and len(records) + _bad + _dup < _total)
+                            or _page > _max_pages)
+            _degraded = bool(_partial or _bad or _dup or _no_asof or _total is None)
+            df.attrs.update({
+                'total': _total, 'fetched_pages': _pages,
+                'partial': _partial, 'degraded': _degraded,
+                'bad_row_count': _bad, 'duplicate_count': _dup,
+                'missing_as_of_count': _no_asof,
+                'as_of': max((r['as_of'] for r in records if r['as_of']), default=None),
+            })
+            if _no_asof:
+                df.attrs['stale_unknown'] = True
+            self.logger.info(f"成功获取板块资金流数据，共 {len(df)} 条记录(total={_total})")
             return df
-
         except Exception as e:
             self.logger.error(f"获取板块资金流数据失败: {e}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
+            return _empty_marked(str(e))
 
     def get_individual_fund_flow_data(self, symbol: str, **kwargs) -> pd.DataFrame:
-        """
-        获取个股资金流数据
-
-        Args:
-            symbol: 股票代码
-            **kwargs: 其他参数
-
-        Returns:
-            个股资金流数据DataFrame
-        """
+        """个股资金流:未知市场请求前拒绝(不发 secid=''),核响应身份,
+        日期未来/重复/乱序/坏行计数披露,不冒充干净数据。"""
         try:
             self.logger.info(f"获取个股 {symbol} 资金流数据")
-
-            # 东方财富个股资金流API
+            from core.symbol_identity import a_share_market_code as _amc
+            _mkt, _code = _amc(symbol)
+            if not _mkt or not _code:
+                self.last_error = f'unknown_market_symbol:{symbol!r}'
+                self.logger.warning(f"个股资金流未知市场拒绝发请求: {symbol!r}")
+                return _empty_marked(self.last_error)
+            _mkt_id = {'SH': '1', 'SZ': '0', 'BJ': '2'}[_mkt]
             url = f"{self.config['base_url']}/api/qt/stock/fflow/kline/get"
             params = {
-                'lmt': 100,
-                'klt': 101,
-                'secid': (lambda _mc: f"{ {'SH':'1','SZ':'0','BJ':'2'}[_mc[0]] }.{_mc[1]}" if _mc[0] else '')(__import__('core.symbol_identity',fromlist=['a_share_market_code']).a_share_market_code(symbol)),
+                'lmt': 100, 'klt': 101, 'secid': f"{_mkt_id}.{_code}",
                 'fields1': 'f1,f2,f3,f7',
                 'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63'
             }
-
-            response = self.session.get(url, params=params, timeout=self.config['timeout'])
+            self._ensure_fund_session()
+            response = self.session.get(url, params=params,
+                                        timeout=self.config.get('timeout', 30), stream=True)
             response.raise_for_status()
-
-            data = response.json()
-            if not data.get('data') or not data['data'].get('klines'):
+            data = response_json_capped(response)
+            _payload = data.get('data') if isinstance(data, dict) else None
+            if not isinstance(_payload, dict) or not _payload.get('klines'):
                 self.logger.warning(f"未获取到个股 {symbol} 资金流数据")
-                return _empty_marked()
-
-            # 解析数据
-            records = []
-            for kline in data['data']['klines']:
+                return _empty_marked('individual_fund_flow_empty')
+            # 响应身份核对:code/market 任一出现必须与请求一致
+            _resp_code = _payload.get('code')
+            _identity_unverifiable = _resp_code in (None, '')
+            if not _identity_unverifiable and str(_resp_code).strip() != _code:
+                self.last_error = 'fund_flow_identity_mismatch'
+                return _empty_marked(self.last_error)
+            _resp_mkt = _payload.get('market')
+            if _resp_mkt not in (None, '') and str(_resp_mkt).strip() != _mkt_id:
+                self.last_error = 'fund_flow_market_mismatch'
+                return _empty_marked(self.last_error)
+            records, _seen_dates = [], set()
+            _bad = _dup = _future = 0
+            _today = datetime.now().date()
+            for kline in _payload['klines']:
+                if not isinstance(kline, str):
+                    _bad += 1
+                    continue
                 parts = kline.split(',')
-                if len(parts) >= 13:
-                    record = {
-                        'date': parts[0],
-                        'main_net_inflow': self._safe_float(parts[1]),
-                        'small_net_inflow': self._safe_float(parts[2]),
-                        'medium_net_inflow': self._safe_float(parts[3]),
-                        'large_net_inflow': self._safe_float(parts[4]),
-                        'super_large_net_inflow': self._safe_float(parts[5]),
-                        'main_net_inflow_pct': self._safe_float(parts[6]),
-                        'small_net_inflow_pct': self._safe_float(parts[7]),
-                        'medium_net_inflow_pct': self._safe_float(parts[8]),
-                        'large_net_inflow_pct': self._safe_float(parts[9]),
-                        'super_large_net_inflow_pct': self._safe_float(parts[10]),
-                        'close_price': self._safe_float(parts[11]),
-                        'change_pct': self._safe_float(parts[12])
-                    }
-                    records.append(record)
-
+                if len(parts) < 13:
+                    _bad += 1
+                    continue
+                try:
+                    _d = datetime.strptime(parts[0].strip()[:10], '%Y-%m-%d').date()
+                except ValueError:
+                    _bad += 1
+                    continue
+                if _d > _today:
+                    _future += 1
+                    continue
+                if _d in _seen_dates:
+                    _dup += 1
+                    continue
+                _seen_dates.add(_d)
+                records.append({
+                    'date': _d.isoformat(),
+                    'main_net_inflow': self._safe_float(parts[1]),
+                    'small_net_inflow': self._safe_float(parts[2]),
+                    'medium_net_inflow': self._safe_float(parts[3]),
+                    'large_net_inflow': self._safe_float(parts[4]),
+                    'super_large_net_inflow': self._safe_float(parts[5]),
+                    'main_net_inflow_pct': self._safe_float(parts[6]),
+                    'small_net_inflow_pct': self._safe_float(parts[7]),
+                    'medium_net_inflow_pct': self._safe_float(parts[8]),
+                    'large_net_inflow_pct': self._safe_float(parts[9]),
+                    'super_large_net_inflow_pct': self._safe_float(parts[10]),
+                    'close_price': self._safe_float(parts[11]),
+                    'change_pct': self._safe_float(parts[12]),
+                })
+            if not records:
+                return _empty_marked('individual_fund_flow_no_valid_rows')
+            _dates = [r['date'] for r in records]
+            _out_of_order = _dates != sorted(_dates)
+            if _out_of_order:
+                records.sort(key=lambda r: r['date'])
             df = pd.DataFrame(records)
+            _degraded = bool(_bad or _dup or _future or _out_of_order
+                             or _identity_unverifiable)
+            df.attrs.update({
+                'symbol': _code, 'market': _mkt,
+                'as_of': max(_dates), 'degraded': _degraded,
+                'partial': bool(_bad or _dup or _future),
+                'bad_row_count': _bad, 'duplicate_count': _dup,
+                'future_row_count': _future, 'out_of_order': _out_of_order,
+                'identity_unverifiable': _identity_unverifiable,
+            })
             self.logger.info(f"成功获取个股资金流数据，共 {len(df)} 条记录")
             return df
-
         except Exception as e:
             self.logger.error(f"获取个股资金流数据失败: {e}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
+            return _empty_marked(str(e))
 
     def get_main_fund_flow_data(self, symbol: str = "index", **kwargs) -> pd.DataFrame:
-        """
-        获取主力资金流数据（大盘指数）
-
-        Args:
-            symbol: 指数代码或"index"表示获取主要指数
-            **kwargs: 其他参数
-
-        Returns:
-            主力资金流数据DataFrame
-        """
+        """主力资金流(三大指数):核响应指数身份/市场,缺指数标 partial,
+        重复/未知/坏行计数披露,as_of 取 f124 源戳。"""
         try:
             self.logger.info("获取主力资金流数据")
-
-            # 东方财富大盘资金流API
             url = f"{self.config['base_url']}/api/qt/ulist.np/get"
+            _expected = {'000001': '1', '399001': '0', '000300': '1'}
             params = {
-                'fltt': 2,
-                'invt': 2,
-                'fields': 'f12,f14,f2,f3,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87',
-                'secids': '1.000001,0.399001,1.000300'  # 上证指数、深证成指、沪深300
+                'fltt': 2, 'invt': 2,
+                'fields': 'f12,f13,f14,f2,f3,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87,f124',
+                'secids': '1.000001,0.399001,1.000300'
             }
-
-            response = self.session.get(url, params=params, timeout=self.config['timeout'])
+            self._ensure_fund_session()
+            response = self.session.get(url, params=params,
+                                        timeout=self.config.get('timeout', 30), stream=True)
             response.raise_for_status()
-
-            data = response.json()
-            if not data.get('data') or not data['data'].get('diff'):
+            data = response_json_capped(response)
+            _payload = data.get('data') if isinstance(data, dict) else None
+            if not isinstance(_payload, dict) or not isinstance(_payload.get('diff'), list) \
+                    or not _payload['diff']:
                 self.logger.warning("未获取到主力资金流数据")
-                return _empty_marked()
-
-            # 解析数据
-            records = []
-            for item in data['data']['diff']:
-                record = {
-                    'index_code': item.get('f12', ''),
-                    'index_name': item.get('f14', ''),
+                return _empty_marked('main_fund_flow_empty')
+            records, _seen = [], set()
+            _bad = _dup = _no_asof = 0
+            for item in _payload['diff']:
+                if not isinstance(item, dict):
+                    _bad += 1
+                    continue
+                _code = str(item.get('f12') or '').strip()
+                if _code not in _expected:
+                    _bad += 1  # 未知指数不冒充目标指数
+                    continue
+                _mkt = item.get('f13')
+                if _mkt not in (None, '') and str(_mkt).strip() != _expected[_code]:
+                    _bad += 1
+                    continue
+                if _code in _seen:
+                    _dup += 1
+                    continue
+                _seen.add(_code)
+                _as_of = self._fund_as_of(item.get('f124'))
+                if _as_of is None:
+                    _no_asof += 1
+                records.append({
+                    'index_code': _code,
+                    'index_name': str(item.get('f14') or ''),
                     'current_price': self._safe_float(item.get('f2')),
                     'change_pct': self._safe_float(item.get('f3'), 100),
                     'main_net_inflow': self._safe_float(item.get('f62')),
@@ -1334,19 +1471,27 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'medium_net_inflow': self._safe_float(item.get('f78')),
                     'medium_net_inflow_pct': self._safe_float(item.get('f81'), 100),
                     'small_net_inflow': self._safe_float(item.get('f84')),
-                    'small_net_inflow_pct': self._safe_float(item.get('f87'), 100)
-                }
-                records.append(record)
-
+                    'small_net_inflow_pct': self._safe_float(item.get('f87'), 100),
+                    'as_of': _as_of,
+                })
+            if not records:
+                return _empty_marked('main_fund_flow_no_valid_rows')
+            _missing = sorted(set(_expected) - _seen)
             df = pd.DataFrame(records)
+            df.attrs.update({
+                'partial': bool(_missing), 'missing_index_codes': _missing,
+                'degraded': bool(_missing or _bad or _dup or _no_asof),
+                'bad_row_count': _bad, 'duplicate_count': _dup,
+                'missing_as_of_count': _no_asof,
+                'as_of': max((r['as_of'] for r in records if r['as_of']), default=None),
+            })
+            if _no_asof:
+                df.attrs['stale_unknown'] = True
             self.logger.info(f"成功获取主力资金流数据，共 {len(df)} 条记录")
             return df
-
         except Exception as e:
             self.logger.error(f"获取主力资金流数据失败: {e}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
+            return _empty_marked(str(e))
 
 # 插件工厂函数
 

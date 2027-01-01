@@ -255,8 +255,12 @@ class EnhancedDataQualityMonitor:
 
             # 统计信息
             total_records = len(data)
-            missing_records = data.isnull().sum().sum()
-            duplicate_records = data.duplicated().sum()
+            _import_pandas_numpy()
+            missing_records = int(data.isnull().sum().sum()) + int(sum(
+                (~np.isfinite(pd.to_numeric(data[c], errors='coerce')) &
+                 pd.to_numeric(data[c], errors='coerce').notna()).sum()
+                for c in data.select_dtypes(include=[np.number]).columns))
+            duplicate_records = self._duplicate_count(data)
 
             # 生成质量问题和建议
             quality_issues, recommendations = self._analyze_quality_issues({
@@ -337,7 +341,11 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             total_cells = data.size
-            missing_cells = data.isnull().sum().sum()
+            # Inf/-Inf 是缺失不是完整:数值列非有限计入 missing
+            missing_cells = int(data.isnull().sum().sum())
+            for _c in data.select_dtypes(include=[np.number]).columns:
+                _num = pd.to_numeric(data[_c], errors='coerce')
+                missing_cells += int((_num.notna() & ~np.isfinite(_num)).sum())
 
             completeness = 1.0 - (missing_cells / total_cells)
             return max(0.0, min(1.0, completeness))
@@ -356,17 +364,23 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             numeric_columns = data.select_dtypes(include=[np.number]).columns
-            if len(numeric_columns) == 0:
+            _bool_price = [c for c in ('open','high','low','close','price','volume')
+                           if c in data.columns and str(data[c].dtype) in ('bool','boolean')]
+            if len(numeric_columns) == 0 and not _bool_price:
                 return None  # 无数值列可查,未知不给满分
-            accuracy_score = 1.0
+            accuracy_score = 1.0 - (0.5 if _bool_price else 0.0)
             for col in numeric_columns:
                 _s=pd.to_numeric(data[col],errors='coerce')
                 _nonfinite=int((~_s.map(lambda x: x==x and abs(x)!=float('inf'))).sum())
                 if _nonfinite:
                     accuracy_score -= (_nonfinite/len(data))*0.5  # NaN/Inf不得满分
-                if col in ['price', 'volume', 'amount']:
-                    # 价格、成交量、金额应为正数
-                    negative_count = (data[col] < 0).sum()
+                if col in ['open', 'high', 'low', 'close', 'price', 'adj_close']:
+                    # OHLC/价格零/负非法(此前只查 price/volume/amount 且只查负)
+                    _bad = int((_s <= 0).sum())
+                    if _bad > 0:
+                        accuracy_score -= (_bad / len(data)) * 0.5
+                elif col in ['volume', 'amount']:
+                    negative_count = int((_s < 0).sum())
                     if negative_count > 0:
                         accuracy_score -= (negative_count / len(data)) * 0.5
 
@@ -393,30 +407,34 @@ class EnhancedDataQualityMonitor:
             if data.empty:
                 return 0.0
 
-            # 查找时间戳列
-            timestamp_cols = ['trade_date', 'datetime', 'timestamp', 'time', 'date']
-            timestamp_col = None
-
-            for col in timestamp_cols:
-                if col in data.columns:
-                    timestamp_col = col
-                    break
-
-            if not timestamp_col:
+            # 全部时间别名互核:只取首列会漏第二别名陈旧/未来/冲突
+            timestamp_cols = [c for c in ('trade_date', 'datetime', 'timestamp', 'time', 'date')
+                              if c in data.columns]
+            if not timestamp_cols:
                 return None  # 无时间戳列,及时性未知
-
-            # 计算数据延迟
-            latest_time = pd.to_datetime(data[timestamp_col]).max()
             current_time = datetime.now()
-
+            _parsed = {}
+            for _c in timestamp_cols:
+                _ts = pd.to_datetime(data[_c], errors='coerce')
+                if _ts.isna().any():
+                    return None
+                if getattr(_ts.dtype, 'tz', None) is not None:
+                    _ts = _ts.dt.tz_localize(None)
+                _parsed[_c] = _ts
+            _ts_frame = pd.DataFrame(_parsed)
+            # 别名逐行差 >1 天 = 冲突(日期与当日时刻差 <1 天可容忍)
+            if len(timestamp_cols) > 1:
+                _spread = (_ts_frame.max(axis=1) - _ts_frame.min(axis=1)).dt.total_seconds()
+                if (_spread > 86400).any():
+                    return None
+            _ts_all = _ts_frame.max(axis=1)
+            latest_time = _ts_all.max()
             if pd.isna(latest_time):
                 return 0.0
-
-            _ts_all = pd.to_datetime(data[timestamp_col], errors='coerce')
-            if _ts_all.isna().any():
-                return None
+            if (_ts_frame > current_time + timedelta(minutes=5)).any().any():
+                return None  # 任一别名未来时间戳未知,不给满分
             delay_minutes = (current_time - latest_time).total_seconds() / 60
-            if delay_minutes < 0:  # 未来时间戳未知,不给满分
+            if delay_minutes < -5:
                 return None
 
             # 根据数据类型设置不同的延迟容忍度
@@ -539,6 +557,28 @@ class EnhancedDataQualityMonitor:
             logger.error(f"计算有效性分数失败: {e}")
             return None
 
+    def _duplicate_count(self, data) -> int:
+        """业务键重复:全身份列+全部时间别名;身份空/冲突行计入重复/无效。"""
+        _import_pandas_numpy()
+        _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                    if c in data.columns]
+        _time_cols = [c for c in ('timestamp', 'datetime', 'date', 'trade_date', 'time')
+                      if c in data.columns]
+        _extra = [c for c in ('frequency', 'adj_type', 'data_source') if c in data.columns]
+        _unknown = 0
+        if _id_cols:
+            from core.symbol_identity import identity_conflict
+            for _i in range(len(data)):
+                _vals = [data[c].iloc[_i] for c in _id_cols]
+                if any(v is None or (isinstance(v, float) and pd.isna(v))
+                       or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                       for v in _vals) or identity_conflict(_vals):
+                    _unknown += 1
+        _keys = _id_cols + _time_cols + _extra
+        if _keys:
+            return int(data.duplicated(subset=_keys).sum()) + _unknown
+        return int(data.duplicated().sum())
+
     def _calculate_uniqueness(self, data: 'pd.DataFrame') -> float:
         """计算唯一性分数"""
         try:
@@ -549,16 +589,7 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             total_records = len(data)
-            # 业务键重复优先:整行 duplicated 漏同日不同价冲突重复
-            _time = next((c for c in ('timestamp', 'datetime', 'date', 'time')
-                          if c in data.columns), None)
-            if _time is not None:
-                _keys = [c for c in ('symbol', _time, 'frequency',
-                                     'adj_type', 'data_source')
-                         if c in data.columns]
-                duplicate_records = data.duplicated(subset=_keys).sum()
-            else:
-                duplicate_records = data.duplicated().sum()
+            duplicate_records = self._duplicate_count(data)
 
             uniqueness = 1.0 - (duplicate_records / total_records)
             return max(0.0, min(1.0, uniqueness))

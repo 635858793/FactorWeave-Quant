@@ -37,6 +37,23 @@ __all__ = [
     'restore_config'
 ]
 
+# 已知顶层键:备份/恢复格式的全部合法 section(未知 section 假应用拒绝)。
+# 来源:ConfigService 默认配置、config/app_config.json、config/config.json、
+# migrate_config 注入的 ui/performance,以及经 ConfigManager.set 落盘的键。
+_KNOWN_TOP_LEVEL_KEYS = frozenset({
+    'version', 'app', 'theme', 'chart', 'trading', 'data', 'ui', 'logging',
+    'risk', 'performance', 'window', 'plugins', 'system', 'analysis',
+    'business', 'data_sources', 'appearance', 'behavior', '_meta',
+    'adaptive_pool_per_pool', 'adaptive_connection_pool', 'connection_pool',
+    'duckdb_optimization', 'auto_optimization', '__cache_sources__',
+})
+_DICT_SECTIONS = frozenset({
+    'app', 'theme', 'chart', 'trading', 'data', 'ui', 'logging', 'risk',
+    'performance', 'window', 'plugins', 'system', 'analysis', 'business',
+    'data_sources', 'appearance', 'behavior', '_meta',
+})
+
+
 def validate_config(config: Dict[str, Any]) -> bool:
     """验证配置是否有效
 
@@ -50,6 +67,14 @@ def validate_config(config: Dict[str, Any]) -> bool:
         import math as _m, re as _re
         if not isinstance(config, dict):
             return False
+        _unknown = set(config) - _KNOWN_TOP_LEVEL_KEYS
+        if _unknown:
+            logger.error(f"未知配置顶层键拒绝假应用: {sorted(map(str, _unknown))}")
+            return False
+        for _section in _DICT_SECTIONS & set(config):
+            if not isinstance(config[_section], dict):
+                logger.error(f"配置部分 {_section} 须为 dict")
+                return False
         if 'version' not in config or not isinstance(config['version'],str) or not _re.fullmatch(r'\d+\.\d+(\.\d+)?', config['version'].strip()):
             logger.error("配置版本信息无效")
             return False
@@ -212,10 +237,12 @@ def restore_config(config_manager: ConfigManager, backup_path: str) -> bool:
             return False
         _prev = config_manager.get_all() or {}
         failed = []
+        from core.bool_parsing import receipt_ok
         for key, value in config.items():
             try:
                 r = config_manager.set(key, value)
-                if r is False:
+                # set 契约返回 bool;"false"/error dict/0/None 均非成功
+                if not receipt_ok(r):
                     failed.append(key)
             except Exception:
                 failed.append(key)

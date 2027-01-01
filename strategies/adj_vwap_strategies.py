@@ -64,9 +64,14 @@ def _signal_action(signal):
 
 
 def _time_identity_ok(df, symbol):
-    """时序/身份门: index单调、无NaT、末根不未来(>1天容差);身份列存在须与symbol全等。历史回测不设年龄上限(上下文无模式字段),陈旧由信号新鲜门在下单侧把关。"""
+    """时序/身份门: index单调、无NaT、末根不未来(>1天容差);
+    身份列存在须与 symbol 经 symbols_match 互核(裸码/带后缀可等价,
+    市场冲突拒绝);时间列存在须与 index 逐行互核,冲突拒绝——
+    不得被后续 df['datetime']=df.index 覆盖掩盖。
+    历史回测不设年龄上限,陈旧由信号新鲜门在下单侧把关。"""
     try:
         import pandas as _pd
+        from core.symbol_identity import symbols_match as _sm
         # 重复列名:身份/时间/价/量列重复无法分辨哪列为准,整批拒绝
         _cols = df.columns
         if _cols.has_duplicates:
@@ -78,17 +83,86 @@ def _time_identity_ok(df, symbol):
         idx=_pd.to_datetime(df.index, errors='coerce')
         if len(idx)==0 or idx.isna().any() or not idx.is_monotonic_increasing or idx.duplicated().any():
             return False
-        if idx[-1] > _pd.Timestamp.now() + _pd.Timedelta(days=1):
+        _now = _pd.Timestamp.now(tz=idx.tz) if getattr(idx, 'tz', None) is not None else _pd.Timestamp.now()
+        if idx[-1] > _now + _pd.Timedelta(days=1):
             return False
+        # 时间列逐行互核
+        def _naive(_x):
+            return _x.tz_convert('UTC').tz_localize(None) if getattr(_x, 'tz', None) is not None else _x
+        _idx_n = _naive(idx)
+        for c in ('datetime', 'timestamp', 'time', 'trade_date', 'date'):
+            if c not in df.columns:
+                continue
+            _raw = list(df[c])
+            if any(v is None or (isinstance(v, float) and v != v)
+                   or (isinstance(v, str) and not v.strip()) for v in _raw):
+                return False
+            _parsed = _pd.to_datetime(df[c], errors='coerce')
+            if len(_parsed) != len(idx) or _parsed.isna().any():
+                return False
+            _parsed_n = _naive(_parsed)
+            if c in ('trade_date', 'date'):
+                if not (_parsed_n.normalize() == _idx_n.normalize()).all():
+                    return False
+            elif c == 'time' and all(
+                    isinstance(v, str) and len(v.strip()) <= 8 and ':' in v
+                    for v in _raw):
+                # 纯时分秒列只核时分秒
+                if [t.time() for t in _parsed_n] != [t.time() for t in _idx_n]:
+                    return False
+            elif not (_parsed_n == _idx_n).all():
+                return False
         for c in ('symbol','code','stock_code','ts_code'):
             if c in df.columns:
                 _raw=list(df[c])
                 if any(v is None or (isinstance(v,float) and v!=v) or not str(v).strip() or str(v).strip().lower() in ('nan','none','<na>') for v in _raw):
                     return False
-                vals={str(v).strip().upper() for v in _raw}
-                if not vals or vals != {str(symbol).strip().upper()}:
-                    return False  # 身份列全空/错票不放行
+                if not _raw or not all(_sm(v, symbol) for v in _raw):
+                    return False  # 身份列全空/错票/市场冲突不放行
+                # 身份列内部亦须两两一致(裸码与带后缀同票可,双市场不可)
+                if not all(_sm(_raw[0], v) for v in _raw[1:]):
+                    return False
         return True
+    except Exception:
+        return False
+
+def _context_symbol_ok(plugin, market_data, context, df):
+    """三方 symbol 互核:context.symbol / market_data.symbol / 表内身份列
+    (及已初始化的 plugin.context、df.attrs symbol、market_data.datetime
+    时间列与 index)。context 为 None 时兼容旧直调(无上下文可核),
+    但只要任一上下文存在就必须与 market_data 同票。"""
+    try:
+        from core.symbol_identity import symbols_match as _sm
+        _md_sym = getattr(market_data, 'symbol', None)
+        if not isinstance(_md_sym, str) or not _md_sym.strip():
+            return False
+        for _ctx in (context, getattr(plugin, 'context', None)):
+            if _ctx is None:
+                continue
+            _cs = getattr(_ctx, 'symbol', None)
+            if _cs is not None and not _sm(_cs, _md_sym):
+                return False
+            if _cs is None and _ctx is context and context is not None:
+                return False
+        _attrs_sym = (getattr(df, 'attrs', {}) or {}).get('symbol')
+        if _attrs_sym is not None and not _sm(_attrs_sym, _md_sym):
+            return False
+        # market_data.datetime 时间列与 df index 逐行互核
+        _dt = getattr(market_data, 'datetime', None)
+        if _dt is not None:
+            import pandas as _pd
+            _vals = list(_dt) if not isinstance(_dt, (str, bytes)) else [_dt]
+            if len(_vals) != len(df):
+                return False
+            _parsed = _pd.to_datetime(_vals, errors='coerce')
+            _idx = _pd.to_datetime(df.index, errors='coerce')
+            if _parsed.isna().any() or _idx.isna().any():
+                return False
+            def _naive(_x):
+                return _x.tz_convert('UTC').tz_localize(None) if getattr(_x, 'tz', None) is not None else _x
+            if not (_naive(_parsed) == _naive(_idx)).all():
+                return False
+        return _time_identity_ok(df, _md_sym)
     except Exception:
         return False
 
@@ -319,8 +393,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
         try:
             # 转换为DataFrame
             df = market_data.to_dataframe()
-            if not _time_identity_ok(df, market_data.symbol):
-                self.last_signal_error='time_or_identity_invalid'; return []
+            if not _context_symbol_ok(self, market_data, context, df):
+                self.last_signal_error='symbol_context_mismatch_or_time_identity_invalid'; return []
 
             # 无复权价不假设adj=close(除权跳空污染动量),fail-closed
             if 'adj_close' not in df.columns or df['adj_close'].isnull().all():
@@ -702,8 +776,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
         try:
             # 转换为DataFrame
             df = market_data.to_dataframe()
-            if not _time_identity_ok(df, market_data.symbol):
-                self.last_signal_error='time_or_identity_invalid'; return []
+            if not _context_symbol_ok(self, market_data, context, df):
+                self.last_signal_error='symbol_context_mismatch_or_time_identity_invalid'; return []
 
             # 无vwap可由amount/volume真算;无amount不假设vwap=close
             if 'vwap' not in df.columns:

@@ -65,6 +65,30 @@ except ImportError as e:
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'data', 'factorweave_system.sqlite')
 
 
+def _validate_json_value(value, path='$'):
+    """递归校验JSON可落盘值:有限数/str键/仅JSON类型,NaN/Inf/对象拒绝。"""
+    import math as _m
+    if value is None or isinstance(value, (bool, str)):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not _m.isfinite(value):
+            raise ValueError(f'配置值非有限数: {path}={value!r}')
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f'配置键必须str: {path} key={k!r}')
+            _validate_json_value(v, f'{path}.{k}')
+        return
+    if isinstance(value, (list, tuple)):
+        for i, v in enumerate(value):
+            _validate_json_value(v, f'{path}[{i}]')
+        return
+    raise ValueError(f'配置值非JSON类型: {path}={type(value).__name__}')
+
+
 class ConfigService(BaseService):
     """
     统一配置服务
@@ -96,12 +120,14 @@ class ConfigService(BaseService):
             self._qt_object = ConfigSignals()
 
         self._config_file = config_file or 'config/app_config.json'
-        self._use_sqlite = use_sqlite
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        self._use_sqlite_invalid = not _ivb(use_sqlite)
+        self._use_sqlite = _sb(use_sqlite, default=False)  # "false"不得真值开SQLite
         self._config_data = {}
         self._default_config = {}
         self._config_watchers = {}
-        self._load_degraded = False
-        self.last_load_error = None
+        self._load_degraded = bool(getattr(self, '_use_sqlite_invalid', False))
+        self.last_load_error = 'use_sqlite非合法bool值,已按False处理' if self._load_degraded else None
 
         # SQLite相关
         self._db_path = DB_PATH
@@ -119,9 +145,10 @@ class ConfigService(BaseService):
         logger.info(f"ConfigService初始化完成 - 文件: {self._config_file}, SQLite: {self._use_sqlite}")
 
     def emit_config_changed(self, key: str, value: Any):
-        """发射配置变更信号"""
+        """发射配置变更信号(深拷贝,接收方改动不污染活配置)"""
         if self._qt_object and hasattr(self._qt_object, 'config_changed'):
-            self._qt_object.config_changed.emit(key, value)
+            self._qt_object.config_changed.emit(
+                key, __import__('copy').deepcopy(value))
 
     def emit_theme_changed(self, theme_name: str):
         """发射主题变更信号"""
@@ -165,8 +192,29 @@ class ConfigService(BaseService):
                 self._load_config_from_sqlite()
             else:
                 self._load_config_from_file()
+            self._drop_legacy_risk_keys()
         except Exception as e:
             logger.error(f"加载配置失败: {e}")
+
+    def _drop_legacy_risk_keys(self):
+        """存量配置 risk 旧键(max_daily_loss等)无消费方且被risk_manager拒假应用,
+        加载后剔除并标degraded披露,不静默保留毒化初始化。"""
+        try:
+            risk = (self._config_data or {}).get('risk')
+            if isinstance(risk, dict):
+                legacy = [k for k in ('max_daily_loss', 'max_single_trade',
+                                      'max_positions', 'stop_loss_enabled')
+                          if k in risk]
+                if legacy:
+                    for k in legacy:
+                        risk.pop(k, None)
+                    self._load_degraded = True
+                    msg = f'存量risk旧键已剔除: {legacy}'
+                    self.last_load_error = (f'{self.last_load_error}; {msg}'
+                                            if self.last_load_error else msg)
+                    logger.warning(msg)
+        except Exception as e:
+            logger.warning(f"risk旧键清理失败: {e}")
 
     def _init_sqlite(self):
         """初始化SQLite数据库"""
@@ -223,11 +271,12 @@ class ConfigService(BaseService):
                 'slippage': 0.0001,
                 'interface_type': 'simulation'
             },
+            # 与 core.risk_manager 白名单同口径(旧键无消费方且被拒假应用)
             'risk': {
-                'max_daily_loss': 0.05,
-                'max_single_trade': 0.1,
-                'max_positions': 10,
-                'stop_loss_enabled': True
+                'max_position_size': 0.3,
+                'max_single_position': 0.1,
+                'stop_loss': 0.05,
+                'max_drawdown': 0.2
             },
             'logging': {
                 'level': 'INFO',
@@ -240,8 +289,14 @@ class ConfigService(BaseService):
         """从文件加载配置"""
         try:
             if os.path.exists(self._config_file):
+                def _bad_const(c):
+                    raise ValueError(f'配置含非标准JSON常量: {c}')
                 with open(self._config_file, 'r', encoding='utf-8') as f:
-                    self._config_data = json.load(f)
+                    _loaded = json.load(f, parse_constant=_bad_const)
+                if not isinstance(_loaded, dict):
+                    raise ValueError(f'配置顶层必须dict, got {type(_loaded).__name__}')
+                _validate_json_value(_loaded)
+                self._config_data = _loaded
                 logger.info(f"从文件加载配置成功: {self._config_file}")
             else:
                 import copy as _c; self._config_data = _c.deepcopy(self._default_config)
@@ -259,23 +314,44 @@ class ConfigService(BaseService):
             db = UnifiedSQLiteAccess.get_instance(self._db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT key, value, type FROM app_config')
+                cursor.execute('SELECT key, value, type FROM app_config ORDER BY key')
                 rows = cursor.fetchall()
+                # 父子键互斥: a 与 a.b 并存重载结果不确定,冲突键整组拒绝并标degraded
+                _all_keys = [r[0] for r in rows]
+                _conflict = {k for k in _all_keys
+                             if any(o != k and o.startswith(k + '.') for o in _all_keys)}
+                if _conflict:
+                    self._load_degraded = True
+                    self.last_load_error = f'配置父子键冲突拒绝加载: {sorted(_conflict)}'
+                    logger.error(self.last_load_error)
 
                 import copy as _c; self._config_data = _c.deepcopy(self._default_config)
 
                 for key, value, value_type in rows:
                     try:
+                        if key in _conflict or any(key.startswith(c + '.') for c in _conflict):
+                            continue  # 冲突组保留默认值,不按行序猜胜负
                         if value_type == 'null':
                             parsed_value = None
                         elif value_type == 'json':
-                            parsed_value = json.loads(value)
+                            parsed_value = json.loads(
+                                value, parse_constant=lambda c: (_ for _ in ()).throw(
+                                    ValueError(f'非标准JSON常量: {c}')))
+                            _validate_json_value(parsed_value, key)
                         elif value_type == 'int':
                             parsed_value = int(value)
                         elif value_type == 'float':
                             parsed_value = float(value)
+                            if not __import__('math').isfinite(parsed_value):
+                                raise ValueError(f'float配置非有限: {value!r}')
                         elif value_type == 'bool':
-                            parsed_value = value.lower() == 'true'
+                            _bv = str(value).strip().lower()
+                            if _bv in ('true', '1'):
+                                parsed_value = True
+                            elif _bv in ('false', '0'):
+                                parsed_value = False
+                            else:
+                                raise ValueError(f'bool配置坏值拒绝静默False: {value!r}')
                         else:
                             parsed_value = value
 
@@ -284,12 +360,20 @@ class ConfigService(BaseService):
                         for k in keys[:-1]:
                             if k not in current:
                                 current[k] = {}
+                            if not isinstance(current[k], dict):
+                                raise ValueError(f'配置父键非dict与子键冲突: {key}')
                             current = current[k]
+                        if isinstance(current.get(keys[-1]), dict) and parsed_value is not None \
+                                and not isinstance(parsed_value, dict) and keys[-1] in current \
+                                and current[keys[-1]]:
+                            raise ValueError(f'配置父子键冲突: {key} 覆盖非空子树')
                         current[keys[-1]] = parsed_value
 
                     except Exception as e:
                         logger.warning(f"解析配置项失败 {key}: {e}")
-                        self._load_degraded=True; self.last_load_error=str(e)
+                        self._load_degraded=True
+                        self.last_load_error=(f"{self.last_load_error}; {e}"
+                                              if self.last_load_error else str(e))
 
                 logger.info("从SQLite加载配置成功")
 
@@ -301,14 +385,23 @@ class ConfigService(BaseService):
 
     def _save_config_to_file(self) -> bool:
         """保存配置到文件"""
+        _tmp = None
         try:
+            if not isinstance(self._config_data, dict):
+                raise ValueError('配置顶层必须dict才可保存')
+            _validate_json_value(self._config_data)
             _tmp=str(self._config_file)+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(self._config_data, f, ensure_ascii=False, indent=2)
+                json.dump(self._config_data, f, ensure_ascii=False, indent=2, allow_nan=False)
             __import__('os').replace(_tmp, self._config_file)
             logger.info(f"配置保存到文件成功: {self._config_file}")
             return True
         except Exception as e:
+            if _tmp:
+                try:
+                    __import__('os').unlink(_tmp)
+                except OSError:
+                    pass
             logger.error(f"保存配置到文件失败: {e}")
             raise
 
@@ -416,31 +509,56 @@ class ConfigService(BaseService):
             是否成功设置
         """
         try:
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            if not _ivb(save):
+                logger.error(f"设置配置失败 '{key}': save非合法bool值 {save!r}")
+                return False
+            save = _sb(save, default=False)  # "false"不得真值落盘
+            if not isinstance(key, str):
+                return False
+            _validate_json_value(value, key)  # NaN/Inf/非JSON拒绝,不写非标准JSON
+            if not isinstance(self._config_data, dict):
+                logger.error("配置顶层非dict,degraded状态拒绝set")
+                return False
             # 内存修改+保存+回滚同一临界区,防并发set被回滚/后落盘覆盖
             with self._db_lock:
                 keys = key.split('.')
+                if not key or any(not k for k in keys):
+                    return False
                 config = self._config_data
+                _created = []  # (parent_dict, key) 新建中间路径,回滚时修剪空壳
                 for k in keys[:-1]:
                     if k not in config:
                         config[k] = {}
+                        _created.append((config, k))
+                    if not isinstance(config[k], dict):
+                        logger.error(f"配置父键非dict拒绝设子键: {key}")
+                        for _pd, _pk in reversed(_created):
+                            if isinstance(_pd.get(_pk), dict) and not _pd[_pk]:
+                                _pd.pop(_pk, None)
+                        return False
                     config = config[k]
+                _existed = keys[-1] in config
                 old_value = __import__('copy').deepcopy(config.get(keys[-1]))
-                value=__import__('copy').deepcopy(value)
+                value = __import__('copy').deepcopy(value)
                 config[keys[-1]] = value
                 if save:
                     _saved = (self._save_config_to_sqlite(key, value)
                               if self._use_sqlite else self._save_config_to_file())
                     if not _saved:
-                        if old_value is None:
-                            config.pop(keys[-1], None)
-                        else:
+                        if _existed:
                             config[keys[-1]] = old_value
+                        else:
+                            config.pop(keys[-1], None)
+                        for _pd, _pk in reversed(_created):
+                            if isinstance(_pd.get(_pk), dict) and not _pd[_pk]:
+                                _pd.pop(_pk, None)
                         logger.error(f"配置保存失败已回滚: {key}")
                         return False
 
             # 发送变更信号
             if old_value != value:
-                self.emit_config_changed(key, value)
+                self.emit_config_changed(key, __import__('copy').deepcopy(value))
 
                 # 特殊处理主题变更
                 if key == 'ui.theme':
@@ -457,8 +575,9 @@ class ConfigService(BaseService):
         try:
             if value is None:
                 value_str, value_type = 'null', 'null'
-            elif isinstance(value, (dict, list)):
-                value_str = json.dumps(value, ensure_ascii=False)
+            elif isinstance(value, (dict, list, tuple)):
+                _validate_json_value(value, key)
+                value_str = json.dumps(value, ensure_ascii=False, allow_nan=False)
                 value_type = 'json'
             elif isinstance(value, bool):
                 value_str = str(value).lower()
@@ -467,16 +586,24 @@ class ConfigService(BaseService):
                 value_str = str(value)
                 value_type = 'int'
             elif isinstance(value, float):
+                if not __import__('math').isfinite(value):
+                    raise ValueError(f'float配置非有限: {value!r}')
                 value_str = str(value)
                 value_type = 'float'
-            else:
-                value_str = str(value)
+            elif isinstance(value, str):
+                value_str = value
                 value_type = 'str'
+            else:
+                raise ValueError(f'配置值非JSON类型: {type(value).__name__}')
 
             db = UnifiedSQLiteAccess.get_instance(self._db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM app_config WHERE key LIKE ? ESCAPE '\\'", (key.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'.%',))
+                _parts = key.split('.')
+                for _i in range(1, len(_parts)):
+                    cursor.execute("DELETE FROM app_config WHERE key=?",
+                                   ('.'.join(_parts[:_i]),))  # 父子互斥:删祖先标量行
                 cursor.execute('''
                     INSERT OR REPLACE INTO app_config (key, value, type, updated_at)
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -522,8 +649,9 @@ class ConfigService(BaseService):
             for key, value in flat_config.items():
                 if value is None:
                     value_str, value_type = 'null', 'null'
-                elif isinstance(value, (dict, list)):
-                    value_str = json.dumps(value, ensure_ascii=False)
+                elif isinstance(value, (dict, list, tuple)):
+                    _validate_json_value(value, key)
+                    value_str = json.dumps(value, ensure_ascii=False, allow_nan=False)
                     value_type = 'json'
                 elif isinstance(value, bool):
                     value_str = str(value).lower()
@@ -532,11 +660,15 @@ class ConfigService(BaseService):
                     value_str = str(value)
                     value_type = 'int'
                 elif isinstance(value, float):
+                    if not __import__('math').isfinite(value):
+                        raise ValueError(f'float配置非有限: {key}={value!r}')
                     value_str = str(value)
                     value_type = 'float'
-                else:
-                    value_str = str(value)
+                elif isinstance(value, str):
+                    value_str = value
                     value_type = 'str'
+                else:
+                    raise ValueError(f'配置值非JSON类型: {key}={type(value).__name__}')
 
                 operations.append((
                     '''INSERT OR REPLACE INTO app_config (key, value, type, updated_at) 

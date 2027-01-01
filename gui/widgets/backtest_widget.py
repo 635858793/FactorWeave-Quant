@@ -2937,10 +2937,24 @@ class ProfessionalBacktestWidget(QWidget):
             live_threshold = 0.6  # 默认实盘阈值
             # R6: fingerprint the actual data (code/dates/closes); the old
             # strategy+length key reused another stock's signals.
+            # 全身份列互核:任一列空/冲突/多标的拒绝信号映射(不只首列)
+            _id_cols = [c for c in ('code', 'symbol', 'stock_code', 'ts_code', 'ticker')
+                        if c in kdata.columns]
             _code = ''
-            for _c in ('code', 'symbol', 'stock_code', 'ts_code'):
-                if _c in kdata.columns and len(kdata):
-                    _code = str(kdata[_c].iloc[0]); break
+            if _id_cols:
+                from core.symbol_identity import identity_conflict as _ic_sig
+                _all_id = []
+                for _i in range(len(kdata)):
+                    _vals = [kdata[c].iloc[_i] for c in _id_cols]
+                    if any(v is None or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                           for v in _vals) or _ic_sig(_vals):
+                        raise RuntimeError(f"K线身份列空/冲突拒绝信号映射: {_vals!r}")
+                    _all_id.extend(str(v) for v in _vals)
+                if _ic_sig(_all_id):
+                    raise RuntimeError("K线含多标的身份拒绝单股信号映射")
+                _code = str(kdata[_id_cols[0]].iloc[0]) if len(kdata) else ''
+            if kdata.index.has_duplicates:
+                raise RuntimeError("K线时间戳重复拒绝信号映射(重复bar不静默取最后)")
             _close_col = 'close' if 'close' in kdata.columns else kdata.columns[0]
             import hashlib as _hl
             _cols=[c for c in kdata.columns if str(kdata[c].dtype)!='object']
@@ -2974,7 +2988,24 @@ class ProfessionalBacktestWidget(QWidget):
             timestamp_to_idx = {ts: i for i, ts in enumerate(kdata.index)}
             
             _dropped_signals = 0
+            _seen_signal_ts = set()
             for signal in signals_list:
+                # 信号自带身份(metadata/属性)全键互核与K线一致
+                _sig_id = []
+                _meta = getattr(signal, 'metadata', None) or {}
+                for _k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+                    if isinstance(_meta, dict) and _k in _meta:
+                        _sig_id.append(_meta[_k])
+                    if hasattr(signal, _k):
+                        _sig_id.append(getattr(signal, _k))
+                if _sig_id:
+                    from core.symbol_identity import identity_conflict as _ic2
+                    if any(v is None or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                           for v in _sig_id) or _ic2(_sig_id + ([_code] if _code else [])):
+                        raise RuntimeError(f"信号身份与K线不一致拒绝回测: {_sig_id!r} vs {_code!r}")
+                if signal.timestamp in _seen_signal_ts:
+                    raise RuntimeError(f"信号时间戳重复拒绝回测(不静默覆盖): {signal.timestamp}")
+                _seen_signal_ts.add(signal.timestamp)
                 if signal.timestamp not in timestamp_to_idx:
                     _dropped_signals += 1
                 if signal.timestamp in timestamp_to_idx:
@@ -3066,9 +3097,10 @@ class ProfessionalBacktestWidget(QWidget):
         try:
             logger.info("验证回测结果...")
 
-            # 验证结果类型
+            # 验证结果类型;返副本不原地改调用方 dict
             if not isinstance(results, dict):
                 raise ValueError(f"结果类型错误: {type(results)}，期望 dict")
+            results = __import__('copy').deepcopy(results)
 
             # 验证必需字段
             required_fields = ['total_return', 'max_drawdown', 'sharpe_ratio']
@@ -3092,8 +3124,17 @@ class ProfessionalBacktestWidget(QWidget):
                         results[field] = None
                         results['degraded'] = True
                     elif not isinstance(value, (int, float)):
-                        logger.warning(f"字段{field}类型错误: {type(value)}，将转换为 float")
-                        results[field] = float(value)
+                        # 字符串 "nan"/"inf" float() 后须 isfinite 复查,不绕有限校验
+                        try:
+                            _converted = float(value)
+                        except (TypeError, ValueError):
+                            _converted = None
+                        if _converted is None or not np.isfinite(_converted):
+                            logger.warning(f"字段{field}转换后非有限: {value!r},记未评估")
+                            results[field] = None
+                            results['degraded'] = True
+                        else:
+                            results[field] = _converted
 
             # 验证收益率范围
             if results.get('total_return') is not None:
@@ -3113,27 +3154,59 @@ class ProfessionalBacktestWidget(QWidget):
                     logger.warning(f"最大回撤异常: {results['max_drawdown']:.2%}(幅度口径须≤100%)")
                     results['degraded'] = True  # 保留原值不clip
 
-            # 验证交易记录
+            # 验证交易记录:无效丢弃计数标 degraded,不静默过滤
             if 'trades' in results:
                 if not isinstance(results['trades'], list):
                     logger.warning("交易记录格式错误，将使用空列表")
+                    results['dropped_trades'] = 1
+                    results['degraded'] = True
                     results['trades'] = []
                 else:
-                    # 验证每个交易记录
                     valid_trades = []
                     for trade in results['trades']:
+                        _ok = False
                         if isinstance(trade, dict) and 'price' in trade and 'quantity' in trade:
+                            try:
+                                _price = float(trade['price']); _qty = float(trade['quantity'])
+                                _ok = (not isinstance(trade['price'], bool)
+                                       and not isinstance(trade['quantity'], bool)
+                                       and np.isfinite(_price) and np.isfinite(_qty)
+                                       and _price > 0 and _qty != 0)
+                            except (TypeError, ValueError):
+                                _ok = False
+                        if _ok:
                             valid_trades.append(trade)
                         else:
                             logger.warning(f"交易记录格式错误: {trade}")
+                    _dropped = len(results['trades']) - len(valid_trades)
+                    if _dropped:
+                        results['dropped_trades'] = int(results.get('dropped_trades', 0) or 0) + _dropped
+                        results['degraded'] = True
                     results['trades'] = valid_trades
 
-            # 验证资金曲线
+            # 验证资金曲线:非有限元素丢弃计数标 degraded
             if 'equity_curve' in results:
                 if isinstance(results['equity_curve'], pd.Series):
                     results['equity_curve'] = results['equity_curve'].tolist()
-                elif not isinstance(results['equity_curve'], (list, np.ndarray)):
+                if isinstance(results['equity_curve'], (list, np.ndarray)):
+                    _eq_valid = []
+                    for _v in list(results['equity_curve']):
+                        try:
+                            _fv = float(_v)
+                        except (TypeError, ValueError):
+                            _fv = None
+                        if _fv is not None and not isinstance(_v, bool) and np.isfinite(_fv):
+                            _eq_valid.append(_fv)
+                    _eq_dropped = len(list(results['equity_curve'])) - len(_eq_valid)
+                    if _eq_dropped:
+                        results['dropped_equity_points'] = int(
+                            results.get('dropped_equity_points', 0) or 0) + _eq_dropped
+                        results['degraded'] = True
+                    results['equity_curve'] = _eq_valid
+                else:
                     logger.warning("资金曲线格式错误，将使用空列表")
+                    results['dropped_equity_points'] = 1
+                    results['degraded'] = True
                     results['equity_curve'] = []
 
             logger.info("回测结果验证通过")

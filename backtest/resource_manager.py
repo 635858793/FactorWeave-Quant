@@ -157,27 +157,11 @@ class BacktestResourceManager:
 
     @staticmethod
     def _cleanup_receipt_ok(_r):
-        """cleanup回执strict语义:None/True/1/'true'成功;
-        False/0/'failed'/空list/NaN/dict或鸭子success假/未知形态失败保留重试。"""
-        if _r is None or _r is True:
-            return True
-        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
-        if isinstance(_r, (list, tuple)):
-            return len(_r) > 0 and all(BacktestResourceManager._cleanup_receipt_ok(_x) for _x in _r)
-        if isinstance(_r, dict):
-            if _r.get('error') or _r.get('errors'):
-                return False
-            if 'success' in _r:
-                return _ivb(_r.get('success')) and _sb(_r.get('success'))
-            _st = str(_r.get('status', '')).strip().lower()
-            return _st in ('ok', 'success', 'succeeded', 'done', 'completed')
-        if hasattr(_r, 'success') or hasattr(_r, 'error') or hasattr(_r, 'errors') or hasattr(_r, 'status'):
-            if getattr(_r, 'error', None) or getattr(_r, 'errors', None):
-                return False
-            if hasattr(_r, 'success'):
-                return _ivb(_r.success) and _sb(_r.success)
-            return str(getattr(_r, 'status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
-        return _ivb(_r) and _sb(_r)
+        """cleanup回执统一 core.bool_parsing.receipt_ok 全标记互核:
+        None(void)/True/1/'true'/成功dict 成功;False/0/'failed'/pending/
+        空list/NaN/冲突标记(success真但ok假/degraded/stale/error_code)失败保留重试。"""
+        from core.bool_parsing import receipt_ok as _rok
+        return _rok(_r, none_ok=True) is True
 
     def _cleanup_callbacks_safe(self):
         """安全执行清理回调"""
@@ -309,6 +293,30 @@ class SmartDataManager:
         self._lock = threading.Lock()
 
     @staticmethod
+    def _attrs_bytes(data, _seen, _depth) -> int:
+        """子类附加属性(__dict__/__slots__)递归计费,防bytes/list子类
+        挂payload绕缓存字节预算。无法估算保守10**18。"""
+        _tot = 0
+        _d = getattr(data, '__dict__', None)
+        if isinstance(_d, dict) and _d:
+            _tot += SmartDataManager._estimate_bytes(_d, _seen, _depth + 1)
+        for _cls in type(data).__mro__:
+            _sl = _cls.__dict__.get('__slots__')
+            if not _sl:
+                continue
+            for _sn in ([_sl] if isinstance(_sl, str) else list(_sl)):
+                if _sn in ('__dict__', '__weakref__'):
+                    continue
+                try:
+                    _tot += SmartDataManager._estimate_bytes(
+                        getattr(data, _sn), _seen, _depth + 1)
+                except AttributeError:
+                    pass
+                except Exception:
+                    return 10**18
+        return _tot
+
+    @staticmethod
     def _estimate_bytes(data, _seen=None, _depth=0) -> int:
         if _depth>50:
             return 10**18
@@ -340,15 +348,26 @@ class SmartDataManager:
         if isinstance(_nb, bool):
             return 10**18
         if isinstance(_nb, int):
-            return _nb if _nb>=0 else 10**18
+            if _nb < 0:
+                return 10**18
+            _seen = set() if _seen is None else _seen
+            if id(data) in _seen:
+                return 0
+            _seen.add(id(data))
+            return _nb + SmartDataManager._attrs_bytes(data, _seen, _depth)
         if isinstance(data, str):
-            _extra = 0
-            _d = getattr(data, '__dict__', None)
-            if isinstance(_d, dict) and _d:
-                _extra = SmartDataManager._estimate_bytes(_d, _seen, _depth+1)
-            return len(data.encode('utf-8', errors='replace')) + _extra
+            _seen = set() if _seen is None else _seen
+            _base = len(data.encode('utf-8', errors='replace'))
+            if id(data) in _seen:
+                return _base  # 本体按出现次数计,附加属性只计一次
+            _seen.add(id(data))
+            return _base + SmartDataManager._attrs_bytes(data, _seen, _depth)
         if isinstance(data, (bytes, bytearray)):
-            return len(data)
+            _seen = set() if _seen is None else _seen
+            if id(data) in _seen:
+                return len(data)  # 本体按出现次数计,附加属性只计一次
+            _seen.add(id(data))
+            return len(data) + SmartDataManager._attrs_bytes(data, _seen, _depth)
         import sys as _sys
         if isinstance(data,(list,tuple,set,frozenset,dict)):
             _seen=set() if _seen is None else _seen
@@ -357,9 +376,10 @@ class SmartDataManager:
             if len(_seen) > 200000:
                 return 10**18
             _seen.add(id(data))
+            _extra = SmartDataManager._attrs_bytes(data, _seen, _depth)
             if isinstance(data,dict):
-                return _sys.getsizeof(data)+sum(SmartDataManager._estimate_bytes(k,_seen,_depth+1)+SmartDataManager._estimate_bytes(v,_seen,_depth+1) for k,v in data.items())
-            return _sys.getsizeof(data)+sum(SmartDataManager._estimate_bytes(x,_seen,_depth+1) for x in data)
+                return _sys.getsizeof(data)+_extra+sum(SmartDataManager._estimate_bytes(k,_seen,_depth+1)+SmartDataManager._estimate_bytes(v,_seen,_depth+1) for k,v in data.items())
+            return _sys.getsizeof(data)+_extra+sum(SmartDataManager._estimate_bytes(x,_seen,_depth+1) for x in data)
         _base=max(0,_sys.getsizeof(data))
         _closure = getattr(data, '__closure__', None)
         if _closure:
@@ -420,11 +440,17 @@ class SmartDataManager:
         elif copy_strategy == 'deep':
             return data.copy(deep=True) if hasattr(data,'copy') and hasattr(data,'memory_usage') else __import__('copy').deepcopy(data)
         elif copy_strategy == 'view':
-            # 尽可能返回视图而不是复制
-            if hasattr(data, 'view'):
-                return data.view()
-            else:
-                return data
+            # 无 view 语义的对象不得返回活引用冒充视图(外部改动
+            # 毒化源数据);显式报错,调用方改用 deep/shallow
+            _view = getattr(data, 'view', None)
+            if not callable(_view):
+                raise ValueError(
+                    f'view策略不支持无view对象: {type(data).__name__},'
+                    '拒绝返回活引用')
+            _out = _view()
+            if _out is data:
+                raise ValueError('view()返回自身活引用,拒绝冒充视图')
+            return _out
         else:
             raise ValueError(f"未知copy_strategy拒绝静默回落: {copy_strategy!r}")
 
@@ -439,6 +465,12 @@ class SmartDataManager:
         try:
             _snapshot = _copy.deepcopy(data)  # 先复制成功再淘汰:失败不毁旧缓存
         except Exception:
+            return False
+        # deepcopy 后重估字节:自定义 __deepcopy__/共享结构展开
+        # 可使快照远超入参估算,超预算拒绝入缓存(不淘汰旧缓存),
+        # 记账以快照实测为准
+        _size = self._estimate_bytes(_snapshot)
+        if _size > self._max_cache_bytes:
             return False
         with self._lock:
             if key in self._cache:

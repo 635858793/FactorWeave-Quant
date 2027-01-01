@@ -37,15 +37,44 @@ def _valid_market_dict(d):
         _v = d.get(_k)
         if _v is not None and (not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v) or _v < 0):
             return False
+    # OHLC关系+change/change_pct与close互核
+    _o,_h,_l,_c = (float(d[_k]) for _k in ('open','high','low','close'))
+    if _h < max(_o,_c) or _l > min(_o,_c) or _h < _l:
+        return False
+    _ch, _pct = d.get('change'), d.get('change_pct')
+    for _v in (_ch, _pct):
+        if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
+            return False
+    if _ch is not None and _c - float(_ch) <= 0:
+        return False
+    if _pct is not None and float(_pct) <= -100:
+        return False
+    if _ch is not None and _pct is not None:
+        if (float(_ch) > 0) != (float(_pct) > 0) or (float(_ch) < 0) != (float(_pct) < 0):
+            return False
+        _p = float(_ch) / (_c - float(_ch)) * 100
+        if abs(float(_pct) - _p) > max(0.15, abs(_p) * 0.05) \
+                and abs(float(_pct) - _p / 100) > max(0.0015, abs(_p) * 0.0005):
+            return False
+    # prev_close/pre_close存在时与change互核
+    _prev = d.get('prev_close', d.get('pre_close'))
+    if _prev is not None:
+        if isinstance(_prev,bool) or not isinstance(_prev,(int,float)) or not _m.isfinite(_prev) or _prev <= 0:
+            return False
+        if _ch is not None and abs(float(_ch) - (_c - float(_prev))) > max(0.02, _c * 0.001):
+            return False
     return True
 
 
-def _receipt_ok(v):
-    """落库回执只认真 True/1/'true',字符串'false'不得当成功。"""
-    if v is True: return True
-    if isinstance(v,(int,float)) and not isinstance(v,bool): return v==1
-    if isinstance(v,str): return v.strip().lower() in ('true','1','yes','ok','success')
-    return False
+def _receipt_ok(v) -> bool:
+    """落库回执统一 core.receipt_ok 全标记互核,只返真bool:
+    失败dict(success=0/ok=False/errors/degraded/error_message)裸真值不冒充成功。"""
+    if isinstance(v, dict) and v.get('error_message'):
+        return False
+    if isinstance(v, str) and v.strip().lower() == 'yes':
+        return True
+    from core.bool_parsing import receipt_ok
+    return receipt_ok(v) is True
 
 def _finite_or_none(v):
     import math as _m
@@ -93,37 +122,177 @@ def _identity_matches(got, req):
              'SHENZHEN': 'SZ', 'BJ': 'BJ', 'BSE': 'BJ', 'BEIJING': 'BJ'}
     return bool(inferred) and alias.get(inferred, inferred) == alias.get(suffix, suffix)
 
+def _norm_period(v):
+    """周期lower后normalize(Daily/DAILY/1h等),失败None。"""
+    from core.plugin_types import Period as _Period
+    s = str(v).strip() if v is not None else ''
+    for cand in (s, s.lower(), s.upper()):
+        try:
+            return _Period.normalize(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _norm_adj(v):
+    """复权归一:空/None/nan=none口径;qfq/hfq同义词归一;未知None。"""
+    if v is None:
+        return 'none'
+    t = str(v).strip().lower()
+    if t in ('', 'none', 'nan', 'nat', '<na>', 'no', 'raw', 'unadjusted', '0'):
+        return 'none'
+    if t in ('qfq', 'front', 'forward', 'pre', '前复权'):
+        return 'qfq'
+    if t in ('hfq', 'back', 'backward', 'post', '后复权'):
+        return 'hfq'
+    return None
+
+
 def _validate_kline_identity(df, stock_code, period, adjustment=None):
-    """全行身份/周期/复权校验:任一行空/混合/不一致即拒绝。无身份列须有 attrs symbol 出处。"""
+    """全身份列全行+attrs互核/周期/复权:任一冲突即拒绝。无身份列须有attrs身份出处。"""
     if df is None or getattr(df, 'empty', True):
         return False
-    sym_col = next((c for c in ('symbol', 'code', 'stock_code') if c in df.columns), None)
-    if sym_col is not None:
-        vals = list(df[sym_col])
-        if not vals or any(not _identity_matches(v, stock_code) for v in vals):
+    try:
+        from core.symbol_identity import validate_identity_columns, identity_conflict
+        attrs = getattr(df, 'attrs', {}) or {}
+        attr_ids = [attrs[k] for k in ('symbol', 'code', 'stock_code', 'ts_code')
+                    if attrs.get(k) is not None and str(attrs.get(k)).strip()]
+        if attr_ids and identity_conflict([stock_code] + attr_ids):
             return False
-    else:
-        attrs_sym = (getattr(df, 'attrs', {}) or {}).get('symbol')
-        if not _identity_matches(attrs_sym, stock_code):
+        if any(c in df.columns for c in ('symbol', 'code', 'stock_code', 'ts_code')):
+            validate_identity_columns(df, expected=stock_code)
+        elif not attr_ids:
             return False
-    per_col = next((c for c in ('period', 'frequency', 'freq') if c in df.columns), None)
-    if per_col is not None:
-        from core.plugin_types import Period as _Period
-        try:
-            want = _Period.normalize(str(period))
+        # 周期:列+attrs全核,lower后normalize
+        want = _norm_period(period)
+        if want is None:
+            return False
+        for per_col in (c for c in ('period', 'frequency', 'freq') if c in df.columns):
             for v in df[per_col]:
-                t = _norm_identity(v)
-                if not t or _Period.normalize(t) != want:
+                if _norm_period(v) != want:
                     return False
-        except Exception:
-            return False
-    if 'adj_type' in df.columns:
-        want_adj = str(adjustment).strip().lower() if adjustment else 'none'
-        for v in df['adj_type']:
-            t = _norm_identity(v).lower()
-            if not t or (t or 'none') != want_adj:
+        for _ak in ('period', 'frequency', 'freq'):
+            if attrs.get(_ak) is not None and _norm_period(attrs[_ak]) != want:
                 return False
-    return True
+        # 复权:列+attrs全核,adj none含空值放行口径
+        want_adj = _norm_adj(adjustment)
+        if want_adj is None:
+            return False
+        for adj_col in (c for c in ('adj_type', 'adjustment', 'adj') if c in df.columns):
+            for v in df[adj_col]:
+                if _norm_adj(v) != want_adj:
+                    return False
+        for _ak in ('adj_type', 'adjustment', 'adj'):
+            if attrs.get(_ak) is not None and _norm_adj(attrs[_ak]) != want_adj:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _validate_stock_update(stock_code, data):
+    """update_stock白名单+类型/有限/身份校验;返回净化dict或None(整批拒绝)。"""
+    import math as _m
+    from datetime import date as _date
+    if not isinstance(stock_code, str) or not stock_code.strip() \
+            or not isinstance(data, dict) or not data:
+        return None
+    _allowed = {'code', 'symbol', 'ts_code', 'stock_code', 'name', 'market',
+                'industry', 'sector', 'list_date', 'market_cap', 'pe_ratio',
+                'pb_ratio', 'is_favorite'}
+    if set(data) - _allowed:
+        return None
+    out = {}
+    for k, v in data.items():
+        if k in ('code', 'symbol', 'ts_code', 'stock_code'):
+            if not _identity_matches(v, stock_code):
+                return None
+            out[k] = v
+        elif k in ('name', 'market'):
+            if not isinstance(v, str) or not v.strip():
+                return None
+            out[k] = v.strip()
+        elif k in ('industry', 'sector'):
+            if v is not None and not isinstance(v, str):
+                return None
+            out[k] = v
+        elif k == 'list_date':
+            if v is not None and not isinstance(v, (datetime, _date)):
+                return None
+            if v is not None and (v.date() if isinstance(v, datetime) else v) > _date.today():
+                return None
+            out[k] = v
+        elif k in ('market_cap', 'pe_ratio', 'pb_ratio'):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))
+                                  or not _m.isfinite(v) or (k == 'market_cap' and v < 0)):
+                return None
+            out[k] = float(v) if v is not None else None
+        elif k == 'is_favorite':
+            from core.bool_parsing import strict_bool, is_valid_bool_value
+            if not is_valid_bool_value(v):
+                return None
+            out[k] = strict_bool(v)
+    # market与code互核(借StockInfo校验)
+    if 'market' in out:
+        try:
+            StockInfo(code=stock_code, name=out.get('name', 'x'), market=out['market'])
+        except Exception:
+            return None
+    if not any(k not in ('code', 'symbol', 'ts_code', 'stock_code') for k in out):
+        return None  # 只有身份键=无实际更新,不假成功
+    return out
+
+
+def _validate_market_update(index_code, data):
+    """update_market_data白名单+类型/有限/身份/OHLC-change互核;净化dict或None。"""
+    import math as _m
+    from datetime import date as _date
+    if not isinstance(index_code, str) or not index_code.strip() \
+            or not isinstance(data, dict) or not data:
+        return None
+    _allowed = {'index_code', 'symbol', 'code', 'ts_code', 'index_name', 'date',
+                'open', 'high', 'low', 'close', 'volume', 'amount',
+                'change', 'change_pct'}
+    if set(data) - _allowed:
+        return None
+    out = {}
+    for k, v in data.items():
+        if k in ('index_code', 'symbol', 'code', 'ts_code'):
+            if not _identity_matches(v, index_code):
+                return None
+            out[k] = v
+        elif k == 'index_name':
+            if not isinstance(v, str) or not v.strip():
+                return None
+            out[k] = v.strip()
+        elif k == 'date':
+            if not isinstance(v, (datetime, _date)):
+                return None
+            if (v.date() if isinstance(v, datetime) else v) > _date.today():
+                return None
+            out[k] = v
+        elif k in ('open', 'high', 'low', 'close'):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v) or v <= 0:
+                return None
+            out[k] = float(v)
+        elif k in ('volume', 'amount'):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v) or v < 0:
+                return None
+            out[k] = float(v)
+        elif k in ('change', 'change_pct'):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v)):
+                return None
+            out[k] = float(v) if v is not None else None
+    if not any(k not in ('index_code', 'symbol', 'code', 'ts_code') for k in out):
+        return None
+    # 齐全字段时OHLC/change互核(借_valid_market_dict,补齐缺项占位)
+    if all(k in out for k in ('open', 'high', 'low', 'close')):
+        _probe = {'date': out.get('date', datetime.now()), **out}
+        if not _valid_market_dict(_probe):
+            return None
+    elif 'close' in out and out.get('change') is not None and out['close'] - out['change'] <= 0:
+        return None
+    return out
 
 
 class BaseRepository(ABC):
@@ -585,11 +754,10 @@ class StockRepository(BaseRepository):
             if not hasattr(self.data_manager, 'update_stock'):
                 self.logger.warning("数据管理器不支持update_stock,缓存更新不冒充落库")
                 return False
-            if not isinstance(data, dict):
-                return False
-            _ident = {k: v for k, v in data.items() if k in ('code','symbol','ts_code','stock_code')}
-            if any(str(v) != str(stock_code) for v in _ident.values()):
-                self.logger.error("update_stock身份列与目标不一致拒绝改票")
+            # 白名单+类型/有限/身份整批校验,坏字段不落库不毒缓存
+            data = _validate_stock_update(stock_code, data)
+            if data is None:
+                self.logger.error("update_stock字段白名单/类型/身份校验失败整批拒绝")
                 return False
             if not _receipt_ok(self.data_manager.update_stock(stock_code, data)):
                 return False
@@ -602,8 +770,8 @@ class StockRepository(BaseRepository):
                         continue
                     if hasattr(cached, key):
                         setattr(cached, key, value)
-                # 更新不刷新缓存时间戳,陈旧不得洗新鲜
-                self._stock_cache[stock_code] = (cached, _old_ts)
+                # 更新不刷新缓存时间戳,陈旧不得洗新鲜;保持原缓存形状
+                self._stock_cache[stock_code] = (cached, _old_ts) if isinstance(_c, tuple) else cached
             return True
 
         except Exception as e:
@@ -653,9 +821,14 @@ class StockRepository(BaseRepository):
             return False
 
     def batch_update_stocks(self, updates: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """批量更新股票信息"""
+        """批量更新股票信息:先整批预校验,任一坏整批拒绝不部分毒化"""
         if not isinstance(updates, (list, tuple)):
             return 0, 1
+        for update in updates:
+            if not isinstance(update, dict) or not update.get('code') \
+                    or _validate_stock_update(update.get('code'), update) is None:
+                self.logger.error("batch_update_stocks整批预校验失败,整批拒绝")
+                return 0, len(updates)
         success = 0
         failed = 0
         for update in updates:
@@ -769,6 +942,87 @@ class StockRepository(BaseRepository):
         self.logger.debug("股票缓存已清除")
 
 
+
+def _kline_coverage(df, params):
+    """请求区间覆盖核验:返回 (partial, attrs)。
+
+    1 行冒充长区间/未来 end 标 partial 不入正缓存;正常短区间
+    (周末/假期容忍内)不误杀;新股/停牌覆盖不足只披露 partial
+    仍交付,不拒绝。actual_start/end/count 恒回。
+    """
+    import pandas as _pd
+    from core.bool_parsing import strict_bool as _sb_cov
+    _attrs = {}
+    try:
+        _col = next((c for c in ('datetime', 'date', 'trade_date', 'time')
+                     if c in df.columns), None)
+        if _col is not None:
+            _dates = _pd.to_datetime(df[_col], errors='coerce')
+        elif isinstance(df.index, _pd.DatetimeIndex):
+            _dates = _pd.Series(df.index)
+        else:
+            return True, {'actual_count': int(len(df)), 'coverage_partial': True,
+                          'coverage_error': 'no_date_column'}
+        _dates = _dates.dropna()
+        if _dates.empty:
+            return True, {'actual_count': 0, 'coverage_partial': True}
+        _actual_start, _actual_end = _dates.min(), _dates.max()
+        _attrs.update(actual_start=str(_actual_start.date()),
+                      actual_end=str(_actual_end.date()),
+                      actual_count=int(len(df)))
+        _start = _pd.to_datetime(params.start_date) if getattr(params, 'start_date', None) else None
+        _end = _pd.to_datetime(params.end_date) if getattr(params, 'end_date', None) else None
+        _today = _pd.Timestamp.now().normalize()
+        _attrs['requested_start'] = str(_start.date()) if _start is not None else None
+        _attrs['requested_end'] = str(_end.date()) if _end is not None else None
+        _partial = False
+        if _end is not None and _end.normalize() > _today:
+            _partial = True
+            _attrs['future_end'] = True
+        if _start is None and _end is None:
+            _attrs['coverage_partial'] = False
+            return False, _attrs
+        _eff_end = min(_end.normalize(), _today) if _end is not None else _today
+        _eff_start = _start.normalize() if _start is not None else _actual_start.normalize()
+        _span = (_eff_end - _eff_start).days
+        _period = str(getattr(params, 'period', 'D') or 'D')
+        _tol, _min_span = {'D': (15, 31), 'W': (21, 42), 'M': (62, 93)}.get(_period, (2, 7))
+        # count 截断是请求本身:已达 count 不因区间长判 partial
+        _count = getattr(params, 'count', None)
+        _count_satisfied = bool(_count and len(df) >= _count)
+        if _span > _min_span and not _count_satisfied:
+            _gap_start = (_actual_start.normalize() - _eff_start).days if _start is not None else 0
+            _gap_end = (_eff_end - _actual_end.normalize()).days
+            _attrs['coverage_gap_start_days'] = int(_gap_start)
+            _attrs['coverage_gap_end_days'] = int(_gap_end)
+            if _gap_end > _tol:
+                _partial = True
+            # 期望根数核验(假期/停牌容忍到 50%)
+            if _period == 'D':
+                import numpy as _np
+                _expected = int(_np.busday_count(_eff_start.date(), (_eff_end + _pd.Timedelta(days=1)).date()))
+            elif _period == 'W':
+                _expected = max(1, _span // 7)
+            elif _period == 'M':
+                _expected = max(1, _span // 30)
+            else:
+                _expected = 0
+            if _expected:
+                _attrs['expected_count_approx'] = _expected
+                if len(df) < _expected * 0.5:
+                    _partial = True
+                # 根数接近期望时起始差数周多为假期/计数口径,不误杀;
+                # 根数明显不足时起始大缺口才判 partial(新股披露)
+                if _gap_start > _tol and len(df) < _expected * 0.85:
+                    _partial = True
+            elif _gap_start > _tol:
+                _partial = True
+        _attrs['coverage_partial'] = bool(_partial)
+        return bool(_partial), _attrs
+    except Exception as _e:
+        return True, {'actual_count': int(len(df)) if df is not None else 0,
+                      'coverage_partial': True, 'coverage_error': type(_e).__name__}
+
 class KlineRepository(BaseRepository):
     """K线数据仓库（现代化TET模式）"""
 
@@ -778,6 +1032,7 @@ class KlineRepository(BaseRepository):
         self.uni_plugin_manager = uni_plugin_manager
         self.data_manager = None  # 备用兼容
         self._cache = {}  # 本地回退缓存
+        self._cache_key_index = {}  # key -> (stock_code, period) 索引,哈希键可失效
         self._unified_cache = None
         self._cache_namespace = 'kline_repository'
         self._connected_state = False
@@ -947,12 +1202,16 @@ class KlineRepository(BaseRepository):
 
             # 生成缓存键（包含资产类型）
             import hashlib as _hl, json as _js
-            cache_key = 'kline:' + _hl.sha256(_js.dumps(
+            _digest = _hl.sha256(_js.dumps(
                 [asset_type.value, str(params.stock_code), str(params.period),
                  str(params.start_date), str(params.end_date),
                  params.count if isinstance(params.count, int) and not isinstance(params.count, bool) else str(params.count),
                  str(getattr(params,'adjustment',None)), str(getattr(params,'data_source',None))],
                 ensure_ascii=False).encode()).hexdigest()
+            # 可解析段键:refresh/update/delete/get_cached_symbols可按代码/周期真失效
+            from urllib.parse import quote as _q
+            cache_key = f"kline:{_q(str(asset_type.value), safe='')}:{_q(str(params.stock_code), safe='')}:{_q(str(params.period), safe='')}:{_digest}"
+            self.__dict__.setdefault('_cache_key_index', {})[cache_key] = (str(params.stock_code), str(params.period))
             if getattr(self, '_explicitly_disconnected', False):
                 self.logger.error("KlineRepository已显式断开,拒绝缓存复活交付")
                 return None
@@ -965,8 +1224,15 @@ class KlineRepository(BaseRepository):
             if cached_data is not None:
                 _cdf = getattr(cached_data, 'data', None)
                 _ca = getattr(_cdf,'attrs',{}) or {} if _cdf is not None else {}
+                _cov_partial, _cov_attrs = _kline_coverage(_cdf, params) if _cdf is not None and not getattr(_cdf, 'empty', True) else (True, {})
+                from core.bool_parsing import strict_bool as _sb_repo, is_valid_bool_value as _ivb_repo
+                _ca_deg = any(_k in _ca and _ca[_k] is not None and (not _ivb_repo(_ca[_k]) or _sb_repo(_ca[_k]))
+                              for _k in ('partial', 'degraded', 'is_degraded', 'stale')) \
+                    or bool(_ca.get('error')) \
+                    or ('complete' in _ca and _ca['complete'] is not None
+                        and (not _ivb_repo(_ca['complete']) or not _sb_repo(_ca['complete'])))
                 if _cdf is not None and not getattr(_cdf, 'empty', True) \
-                        and not (_ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('stale') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0'))) \
+                        and not _ca_deg and not _cov_partial \
                         and _validate_kline_identity(_cdf, params.stock_code, params.period, getattr(params,'adjustment',None)) \
                         and self._kline_df_quality_ok(_cdf):
                     self.logger.debug(f"缓存命中: {params.stock_code} ({asset_type.value})")
@@ -1113,23 +1379,39 @@ class KlineRepository(BaseRepository):
                 self.logger.error(f"K线新鲜数据质量门未过拒绝交付: {params.stock_code}")
                 return None
             # 转换为KlineData对象
+            # 未来 end:钳到今天交付+coverage partial 披露,不整批拒绝
+            # (KlineData 模型拒绝未来 end_date);requested_end 在 attrs 保留原值
+            import pandas as _pd_clamp
+            _end_clamped = params.end_date
+            if _end_clamped is not None and _pd_clamp.to_datetime(_end_clamped) > _pd_clamp.Timestamp.now():
+                _end_clamped = _pd_clamp.Timestamp.now().normalize()
             kline_data = KlineData(
                 stock_code=params.stock_code,
                 period=params.period,
                 data=kline_df,
                 start_date=params.start_date,
-                end_date=params.end_date,
+                end_date=_end_clamped,
                 count=params.count
             )
 
-            # 缓存结果:partial/degraded/stale/error/数量不足不入正缓存
-            _ka = getattr(kline_df,'attrs',{}) or {}
+            # 区间覆盖核验:不足标 partial/degraded 交付但不入正缓存
+            _cov_partial, _cov_attrs = _kline_coverage(kline_df, params)
+            kline_df.attrs.update(_cov_attrs)
             _short = bool(params.count and len(kline_df) < params.count and not (params.start_date or params.end_date))
-            if _short:
+            if _short or _cov_partial:
                 kline_df.attrs['partial'] = True
-            if getattr(self, '_unified_cache', None) is not None and not (
-                    _ka.get('partial') or _ka.get('degraded') or _ka.get('is_degraded')
-                    or _ka.get('stale') or _ka.get('error') or (_ka.get('complete') is False or str(_ka.get('complete')).strip().lower() in ('false','0')) or _short):
+                kline_df.attrs['degraded'] = True
+            # KlineData 已深拷贝 df,attrs 须在构造后同步到交付对象
+            kline_data.data.attrs.update(kline_df.attrs)
+            # 缓存结果:partial/degraded/stale/error/数量不足/覆盖不足不入正缓存
+            _ka = getattr(kline_df,'attrs',{}) or {}
+            from core.bool_parsing import strict_bool as _sb_repo2, is_valid_bool_value as _ivb_repo2
+            _ka_deg = any(_k in _ka and _ka[_k] is not None and (not _ivb_repo2(_ka[_k]) or _sb_repo2(_ka[_k]))
+                          for _k in ('partial', 'degraded', 'is_degraded', 'stale')) \
+                or bool(_ka.get('error')) \
+                or ('complete' in _ka and _ka['complete'] is not None
+                    and (not _ivb_repo2(_ka['complete']) or not _sb_repo2(_ka['complete'])))
+            if getattr(self, '_unified_cache', None) is not None and not (_ka_deg or _short or _cov_partial):
                 from datetime import timedelta
                 import copy as _cp2; self._unified_cache.set(cache_key, _cp2.deepcopy(kline_data), ttl=timedelta(minutes=5), namespace=getattr(self, '_cache_namespace', 'kline_repository'))
             return kline_data
@@ -1200,17 +1482,15 @@ class KlineRepository(BaseRepository):
                 self.logger.warning(f"K线更新质量门未过,拒绝落盘: {stock_code}")
                 return False
             if not hasattr(self.data_manager, 'update_kline') \
-                    or not self.data_manager.update_kline(stock_code, period, data):
+                    or not _receipt_ok(self.data_manager.update_kline(stock_code, period, data)):
                 self.logger.warning(f"K线落库无回执,拒绝报更新成功: {stock_code}")
                 return False
             # 匹配缓存直接失效,下次按各自范围重拉,不整表替换
-            _keys = [k for k in self._actual_cache_keys()
-                     if f"_{stock_code}_{period}_" in k]
-            for _k in _keys:
-                if not self._delete_cache_key(_k):
-                    self.logger.error(f"K线缓存失效失败: {_k}")
-                    return False
-            self.logger.debug(f"K线数据已更新（失效缓存{len(_keys)}键）: {stock_code} {period}")
+            _n = self._invalidate_kline_cache(stock_code=stock_code, period=period)
+            if _n < 0:
+                self.logger.error("K线缓存失效失败")
+                return False
+            self.logger.debug(f"K线数据已更新（失效缓存{_n}键）: {stock_code} {period}")
             return True
 
         except Exception as e:
@@ -1224,17 +1504,13 @@ class KlineRepository(BaseRepository):
                 self.logger.error("股票代码不能为空")
                 return False
 
-            if True:
-                _pat = f"_{stock_code}_{period}_" if period else f"_{stock_code}_"
-                keys_to_delete = [k for k in self._actual_cache_keys() if _pat in k]
-                for key in keys_to_delete:
-                    if not self._delete_cache_key(key):
-                        self.logger.error(f"K线缓存删除失败: {key}")
-                        return False
-                self.logger.debug(f"K线数据已从缓存删除: {stock_code} {period}")
+            if self._invalidate_kline_cache(stock_code=stock_code, period=period) < 0:
+                self.logger.error("K线缓存删除失败")
+                return False
+            self.logger.debug(f"K线数据已从缓存删除: {stock_code} {period}")
 
             if hasattr(self.data_manager, 'delete_kline'):
-                return self.data_manager.delete_kline(stock_code, period, start_date, end_date)
+                return _receipt_ok(self.data_manager.delete_kline(stock_code, period, start_date, end_date))
             else:
                 self.logger.warning("数据管理器不支持delete_kline方法")
                 return False
@@ -1253,7 +1529,7 @@ class KlineRepository(BaseRepository):
                 return False
 
             if hasattr(self.data_manager, 'add_kline'):
-                result = self.data_manager.add_kline(stock_code, period, data)
+                result = _receipt_ok(self.data_manager.add_kline(stock_code, period, data))
                 if result:
                     # 失效统一缓存实际键,旧条目不得遮蔽新数据
                     if self.refresh_data(stock_code=stock_code, period=period) < 0:
@@ -1294,16 +1570,83 @@ class KlineRepository(BaseRepository):
             keys |= set(uc.get_namespace_keys(getattr(self, '_cache_namespace', 'kline_repository')))
         return list(keys)
 
+    def _cache_key_meta(self, key):
+        """键->(stock_code, period):可解析段/索引/回读缓存值;未知返None。
+        旧哈希键靠回读KlineData.stock_code/period真识别,不猜。"""
+        from urllib.parse import unquote as _uq
+        parts = str(key).split(':')
+        if len(parts) == 5 and parts[0] == 'kline':
+            return _uq(parts[2]), _uq(parts[3])
+        idx = getattr(self, '_cache_key_index', {}) or {}
+        if key in idx:
+            return idx[key]
+        # 旧下划线键 {asset}_{code}_{period}_...(值为空也须可解析)
+        uparts = str(key).split('_')
+        _periods = {'D', 'W', 'M', '1m', '5m', '15m', '30m', '60m', '1H', 'daily', 'weekly', 'monthly'}
+        for i in range(1, len(uparts)):
+            if uparts[i] in _periods and uparts[i - 1]:
+                return uparts[i - 1], uparts[i]
+        val = self._cache.get(key)
+        if val is None:
+            uc = getattr(self, '_unified_cache', None)
+            if uc is not None:
+                try:
+                    val = uc.get(key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
+                except Exception:
+                    return None
+        if val is None:
+            return None
+        code = getattr(val, 'stock_code', None) or getattr(val, 'symbol', None)
+        per = getattr(val, 'period', None)
+        if isinstance(val, dict):
+            code = code or val.get('stock_code') or val.get('symbol') or val.get('code')
+            per = per or val.get('period')
+        if code:
+            meta = (str(code), str(per) if per is not None else None)
+            self.__dict__.setdefault('_cache_key_index', {})[key] = meta
+            return meta
+        return None
+
+    def _invalidate_kline_cache(self, stock_code=None, period=None) -> int:
+        """按代码/周期真失效:未知不透明键保守一并删(防陈旧冒充),删不掉返-1。"""
+        count = 0
+        for key in self._actual_cache_keys():
+            meta = self._cache_key_meta(key)
+            if meta is None:
+                match = True  # 无法证明不属于目标,保守删除
+            else:
+                code, per = meta
+                match = True
+                if stock_code and not _identity_matches(code, stock_code):
+                    match = False
+                if period and per is not None and _norm_period(per) != _norm_period(period):
+                    match = False
+                if period and per is None:
+                    match = True
+            if not match:
+                continue
+            if not self._delete_cache_key(key):
+                self.logger.error(f"K线缓存删除失败: {key}")
+                return -1
+            count += 1
+        return count
+
     def _delete_cache_key(self, key: str) -> bool:
         ok = True
-        if key in self._cache:
-            del self._cache[key]
-        uc = getattr(self, '_unified_cache', None)
-        if uc is not None:
-            # delete 返 False 可能键本不存在;以回读仍存在才算失败
-            uc.delete(key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
-            if uc.get(key, namespace=getattr(self, '_cache_namespace', 'kline_repository')) is not None:
-                ok = False
+        try:
+            if key in self._cache:
+                del self._cache[key]
+            uc = getattr(self, '_unified_cache', None)
+            if uc is not None:
+                # delete 返 False 可能键本不存在;以回读仍存在才算失败
+                uc.delete(key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
+                if uc.get(key, namespace=getattr(self, '_cache_namespace', 'kline_repository')) is not None:
+                    ok = False
+        except Exception as e:
+            self.logger.error(f"K线缓存键删除异常: {key}: {e}")
+            ok = False
+        if ok:
+            (getattr(self, '_cache_key_index', {}) or {}).pop(key, None)
         return ok
 
     def clear_cache(self) -> int:
@@ -1312,45 +1655,39 @@ class KlineRepository(BaseRepository):
             local = len(self._cache); self._cache.clear()
             uc = getattr(self, '_unified_cache', None)
             if uc is None:
+                self.__dict__.setdefault('_cache_key_index', {}).clear()
                 return local
             cleared = uc.clear_namespace(getattr(self, '_cache_namespace', 'kline_repository'))
             if cleared is None or cleared < 0:
                 self.logger.error("K线统一缓存清空失败")
                 return -1
+            # 回读确认真清空
+            if self._actual_cache_keys():
+                self.logger.error("K线统一缓存清空后仍有残留键")
+                return -1
+            self.__dict__.setdefault('_cache_key_index', {}).clear()
             return local + int(cleared)
         except Exception as e:
             self.logger.error(f"K线缓存清空失败: {e}")
             return -1
 
     def get_cached_symbols(self) -> List[str]:
-        """获取已缓存的股票代码(扫实际键)"""
+        """获取已缓存的股票代码真清单(解析段键/索引/回读值)"""
         symbols = set()
-        _periods = {'D', 'W', 'M', '1m', '5m', '15m', '30m', '60m', 'daily', 'weekly', 'monthly'}
         for key in self._actual_cache_keys():
-            parts = key.split('_')
-            # 真键 {asset_type}_{code}_{period}_... asset含下划线(stock_a),
-            # 代码是周期段前一段,原parts[1]恒取到'a'
-            for i in range(1, len(parts)):
-                if parts[i] in _periods:
-                    symbols.add(parts[i - 1]); break
-        return list(symbols)
+            meta = self._cache_key_meta(key)
+            if meta and meta[0]:
+                symbols.add(meta[0])
+        return sorted(symbols)
 
     def refresh_data(self, stock_code: str = None, period: str = None) -> int:
-        """刷新数据:扫实际键删除,返实际清除数,任一失败 -1"""
+        """刷新数据:按代码/周期真失效实际键,返实际清除数,任一失败 -1"""
         try:
-            if stock_code:
-                keys = [k for k in self._actual_cache_keys() if f"_{stock_code}_" in k]
-            elif period:
-                keys = [k for k in self._actual_cache_keys() if f"_{period}_" in k]
-            else:
+            if not stock_code and not period:
                 return self.clear_cache()
-            count = 0
-            for key in keys:
-                if not self._delete_cache_key(key):
-                    self.logger.error(f"K线缓存删除失败: {key}")
-                    return -1
-                count += 1
-            self.logger.info(f"缓存已刷新: 清除{count}条记录")
+            count = self._invalidate_kline_cache(stock_code=stock_code, period=period)
+            if count >= 0:
+                self.logger.info(f"缓存已刷新: 清除{count}条记录")
             return count
         except Exception as e:
             self.logger.error(f"K线缓存刷新失败: {e}")
@@ -1429,7 +1766,9 @@ class MarketRepository(BaseRepository):
                 self.last_market_data_error = 'invalid_fields'
                 self.logger.error(f"指数行情字段缺失/非法,拒绝编0价: {index_code}")
                 return None
-            if market_dict.get('index_code') and str(market_dict['index_code']) != str(index_code):
+            _id_vals = [market_dict.get(c) for c in ('index_code', 'symbol', 'code', 'ts_code')
+                        if _norm_identity(market_dict.get(c))]
+            if _id_vals and any(not _identity_matches(v, index_code) for v in _id_vals):
                 self.last_market_data_error='index_code_mismatch'; return None
             try:
                 _d=market_dict['date']; _d=_d if isinstance(_d,datetime) else datetime.fromisoformat(str(_d))
@@ -1437,13 +1776,20 @@ class MarketRepository(BaseRepository):
                     self.last_market_data_error='future_date'; return None
             except Exception:
                 self.last_market_data_error='invalid_date'; return None
+            # 请求日期须等于实际日期:旧数据不得冒充所求日交付
+            if date is not None:
+                _req = date if isinstance(date, datetime) else datetime.fromisoformat(str(date))
+                if _d.date() != _req.date():
+                    self.last_market_data_error = f'date_mismatch:requested={_req.date()} actual={_d.date()}'
+                    self.logger.error(f"指数行情日期不一致拒绝: {index_code} {self.last_market_data_error}")
+                    return None
             self.last_market_data_error = None
 
             # 转换为MarketData对象
             market_data = MarketData(
                 date=market_dict.get('date', datetime.now()),
                 index_code=market_dict.get('index_code', index_code),
-                index_name=market_dict.get('index_name', ''),
+                index_name=market_dict.get('index_name') or index_code,
                 open=market_dict.get('open', 0.0),
                 high=market_dict.get('high', 0.0),
                 low=market_dict.get('low', 0.0),
@@ -1470,8 +1816,25 @@ class MarketRepository(BaseRepository):
                 if getattr(self,'_explicitly_disconnected',False): raise RuntimeError('repository_disconnected')
 
             _idx = self.data_manager.get_market_indices()
+            # list[str]校验去重:字符串"false"/非list/坏项整批拒绝不拆字符冒充清单
+            if isinstance(_idx, tuple):
+                _idx = list(_idx)
+            # dict项提取code/index_code/symbol成str;其余坏项整批拒绝
+            _codes = []
+            if isinstance(_idx, list):
+                for x in _idx:
+                    if isinstance(x, dict):
+                        x = x.get('code') or x.get('index_code') or x.get('symbol')
+                    _codes.append(x)
+            if not isinstance(_idx, list) or any(
+                    not isinstance(x, str) or not x.strip() or x != x.strip()
+                    or x.strip().lower() in ('false', 'true', 'none', 'nan', 'null')
+                    for x in _codes):
+                self.last_market_indices_error = f'invalid_indices:{type(_idx).__name__}'
+                self.logger.error(f"市场指数清单格式非法拒绝: {_idx!r:.200}")
+                return []
             self.last_market_indices_error = None
-            return _idx
+            return list(dict.fromkeys(_codes))
 
         except Exception as e:
             self.last_market_indices_error = str(e)
@@ -1489,17 +1852,16 @@ class MarketRepository(BaseRepository):
             if not hasattr(self.data_manager, 'update_market_data'):
                 self.logger.warning("数据管理器不支持update_market_data,缓存更新不冒充落库")
                 return False
-            if not isinstance(data, dict):
-                return False
-            if 'index_code' in data and str(data['index_code']) != str(index_code):
-                self.logger.error("update_market_data身份列不一致拒绝改票")
+            data = _validate_market_update(index_code, data)
+            if data is None:
+                self.logger.error("update_market_data字段白名单/类型/身份校验失败整批拒绝")
                 return False
             if not _receipt_ok(self.data_manager.update_market_data(index_code, data)):
                 return False
             if cache_key in self._market_cache:
                 cached = self._market_cache[cache_key]
                 for key, value in data.items():
-                    if key == 'index_code':
+                    if key in ('index_code', 'symbol', 'code', 'ts_code'):
                         continue
                     if hasattr(cached, key):
                         setattr(cached, key, value)
@@ -1557,9 +1919,14 @@ class MarketRepository(BaseRepository):
             return False
 
     def batch_update_market_data(self, updates: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """批量更新市场数据"""
+        """批量更新市场数据:先整批预校验,任一坏整批拒绝"""
         if not isinstance(updates, (list, tuple)):
             return 0, 1
+        for update in updates:
+            if not isinstance(update, dict) or not update.get('index_code') \
+                    or _validate_market_update(update.get('index_code'), update) is None:
+                self.logger.error("batch_update_market_data整批预校验失败,整批拒绝")
+                return 0, len(updates)
         success = 0
         failed = 0
         for update in updates:
@@ -1614,7 +1981,7 @@ class MarketRepository(BaseRepository):
                     result.append(MarketData(
                         date=item.get('date', datetime.now()),
                         index_code=item.get('index_code', index_code),
-                        index_name=item.get('index_name', ''),
+                        index_name=item.get('index_name') or index_code,
                         open=item.get('open', 0.0),
                         high=item.get('high', 0.0),
                         low=item.get('low', 0.0),

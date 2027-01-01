@@ -123,11 +123,12 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             self.config = merged
 
             # 依赖检查
-            if not self._check_dependencies():
+            from core.bool_parsing import receipt_ok as _rok_i
+            if not _rok_i(self._check_dependencies()):
                 raise ImportError("依赖检查失败")
 
             # 验证配置
-            if not self._validate_config():
+            if not _rok_i(self._validate_config()):
                 raise ValueError("配置验证失败")
 
             # 标记初始化完成
@@ -192,8 +193,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             self.plugin_state = PluginLifecycle.CONNECTING
             self.logger.info(f"{self.name} 开始连接...")
 
-            # 子类实现具体连接逻辑
-            if self._establish_connection():
+            from core.bool_parsing import receipt_ok
+            if receipt_ok(self._establish_connection()):
                 self.plugin_state = PluginLifecycle.CONNECTED
                 self._probe_ok_at = datetime.now()
                 self.logger.info(f"{self.name} 连接成功")
@@ -228,7 +229,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         Returns:
             bool: 是否已连接
         """
-        if not (self.initialized and self.plugin_state == PluginLifecycle.CONNECTED):
+        from core.bool_parsing import strict_bool as _sb_c
+        if not (_sb_c(getattr(self,'initialized',False)) and self.plugin_state == PluginLifecycle.CONNECTED):
             return False
         from core.cache_freshness import is_fresh_dt as _ifd
         return _ifd(getattr(self, '_probe_ok_at', None), 300)  # 探活过期不冒充已连接
@@ -254,7 +256,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
 
             # 执行健康检查;时间戳只在探活落结论后更新,
             # 否则探活抛异常后旧健康+新时间戳下次命中缓存假健康
-            is_healthy = self._perform_health_check()
+            from core.bool_parsing import receipt_ok as _rok_h
+            is_healthy = _rok_h(self._perform_health_check())
             self._last_health_check = current_time
             if is_healthy:
                 self._probe_ok_at = datetime.now()
@@ -273,14 +276,17 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             if self._stats['total_requests'] > 0:
                 error_rate = self._stats['failed_requests'] / self._stats['total_requests']
 
+            _degraded = error_rate >= 1.0 and self._stats['total_requests'] > 0
             result = HealthCheckResult(
-                is_healthy=is_healthy and self._health_score > 0.5,
+                is_healthy=is_healthy and self._health_score > 0.5 and not _degraded,
                 message=f"健康度: {self._health_score:.2f}, 错误率: {error_rate:.2%}",
                 extra_info={
                     'health_score': self._health_score,
                     'error_rate': error_rate,
                     'total_requests': self._stats['total_requests'],
-                    'failed_requests': self._stats['failed_requests']
+                    'failed_requests': self._stats['failed_requests'],
+                    'degraded': _degraded,
+                    'status': 'degraded' if _degraded else ('healthy' if is_healthy else 'unhealthy')
                 }
             )
             self._last_health_result = result
@@ -308,18 +314,29 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         """
         return self.is_connected()
 
-    def disconnect(self):
-        """断开连接"""
+    def disconnect(self) -> bool:
+        """断开连接;cleanup失败回执置ERROR/degraded清探活,不报已断开。"""
         try:
-            self._cleanup()
+            from core.bool_parsing import receipt_ok
+            _r = self._cleanup()
+            if not receipt_ok(_r, none_ok=True):
+                raise RuntimeError(f"cleanup回执非成功: {_r!r}")
             self._last_health_result = None
             self._last_health_check = 0
             self._probe_ok_at = None
             self.initialized = False
             self.plugin_state = PluginLifecycle.CREATED
             self.logger.info(f"{self.name} 已断开连接")
+            return True
         except Exception as e:
+            self._last_health_result = None
+            self._last_health_check = 0
+            self._probe_ok_at = None
+            self.initialized = False
+            self.plugin_state = PluginLifecycle.ERROR
+            self.last_error = f"disconnect_failed:{e}"
             self.logger.error(f"断开连接失败: {e}")
+            return False
 
     @abstractmethod
     def _cleanup(self):

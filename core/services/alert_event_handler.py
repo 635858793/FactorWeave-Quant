@@ -433,19 +433,42 @@ class AlertEventHandler:
         }
         return recommendations.get(metric_name, "分析应用日志，优化相关功能")
 
+    # 同一历史文件的跨实例锁:多 handler 并发读-改-写不丢更新不撕裂
+    _history_locks: Dict[str, threading.RLock] = {}
+    _history_locks_guard = threading.Lock()
+    _HISTORY_MAX_BYTES = 10 * 1024 * 1024
+    _HISTORY_MAX_RECORDS = 1000
+
+    @classmethod
+    def _history_lock_for(cls, path: str) -> threading.RLock:
+        _key = os.path.abspath(path)
+        with cls._history_locks_guard:
+            _lock = cls._history_locks.get(_key)
+            if _lock is None:
+                _lock = threading.RLock()
+                cls._history_locks[_key] = _lock
+            return _lock
+
+    def _quarantine_history_file(self, reason: str):
+        """损坏/超限历史隔离备份(改名保留原件),不静默覆盖销毁。"""
+        try:
+            _stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
+            _backup = f"{self.alert_history_file}.corrupt-{_stamp}"
+            os.replace(self.alert_history_file, _backup)
+            self.last_history_error = f"{reason}; quarantined={_backup}"
+            logger.error(f"告警历史损坏已隔离备份: {reason} -> {_backup}")
+            return _backup
+        except Exception as _e:
+            self.last_history_error = f"{reason}; quarantine_failed={_e}"
+            logger.error(f"告警历史隔离备份失败: {_e}")
+            return None
+
     def _save_alert_to_file(self, alert: AlertMessage):
-        """保存告警到文件"""
+        """保存告警到文件:加锁读-改-写,tmp+fsync+os.replace 原子落盘,
+        读前限大小,损坏 JSON/结构隔离备份后从空历史继续并披露。"""
         if not self.alert_history_file:
             return
-
         try:
-            # 读取现有历史
-            history_data = {'history': []}
-            if os.path.exists(self.alert_history_file):
-                with open(self.alert_history_file, 'r', encoding='utf-8') as f:
-                    history_data = json.load(f)
-
-            # 转换告警为字典格式
             alert_dict = {
                 'timestamp': alert.timestamp.strftime('%Y-%m-%d %H:%M:%S'),
                 'level': self._convert_level_to_chinese(alert.level),
@@ -453,19 +476,61 @@ class AlertEventHandler:
                 'message': alert.message,
                 'status': '已解决' if alert.is_resolved else '活跃'
             }
-
-            # 添加新告警
-            history_data['history'].append(alert_dict)
-
-            # 保持最近1000条记录
-            if len(history_data['history']) > 1000:
-                history_data['history'] = history_data['history'][-1000:]
-
-            # 保存到文件
-            with open(self.alert_history_file, 'w', encoding='utf-8') as f:
-                json.dump(history_data, f, ensure_ascii=False, indent=2)
-
+            with self._history_lock_for(self.alert_history_file):
+                history_data = {'history': []}
+                if os.path.exists(self.alert_history_file):
+                    _size = os.path.getsize(self.alert_history_file)
+                    if _size > self._HISTORY_MAX_BYTES:
+                        self._quarantine_history_file(
+                            f"history_too_large:{_size}>{self._HISTORY_MAX_BYTES}")
+                    else:
+                        try:
+                            with open(self.alert_history_file, 'r', encoding='utf-8') as f:
+                                _raw = f.read(self._HISTORY_MAX_BYTES + 1)
+                            if len(_raw.encode('utf-8')) > self._HISTORY_MAX_BYTES:
+                                raise ValueError('history_too_large_on_read')
+                            _loaded = json.loads(_raw) if _raw.strip() else {'history': []}
+                            if not isinstance(_loaded, dict) \
+                                    or not isinstance(_loaded.get('history'), list) \
+                                    or any(not isinstance(x, dict)
+                                           for x in _loaded['history']):
+                                raise ValueError('history_shape_invalid')
+                            history_data = _loaded
+                        except Exception as _e:
+                            self._quarantine_history_file(f"history_corrupt:{_e}")
+                            history_data = {'history': []}
+                history_data['history'].append(alert_dict)
+                if len(history_data['history']) > self._HISTORY_MAX_RECORDS:
+                    history_data['history'] = \
+                        history_data['history'][-self._HISTORY_MAX_RECORDS:]
+                _dir = os.path.dirname(os.path.abspath(self.alert_history_file))
+                os.makedirs(_dir, exist_ok=True)
+                _tmp = os.path.join(
+                    _dir, f".{os.path.basename(self.alert_history_file)}."
+                          f"{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    with open(_tmp, 'w', encoding='utf-8') as f:
+                        json.dump(history_data, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(_tmp, self.alert_history_file)
+                    # 目录 fsync 保证 rename 落盘(不支持的平台忽略)
+                    try:
+                        _dfd = os.open(_dir, os.O_RDONLY)
+                        try:
+                            os.fsync(_dfd)
+                        finally:
+                            os.close(_dfd)
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        if os.path.exists(_tmp):
+                            os.unlink(_tmp)
+                    except OSError:
+                        pass
         except Exception as e:
+            self.last_history_error = str(e)
             logger.error(f"保存告警到文件失败: {e}")
 
     def _convert_level_to_chinese(self, level: AlertLevel) -> str:

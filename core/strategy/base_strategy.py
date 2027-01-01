@@ -105,8 +105,13 @@ class StrategySignal:
             raise ValueError('StrategySignal.position_size须1..1e9整数股数或None(未定仓位)')
         if not isinstance(self.strategy_name, str) or not self.strategy_name.strip():
             raise ValueError('StrategySignal.strategy_name须非空字符串')
-        from core.bool_parsing import strict_bool as _sb
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb_ss
+        if not _ivb_ss(self.confidence_calibrated):
+            raise ValueError('StrategySignal.confidence_calibrated须合法bool')
         self.confidence_calibrated=_sb(self.confidence_calibrated)
+        if self.confidence_calibrated:
+            # 全仓无概率校准实现且本类无校准来源字段,True 即编造
+            raise ValueError('StrategySignal.confidence_calibrated=True无校准来源拒绝')
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式;dataclass可变,序列化前复验防构造后篡改绕门"""
@@ -253,26 +258,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     @staticmethod
     def _event_receipt_ok(_r, none_ok=False):
-        if _r is None:
-            return bool(none_ok)
-        if _r is True:
-            return True
-        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
-        if isinstance(_r, (list, tuple)):
-            return len(_r) > 0 and all(BaseStrategy._event_receipt_ok(_x, none_ok=False) for _x in _r)
-        if isinstance(_r, dict):
-            if _r.get('error') or _r.get('errors'):
-                return False
-            if 'success' in _r:
-                return _ivb(_r.get('success')) and _sb(_r.get('success'))
-            return str(_r.get('status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
-        if hasattr(_r, 'success') or hasattr(_r, 'error') or hasattr(_r, 'errors') or hasattr(_r, 'status'):
-            if getattr(_r, 'error', None) or getattr(_r, 'errors', None):
-                return False
-            if hasattr(_r, 'success'):
-                return _ivb(_r.success) and _sb(_r.success)
-            return str(getattr(_r, 'status', '')).strip().lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
-        return _ivb(_r) and _sb(_r)
+        # 统一 core.bool_parsing.receipt_ok 全标记互核(success/ok/status/
+        # error/error_code/degraded/partial/stale/failed 等冲突即失败),
+        # 不再本地副本只看 success 漏冲突标记
+        from core.bool_parsing import receipt_ok as _rok
+        return _rok(_r, none_ok=none_ok) is True
 
     def subscribe_event(self, event_type: str, handler: Callable) -> str:
         """订阅事件
@@ -521,6 +511,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if _idc in data.columns:
                     _raw=data[_idc]
+                    if any(not isinstance(_v, str) for _v in _raw.tolist()):
+                        errors.append(f"Identity column '{_idc}' has non-string identity (bool/numeric rejected)")
+                        continue
                     _ids=_raw.astype(str).str.strip()
                     _bad=_raw.isna()|(_ids=='')|(_ids.str.lower().isin(('nan','none','<na>')))
                     _ids=_ids[~_bad]
@@ -544,8 +537,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 import pandas as _pd
                 _idx = _pd.to_datetime(data.index, errors='coerce', format='mixed')
                 _valid = _idx[_idx.notna()]
-                if len(_valid) and (_valid > _pd.Timestamp.now()).any():
-                    errors.append("Index has future timestamps")
+                if len(_valid):
+                    _tz = getattr(_valid, 'tz', None)
+                    _now_idx = _pd.Timestamp.now(tz=_tz) if _tz is not None else _pd.Timestamp.now()
+                    if (_valid > _now_idx).any():
+                        errors.append("Index has future timestamps")
                 if _idx.isna().any():
                     errors.append(
                         f"Index has {int(_idx.isna().sum())} unparseable timestamps")
@@ -578,15 +574,36 @@ class BaseStrategy(ABC, ModeAwareMixin):
                             errors.append(f"Time axis '{_an}' has future timestamps")
                 if len(_items) > 1:
                     _rn, _ref = _items[0]
-                    def _norm3(_s):
-                        _d = _pd3.DatetimeIndex(_s)
-                        return _d.tz_convert('UTC').tz_localize(None) if _d.tz is not None else _d
+                    def _norm3(_a, _b):
+                        # 时区统一:双aware转UTC;单aware时naive按aware时区墙钟解释
+                        if _a.tz is not None and _b.tz is not None:
+                            return (_a.tz_convert('UTC').tz_localize(None),
+                                    _b.tz_convert('UTC').tz_localize(None))
+                        if _a.tz is not None:
+                            return (_a.tz_convert('UTC').tz_localize(None),
+                                    _b.tz_localize(_a.tz).tz_convert('UTC').tz_localize(None))
+                        if _b.tz is not None:
+                            return (_a.tz_localize(_b.tz).tz_convert('UTC').tz_localize(None),
+                                    _b.tz_convert('UTC').tz_localize(None))
+                        return _a, _b
                     for _an, _ax in _items[1:]:
                         if _ref.isna().any() or _ax.isna().any():
                             continue
                         _a, _b = _pd3.DatetimeIndex(_ref), _pd3.DatetimeIndex(_ax)
-                        if (_a.tz is None) != (_b.tz is None) or len(_a) != len(_b) \
-                                or not (_norm3(_a).values == _norm3(_b).values).all():
+                        if len(_a) != len(_b):
+                            errors.append(f"Time axes conflict: '{_an}' vs '{_rn}'逐行不一致")
+                            continue
+                        # date-only同日规则:任一轴全午夜只比日期(各自本地日),
+                        # date午夜 vs index15:00同日合法不冲突
+                        _a_day = _a.normalize(); _b_day = _b.normalize()
+                        if bool((_a == _a_day).all()) or bool((_b == _b_day).all()):
+                            _ad = _a_day.tz_localize(None) if _a_day.tz is not None else _a_day
+                            _bd = _b_day.tz_localize(None) if _b_day.tz is not None else _b_day
+                            if not (_ad.values == _bd.values).all():
+                                errors.append(f"Time axes conflict: '{_an}' vs '{_rn}'日期不一致")
+                            continue
+                        _na, _nb = _norm3(_a, _b)
+                        if not (_na.values == _nb.values).all():
                             errors.append(f"Time axes conflict: '{_an}' vs '{_rn}'逐行不一致")
             except Exception as _e:
                 errors.append(f"Time axes cross-check failed: {_e}")

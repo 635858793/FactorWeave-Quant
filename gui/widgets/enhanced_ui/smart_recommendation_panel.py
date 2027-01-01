@@ -41,6 +41,34 @@ from core.services.config_service import ConfigService
 from core.utils.user_error import show_user_error
 
 
+def _validate_api_address_port(address, port):
+    """地址+端口校验,返回规范 base_url;非法抛 ValueError。"""
+    from urllib.parse import urlparse
+    if not isinstance(address, str) or not address.strip():
+        raise ValueError('API地址不能为空')
+    if not isinstance(port, str) or not port.strip().isdigit():
+        raise ValueError('端口必须是1-65535之间的数字')
+    _port = int(port.strip())
+    if not (1 <= _port <= 65535):
+        raise ValueError('端口必须是1-65535之间的数字')
+    _addr = address.strip()
+    if not _addr.startswith(('http://', 'https://')):
+        _addr = f'http://{_addr}'
+    _p = urlparse(_addr)
+    if _p.scheme not in ('http', 'https') or not _p.hostname:
+        raise ValueError(f'API地址非法: {address!r}')
+    if _p.username or _p.password or _p.query or _p.fragment or _p.path not in ('', '/'):
+        raise ValueError('API地址不得含userinfo/路径/query/fragment')
+    try:
+        _addr_port = _p.port
+    except ValueError:
+        raise ValueError('API地址端口非法')
+    if _addr_port is not None and _addr_port != _port:
+        raise ValueError(f'地址端口{_addr_port}与端口框{_port}冲突')
+    _host = f'[{_p.hostname}]' if ':' in _p.hostname else _p.hostname
+    return f'{_p.scheme}://{_host}:{_port}'
+
+
 class SimpleConfigManager:
     """简单的配置管理器，作为ConfigService的后备方案"""
     
@@ -637,20 +665,11 @@ class SmartRecommendationPanel(QWidget):
                 QMessageBox.warning(self, "配置错误", "端口不能为空")
                 return
                 
-            # 验证端口是否为数字
             try:
-                port_num = int(api_port)
-                if port_num <= 0 or port_num > 65535:
-                    raise ValueError("端口范围无效")
-            except ValueError:
-                QMessageBox.warning(self, "配置错误", "端口必须是1-65535之间的数字")
+                api_url = _validate_api_address_port(api_address, api_port)
+            except ValueError as _ve:
+                QMessageBox.warning(self, "配置错误", str(_ve))
                 return
-            
-            # 构建完整URL
-            if not api_address.startswith(('http://', 'https://')):
-                api_address = f"http://{api_address}"
-            
-            api_url = f"{api_address}:{api_port}"
             
             # 保存到配置服务
             config_service = self._get_config_service()
@@ -696,11 +715,13 @@ class SmartRecommendationPanel(QWidget):
                 self.test_connection_status_label.setStyleSheet("color: #E74C3C; font-style: italic;")
                 return
             
-            # 构建测试URL
-            if not api_address.startswith(('http://', 'https://')):
-                api_address = f"http://{api_address}"
-            
-            test_url = f"{api_address}:{api_port}/api/hybrid/recommendation"
+            try:
+                _base = _validate_api_address_port(api_address, api_port)
+            except ValueError as _ve:
+                self.test_connection_status_label.setText(str(_ve))
+                self.test_connection_status_label.setStyleSheet("color: #E74C3C; font-style: italic;")
+                return
+            test_url = f"{_base}/api/hybrid/status"
             
             # 禁用按钮并显示测试中
             self.test_connection_btn.setEnabled(False)
@@ -721,9 +742,21 @@ class SmartRecommendationPanel(QWidget):
                 def run(self):
                     try:
                         import requests
-                        response = requests.get(self.test_url, timeout=5)
-                        # 即使返回404，也说明服务器是可达的
-                        self.finished.emit(True, "连接成功")
+                        from plugins.http_response_cap import response_json_capped
+                        response = requests.get(self.test_url, timeout=5,
+                                                allow_redirects=False, stream=True)
+                        if response.status_code != 200:
+                            response.close()
+                            self.finished.emit(False, f"连接失败: HTTP {response.status_code}")
+                            return
+                        _data = response_json_capped(response)
+                        _st = str(_data.get('status', '')).strip().lower() if isinstance(_data, dict) else ''
+                        if _st == 'available':
+                            self.finished.emit(True, "连接成功(引擎可用)")
+                        elif _st == 'initializing':
+                            self.finished.emit(False, "服务可达但引擎初始化中")
+                        else:
+                            self.finished.emit(False, f"服务状态异常: {_st or '无status'}")
                     except requests.exceptions.ConnectionError:
                         self.finished.emit(False, "连接被拒绝，请检查服务是否启动")
                     except requests.exceptions.Timeout:

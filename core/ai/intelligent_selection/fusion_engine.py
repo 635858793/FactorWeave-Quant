@@ -61,20 +61,35 @@ def _valid_predictions(predictions):
     for pred in predictions or []:
         md = pred.metadata if isinstance(getattr(pred, 'metadata', None), dict) else {}
         score = getattr(pred, 'score', None)
-        from core.bool_parsing import strict_bool as _sb
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
         _ts = getattr(pred, 'timestamp', None)
         from datetime import timezone as _tz
         _now = datetime.now(_tz.utc)
         _ts_utc = _ts.astimezone(_tz.utc) if isinstance(_ts,datetime) and _ts.tzinfo is not None else (_ts.astimezone(_tz.utc) if isinstance(_ts,datetime) else None)  # naive按本地时区,勿当UTC
         _ts_ok = _ts_utc is not None and _ts_utc <= _now and (_now - _ts_utc).total_seconds() <= 7*86400
-        ok = ((_sb(md.get('is_real'), default=True) if 'is_real' in md else True)
-              and not _sb(md.get('using_fallback'))
+        # is_real须显式True且using_fallback显式False才进融合:
+        # 缺字段/歧义值(1/"true"/None)一律excluded披露,不默认真实
+        ok = (md.get('is_real') is True
+              and md.get('using_fallback') is False
               and isinstance(score, (int, float)) and not isinstance(score, bool)
-              and math.isfinite(score) and score > 0
+              and math.isfinite(score) and 0 < score <= 1
               and isinstance(pred.prediction_value, (int, float)) and not isinstance(pred.prediction_value, bool)
               and math.isfinite(pred.prediction_value) and _ts_ok)
         (valid if ok else excluded).append(pred)
     return valid, excluded
+
+
+def _exclusion_reasons(excluded):
+    reasons = {}
+    for p in excluded or []:
+        md = p.metadata if isinstance(getattr(p, 'metadata', None), dict) else {}
+        if md.get('is_real') is not True:
+            reasons[p.model_type] = 'is_real_not_explicit_true'
+        elif md.get('using_fallback') is not False:
+            reasons[p.model_type] = 'using_fallback_not_explicit_false'
+        else:
+            reasons[p.model_type] = 'invalid_score_value_or_stale'
+    return reasons
 
 
 def _no_signal_result(method, predictions, excluded):
@@ -82,8 +97,10 @@ def _no_signal_result(method, predictions, excluded):
         final_prediction=0.0, score=0.0, contributing_models=[],
         fusion_method=method, individual_predictions=list(predictions or []),
         timestamp=datetime.now(),
-        metadata={'no_signal': True, 'coverage': 0.0,
-                  'excluded_models': [p.model_type for p in excluded]})
+        metadata={'no_signal': True, 'coverage': 0.0, 'degraded': True,
+                  'excluded_models': [p.model_type for p in excluded],
+                    'excluded_reasons': _exclusion_reasons(excluded),
+                  'excluded_reasons': _exclusion_reasons(excluded)})
 
 
 class WeightedAverageFusion:
@@ -140,6 +157,7 @@ class WeightedAverageFusion:
                     'weight_source': getattr(self.weight_calculator, 'last_weight_source', 'score_only'),
                     'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
                     'excluded_models': [p.model_type for p in excluded],
+                    'excluded_reasons': _exclusion_reasons(excluded),
                     'method_specific': {
                         'total_weight': total_weight,
                         'prediction_count': len(predictions)
@@ -204,7 +222,9 @@ class WeightedAverageFusion:
             fusion_method=FusionMethod.WEIGHTED_AVERAGE.value + "_fallback",
             individual_predictions=predictions,
             timestamp=datetime.now(),
-            metadata={'fallback': True}
+            metadata={'fallback': True, 'degraded': True,
+                      'excluded_models': [p.model_type for p in excluded],
+                      'excluded_reasons': _exclusion_reasons(excluded)}
         )
 
 
@@ -257,6 +277,7 @@ class VotingFusion:
                 metadata={
                     'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
                     'excluded_models': [p.model_type for p in excluded],
+                    'excluded_reasons': _exclusion_reasons(excluded),
                     'vote_counts': weighted_votes,
                     'total_weight': total_weight,
                     'winning_votes': winning_votes
@@ -302,7 +323,9 @@ class VotingFusion:
             fusion_method=FusionMethod.VOTING.value + "_fallback",
             individual_predictions=predictions,
             timestamp=datetime.now(),
-            metadata={'fallback': True}
+            metadata={'fallback': True, 'degraded': True,
+                      'excluded_models': [p.model_type for p in excluded],
+                      'excluded_reasons': _exclusion_reasons(excluded)}
         )
 
 

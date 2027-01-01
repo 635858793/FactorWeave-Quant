@@ -395,7 +395,31 @@ class DataAnomalyDetector:
                     self.last_detection_error = f'identity_mismatch:{",".join(_mismatch)} want={symbol}'
                     logger.error(self.last_detection_error)
                     return []
-                
+                # 全禁用/无可检列不得报ok:先算实际可跑的检测器
+                _num_cols = list(data.select_dtypes(include=[np.number]).columns) \
+                    if hasattr(data, 'select_dtypes') else []
+                _has_time = isinstance(data.index, pd.DatetimeIndex) or any(
+                    'time' in str(c).lower() or 'date' in str(c).lower() for c in data.columns)
+                _applicable = {
+                    'missing': bool(self.config.enable_missing_data_detection and len(data.columns)),
+                    'duplicate': bool(self.config.enable_duplicate_detection and len(data.columns)),
+                    'outlier': bool(self.config.enable_outlier_detection and _num_cols),
+                    'temporal': bool(self.config.enable_temporal_detection and _has_time),
+                    'pattern': bool(self.config.enable_pattern_detection and len(_num_cols) >= 2),
+                }
+                _any_enabled = any(getattr(self.config, _f) for _f in (
+                    'enable_missing_data_detection', 'enable_duplicate_detection',
+                    'enable_outlier_detection', 'enable_temporal_detection',
+                    'enable_pattern_detection'))
+                if not _any_enabled:
+                    self.last_detection_status = 'disabled'
+                    self.last_detection_error = 'all_detectors_disabled'
+                    return []
+                if not any(_applicable.values()):
+                    self.last_detection_status = 'no_data'
+                    self.last_detection_error = 'no_checkable_columns'
+                    return []
+
                 # 数据缺失检测
                 if self.config.enable_missing_data_detection:
                     missing_anomalies = self._detect_missing_data(data, data_source, symbol, data_type)
@@ -1185,52 +1209,78 @@ class DataAnomalyDetector:
                 series_data = None
 
             if series_data is not None and isinstance(series_data, (list, np.ndarray)):
+                if any(isinstance(v, bool) for v in series_data):
+                    return False, {'method': method, 'status': 'degraded',
+                                   'error': 'bool_series_rejected'}, ["bool序列拒绝冒充数值插值"]
                 series = pd.Series(series_data, dtype=float)
 
-                if 'missing_indices' in raw_data:
-                    missing_idx = raw_data['missing_indices']
-                    for idx in missing_idx:
-                        if 0 <= idx < len(series):
-                            series.iloc[idx] = np.nan
-
-                if 'outlier_indices' in raw_data:
-                    outlier_idx = raw_data['outlier_indices']
-                    for idx in outlier_idx:
-                        if 0 <= idx < len(series):
-                            series.iloc[idx] = np.nan
+                # 目标索引须真int且在界内;越界/坏类型披露,不静默跳过后报repaired
+                _target_valid, _target_invalid = [], []
+                for _key in ('missing_indices', 'outlier_indices'):
+                    if _key in raw_data and raw_data[_key] is not None:
+                        _idxs = raw_data[_key]
+                        if not isinstance(_idxs, (list, tuple)):
+                            _target_invalid.append(f'{_key}:not_list')
+                            continue
+                        for idx in _idxs:
+                            if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)) \
+                                    or not (0 <= int(idx) < len(series)):
+                                _target_invalid.append(f'{_key}:{idx!r}')
+                            else:
+                                _target_valid.append(int(idx))
+                                series.iloc[int(idx)] = np.nan
+                _has_targets = bool(_target_valid or _target_invalid)
 
                 if method == 'linear':
-                    interpolated = series.interpolate(method='linear', limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method='linear', limit=limit, limit_direction='forward')
                 elif method == 'spline':
-                    interpolated = series.interpolate(method='spline', order=min(order, 5), limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method='spline', order=min(order, 5), limit=limit, limit_direction='forward')
                 elif method == 'time_interpolation':
-                    interpolated = series.interpolate(method='time', limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method='time', limit=limit, limit_direction='forward')
                 elif method in ('polynomial', 'quadratic', 'cubic'):
                     poly_order = {'polynomial': 2, 'quadratic': 2, 'cubic': 3}.get(method, 2)
-                    interpolated = series.interpolate(method='polynomial', order=poly_order, limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method='polynomial', order=poly_order, limit=limit, limit_direction='forward')
                 elif method in ('akima', 'pchip', 'barycentric', 'krogh'):
-                    interpolated = series.interpolate(method=method, limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method=method, limit=limit, limit_direction='forward')
                 else:
-                    interpolated = series.interpolate(method='linear', limit=limit, limit_direction='both')
+                    interpolated = series.interpolate(method='linear', limit=limit, limit_direction='forward')
                     side_effects.append(f"不支持的插值方法 '{method}'，回退为 linear")
 
-                still_nan = interpolated.isna().sum()
+                still_nan = int(interpolated.isna().sum())
                 if still_nan > 0:
-                    interpolated = interpolated.ffill().bfill()
-                    side_effects.append(f"边界处仍有 {still_nan} 个缺失值，使用前后向填充补齐")
-
-                filled_count = int(series.isna().sum() - interpolated.isna().sum()) if series.isna().any() else 0
+                    interpolated = interpolated.ffill()  # 只用过去值,禁bfill未来值
+                    side_effects.append(f"边界仍有{still_nan}个缺失,仅ffill过去值补齐(不用未来值)")
+                _orig_missing = int(series.isna().sum())
+                _still = int(interpolated.isna().sum())
+                filled_count = _orig_missing - _still
                 after_data = {
                     'original_series': series.tolist(),
                     'interpolated_series': interpolated.tolist(),
                     'filled_count': max(filled_count, 0),
+                    'still_missing': _still,
                     'method': method,
+                    'fill_source': 'past_only_interpolation_ffill',
+                    'uses_future_values': False,
+                    'status': 'degraded' if (_still > 0 or _target_invalid
+                                             or filled_count <= 0) else 'repaired',
+                    'target_valid_count': len(_target_valid),
+                    'target_invalid': _target_invalid,
                     'anomaly_id': anomaly.anomaly_id
                 }
-                logger.info(
-                    f"插值修复成功，异常ID: {anomaly.anomaly_id}, "
-                    f"方法: {method}, 填充点数: {max(filled_count, 0)}"
-                )
+                # 无实际修复不得关异常:至少一目标索引有效(或序列自带缺失)且filled>0
+                if _target_invalid:
+                    logger.warning(f"插值目标索引越界/非法: {_target_invalid}")
+                    return False, after_data, side_effects + [
+                        f"插值目标索引越界/非法{_target_invalid},未完整修复"]
+                if _has_targets and not _target_valid:
+                    return False, after_data, side_effects + ["无有效目标索引,未执行修复"]
+                if filled_count <= 0:
+                    logger.warning(f"插值无实际填充 filled={filled_count}")
+                    return False, after_data, side_effects + ["插值无实际填充,未修复成功"]
+                if _still > 0:
+                    logger.warning(f"插值未修复完整 filled={filled_count} still={_still}")
+                    return False, after_data, side_effects + [f"插值后仍缺失{_still}个,未修复成功"]
+                logger.info(f"插值修复成功，异常ID: {anomaly.anomaly_id}, 方法: {method}, 填充点数: {filled_count}")
                 return True, after_data, side_effects
 
             if 'column' in raw_data and 'missing_count' in raw_data:

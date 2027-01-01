@@ -29,8 +29,10 @@ def _identity_row_key(vals):
     if any(v is None or str(v).strip() in _MISSING_ID for v in vals):
         return None
     try:
-        from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code
-        if identity_conflict(vals):
+        from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code, symbols_match
+        if identity_conflict(vals) or any(
+                not symbols_match(str(a), str(b))
+                for i, a in enumerate(vals) for b in vals[i + 1:]):
             return None
         _market, _code = None, None
         for v in vals:
@@ -68,6 +70,21 @@ class DataLoadError(Exception):
     """数据加载错误"""
     pass
 
+def _is_text_dtype(dtype) -> bool:
+    """pandas3 StringDtype(str/string)与旧 object 兼容判断。"""
+    try:
+        return bool(pd.api.types.is_string_dtype(dtype)) or dtype == object
+    except Exception:
+        return dtype == object
+
+def _mark_degraded(df, **counts):
+    df.attrs = dict(getattr(df, 'attrs', {}) or {})
+    for _k, _v in counts.items():
+        df.attrs[_k] = int(df.attrs.get(_k, 0) or 0) + int(_v)
+    if any(counts.values()):
+        df.attrs['degraded'] = True
+    return df
+
 class DataSourceValidator:
     """数据源验证器 - 预防重复字符串生成"""
     
@@ -97,7 +114,15 @@ class DataSourceValidator:
         
         # 额外的字符串安全检查 - 特别针对'000158'等问题
         df = DataSourceValidator._check_specific_problematic_strings(df, context)
-        
+        # 清理累计 degraded:任一子步清理/丢弃都不得洗成干净
+        df.attrs = dict(getattr(df, 'attrs', {}) or {})
+        _cleaned_total = sum(int(df.attrs.get(_k, 0) or 0) for _k in (
+            'cleaned_repeat_cells', 'forced_numeric_cells', 'format_converted_cells',
+            'problematic_string_cells', 'duplicates_removed', 'duplicate_conflicts',
+            'unknown_identity_rows', 'bool_price_cells'))
+        df.attrs['validator_cleaned_cells'] = _cleaned_total
+        if _cleaned_total or df.attrs.get('validator_error'):
+            df.attrs['degraded'] = True
         return df
     
     @staticmethod
@@ -105,8 +130,8 @@ class DataSourceValidator:
         """检测重复字符串"""
         repeat_strings = []
         for col in df.columns:
-            if df[col].dtype == 'object':
-                for value in df[col].unique():
+            if _is_text_dtype(df[col].dtype):
+                for value in df[col].dropna().unique():
                     str_val = str(value)
                     if len(str_val) > 10 and DataSourceValidator._is_repeat_pattern(str_val):
                         repeat_strings.append(str_val)
@@ -130,31 +155,39 @@ class DataSourceValidator:
         cleaned_count = 0
         
         for col in cleaned_df.columns:
-            if cleaned_df[col].dtype == 'object':
+            if _is_text_dtype(cleaned_df[col].dtype):
                 repeat_mask = cleaned_df[col].astype(str).apply(
                     lambda x: DataSourceValidator._is_repeat_pattern(x) if len(str(x)) > 10 else False
                 )
                 if repeat_mask.any():
-                    cleaned_count += repeat_mask.sum()
+                    cleaned_count += int(repeat_mask.sum())
                     cleaned_df.loc[repeat_mask, col] = np.nan
                     logger.warning(f"{context}列{col}清理了{repeat_mask.sum()}个重复字符串")
-        
+
         logger.info(f"{context}数据源验证完成: 共清理{cleaned_count}个重复字符串")
-        return cleaned_df
+        cleaned_df.attrs = dict(getattr(df, 'attrs', {}) or {})
+        return _mark_degraded(cleaned_df, cleaned_repeat_cells=cleaned_count)
     
     @staticmethod
     def _validate_data_format(df: pd.DataFrame, context: str) -> pd.DataFrame:
         """验证数据格式(不改调用方)"""
         df=df.copy()
+        df.attrs = dict(getattr(df, 'attrs', {}) or {})
         numeric_columns = ['open', 'high', 'low', 'close', 'volume']
+        _converted = _bool_cells = 0
         for col in numeric_columns:
             if col in df.columns:
-                if df[col].dtype == 'object':
-                    # 尝试转换为数值
+                if str(df[col].dtype) in ('bool', 'boolean') or (
+                        df[col].dtype == object and any(isinstance(v, bool) for v in df[col])):
+                    _bool_cells += int(df[col].notna().sum())
+                    df[col] = np.nan  # bool 价格置 NaN,不转 1.0 冒充
+                elif _is_text_dtype(df[col].dtype):
+                    _before_na = int(df[col].isna().sum())
                     df[col] = pd.to_numeric(df[col], errors='coerce')
+                    _converted += max(0, int(df[col].isna().sum()) - _before_na)
                     logger.debug(f"{context}列{col}已转换为数值类型")
-        
-        return df
+        return _mark_degraded(df, format_converted_cells=_converted,
+                              bool_price_cells=_bool_cells)
     
     @staticmethod
     def _remove_duplicates(df: pd.DataFrame, context: str) -> pd.DataFrame:
@@ -219,9 +252,10 @@ class DataSourceValidator:
             cleaned_df = df.copy()
             problem_strings = ['000158', '000001', '000002', '600000', '600036', '000858', '000725']
             
-            # 检查所有字符串列
+            _cleaned = 0
+            # 检查所有字符串列(pandas3 string/str 兼容)
             for col in cleaned_df.columns:
-                if cleaned_df[col].dtype == 'object':
+                if _is_text_dtype(cleaned_df[col].dtype):
                     # 检查是否包含已知问题字符串的重复模式
                     for problem_str in problem_strings:
                         # 构建重复模式
@@ -231,14 +265,18 @@ class DataSourceValidator:
                         for pattern in repeat_patterns:
                             mask = cleaned_df[col].astype(str) == pattern
                             if mask.any():
+                                _cleaned += int(mask.sum())
                                 cleaned_df.loc[mask, col] = np.nan
                                 logger.warning(f"{context}列{col}检测并修复了重复字符串: {problem_str}*{len(pattern)//len(problem_str)}")
-            
-            return cleaned_df
-            
+
+            cleaned_df.attrs = dict(getattr(df, 'attrs', {}) or {})
+            return _mark_degraded(cleaned_df, problematic_string_cells=_cleaned)
+
         except Exception as e:
             logger.error(f"{context}检查问题字符串失败: {str(e)}")
-            return df
+            _out = df.copy(); _out.attrs = dict(getattr(df, 'attrs', {}) or {})
+            _out.attrs['degraded'] = True; _out.attrs['validator_error'] = str(e)
+            return _out
     
     @staticmethod
     def _force_numeric_conversion(df: pd.DataFrame, context: str) -> pd.DataFrame:
@@ -246,18 +284,29 @@ class DataSourceValidator:
         try:
             cleaned_df = df.copy()
             numeric_columns = ['open', 'high', 'low', 'close', 'volume', 'amount']
-            
+            _converted = _bool_cells = 0
             for col in numeric_columns:
                 if col in cleaned_df.columns:
-                    # 尝试直接转换为数值
+                    if str(cleaned_df[col].dtype) in ('bool', 'boolean') or (
+                            cleaned_df[col].dtype == object
+                            and any(isinstance(v, bool) for v in cleaned_df[col])):
+                        _bool_cells += int(cleaned_df[col].notna().sum())
+                        cleaned_df[col] = np.nan
+                        continue
+                    _before_na = int(cleaned_df[col].isna().sum())
                     cleaned_df[col] = pd.to_numeric(cleaned_df[col], errors='coerce')
+                    _converted += max(0, int(cleaned_df[col].isna().sum()) - _before_na)
                     logger.debug(f"{context}列{col}已强制转换为数值类型")
-            
-            return cleaned_df
-            
+
+            cleaned_df.attrs = dict(getattr(df, 'attrs', {}) or {})
+            return _mark_degraded(cleaned_df, forced_numeric_cells=_converted,
+                                  bool_price_cells=_bool_cells)
+
         except Exception as e:
             logger.error(f"{context}强制数值转换失败: {str(e)}")
-            return df
+            _out = df.copy(); _out.attrs = dict(getattr(df, 'attrs', {}) or {})
+            _out.attrs['degraded'] = True; _out.attrs['validator_error'] = str(e)
+            return _out
 
 _data_cache = None
 _data_cache_tried = False
@@ -351,6 +400,11 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
                     _attrs = getattr(cached_data, 'attrs', {}) or {}
                     if _attrs.get('code') is not None:
                         _id_ok = _id_ok and _sm(_attrs['code'], _want)
+                    if _attrs.get('market') is not None and str(_attrs['market']).strip().upper() != _mkt:
+                        _id_ok=False
+                    from core.bool_parsing import strict_bool as _sbx
+                    if _sbx(_attrs.get('degraded')) or _sbx(_attrs.get('stale')) or _attrs.get('error'):
+                        _id_ok=False  # degraded缓存不洗成新鲜基本面
                 except Exception:
                     _id_ok = False
                 if _v.is_valid and _id_ok: return cached_data.copy()
@@ -360,7 +414,7 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
 
         # DEPRECATED: 不再注入模拟基本面数据（模拟数据会干扰真实场景）。
         # 改调真实 akshare 数据源；真实数据不可用时由下方校验显式报错。
-        df = fetch_fundamental_data_akshare(_bare, use_cache=False)
+        df = fetch_fundamental_data_akshare(f"{_bare}.{_mkt}", use_cache=False)
         if df.empty:
             raise DataLoadError(f"真实基本面数据源不可用（akshare 无返回），请检查数据源配置: {stock.code}")
 
@@ -376,9 +430,18 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
         if not validation.is_valid:
             raise DataLoadError(f"基本面数据验证失败: {validation.errors}")
 
+        _pre_attrs = dict(getattr(df, 'attrs', {}) or {})
         df = handle_outliers(df)
-        df.attrs=dict(getattr(df,'attrs',{}) or {}); df.attrs['code']=_bare; df.attrs['market']=_mkt
-        _cacheable = not df.attrs.get('degraded') and df.attrs.get('pit_known') is not False and 'degraded' not in df.columns
+        df.attrs=dict(getattr(df,'attrs',{}) or {})
+        df.attrs.update({k: _pre_attrs[k] for k in ('degraded','pit_known','degraded_reason') if k in _pre_attrs})
+        df.attrs['code']=_bare; df.attrs['market']=_mkt; df.attrs['symbol']=f"{_bare}.{_mkt}"
+        from core.bool_parsing import strict_bool as _sb2
+        _deg_col = _sb2(df['degraded'].iloc[0]) if 'degraded' in df.columns and len(df) else False
+        _pit_col = df['pit_known'].iloc[0] if 'pit_known' in df.columns and len(df) else None
+        if 'degraded' not in df.attrs: df.attrs['degraded'] = bool(_deg_col)
+        if 'pit_known' not in df.attrs and _pit_col is not None:
+            df.attrs['pit_known'] = bool(_pit_col) if isinstance(_pit_col, bool) else _sb2(_pit_col)
+        _cacheable = not _sb2(df.attrs.get('degraded')) and df.attrs.get('pit_known') is True
         _dc=_get_data_cache()
         if use_cache and _dc and cache_key and _cacheable:
             from datetime import timedelta
@@ -427,12 +490,60 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
         _l = pd.to_numeric(df['liabilities'], errors='coerce')
         if (_l > _a).any():
             errors.append('liabilities大于assets资不抵债,拒绝放行')
+    def _explicit_unknown(_flag_col):
+        if _flag_col not in df.columns or not len(df):
+            return False
+        from core.bool_parsing import strict_bool as _sbu, is_valid_bool_value as _ivb
+        return all(_ivb(v) and not _sbu(v) for v in df[_flag_col])
     if 'report_period' in df.columns:
-        _rp = pd.to_datetime(df['report_period'], errors='coerce')
-        if _rp.isna().any():
-            errors.append('report_period含NaT/不可解析日期')
+        _raw_rp = df['report_period']
+        _missing_rp = _raw_rp.isna() | _raw_rp.map(lambda v: isinstance(v, str) and not v.strip())
+        _rp = pd.to_datetime(_raw_rp, errors='coerce')
+        if (_rp.isna() & ~_missing_rp).any():
+            errors.append('report_period含不可解析日期')
+        elif _missing_rp.any():
+            if _explicit_unknown('report_period_known'):
+                warnings.append('report_period未知(PIT降级)')
+            else:
+                errors.append('report_period含NaT/缺失且未明示未知')
         if (_rp > pd.Timestamp.now()).any():
             errors.append('report_period含未来日期')
+        if _rp.dropna().duplicated().any():
+            errors.append('report_period重复期')
+    for _dc in ('announce_date','report_date','announcement_date','disclosure_date','date','datetime'):
+        if _dc in df.columns:
+            _raw = df[_dc]
+            _missing = _raw.isna() | _raw.map(lambda v: isinstance(v, str) and not v.strip())
+            _d = pd.to_datetime(_raw, errors='coerce')
+            if (_d.isna() & ~_missing).any():
+                errors.append(f'{_dc}含不可解析日期')
+            elif _missing.any():
+                # 公告日未知(PIT未知明示)是降级警告,不是坏日期;声称pit_known却缺公告日=矛盾
+                if _dc in ('announce_date','announcement_date','disclosure_date') and _explicit_unknown('pit_known'):
+                    warnings.append(f'{_dc}未知(PIT降级)')
+                else:
+                    errors.append(f'{_dc}含NaT/缺失且未明示PIT未知')
+            if (_d > pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                errors.append(f'{_dc}含未来公告日期')
+    # degraded列须真bool口径:字符串降级原因不得冒充结构化契约
+    if 'degraded' in df.columns:
+        from core.bool_parsing import is_valid_bool_value as _ivb2
+        if not all(_ivb2(v) for v in df['degraded']):
+            errors.append('degraded须bool口径,字符串原因应放degraded_reason')
+    # 身份列全互核单标的 + 全部数值列有限(NaN基本面不入缓存)
+    _idcs=[c for c in ('code','symbol','stock_code','ts_code') if c in df.columns]
+    if _idcs:
+        from core.symbol_identity import identity_conflict as _icf
+        for _i in range(len(df)):
+            _vals=[df[c].iloc[_i] for c in _idcs]
+            if any(v is None or str(v).strip().lower() in ('','nan','none','nat') for v in _vals) or _icf(_vals):
+                errors.append('基本面身份冲突/空身份'); break
+        _first={str(v).strip().upper() for v in df[_idcs[0]]}
+        if len(_first)>1:
+            errors.append('基本面含多标的')
+    for _c in df.select_dtypes(include=[np.number]).columns:
+        if not np.isfinite(pd.to_numeric(df[_c],errors='coerce')).all():
+            errors.append(f'数值列 {_c} 含NaN/Inf')
 
     return DataValidationResult(
         is_valid=len(errors) == 0,
@@ -612,11 +723,14 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
             # PIT lags: quarterly reports disclose up to ~1 month after
             # period end (annual ~4 months); monthly macro ~2 weeks.
             fundamental_future = executor.submit(
-                align_and_process_data, fundamental_data, 'D', 'ffill', 45)
+                align_and_process_data, fundamental_data, 'D', 'ffill', 45,
+                None, 'fundamental')
             macro_future = executor.submit(
-                align_and_process_data, macroeconomic_data, 'D', 'ffill', 15)
+                align_and_process_data, macroeconomic_data, 'D', 'ffill', 15,
+                None, 'macro')
             sentiment_future = executor.submit(
-                align_and_process_data, sentiment_data, 'D', 'ffill')
+                align_and_process_data, sentiment_data, 'D', 'ffill', 0,
+                None, 'sentiment')
 
             # 获取结果
             aligned_fundamental = fundamental_future.result()
@@ -668,18 +782,53 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
         raise DataLoadError(f"整合数据失败: {str(e)}")
 
 def merge_chunk_data(chunk: pd.DataFrame, data: pd.DataFrame, prefix: str) -> pd.DataFrame:
-    """合并数据块:源带标的身份时须与K线身份核对,不得广播给其他标的"""
+    """合并数据块:源带标的身份(含 attrs)时须与K线身份核对,
+    单标的源不得广播给 panel 其他标的(只合匹配行,其余 NaN)。"""
+    from core.symbol_identity import symbols_match as _sm_attrs
+    def _attrs_ids(_df):
+        _attrs = getattr(_df, 'attrs', {}) or {}
+        return [_attrs[k] for k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                if k in _attrs]
+    def _check_attrs(_df, _name):
+        _ids = _attrs_ids(_df)
+        if not _ids:
+            return []
+        if any(v is None or isinstance(v, bool)
+               or str(v).strip() in _MISSING_ID for v in _ids):
+            raise ValueError(f'{_name} attrs身份空/非法拒绝合并: {_ids!r}')
+        if any(not _sm_attrs(str(a), str(b))
+               for i, a in enumerate(_ids) for b in _ids[i + 1:]):
+            raise ValueError(f'{_name} attrs身份互斥拒绝合并: {_ids!r}')
+        # attrs 与身份列每行互核:panel 挂单标的 attrs 亦属冲突
+        for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
+            if _c in _df.columns:
+                for _v in _df[_c].tolist():
+                    if _v is None or str(_v).strip() in _MISSING_ID or any(
+                            not _sm_attrs(str(_v), str(_a)) for _a in _ids):
+                        raise ValueError(f'{_name} attrs身份与身份列{_c}冲突拒绝合并')
+        return _ids
+    _chunk_attr_ids = _check_attrs(chunk, 'chunk')
+    _data_attr_ids = _check_attrs(data, 'source')
+    if _data_attr_ids and not any(c in data.columns for c in _IDENTITY_COLS):
+        # attrs 单标的身份物化为身份列,走按标的合并而非日期广播
+        data = data.copy()
+        data['symbol'] = str(_data_attr_ids[0])
+    elif _chunk_attr_ids and _data_attr_ids and any(
+            not _sm_attrs(str(a), str(b))
+            for a in _chunk_attr_ids for b in _data_attr_ids):
+        raise ValueError('chunk/source attrs身份不一致拒绝合并')
     _src_sym = next((c for c in ('symbol','code','stock_code','ts_code') if c in data.columns), None)
     _chk_sym = next((c for c in ('symbol','code','stock_code','ts_code') if c in chunk.columns), None)
-    # 全身份列互核:第二身份列冲突不得合并
+    # 全身份列互核:任一身份列空/冲突整批拒绝,不静默吞 NaN 身份行
     from core.symbol_identity import identity_conflict as _ic170
     for _df170,_name170 in ((chunk,'chunk'),(data,'source')):
         _cols170=[c for c in ('symbol','code','stock_code','ts_code') if c in _df170.columns]
-        if len(_cols170)>1:
+        if _cols170:
             for _i170 in range(len(_df170)):
                 _vals170=[_df170[c].iloc[_i170] for c in _cols170]
-                if _ic170(_vals170):
-                    raise ValueError(f'{_name170}身份列冲突拒绝合并: {_vals170!r}')
+                if any(v is None or (isinstance(v, float) and pd.isna(v))
+                       or str(v).strip() in _MISSING_ID for v in _vals170) or _ic170(_vals170):
+                    raise ValueError(f'{_name170}身份列空/冲突拒绝合并: {_vals170!r}')
     _common170=[c for c in ('symbol','code','stock_code','ts_code') if c in chunk.columns and c in data.columns]
     for _c170 in _common170:
         _sv=set(data[_c170].dropna().astype(str)); _cv=set(chunk[_c170].dropna().astype(str))
@@ -688,17 +837,30 @@ def merge_chunk_data(chunk: pd.DataFrame, data: pd.DataFrame, prefix: str) -> pd
             raise ValueError(f'源身份列{_c170}与K线不一致拒绝合并')
     if _src_sym:
         if not _chk_sym:
-            raise ValueError('源数据带标的身份但K线无身份列,拒绝广播合并')
+            if _chunk_attr_ids:
+                _src_vals0 = set(data[_src_sym].dropna().astype(str))
+                if _src_vals0 and all(any(_sm_attrs(_a, str(_b)) for _b in _chunk_attr_ids)
+                                      for _a in _src_vals0):
+                    if data.index.has_duplicates:
+                        raise ValueError('源数据索引重复,拒绝合并行爆炸')
+                    _fd = data.drop(columns=[c for c in _IDENTITY_COLS if c in data.columns])
+                    return chunk.join(_fd.loc[_fd.index.isin(chunk.index)].add_prefix(prefix), how='left')
+            raise ValueError('源数据带标的身份但K线无身份列/attrs身份,拒绝广播合并')
         _src_vals = set(data[_src_sym].dropna().astype(str))
         _chk_vals = set(chunk[_chk_sym].dropna().astype(str))
-        if not _src_vals or not _src_vals.issubset(_chk_vals):
+        from core.symbol_identity import symbols_match as _sm2
+        if not _src_vals or not all(any(_sm2(_a, _b) for _b in _chk_vals) for _a in _src_vals):
             raise ValueError(f'源标的{_src_vals}与K线标的{_chk_vals}不一致,拒绝错票合并')
         # 按(日期,标的)合并
         _left = chunk.reset_index().rename(columns={'index':'_date'})
         _date_col = _left.columns[0]
         _right = data.reset_index().rename(columns={'index':'_date'})
         _right = _right.rename(columns={_src_sym:'_sym'})
-        _left['_sym'] = _left[_chk_sym].astype(str); _right['_sym']=_right['_sym'].astype(str)
+        # 规范键合并:600000 与 600000.SH 同票可合,错市场键不同不串
+        _left['_sym'] = _identity_group_keys(chunk)
+        _right['_sym'] = _identity_group_keys(data)
+        if any(k is None for k in _left['_sym']) or any(k is None for k in _right['_sym']):
+            raise ValueError('合并身份键未知整批拒绝')
         if _right.duplicated(subset=['_date','_sym']).any():
             raise ValueError('源数据同日期同标的重复行,拒绝合并行爆炸')
         _right = _right.add_prefix(prefix).rename(columns={prefix+'_date':'_date', prefix+'_sym':'_sym'})
@@ -846,7 +1008,10 @@ def _time_series_problems(df):
     tmap = _all_time_series(df)
     if not tmap:
         return ['no_time_column'], tmap
-    _sym = next((c for c in ('symbol', 'code', 'stock_code') if c in df.columns), None)
+    _sym = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code') if c in df.columns), None)
+    _id_keys = _identity_group_keys(df)
+    if _id_keys is not None and any(k is None for k in _id_keys):
+        problems.append('identity_conflict_or_unknown')
     for _name, _t in tmap.items():
         if _t.isna().any():
             problems.append(f'{_name}_unparseable')
@@ -855,11 +1020,18 @@ def _time_series_problems(df):
             _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
             if (_t > _now + pd.Timedelta(days=1)).any():
                 problems.append(f'{_name}_future')
-        _dup = df.assign(_t=_t.values).duplicated(subset=[_sym, '_t']).any() if _sym else _t.duplicated().any()
+        _dup = (pd.DataFrame({'_k':_id_keys,'_t':_t.values}).duplicated().any() if _id_keys is not None
+                else df.assign(_t=_t.values).duplicated(subset=[_sym, '_t']).any() if _sym else _t.duplicated().any())
         if _dup:
             problems.append(f'{_name}_duplicated')
         # 乱序:有symbol按组内,无则整体降序步
-        if _sym:
+        if _id_keys is not None:
+            _tmp = pd.DataFrame({'_k':_id_keys,'_t':_t.values})
+            _desc = _tmp.groupby('_k', sort=False)['_t'].apply(
+                lambda x: bool((x.diff() < pd.Timedelta(0)).any()))
+            if bool(_desc.any()):
+                problems.append(f'{_name}_descending')
+        elif _sym:
             _tmp = df.assign(_t=_t.values)
             _desc = _tmp.groupby(_sym, sort=False)['_t'].apply(
                 lambda x: bool((x.diff() < pd.Timedelta(0)).any()))
@@ -929,8 +1101,11 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
         warnings=warnings
     )
 
+_FFILL_DEFAULT_DAYS = {'fundamental': 120, 'macro': 45, 'sentiment': 7}
+
 def align_and_process_data(kdata, freq='D', method='ffill',
-                           availability_lag_days: int = 0):
+                           availability_lag_days: int = 0,
+                           max_ffill_days=None, data_kind=None):
     """Align lower-frequency data onto a daily grid, point-in-time.
 
     ``availability_lag_days`` shifts each observation's effective date:
@@ -946,8 +1121,32 @@ def align_and_process_data(kdata, freq='D', method='ffill',
         raise ValueError('availability_lag_days须0..3650整数')
     if method not in ('ffill','none'):
         raise ValueError(f'未知对齐method拒绝静默不填充: {method}')
+    if max_ffill_days is None:
+        # 保守默认:基本面120d(约一季+披露)/宏观45d/情绪7d/未知类型30d
+        max_ffill_days = _FFILL_DEFAULT_DAYS.get(data_kind, 30)
+    if isinstance(max_ffill_days, bool) or not isinstance(max_ffill_days, int) \
+            or not 0 <= max_ffill_days <= 3650:
+        raise ValueError('max_ffill_days须0..3650整数')
     if freq != 'D':
         raise ValueError(f'仅支持日网格freq=D,拒绝忽略参数: {freq}')
+    if not isinstance(kdata.index, pd.DatetimeIndex):
+        raise ValueError('align须DatetimeIndex,拒绝按行序对齐')
+    if kdata.index.isna().any():
+        raise ValueError('align索引含NaT拒绝')
+    _tz=kdata.index.tz
+    _now=pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
+    if len(kdata) and kdata.index.max() > _now+pd.Timedelta(days=1):
+        raise ValueError('align未来索引拒绝(未来数据不进日网格)')
+    _idk=_identity_group_keys(kdata)
+    if _idk is not None:
+        if any(k is None for k in _idk):
+            raise ValueError('align身份冲突/未知行拒绝')
+        if len(set(_idk))>1:
+            raise ValueError('align多标的panel拒绝跨标的ffill,须逐标的对齐')
+        if pd.DataFrame({'k':_idk,'t':kdata.index}).duplicated().any():
+            raise ValueError('align同标的日期重复拒绝')
+    elif kdata.index.has_duplicates:
+        raise ValueError('align日期重复拒绝')
     data = kdata.sort_index()
     if availability_lag_days:
         data = data.copy()
@@ -957,10 +1156,29 @@ def align_and_process_data(kdata, freq='D', method='ffill',
     daily = pd.date_range(start=data.index.min(), end=data.index.max(),
                           freq='D')
     # ffill only: value known on day t comes from observations effective
-    # on/before t. (reindex(method=...) + resample had the same effect
-    # but hid the PIT question entirely.)
-    return data.reindex(daily, method='ffill') if method == 'ffill' \
-        else data.reindex(daily)
+    # on/before t. 超 max_ffill_days 的陈旧填充置 NaN 并计数 degraded,
+    # 多年旧低频值不得冒充当前有效。
+    if method != 'ffill':
+        return data.reindex(daily)
+    _out = data.reindex(daily, method='ffill')
+    _obs_date = pd.Series(data.index, index=data.index).reindex(daily, method='ffill')
+    _age_days = (pd.Series(daily, index=daily) - _obs_date).dt.days
+    _stale = _age_days > max_ffill_days
+    _value_cols = [c for c in _out.columns
+                   if c not in _IDENTITY_COLS
+                   and c not in ('date', 'datetime', 'trade_date', 'timestamp', 'time')]
+    _stale_cells = 0
+    if _stale.any() and _value_cols:
+        _stale_cells = int(_out.loc[_stale, _value_cols].notna().sum().sum())
+        _out.loc[_stale, _value_cols] = np.nan
+    _out.attrs = dict(getattr(data, 'attrs', {}) or {})
+    _out.attrs['max_ffill_days'] = int(max_ffill_days)
+    _out.attrs['stale_ffill_rows'] = int(_stale.sum())
+    _out.attrs['stale_ffill_cells'] = _stale_cells
+    _out.attrs['ffill_max_age_days'] = int(_age_days.max()) if len(_age_days) else 0
+    if _stale_cells:
+        _out.attrs['degraded'] = True
+    return _out
 
 @retry_on_failure(max_retries=3)
 def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> pd.DataFrame:
@@ -970,11 +1188,34 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
     """
     try:
         import akshare as ak
+        from core.symbol_identity import a_share_market_code as _amc2, symbols_match as _sm2
+        _mkt2, _bare2 = _amc2(stock_code)
+        if _mkt2 is None:
+            raise ValueError(f'基本面身份非法拒绝: {stock_code!r}')
+        _expected2 = f'{_bare2}.{_mkt2}'
+        def _check_identity(_df):
+            for _ic in ('代码','股票代码','code','symbol','stock_code','ts_code','SECUCODE','SECURITY_CODE'):
+                if _ic in _df.columns:
+                    if any(v is None or str(v).strip() in ('','nan','None') or not _sm2(str(v).strip(), _expected2)
+                           for v in _df[_ic]):
+                        raise ValueError(f'基本面身份列{_ic}错票/空身份拒绝')
+        def _announcement(_df, _row):
+            for _ac in ('公告日期','公告日','NOTICE_DATE','announcement_date','announce_date','disclosure_date'):
+                if _ac in _df.columns:
+                    _v = _row.get(_ac)
+                    if _v is None or (isinstance(_v, str) and not _v.strip()):
+                        return None
+                    _ts = pd.to_datetime(_v, errors='coerce')
+                    if pd.isna(_ts) or _ts > pd.Timestamp.now() + pd.Timedelta(days=1):
+                        raise ValueError('基本面公告日坏日期/未来拒绝')
+                    return str(_ts.date())
+            return None
         # 优先用stock_financial_abstract
         _got=False
         if hasattr(ak, 'stock_financial_abstract'):
-            df = ak.stock_financial_abstract(symbol=stock_code)
+            df = ak.stock_financial_abstract(symbol=_bare2)
             if df is not None and not df.empty:
+                _check_identity(df)
                 _got=True
                 # 字段映射
                 mapping = {
@@ -1010,10 +1251,15 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                         _pd = pd.to_datetime(_pv, errors='coerce')
                         _period = None if pd.isna(_pd) else str(_pd.date())
                         break
+                result['symbol'] = _expected2
+                result['code'] = _bare2
                 result['report_period'] = _period
                 result['report_period_known'] = _period is not None
-                result['announcement_date'] = None
-                result['pit_known'] = False  # 无公告日口径,报告期末!=可知日
+                result['announcement_date'] = _announcement(df, row)
+                result['pit_known'] = result['announcement_date'] is not None
+                result['degraded'] = not result['pit_known'] or _period is None
+                result['degraded_reason'] = ('pit_unknown_no_announcement_date'
+                    if not result['pit_known'] else None)
                 _core = ('revenue', 'net_profit', 'assets', 'liabilities', 'equity')
                 import math as _m
                 for c in _core:
@@ -1022,10 +1268,16 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                     if not _m.isfinite(result[c]): raise ValueError('fundamental core nonfinite')
                 if not (float(result['assets']) > 0):
                     raise ValueError('fundamental assets<=0, refuse fabricated row')
-                return pd.DataFrame([result])
+                _out = pd.DataFrame([result])
+                _out.attrs.update({'symbol': _expected2, 'code': _bare2, 'market': _mkt2,
+                                   'degraded': bool(result['degraded']),
+                                   'pit_known': bool(result['pit_known']),
+                                   'degraded_reason': result['degraded_reason']})
+                return _out
         if not _got and hasattr(ak, 'stock_financial_analysis_indicator'):
-            df = ak.stock_financial_analysis_indicator(symbol=stock_code)
+            df = ak.stock_financial_analysis_indicator(symbol=_bare2)
             if df is not None and not df.empty:
+                _check_identity(df)
                 _dc1 = next((c for c in ('日期','报告期','REPORT_DATE','date') if c in df.columns), None)
                 if _dc1:
                     _d1 = pd.to_datetime(df[_dc1], errors='coerce')
@@ -1038,11 +1290,19 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                 else:
                     row = df.iloc[0]
                 result = {k: row.get(k) for k in df.columns if k != '_rd'}
+                result['symbol'] = _expected2
+                result['code'] = _bare2
                 result['report_period'] = str(row.get('_rd').date()) if _dc1 and pd.notna(row.get('_rd')) else None
-                result['announcement_date'] = None
-                result['pit_known'] = False
-                result['degraded'] = 'fundamental_fallback_no_pit'
-                return pd.DataFrame([result])
+                result['report_period_known'] = result['report_period'] is not None
+                result['announcement_date'] = _announcement(df, row)
+                result['pit_known'] = result['announcement_date'] is not None
+                result['degraded'] = True
+                result['degraded_reason'] = 'fundamental_fallback_no_pit' if not result['pit_known'] else 'fundamental_fallback'
+                _out = pd.DataFrame([result])
+                _out.attrs.update({'symbol': _expected2, 'code': _bare2, 'market': _mkt2,
+                                   'degraded': True, 'pit_known': bool(result['pit_known']),
+                                   'degraded_reason': result['degraded_reason']})
+                return _out
         if not _got:
             raise ImportError("当前akshare版本不支持主流A股财报接口或返空，请升级akshare >= 1.11.0")
     except Exception as e:
@@ -1140,8 +1400,15 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         report['errors'].append('missing_required_columns')
     for _c in ('open','high','low','close','volume'):
         if _c in df.columns and len(df):
+            _bool_mask = df[_c].map(lambda _x: isinstance(_x, (bool, np.bool_)))
+            _bool_ratio = float(_bool_mask.mean()) if len(df) else 0.0
+            if _bool_ratio > 0:
+                report['type_errors'][_c] = 'bool'
+                report['errors'].append(f'{_c}_bool_values_ratio_{_bool_ratio:.4f}')
+                report['quality_score'] = min(
+                    report['quality_score'], 10 if _bool_ratio > 0.3 else 59)
             _v = pd.to_numeric(df[_c], errors='coerce')
-            _bad = float((~np.isfinite(_v) | (_v <= 0)).mean())
+            _bad = float(((~np.isfinite(_v) | (_v <= 0)) | _bool_mask).mean())
             if _bad > 0.3:
                 report['quality_score'] = min(report['quality_score'], 10)
                 report['errors'].append(f'{_c}_bad_ratio_{_bad:.2f}')

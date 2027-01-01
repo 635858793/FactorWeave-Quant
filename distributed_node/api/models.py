@@ -17,6 +17,7 @@ MAX_SYMBOLS = 10_000
 MAX_SYMBOL_LEN = 32
 MAX_TIMEOUT_SECONDS = 3600
 MAX_TASK_ID_LEN = 256
+MAX_HEARTBEAT_AGE_SECONDS = 120  # healthy/active心跳年龄上限(默认心跳10s)
 
 
 def validate_task_data_caps(task_data: Any) -> Dict[str, Any]:
@@ -72,6 +73,154 @@ def validate_task_data_caps(task_data: Any) -> Dict[str, Any]:
         if len(set(symbols)) != len(symbols):
             raise ValueError("duplicate symbols")
     return task_data
+
+
+def _strict_bool_value(v):
+    """真bool/0/1/'true'/'false'/'1'/'0'返回bool;歧义返回None。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.strip().lower() in ('true', 'false', '1', '0'):
+        return v.strip().lower() in ('true', '1')
+    return None
+
+
+_COUNT_KEYS = ('failed_count', 'failed_nodes', 'error_count', 'errors_count',
+               'failure_count', 'success_count',
+               'imported_count', 'symbols_count', 'total_count', 'total_records',
+               'completed_count', 'cancelled_count', 'partial_count')
+
+
+def _result_marker_error(result, *, completed, _depth=0):
+    """内层标记互核:degraded/partial/stale/complete歧义、计数非真int、
+    success/ok与外层成败矛盾返回原因,否则None。"""
+    if not isinstance(result, dict):
+        return None
+    for _k in ('success', 'ok'):
+        if _k in result and result[_k] is not None:
+            _v = _strict_bool_value(result[_k])
+            if _v is None:
+                return f'内层{_k}歧义: {result[_k]!r}'
+            if completed and _v is not True:
+                return f'completed内层{_k}非True矛盾'
+            if not completed and _v is True:
+                return f'failed内层{_k}=True矛盾'
+    if completed:
+        for _k in ('degraded', 'partial', 'stale'):
+            if _k in result and result[_k] is not None:
+                _v = _strict_bool_value(result[_k])
+                if _v is None or _v:
+                    return f'completed内层{_k}歧义/真矛盾: {result[_k]!r}'
+        for _k in ('complete', 'registered', 'saved_to_db'):
+            if _k in result and result[_k] is not None:
+                _v = _strict_bool_value(result[_k])
+                if _v is None or not _v:
+                    return f'completed内层{_k}歧义/假矛盾: {result[_k]!r}'
+        if 'is_mock' in result and result['is_mock'] is not None:
+            _v = _strict_bool_value(result['is_mock'])
+            if _v is None or _v:
+                return f'completed内层is_mock歧义/真矛盾: {result["is_mock"]!r}'
+    for _k in _COUNT_KEYS:
+        if _k in result and result[_k] is not None:
+            _v = result[_k]
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                return f'内层计数{_k}须真int非负: {_v!r}'
+    if completed:
+        for _k in ('failed_count', 'failed_nodes', 'error_count', 'errors_count', 'failure_count', 'partial_count', 'cancelled_count'):
+            if isinstance(result.get(_k), int) and result[_k] > 0:
+                return f'completed内层{_k}>0矛盾'
+    # 计数互核:总数须等于分项和(齐全时)
+    for _total, _parts in (('symbols_count', ('imported_count', 'failed_count')),
+                           ('total_count', ('success_count', 'failed_count'))):
+        if all(isinstance(result.get(_k), int) and not isinstance(result.get(_k), bool)
+               for _k in (_total,) + _parts):
+            if result[_total] != sum(result[_k] for _k in _parts):
+                return f'内层计数互核失败: {_total}!={"+".join(_parts)}'
+    # 成交价/量门:completed 结果含成交记录时价/量须有限正数,
+    # NaN/负价/零量不得报 success(坏价 success=False 由外层落 FAILED)
+    if completed:
+        import math as _math
+        _price_keys = ('fill_price', 'execution_price', 'trade_price', 'price')
+        _qty_keys = ('quantity', 'qty', 'volume', 'filled_quantity')
+        if any(_k in result for _k in _price_keys) and any(
+                _k in result for _k in _qty_keys + ('symbol', 'action', 'side')):
+            for _k in _price_keys:
+                if _k in result and result[_k] is not None:
+                    _v = result[_k]
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not _math.isfinite(_v) or _v <= 0:
+                        return f'completed成交价{_k}须有限正数: {_v!r}'
+            for _k in _qty_keys:
+                if _k in result and result[_k] is not None:
+                    _v = result[_k]
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not _math.isfinite(_v) or _v <= 0:
+                        return f'completed成交量{_k}须有限正数: {_v!r}'
+    # status/error 标记(嵌套层同样适用)
+    _ist = str(result.get('status', '')).strip().lower() if result.get('status') is not None else ''
+    if completed and _ist in ('failed','failure','error','degraded','partial','stale',
+                              'unhealthy','cancelled','canceled','timeout','pending','running'):
+        return f'completed内层status非完成矛盾: {_ist}'
+    if completed and (result.get('error') or result.get('errors')):
+        return 'completed内层error矛盾'
+    if not completed and _ist in ('completed','success','ok','done','complete','healthy'):
+        return f'failed内层status成功矛盾: {_ist}'
+    # 深递归全查:未知键嵌套 dict/list 同样互核,不只查已知键;
+    # 列表全查(不截断 1000),超深/超量/环引用拒绝(fail-closed)
+    if _depth == 0:
+        # 路径环检测:共享子对象(DAG)合法逐处全查,真环拒绝
+        _stack = [(result, 0, False)]
+        _path = set()
+        _nodes = 0
+        while _stack:
+            _obj, _d, _exit = _stack.pop()
+            if _exit:
+                _path.discard(id(_obj))
+                continue
+            _nodes += 1
+            if _nodes > 200000 or _d > 32:
+                return '内层标记深查超限(深度/节点数)拒绝'
+            if isinstance(_obj, (dict, list, tuple)):
+                if id(_obj) in _path:
+                    return '内层标记含环引用拒绝'
+                _path.add(id(_obj))
+                _stack.append((_obj, _d, True))
+                if isinstance(_obj, dict):
+                    if _obj is not result:
+                        _ne = _result_marker_error(_obj, completed=completed, _depth=1)
+                        if _ne:
+                            return f'嵌套{_ne}'
+                    _stack.extend((v, _d + 1, False) for v in _obj.values())
+                else:
+                    _stack.extend((v, _d + 1, False) for v in _obj)
+    return None
+
+
+def _nonfinite_error(obj):
+    """深查非有限 float;超深/超量/环亦拒绝。"""
+    import math as _m
+    _stack = [(obj, 0, False)]
+    _path = set()
+    _nodes = 0
+    while _stack:
+        _o, _d, _exit = _stack.pop()
+        if _exit:
+            _path.discard(id(_o))
+            continue
+        _nodes += 1
+        if _nodes > 200000 or _d > 32:
+            return '数据深查超限拒绝'
+        if isinstance(_o, (dict, list, tuple)):
+            if id(_o) in _path:
+                return '数据含环引用拒绝'
+            _path.add(id(_o))
+            _stack.append((_o, _d, True))
+            _vals = _o.values() if isinstance(_o, dict) else _o
+            _stack.extend((v, _d + 1, False) for v in _vals)
+        elif isinstance(_o, float) and not _m.isfinite(_o):
+            return '数据含NaN/Inf拒绝'
+    return None
 
 
 class TaskStatus(str, Enum):
@@ -161,10 +310,19 @@ class TaskResult(BaseModel):
         if not isinstance(self.task_id,str) or not self.task_id.strip() or self.task_id!=self.task_id.strip():
             raise ValueError('task_id须非空白')
         _st = str(getattr(self.status, 'value', self.status))
+        if self.result is not None:
+            _nfe = _nonfinite_error(self.result)
+            if _nfe:
+                raise ValueError(f'TaskResult result{_nfe}')
+        if self.started_at is None and float(self.execution_time) > 0:
+            raise ValueError('无started_at不得带execution_time(时长无从互核)')
         if _st in ('pending','running','cancelling','timeout_unknown') and self.completed_at is not None:
             raise ValueError(f'{_st}不得带completed_at')
         if _st in ('failed','cancelled'):
-            if isinstance(self.result,dict) and self.result.get('success') is True:
+            _me = _result_marker_error(self.result, completed=False)
+            if _me:
+                raise ValueError(f'{_st}{_me}')
+            if isinstance(self.result,dict) and str(self.result.get('status','')).strip().lower() in ('completed','success','ok','done','complete'):
                 raise ValueError(f'{_st}内层success=True矛盾')
             if _st=='failed' and not (self.error or (isinstance(self.result,dict) and self.result.get('error'))):
                 raise ValueError('failed须带error')
@@ -179,25 +337,44 @@ class TaskResult(BaseModel):
                 raise ValueError('completed空结果矛盾')
             if isinstance(self.result, dict):
                 _ist = str(self.result.get('status', '')).strip().lower()
-                if _ist and _ist not in ('completed', 'success', 'ok', 'done'):
+                if _ist and _ist not in ('completed', 'success', 'ok', 'done', 'complete'):
                     raise ValueError(f'completed内层状态非完成矛盾: {_ist}')
-                if 'success' in self.result and self.result.get('success') is not True:
-                    raise ValueError('completed内层success非True矛盾')
-                if self.result.get('degraded') is True or str(self.result.get('degraded', '')).strip().lower() in ('true', '1'):
-                    raise ValueError('completed内层degraded矛盾')
-                if self.result.get('error'):
+                _me = _result_marker_error(self.result, completed=True)
+                if _me:
+                    raise ValueError(_me)
+                if self.result.get('error') or self.result.get('errors'):
                     raise ValueError('completed内层error矛盾')
+                if 'saved_to_db' in self.result and _strict_bool_value(self.result.get('saved_to_db')) is not True:
+                    raise ValueError('completed内层saved_to_db非True矛盾')
+                # 结果深层非有限数值不得冒充完成
+                _stack=[self.result]
+                while _stack:
+                    _o=_stack.pop()
+                    if isinstance(_o,dict): _stack.extend(_o.values())
+                    elif isinstance(_o,(list,tuple)): _stack.extend(_o)
+                    elif isinstance(_o,float) and not _m.isfinite(_o):
+                        raise ValueError('completed结果含NaN/Inf矛盾')
         _now = datetime.now(_tz.utc)
         for _t in (self.started_at, self.completed_at):
             if _t is not None:
-                _tt = _t if _t.tzinfo else _t.replace(tzinfo=_tz.utc)
+                _tt = _t.astimezone(_tz.utc)  # naive按本地时区解释,不当UTC
                 if (_tt - _now).total_seconds() > 300:
                     raise ValueError('回执时间未来')
         if self.started_at is not None and self.completed_at is not None:
-            _a = self.started_at if self.started_at.tzinfo else self.started_at.replace(tzinfo=_tz.utc)
-            _b = self.completed_at if self.completed_at.tzinfo else self.completed_at.replace(tzinfo=_tz.utc)
+            _a = self.started_at.astimezone(_tz.utc)
+            _b = self.completed_at.astimezone(_tz.utc)
             if _b < _a:
                 raise ValueError('completed_at早于started_at')
+            # execution_time与墙钟互核:不得远超/远低于实际区间
+            _dur = (_b - _a).total_seconds()
+            if abs(float(self.execution_time) - _dur) > max(2.0, _dur * 0.1):
+                raise ValueError(f'execution_time与起止时间不一致: {self.execution_time} vs {_dur:.3f}')
+        elif self.started_at is not None:
+            _age = (_now - self.started_at.astimezone(_tz.utc)).total_seconds()
+            if float(self.execution_time) > _age + 2.0:
+                raise ValueError('execution_time超过已运行墙钟')
+        if _st == 'pending' and float(self.execution_time) > 0:
+            raise ValueError('pending不得带execution_time')
         return self
 
 
@@ -241,17 +418,29 @@ class NodeHealth(BaseModel):
 
     @model_validator(mode='after')
     def _check_health(self):
-        if not self.node_id.strip() or self.node_id!=self.node_id.strip() or not self.node_name.strip():
-            raise ValueError('node_id/node_name须非空白')
+        if not self.node_id.strip() or self.node_id!=self.node_id.strip() \
+                or not self.node_name.strip() or self.node_name!=self.node_name.strip():
+            raise ValueError('node_id/node_name须非空白无首尾空格')
         if self.status not in ('healthy','degraded','unhealthy','unknown','active','inactive','unavailable','disabled','busy','overloaded'):
             raise ValueError(f'未知健康状态拒绝: {self.status}')
+        _hb_age = None
         if self.last_heartbeat is not None:
             from datetime import timezone as _tz
-            _t=self.last_heartbeat if self.last_heartbeat.tzinfo else self.last_heartbeat.replace(tzinfo=_tz.utc)
-            if (_t-datetime.now(_tz.utc)).total_seconds()>300:
+            if self.last_heartbeat.tzinfo:
+                _hb_age = (datetime.now(_tz.utc) - self.last_heartbeat).total_seconds()
+            else:
+                _hb_age = (datetime.now() - self.last_heartbeat).total_seconds()
+            if _hb_age < -300:
                 raise ValueError('last_heartbeat未来拒绝冒充健康')
-        if self.status in ('healthy','active') and self.last_heartbeat is None:
-            raise ValueError('healthy须有last_heartbeat,无指标不报健康')
+        if self.status in ('healthy','active'):
+            # 指标齐全才报healthy,缺任一应报degraded
+            _missing = [k for k in ('cpu_percent','memory_percent','active_tasks',
+                                    'completed_tasks','failed_tasks','uptime_seconds',
+                                    'last_heartbeat') if getattr(self, k) is None]
+            if _missing:
+                raise ValueError(f'healthy指标不齐全应报degraded: {_missing}')
+            if _hb_age is not None and _hb_age > MAX_HEARTBEAT_AGE_SECONDS:
+                raise ValueError(f'healthy心跳陈旧拒绝: age={_hb_age:.0f}s>{MAX_HEARTBEAT_AGE_SECONDS}s')
         return self
 
 
@@ -278,6 +467,16 @@ class NodeRegistration(BaseModel):
         if len(set(v))!=len(v): raise ValueError("capabilities重复")
         return v
 
+    @model_validator(mode='after')
+    def _check_identity(self):
+        for _k in ('node_id', 'node_name', 'host'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip() or _v != _v.strip():
+                raise ValueError(f'{_k}须非空白无首尾空格')
+        if any(c.isspace() for c in self.host) or '://' in self.host or '/' in self.host:
+            raise ValueError('host须主机名/IP,不带协议/路径/空格')
+        return self
+
 
 
 class APIResponse(BaseModel):
@@ -300,4 +499,19 @@ class APIResponse(BaseModel):
             raise ValueError('success=True不得带error')
         if not self.success and not self.error and not self.message:
             raise ValueError('success=False须带error/message')
+        if self.data is not None:
+            _nfe = _nonfinite_error(self.data)
+            if _nfe:
+                raise ValueError(f'APIResponse data{_nfe}')
+        # data内层标记与外层success互核
+        if isinstance(self.data, dict):
+            _me = _result_marker_error(self.data, completed=self.success)
+            if _me:
+                raise ValueError(f'APIResponse data标记矛盾: {_me}')
+            _ist = str(self.data.get('status', '')).strip().lower()
+            if self.success and (_ist in ('failed','failure','error','degraded','partial','stale','unhealthy','cancelled','timeout')
+                                 or self.data.get('error') or self.data.get('errors')):
+                raise ValueError('APIResponse success=True但data状态/错误矛盾')
+            if not self.success and _ist in ('completed','success','ok','done','complete','healthy'):
+                raise ValueError('APIResponse success=False但data状态成功矛盾')
         return self

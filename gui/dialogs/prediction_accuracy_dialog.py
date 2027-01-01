@@ -29,6 +29,15 @@ from .base_dialog import BaseDialog
 from core.utils.user_error import show_user_error
 
 
+def _valid_rate(v):
+    """准确率/评分须非bool有限且0..1;True/NaN/Inf不显满分。"""
+    import math as _math, numbers as _numbers
+    if isinstance(v, bool) or not isinstance(v, _numbers.Real):
+        return None
+    _f = float(v)
+    return _f if _math.isfinite(_f) and 0.0 <= _f <= 1.0 else None
+
+
 class PredictionAccuracyDialog(BaseDialog):
     """预测准确性跟踪对话框"""
 
@@ -271,8 +280,8 @@ class PredictionAccuracyDialog(BaseDialog):
                 # 正确预测数
                 self.statistics_table.setItem(row, 4, QTableWidgetItem(str(stat.get('correct_predictions')) if stat.get('correct_predictions') is not None else '--'))
                 # 准确率
-                accuracy = stat.get('accuracy_rate')
-                _ok=isinstance(accuracy,(int,float)) and not isinstance(accuracy,bool) and accuracy==accuracy and abs(accuracy)!=float('inf') and 0<=accuracy<=1
+                accuracy = _valid_rate(stat.get('accuracy_rate'))
+                _ok = accuracy is not None
                 accuracy_item = QTableWidgetItem(f"{accuracy:.2%}" if _ok else "--")
                 if _ok and accuracy >= 0.8:
                     accuracy_item.setForeground(QColor(0, 128, 0))
@@ -331,12 +340,14 @@ class PredictionAccuracyDialog(BaseDialog):
                     except Exception:
                         pass
                 self.records_table.setItem(row, 3, QTableWidgetItem(prediction_time))
-                # 未校准评分: score优先,缺失未统计不显0%
-                _sc = record.get('score') if isinstance(record.get('score'), (int, float)) else record.get('confidence')
-                confidence_item = QTableWidgetItem(f"{_sc:.3f}" if isinstance(_sc, (int, float)) else "未统计")
+                # 未校准评分: score优先,缺失/bool/NaN/Inf未统计不显满分
+                _sc = _valid_rate(record.get('score'))
+                if _sc is None:
+                    _sc = _valid_rate(record.get('confidence'))
+                confidence_item = QTableWidgetItem(f"{_sc:.3f}" if _sc is not None else "未统计")
                 self.records_table.setItem(row, 4, confidence_item)
                 # 准确性
-                accuracy = record.get('accuracy')
+                accuracy = _valid_rate(record.get('accuracy'))
                 if accuracy is not None:
                     accuracy_item = QTableWidgetItem(f"{accuracy:.2%}")
                     if accuracy >= 0.8:
@@ -386,9 +397,17 @@ class PredictionAccuracyDialog(BaseDialog):
             self.trend_figure.clear()
             ax = self.trend_figure.add_subplot(111)
 
-            dates = [datetime.fromisoformat(d['date'].replace('Z', '+00:00')) for d in trend_data]
-            accuracies = [d['accuracy_rate'] for d in trend_data]
-            total_predictions = [d['total_predictions'] for d in trend_data]
+            _pts = [(d.get('date'), _valid_rate(d.get('accuracy_rate')),
+                     d.get('total_predictions')) for d in trend_data
+                    if isinstance(d, dict) and _valid_rate(d.get('accuracy_rate')) is not None
+                    and isinstance(d.get('date'), str)]
+            if not _pts:
+                QMessageBox.information(self, "提示", "没有可用的趋势数据")
+                return
+            dates = [datetime.fromisoformat(_d.replace('Z', '+00:00')) for _d, _, _ in _pts]
+            accuracies = [_a for _, _a, _ in _pts]
+            total_predictions = [(_t if isinstance(_t, int) and not isinstance(_t, bool)
+                                  and _t >= 0 else 0) for _, _, _t in _pts]
 
             # 绘制准确率曲线
             ax.plot(dates, accuracies, 'b-o', label='准确率', linewidth=2, markersize=6)

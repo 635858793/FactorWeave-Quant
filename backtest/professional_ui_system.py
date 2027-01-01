@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Any, Tuple, Union
 from datetime import datetime, timedelta
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 import base64
 from io import BytesIO
@@ -40,6 +41,74 @@ import psutil
 from backtest.real_time_backtest_monitor import RealTimeBacktestMonitor, MonitoringLevel
 from backtest.ultra_performance_optimizer import UltraPerformanceOptimizer, PerformanceLevel
 from backtest.unified_backtest_engine import UnifiedBacktestEngine, BacktestLevel, UnifiedRiskMetrics
+
+
+
+def _result_order_key(key, value, index):
+    """最新结果统一排序键:(有时间戳, 时间戳, 序号, 插入序)。
+
+    时间戳来源优先级:value 的 timestamp/created_at/completed_at/
+    finished_at(datetime/epoch/ISO串) > key 的 %Y%m%d_%H%M%S_%f
+    前缀(_start_backtest 生成)。序号:value 的 sequence/seq/
+    run_id 整数。皆无时退插入序(后插入为新)。各渲染点共用,
+    不得一处按插入序[-1]、一处按 key 字符串 max 各选一份。"""
+    _ts = None
+    if isinstance(value, dict):
+        for _f in ('timestamp', 'created_at', 'completed_at', 'finished_at'):
+            _v = value.get(_f)
+            if _v is None:
+                continue
+            try:
+                if isinstance(_v, datetime):
+                    _ts = _v.timestamp()
+                elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                    _ts = float(_v)
+                elif isinstance(_v, str) and _v.strip():
+                    _ts = datetime.fromisoformat(
+                        _v.strip().replace('Z', '+00:00')).timestamp()
+            except Exception:
+                _ts = None
+            if _ts is not None and _ts == _ts and abs(_ts) != float('inf'):
+                break
+            _ts = None
+    if _ts is None and isinstance(key, str):
+        _m = re.match(r'^(\d{8}_\d{6}_\d{6})', key)
+        if _m:
+            try:
+                _ts = datetime.strptime(
+                    _m.group(1), '%Y%m%d_%H%M%S_%f').timestamp()
+            except Exception:
+                _ts = None
+    _seq = -1
+    if isinstance(value, dict):
+        for _f in ('sequence', 'seq', 'run_id'):
+            _v = value.get(_f)
+            if isinstance(_v, int) and not isinstance(_v, bool):
+                _seq = _v
+                break
+    return (1 if _ts is not None else 0, _ts or 0.0, _seq, index)
+
+
+def _latest_backtest_result(results):
+    """按时间戳/序号统一选最新回测结果;空集返回 None。"""
+    if not results:
+        return None
+    if isinstance(results, dict):
+        _items = list(results.items())
+    else:
+        _items = [(None, _v) for _v in results]
+    if not _items:
+        return None
+    return max((_result_order_key(_k, _v, _i), _v)
+               for _i, (_k, _v) in enumerate(_items))[1]
+
+
+def _latest_monitoring_data(monitoring_data):
+    """监控数据同口径选最新(时间戳优先,无戳退插入序)。"""
+    if not monitoring_data:
+        return None
+    return max((_result_order_key(None, _v, _i), _v)
+               for _i, _v in enumerate(monitoring_data))[1]
 
 
 class UITheme:
@@ -354,8 +423,8 @@ class ProfessionalUISystem:
 
         with col3:
             if st.session_state.backtest_results:
-                latest_result = list(
-                    st.session_state.backtest_results.values())[-1]
+                latest_result = _latest_backtest_result(
+                    st.session_state.backtest_results)
                 risk_metrics = latest_result.get('risk_metrics', {})
                 sharpe = getattr(risk_metrics, 'sharpe_ratio', None) if hasattr(
                     risk_metrics, 'sharpe_ratio') else risk_metrics.get('sharpe_ratio')
@@ -365,7 +434,7 @@ class ProfessionalUISystem:
 
         with col4:
             if st.session_state.monitoring_data:
-                latest_data = st.session_state.monitoring_data[-1]
+                latest_data = _latest_monitoring_data(st.session_state.monitoring_data)
                 _cr = latest_data.get('cumulative_return'); return_rate = _cr * 100 if isinstance(_cr,(int,float)) and _cr==_cr else None
                 color = self.theme["success"] if (return_rate or 0) >= 0 else self.theme["error"]
                 _rr = f"{return_rate:.2f}%" if return_rate is not None else "--"
@@ -376,7 +445,7 @@ class ProfessionalUISystem:
 
         with col5:
             if st.session_state.monitoring_data:
-                latest_data = st.session_state.monitoring_data[-1]
+                latest_data = _latest_monitoring_data(st.session_state.monitoring_data)
                 _dd = latest_data.get('max_drawdown'); drawdown = _dd * 100 if isinstance(_dd,(int,float)) and _dd==_dd else None
                 st.markdown(
                     f'<div class="real-time-data"> 最大回撤: {drawdown:.2f}%</div>' if drawdown is not None else '<div class="real-time-data"> 最大回撤: --</div>', unsafe_allow_html=True)
@@ -440,8 +509,8 @@ class ProfessionalUISystem:
                     unsafe_allow_html=True)
 
         if st.session_state.backtest_results:
-            latest_result = st.session_state.backtest_results[
-                max(st.session_state.backtest_results.keys(), key=str)]
+            latest_result = _latest_backtest_result(
+                st.session_state.backtest_results)
             risk_metrics = latest_result.get('risk_metrics', {})
 
             # 处理风险指标（可能是对象或字典）
@@ -648,6 +717,8 @@ class ProfessionalUISystem:
         if 'current_drawdown' in df.columns:
             drawdown_duration = self._calculate_drawdown_duration(
                 df['current_drawdown'])
+            if drawdown_duration is None:
+                drawdown_duration = []  # 未评估不画假零持续期
             fig.add_trace(
                 go.Bar(
                     x=list(range(len(drawdown_duration))),
@@ -670,13 +741,17 @@ class ProfessionalUISystem:
 
         st.plotly_chart(fig, use_container_width=True)
 
-    def _calculate_drawdown_duration(self, drawdown_series: pd.Series) -> List[int]:
-        """计算回撤持续期"""
+    def _calculate_drawdown_duration(self, drawdown_series: pd.Series):
+        """计算回撤持续期;数据异常/非有限返 None 未评估,不假零 [0]。"""
         try:
+            import math as _m, numbers as _numbers
             durations = []
             current_duration = 0
 
             for dd in drawdown_series:
+                if isinstance(dd, bool) or not isinstance(dd, _numbers.Real) \
+                        or not _m.isfinite(float(dd)):
+                    return None
                 if dd < 0:
                     current_duration += 1
                 else:
@@ -690,7 +765,7 @@ class ProfessionalUISystem:
 
             return durations if durations else [0]
         except Exception:
-            return [0]
+            return None
 
     def _render_trading_charts(self):
         """渲染交易分析图表"""
@@ -698,7 +773,7 @@ class ProfessionalUISystem:
             st.info("暂无回测结果，请先开始回测")
             return
 
-        latest_result = list(st.session_state.backtest_results.values())[-1]
+        latest_result = _latest_backtest_result(st.session_state.backtest_results)
         backtest_df = latest_result.get('backtest_result', pd.DataFrame())
 
         if backtest_df.empty:
@@ -800,7 +875,7 @@ class ProfessionalUISystem:
             st.info("暂无回测结果，请先开始回测")
             return
 
-        latest_result = list(st.session_state.backtest_results.values())[-1]
+        latest_result = _latest_backtest_result(st.session_state.backtest_results)
         performance_metrics = latest_result.get('performance_metrics', {})
 
         # 创建性能分析图表
@@ -863,7 +938,7 @@ class ProfessionalUISystem:
 
         # 最新指标
         if st.session_state.monitoring_data:
-            latest_data = st.session_state.monitoring_data[-1]
+            latest_data = _latest_monitoring_data(st.session_state.monitoring_data)
 
             # 实时指标显示
             col1, col2 = st.columns(2)
@@ -958,7 +1033,7 @@ class ProfessionalUISystem:
             # 无数据=未评估,不得显示暂无预警冒充无风险
             return [{'level': 'info', 'message': '监控数据未评估（暂无数据）',
                      'timestamp': datetime.now()}]
-        latest_data = st.session_state.monitoring_data[-1]
+        latest_data = _latest_monitoring_data(st.session_state.monitoring_data)
         _ts = latest_data.get('timestamp')
         import math as _m
         if _ts is None:
@@ -1017,13 +1092,18 @@ class ProfessionalUISystem:
             elif st.session_state.get('monitor') is not None:
                 self._start_real_time_monitoring()
 
+            _shown_warning = False
+            if backtest_result.get('_error'):
+                st.warning(f"回测完成但存在问题: {backtest_result.get('_error')}")
+                _shown_warning = True
+            if backtest_result.get('_warning') or backtest_result.get('_degraded'):
+                st.warning(backtest_result.get('_warning')
+                           or '回测结果已降级(degraded),请查看警告明细')
+                _shown_warning = True
             if backtest_result.get('_monitor_error'):
                 st.warning(f"回测完成但实时监控未启动: {backtest_result.get('_monitor_error')}")
-            elif backtest_result.get('_error'):
-                st.warning(f"回测完成但存在问题: {backtest_result.get('_error')}")
-            elif backtest_result.get('_warning'):
-                st.warning(backtest_result.get('_warning'))
-            else:
+                _shown_warning = True
+            if not _shown_warning:
                 st.success("回测启动成功！")
 
         except Exception as e:
@@ -1189,6 +1269,30 @@ class ProfessionalUISystem:
                 'performance_metrics': performance_metrics,
                 'trade_statistics': trade_stats
             }
+            # 引擎降级/警告不得吞掉恒报成功:透传 degraded/warnings
+            _eng_warnings = []
+            _eng_degraded = False
+            if isinstance(engine_result, dict):
+                _raw_w = engine_result.get('warnings')
+                if isinstance(_raw_w, (list, tuple)):
+                    _eng_warnings = [str(_w) for _w in _raw_w
+                                     if _w is not None and str(_w).strip()]
+                elif _raw_w is not None and str(_raw_w).strip():
+                    _eng_warnings = [str(_raw_w)]
+                _raw_d = engine_result.get('degraded')
+                try:
+                    from core.bool_parsing import strict_bool as _sb
+                    _eng_degraded = _sb(_raw_d, default=False) if _raw_d is not None else False
+                except Exception:
+                    _eng_degraded = bool(_raw_d)
+            if _eng_degraded or _eng_warnings:
+                _result['_degraded'] = True
+                _result['degraded'] = True
+                _result['warnings'] = list(_eng_warnings)
+                _result['_warning'] = (
+                    '回测完成但结果已降级/存在警告: '
+                    + ('; '.join(_eng_warnings) if _eng_warnings else 'degraded=True'))
+                logger.warning(_result['_warning'])
             if _monitor_error:
                 _result['_monitor_error'] = _monitor_error
             return _result

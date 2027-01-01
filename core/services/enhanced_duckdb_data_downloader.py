@@ -1638,14 +1638,11 @@ class EnhancedDuckDBDataDownloader:
                 logger.info(f"跳过已完成股票: {symbol}")
                 return True
 
-            # 检查是否失败过（根据策略处理）
+            # 检查是否失败过（根据策略处理）:下载器不改记账列表,
+            # 清理/记账归断点管理器单一记账方
             if resume_state and symbol in resume_state.failed_symbols:
                 strategy = getattr(resume_state, 'strategy', 'resume_from_failure')
-                if strategy == 'full_restart':
-                    # 清除失败记录，重新下载
-                    if hasattr(resume_state, 'failed_symbols'):
-                        resume_state.failed_symbols.remove(symbol)
-                elif strategy == 'skip':
+                if strategy == 'skip':
                     logger.info(f"跳过失败股票: {symbol}")
                     return False
 
@@ -1666,11 +1663,16 @@ class EnhancedDuckDBDataDownloader:
             else:
                 start_date = end_date - timedelta(days=30)
 
-            if resume_state and hasattr(resume_state, 'metadata'):
-                metadata = resume_state.metadata
-                if 'last_download_date' in metadata:
-                    last_date = datetime.fromisoformat(metadata['last_download_date'])
-                    start_date = last_date + timedelta(days=1)
+            if not latest_db_date and resume_state and hasattr(resume_state, 'metadata'):
+                # 只认按标的日期;共享 last_download_date 是历史毒化值,永不作起点。
+                # DB 最新日期存在时以 DB 为准(上方已设 start_date)。
+                _meta = resume_state.metadata if isinstance(resume_state.metadata, dict) else {}
+                _per_symbol = _meta.get('last_download_date_by_symbol')
+                if isinstance(_per_symbol, dict) and _per_symbol.get(symbol):
+                    try:
+                        start_date = datetime.fromisoformat(str(_per_symbol[symbol])) + timedelta(days=1)
+                    except Exception:
+                        logger.warning(f"按标的last_download_date不可解析,忽略: {symbol}")
 
             # 下载原始数据
             raw_data = await self._download_single_symbol_data(
@@ -1685,8 +1687,6 @@ class EnhancedDuckDBDataDownloader:
             cleaned_data = self._validate_and_clean_kline_data(raw_data, symbol)
             if cleaned_data.empty:
                 logger.warning(f"股票数据清洗后为空，不标记完成: {symbol}")
-                if resume_state and symbol not in resume_state.failed_symbols:
-                    resume_state.failed_symbols.append(symbol)
                 return False
 
             # 增量存储数据（失败向上抛到外层计失败）
@@ -1695,21 +1695,10 @@ class EnhancedDuckDBDataDownloader:
             )
             if records_count <= 0:
                 logger.warning(f"股票落库0条，不标记完成: {symbol}")
-                if resume_state and symbol not in resume_state.failed_symbols:
-                    resume_state.failed_symbols.append(symbol)
                 return False
 
-            # 更新断点状态
-            if resume_state:
-                resume_state.completed_symbols.append(symbol)
-                resume_state.progress = (len(resume_state.completed_symbols) / len(resume_state.symbols)) * 100
-                resume_state.last_updated = datetime.now()
-
-                # 更新元数据
-                if hasattr(resume_state, 'metadata'):
-                    resume_state.metadata['last_download_date'] = end_date.isoformat()
-                    resume_state.metadata['last_download_symbol'] = symbol
-                    resume_state.metadata['records_count'] = records_count
+            # 不直接 append 完成/失败列表、不写共享 last_download_date:
+            # 记账归断点管理器;下次起点以 DB 最新日期(或按标的日期)为准
 
             execution_time = (datetime.now() - start_time).total_seconds()
             logger.info(f"下载完成: {symbol}, 记录数: {records_count}, 耗时: {execution_time:.2f}s")
@@ -1718,13 +1707,6 @@ class EnhancedDuckDBDataDownloader:
 
         except Exception as e:
             logger.error(f"下载股票失败: {symbol}, {e}")
-
-            # 更新断点状态（失败记录）
-            if resume_state:
-                if symbol not in resume_state.failed_symbols:
-                    resume_state.failed_symbols.append(symbol)
-                resume_state.last_updated = datetime.now()
-
             return False
 
 

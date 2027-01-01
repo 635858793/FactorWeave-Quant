@@ -991,8 +991,63 @@ class UnifiedDataManager:
         return '其他'
 
     @staticmethod
+    def _attrs_degraded(attrs) -> bool:
+        """attrs 降级判定 strict_bool:"false" 字符串不固化 partial/degraded。"""
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        _a = attrs or {}
+        for _k in ('partial', 'degraded', 'is_degraded'):
+            if _k in _a and _a[_k] is not None and (not _ivb(_a[_k]) or _sb(_a[_k])):
+                return True
+        _err = _a.get('error')
+        if _err and str(_err).strip().lower() not in ('false', '0', 'none'):
+            return True
+        if 'complete' in _a and _a['complete'] is not None and \
+                (not _ivb(_a['complete']) or not _sb(_a['complete'])):
+            return True
+        if str(_a.get('status') or '').strip().lower() in ('degraded', 'error', 'partial', 'stale'):
+            return True
+        return False
+
+    @staticmethod
+    def _kdata_cache_key(*parts) -> str:
+        """结构化缓存键:JSON 数组+sha256,下划线拼接碰撞不可能;
+        尾段 quote(stock_code) 供 clear_cache 按代码精确失效。"""
+        import hashlib as _hl, json as _js
+        from urllib.parse import quote as _q
+        _norm = []
+        for _v in parts:
+            _norm.append(getattr(_v, 'value', _v) if not isinstance(_v, (str, int, float, bool, type(None))) else _v)
+        _digest = _hl.sha256(_js.dumps(_norm, ensure_ascii=False, sort_keys=True,
+                                        default=str).encode()).hexdigest()
+        _code = str(parts[1]) if len(parts) > 1 else ''
+        return f"kdata:v2:{_digest}:{_q(_code, safe='')}"
+
+    @staticmethod
+    def _norm_period(period) -> str:
+        try:
+            from core.plugin_types import Period as _Period
+            for _cand in (period, str(period).lower(), str(period).upper()):
+                try:
+                    return _Period.normalize(_cand)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return str(period or 'D').strip()
+
+    @staticmethod
+    def _norm_adjustment(adjustment) -> str:
+        _a = str(adjustment or 'none').strip().lower()
+        return 'none' if _a in ('', 'none', 'null') else _a
+
+    @staticmethod
     def _stamp_kdata_attrs(df, count, period='D'):
-        _prev_partial = bool(df.attrs.get('partial') or (df.attrs.get('complete') is False or str(df.attrs.get('complete')).strip().lower() in ('false','0')))
+        from core.bool_parsing import strict_bool as _sb_stamp, is_valid_bool_value as _ivb_stamp
+        _prev_partial = bool(
+            ('partial' in df.attrs and df.attrs.get('partial') is not None
+             and (not _ivb_stamp(df.attrs.get('partial')) or _sb_stamp(df.attrs.get('partial'))))
+            or ('complete' in df.attrs and df.attrs.get('complete') is not None
+                and (not _ivb_stamp(df.attrs.get('complete')) or not _sb_stamp(df.attrs.get('complete')))))
         try:
             _col = next((x for x in ('timestamp','datetime','date','trade_date','time') if x in df.columns), None)
             if _col:
@@ -1036,21 +1091,31 @@ class UnifiedDataManager:
             K线数据DataFrame
         """
         self._stats['requests_total'] = self._stats.get('requests_total', 0) + 1
+        _stale_fallback = None
         try:
-            # 缓存键包含资产类型，避免跨资产混淆
-            cache_key = f"kdata_{asset_type.value}_{stock_code}_{period}_{count}_{adjustment}"
+            # 结构化缓存键(JSON+sha256)+period/adjustment规范化,防拼接碰撞
+            cache_key = self._kdata_cache_key(
+                'get_kdata', str(stock_code).strip(), getattr(asset_type, 'value', asset_type),
+                self._norm_period(period), count, self._norm_adjustment(adjustment))
 
             # 1. 多级缓存检查（增强缓存策略）
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
                 _ca = getattr(cached_data,'attrs',{}) or {}
-                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0')):
+                if self._attrs_degraded(_ca):
                     logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
                 elif self._quality_ok_df(cached_data, stock_code):
                     cached_data = cached_data.copy()
                     self._stamp_kdata_attrs(cached_data, count, period)  # 缓存命中重算age,不冻结stale
-                    return cached_data
-                logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
+                    from core.bool_parsing import strict_bool as _sb_stale
+                    if _sb_stale(cached_data.attrs.get('stale')):
+                        # stale 命中不直接交付:回源刷新,失败才降级交付此副本
+                        logger.warning(f"缓存已stale回源刷新: {stock_code} age={cached_data.attrs.get('age_days')}")
+                        _stale_fallback = cached_data
+                    else:
+                        return cached_data
+                else:
+                    logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
 
             # 2. 优先从DuckDB获取（DB优先）
             df = pd.DataFrame()
@@ -1091,6 +1156,9 @@ class UnifiedDataManager:
                         df = fallback_df
                         if not self._quality_ok_df(df, stock_code):
                             logger.warning(f"插件补齐数据质量门未过,不落库不交付: {stock_code}")
+                            if _stale_fallback is not None:
+                                _stale_fallback.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                                return _stale_fallback
                             _e=pd.DataFrame(); _e.attrs.update(error='quality_gate_rejected',stale=True); return _e
                         # 落库（统一表名 historical_kline_data，INSERT OR REPLACE 幂等）
                         persisted = False
@@ -1111,6 +1179,9 @@ class UnifiedDataManager:
                             import math as _mq
                             if q is None or not _mq.isfinite(q) or q < self._DB_QUALITY_MIN_SCORE:
                                 logger.warning(f"插件补齐数据质量门未过(score={q}),不交付: {stock_code}")
+                                if _stale_fallback is not None:
+                                    _stale_fallback.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                                    return _stale_fallback
                                 _e=pd.DataFrame(); _e.attrs.update(error='quality_gate_rejected',stale=True); return _e
                             logger.warning(f"插件补齐成功但未落库: {stock_code}, 来源={plugin_id}, 记录数={len(df)} (不缓存, 下次重拉)")
                         df.attrs['persisted'] = persisted
@@ -1119,9 +1190,15 @@ class UnifiedDataManager:
                     logger.error(f"插件补齐K线数据失败: {stock_code} - {e}")
 
             logger.warning(f"数据库与插件均无数据: {stock_code} ({asset_type.value})")
+            if _stale_fallback is not None:
+                _stale_fallback.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                return _stale_fallback
             _df = pd.DataFrame(); _df.attrs['error'] = 'no_data'; _df.attrs['stale'] = True; return _df
         except Exception as e:
             logger.error(f"获取K线数据失败: {stock_code} ({asset_type.value}) - {e}")
+            if _stale_fallback is not None:
+                _stale_fallback.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                return _stale_fallback
             _df = pd.DataFrame(); _df.attrs['error'] = str(e); _df.attrs['stale'] = True; return _df
 
     def _persist_kdata_to_duckdb(self, df: pd.DataFrame, stock_code: str, period: str,
@@ -1631,21 +1708,33 @@ class UnifiedDataManager:
             from core.plugin_types import Period
             frequency = Period.to_frequency(period)
 
-            cache_key = (f"kdata_{stock_code}_{period}_{count}_{data_source}"
-                         f"_{adjustment}_{start_date}_{end_date}_{asset_type}")
+            cache_key = self._kdata_cache_key(
+                'get_kdata_from_source', str(stock_code).strip(),
+                self._norm_period(period), count, data_source,
+                self._norm_adjustment(adjustment),
+                str(start_date) if start_date is not None else None,
+                str(end_date) if end_date is not None else None,
+                getattr(asset_type, 'value', asset_type))
+            _stale_fallback_src = None
 
             # 1. 检查缓存
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
                 _ca = getattr(cached_data,'attrs',{}) or {}
-                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or (_ca.get('complete') is False or str(_ca.get('complete')).strip().lower() in ('false','0')):
+                if self._attrs_degraded(_ca):
                     logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
                 elif self._quality_ok_df(cached_data, stock_code):
-                    logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
                     cached_data = cached_data.copy()
                     self._stamp_kdata_attrs(cached_data, count, period)
-                    return cached_data
-                logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
+                    from core.bool_parsing import strict_bool as _sb_stale2
+                    if _sb_stale2(cached_data.attrs.get('stale')):
+                        logger.warning(f"缓存已stale回源刷新: {stock_code}")
+                        _stale_fallback_src = cached_data
+                    else:
+                        logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
+                        return cached_data
+                else:
+                    logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
 
             # 2. 使用UniPluginDataManager获取数据
             # 未走完整 bootstrap 时 _uni_plugin_manager 为 None，延迟创建
@@ -1782,6 +1871,9 @@ class UnifiedDataManager:
                             logger.info(f"[数据获取] 保留全部 {len(df)} 条数据（{'已指定日期范围' if start_date and end_date else '数据量未超限'}）")
 
                         if not self._quality_ok_df(df, stock_code):
+                            if _stale_fallback_src is not None:
+                                _stale_fallback_src.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                                return _stale_fallback_src
                             empty = pd.DataFrame()
                             empty.attrs.update(requested_source=data_source,
                                                actual_source=None, is_degraded=False,
@@ -1806,6 +1898,9 @@ class UnifiedDataManager:
             # 3. 指定源失败 fail-closed: 禁止静默换源冒充所选源成功
             if data_source:
                 logger.error(f"指定数据源 {data_source} 获取失败, 不降级换源")
+                if _stale_fallback_src is not None:
+                    _stale_fallback_src.attrs.update(degraded=True, stale=True, refresh_failed=True)
+                    return _stale_fallback_src
                 empty = pd.DataFrame()
                 empty.attrs.update(requested_source=data_source,
                                    actual_source=None, is_degraded=False,
@@ -1856,10 +1951,9 @@ class UnifiedDataManager:
         if getattr(self, 'cache_enabled', True) is not True:
             return
         _attrs=getattr(data,'attrs',{}) or {}
+        from core.bool_parsing import strict_bool as _sb_cache
         if (data is None or (hasattr(data,'empty') and data.empty)
-                or _attrs.get('partial') or _attrs.get('degraded') or _attrs.get('is_degraded')
-                or _attrs.get('stale') or _attrs.get('error') or (_attrs.get('complete') is False or str(_attrs.get('complete')).strip().lower() in ('false','0'))
-                or _attrs.get('status') in ('degraded','error','partial','stale')):
+                or self._attrs_degraded(_attrs) or _sb_cache(_attrs.get('stale'))):
             return
         try:
             if self.multi_cache:
@@ -4094,7 +4188,9 @@ class UnifiedDataManager:
                     count = self._calc_period_adjusted_count(
                         max((end_date - start_date).days, 1), actual_period)
                 else:
-                    count = int(kwargs.pop('count', 5000))
+                    from core.limit_validation import validate_limit as _vl_async
+                    count = _vl_async(kwargs.pop('count', 5000),
+                                      max_limit=200000, allow_zero=False, name='count')
                 logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, "
                             f"时间范围=全部 ({start_date} ~ {end_date}), "
                             f"覆盖条数={count}, 资产类型={asset_type.value}")
@@ -4211,6 +4307,8 @@ class UnifiedDataManager:
         Returns:
             K线DataFrame
         """
+        from core.limit_validation import validate_limit as _vl_kd
+        count = _vl_kd(count, max_limit=2000000, allow_zero=False, name='count')  # 1分钟5年约31万根,上限须覆盖
         try:
             logger.info(f"获取K线数据: {stock_code}, 周期={period}, 数量={count}, 资产类型={asset_type.value}")
             end_bound = self._coerce_date_bound(end_date)
@@ -4318,6 +4416,50 @@ class UnifiedDataManager:
             logger.warning(f"按日期区间裁剪K线失败: {e}，fail-closed 返回空表")
             return df.iloc[0:0]
 
+    @staticmethod
+    def _financial_symbol_matches(requested, actual) -> bool:
+        from core.symbol_identity import symbols_match
+        return symbols_match(requested, actual)
+
+    @classmethod
+    def _financial_data_symbol_ok(cls, stock_code, data) -> bool:
+        """TET财务数据自带symbol互核:无symbol/错票拒绝落库返回。"""
+        # 全身份列/键互核:任一列空行/冲突/与请求不一致整批拒绝
+        _keys = ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+        _vals = []
+        def _collect(_item):
+            _present = [_k for _k in _keys if _k in _item]
+            if not _present:
+                return False
+            for _k in _present:
+                _v = _item.get(_k)
+                if _v is None or str(_v).strip().lower() in ('', 'nan', 'none', '<na>'):
+                    return False
+                _vals.append(_v)
+            return True
+        if isinstance(data, dict):
+            if not _collect(data):
+                return False
+        elif isinstance(data, pd.DataFrame):
+            _cols = [_k for _k in _keys if _k in data.columns]
+            if not _cols or len(data) == 0:
+                return False
+            for _i in range(len(data)):
+                if not _collect({c: data[c].iloc[_i] for c in _cols}):
+                    return False
+        elif isinstance(data, (list, tuple)):
+            if not data:
+                return False
+            for _row in data:
+                if not isinstance(_row, dict) or not _collect(_row):
+                    return False
+        else:
+            return False
+        if not _vals:
+            return False
+        from core.symbol_identity import identity_conflict
+        return not identity_conflict(_vals + [stock_code])
+
     async def _get_financial_data(self, stock_code: str) -> Dict[str, Any]:
         """获取财务数据（增强版：集成DuckDB存储）
 
@@ -4352,18 +4494,34 @@ class UnifiedDataManager:
                     )
 
                     result = self.tet_pipeline.process(query)
+                    _data = getattr(result, 'data', None) if result else None
+                    _empty = _data is None or (hasattr(_data, 'empty') and _data.empty) or \
+                        (isinstance(_data, (dict, list, tuple)) and len(_data) == 0)
                     if result and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result,'success',None)):
                         self.last_financial_error = str(getattr(result, 'error_message', None) or 'tet_failed')
-                    elif result and result.data:
-                        # 存储到DuckDB
-                        if self.duckdb_available:
-                            await self._store_financial_to_duckdb(stock_code, result.data)
-                        return result.data
+                    elif result and not _empty:
+                        if not self._financial_data_symbol_ok(stock_code, _data):
+                            self.last_financial_error = f'financial_symbol_mismatch:{stock_code}'
+                            logger.warning(f"TET财务数据symbol互核失败拒绝落库/返回: {stock_code}")
+                        else:
+                            if self.duckdb_available:
+                                await self._store_financial_to_duckdb(stock_code, _data)
+                            self._last_stale_financial = None
+                            return _data
 
                 except Exception as e:
                     logger.warning(f"TET管道获取财务数据失败: {e}")
                     self.last_financial_error = str(e)
 
+            _stale = getattr(self, '_last_stale_financial', None)
+            if isinstance(_stale, dict) and _stale.get('symbol') == stock_code \
+                    and isinstance(_stale.get('data'), dict):
+                # 回源失败:陈旧数据只以degraded/stale披露返回,不冒充当前
+                _out = dict(_stale['data'])
+                _out.update({'_degraded': True, '_stale': True,
+                             '_age_days': _stale.get('age_days'),
+                             '_error': getattr(self, 'last_financial_error', None) or 'financial_stale'})
+                return _out
             return {'_error': getattr(self, 'last_financial_error', None) or 'no_financial_data',
                     '_degraded': True}
 
@@ -4474,8 +4632,49 @@ class UnifiedDataManager:
                 params=[stock_code]
             )
 
-            if result.success and result.data:
-                return result.data[0] if result.data else None
+            _succ = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                getattr(result, 'success', None))
+            if _succ and result.data:
+                _row = result.data[0]
+                if not isinstance(_row, dict):
+                    self.last_financial_error = 'financial_row_invalid'
+                    return None
+                _id_vals = {k: _row.get(k) for k in
+                            ('symbol', 'code', 'stock_code', 'ts_code', 'ticker') if k in _row}
+                if not _id_vals or not self._financial_data_symbol_ok(stock_code, _row):
+                    self.last_financial_error = f'financial_symbol_mismatch:{stock_code}!={_id_vals}'
+                    return None
+                # report_date新鲜度门:未来拒绝,超200天degraded回源不冒充当前
+                from datetime import date as _date, datetime as _dt
+                _rd = _row.get('report_date')
+                _rd_date = None
+                try:
+                    if isinstance(_rd, _dt):
+                        _rd_date = _rd.date()
+                    elif isinstance(_rd, _date):
+                        _rd_date = _rd
+                    elif isinstance(_rd, (int, float)) and not isinstance(_rd, bool):
+                        _rd_date = _dt.strptime(str(int(_rd)), '%Y%m%d').date()
+                    elif isinstance(_rd, str) and _rd.strip():
+                        _s = _rd.strip().replace('/', '-')
+                        _rd_date = _dt.strptime(_s[:10], '%Y-%m-%d').date() if '-' in _s \
+                            else _dt.strptime(_s[:8], '%Y%m%d').date()
+                except Exception:
+                    _rd_date = None
+                if _rd_date is None:
+                    self.last_financial_error = f'financial_report_date_unparseable:{_rd!r}'
+                    return None
+                _age = (_date.today() - _rd_date).days
+                if _age < 0:
+                    self.last_financial_error = f'financial_report_date_future:{_rd_date}'
+                    return None
+                self._last_stale_financial = None
+                if _age > 200:
+                    self.last_financial_error = f'financial_stale:{_age}d>{200}d'
+                    self._last_stale_financial = {'symbol': stock_code,
+                                                  'data': dict(_row), 'age_days': _age}
+                    return None
+                return _row
 
             return None
 
@@ -4494,6 +4693,10 @@ class UnifiedDataManager:
                 if data.empty:
                     return
             elif not data:
+                return
+            if not self._financial_data_symbol_ok(stock_code, data):
+                logger.warning(f"财务落库symbol互核失败拒绝: {stock_code}")
+                self.last_financial_error = f'financial_symbol_mismatch:{stock_code}'
                 return
 
             # 识别资产类型
@@ -4556,6 +4759,9 @@ class UnifiedDataManager:
         Returns:
             宏观经济数据DataFrame
         """
+        # limit 门:count<=0 拒绝(LIMIT -1 全表),上限封顶披露口径同 validate_limit
+        from core.limit_validation import validate_limit as _vl_macro
+        count = _vl_macro(count, max_limit=10000, allow_zero=False, name='count')
         try:
             if as_of is not None:
                 # R7 PIT: cache/DuckDB/TET paths have no vintage
@@ -4566,7 +4772,27 @@ class UnifiedDataManager:
             # 1. 多级缓存检查
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
-                return cached_data
+                _ca=getattr(cached_data,'attrs',{}) or {}
+                from core.bool_parsing import strict_bool as _sbm
+                _bad=_sbm(_ca.get('degraded')) or _sbm(_ca.get('stale')) or _sbm(_ca.get('partial')) or bool(_ca.get('error'))
+                if 'indicator' in cached_data.columns:
+                    _inds={str(v).strip().upper() for v in cached_data['indicator']}
+                    if _inds != {str(indicator).strip().upper()}:
+                        _bad=True
+                if _ca.get('indicator') is not None and str(_ca['indicator']).strip().upper()!=str(indicator).strip().upper():
+                    _bad=True
+                if 'value' in cached_data.columns:
+                    _vv=pd.to_numeric(cached_data['value'],errors='coerce')
+                    import math as _mm
+                    if _vv.isna().any() or not _vv.map(_mm.isfinite).all():
+                        _bad=True
+                if 'release_date' in cached_data.columns:
+                    _rd=pd.to_datetime(cached_data['release_date'],errors='coerce')
+                    if _rd.isna().any() or (_rd>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                        _bad=True
+                if not _bad:
+                    return cached_data.copy()  # 活引用不外泄
+                logger.warning(f"宏观缓存毒化/错指标丢弃回源: {indicator}")
 
             # 2. 从DuckDB获取(新鲜度门:最新release_date超45天回源,防停更旧值冒充当前)
             _stale_db = None
@@ -4583,7 +4809,7 @@ class UnifiedDataManager:
                     if _age is not None and -1 <= _age <= 45:
                         self._cache_data(cache_key, df)
                         self.last_macro_error = None
-                        return df
+                        return df.copy()
                     _stale_db = df
                     _stale_db.attrs.update(stale=True, stale_days=_age)
 
@@ -4687,6 +4913,8 @@ class UnifiedDataManager:
 
     def _get_macro_from_duckdb(self, indicator: str, period: str, count: int, asset_type: AssetType = None) -> pd.DataFrame:
         """从DuckDB获取宏观经济数据"""
+        from core.limit_validation import validate_limit as _vl_mdb
+        count = _vl_mdb(count, max_limit=10000, allow_zero=False, name='count')
         try:
             query = """
                 SELECT * FROM macro_economic_data 
@@ -5747,10 +5975,16 @@ class UnifiedDataManager:
                             'unified_data_manager') or [])
                     except Exception:
                         _ok = False
-                keys_to_remove = [
-                    k for k in keys
-                    if (not stock_code or stock_code in k)
-                    and (not data_type or data_type in k)]
+                def _key_matches(k):
+                    if stock_code:
+                        if isinstance(k, str) and k.startswith('kdata:v2:'):
+                            from urllib.parse import unquote as _uq
+                            if _uq(k.rsplit(':', 1)[-1]) != str(stock_code):
+                                return False
+                        elif stock_code not in k:
+                            return False
+                    return not data_type or data_type in k
+                keys_to_remove = [k for k in keys if _key_matches(k)]
                 for key in keys_to_remove:
                     self._data_cache.pop(key, None)
                     self._cache_timestamps.pop(key, None)
@@ -6458,20 +6692,117 @@ class UnifiedDataManager:
             return {"success": False, "error": str(e)}
 
     def add_stock(self, stock_data: Dict[str, Any]) -> bool:
-        """添加股票信息"""
+        """添加股票信息:身份别名全互核,market 与代码段互核,
+        退市股覆盖为 active 须显式 revive_delisted=True 标记。"""
         try:
-            if not stock_data or 'code' not in stock_data:
+            if not isinstance(stock_data, dict) or 'code' not in stock_data:
                 logger.error("股票数据无效，必须包含 'code' 字段")
+                self.last_add_stock_error = 'missing_code'
                 return False
-
             stock_code = stock_data['code']
+            if isinstance(stock_code, bool) or stock_code is None \
+                    or str(stock_code).strip() in ('', 'nan', 'None', 'NaN'):
+                logger.error("股票数据无效，code 为空")
+                self.last_add_stock_error = 'empty_code'
+                return False
+            # 身份列全互核:code/symbol/stock_code/ts_code 任一出现须非空且一致
+            from core.symbol_identity import identity_conflict as _ic, parse_symbol as _ps
+            _id_vals = [str(stock_code)]
+            for _k in ('symbol', 'stock_code', 'ts_code'):
+                if _k in stock_data:
+                    _v = stock_data[_k]
+                    if _v is None or isinstance(_v, bool) \
+                            or str(_v).strip() in ('', 'nan', 'None', 'NaN', '<NA>'):
+                        logger.error(f"add_stock身份列{_k}为空,拒绝串号")
+                        self.last_add_stock_error = f'identity_empty:{_k}'
+                        return False
+                    _id_vals.append(str(_v))
+            if _ic(_id_vals):
+                logger.error(f"add_stock身份列互斥拒绝: {_id_vals!r}")
+                self.last_add_stock_error = 'identity_mismatch'
+                return False
+            # market 与代码段互核(A股6位数字代码)
+            _market_raw = stock_data.get('market')
+            if _market_raw is not None and str(_market_raw).strip() != '':
+                _mkt_norm = {'SSE': 'SH', 'SZSE': 'SZ', 'BSE': 'BJ',
+                             'SH': 'SH', 'SZ': 'SZ', 'BJ': 'BJ',
+                             '上海': 'SH', '深圳': 'SZ', '北京': 'BJ'}.get(
+                                 str(_market_raw).strip().upper(),
+                                 str(_market_raw).strip().upper())
+                _bare = _ps(str(stock_code))[1]
+                if len(_bare) == 6 and _bare.isdigit():
+                    from core.quant_rules import infer_market as _infer
+                    _inferred = _infer(str(stock_code))
+                    if _mkt_norm in ('SH', 'SZ', 'BJ'):
+                        if _inferred != _mkt_norm:
+                            logger.error(
+                                f"add_stock market与代码段冲突: code={stock_code} "
+                                f"market={_market_raw} inferred={_inferred}")
+                            self.last_add_stock_error = 'market_code_mismatch'
+                            return False
+                    elif _inferred is not None and _mkt_norm in (
+                            'HK', 'US', 'NASDAQ', 'NYSE', 'AMEX'):
+                        logger.error(
+                            f"add_stock A股代码段与非A股market冲突: {stock_code}/{_market_raw}")
+                        self.last_add_stock_error = 'market_code_mismatch'
+                        return False
+            # 退市复活门:delisted -> active 须显式标记,普通覆盖拒绝披露
+            from core.bool_parsing import strict_bool as _sb_revive
+            _revive = _sb_revive(stock_data.get('revive_delisted'), default=False)
+            _status_norm = str(stock_data.get('status') or '').strip().lower()
+            _want_active = _status_norm in (
+                'active', 'listed', 'normal', 'trading', '上市', '正常')
+            _delisted_vals = ('delisted', 'delist', 'inactive', '退市', '已退市')
+
+            def _existing_status():
+                # SQLite 为真实落库路径;查不到/表不存在返 None 不误杀新股
+                try:
+                    if getattr(self, 'db_access', None) and getattr(self, '_db_lock', None):
+                        with self._db_lock:
+                            with self.db_access.get_connection() as _conn:
+                                _row = _conn.execute(
+                                    "SELECT status FROM stocks WHERE code = ?",
+                                    (stock_code,)).fetchone()
+                        if _row is not None:
+                            return str(_row[0] or '').strip().lower()
+                except Exception:
+                    pass
+                try:
+                    _cached = self._get_cached_data(f"stock_{stock_code}")
+                    if isinstance(_cached, dict) and _cached.get('status'):
+                        return str(_cached['status']).strip().lower()
+                except Exception:
+                    pass
+                return None
+
+            if _want_active and not _revive:
+                _existing = _existing_status()
+                if _existing in _delisted_vals:
+                    logger.error(
+                        f"add_stock拒绝退市股无标记复活: {stock_code} "
+                        f"({_existing} -> {_status_norm}),须 revive_delisted=True")
+                    self.last_add_stock_error = 'delisted_revive_requires_marker'
+                    return False
+            self.last_add_stock_error = None
+            # 复活标记/身份别名不落库:有则剥离副本,无则原样(兼容既有调用)
+            _store_data = stock_data
+            if any(k in stock_data for k in
+                   ('revive_delisted', 'symbol', 'stock_code', 'ts_code')):
+                _store_data = {k: v for k, v in stock_data.items() if k not in
+                               ('revive_delisted', 'symbol', 'stock_code', 'ts_code')}
             cache_key = f"stock_{stock_code}"
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.insert_stock_info(stock_data)
-                if success:
+                # DuckDB 分支局部捕获:方法不存在/异常回退 SQLite,不被外层吞掉
+                try:
+                    success = self.duckdb_operations.insert_stock_info(_store_data)
+                except Exception as _de:
+                    logger.warning(f"DuckDB添加异常回退SQLite: {stock_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_add
+                if _rok_add(success):
                     logger.info(f"股票信息已添加到DuckDB: {stock_code}")
-                    self._cache_data(cache_key, dict(stock_data))
+                    self._cache_data(cache_key, dict(_store_data))
                     self.invalidate_stock_info_cache()  # 读路径全表缓存同步失效,新股可查
                     return True
                 else:
@@ -6481,35 +6812,49 @@ class UnifiedDataManager:
                 with self._db_lock:
                     with self.db_access.get_connection() as conn:
                         cursor = conn.cursor()
+                        # 锁内复核退市状态,防预检与落库间被改成退市后复活
+                        if _want_active and not _revive:
+                            _row = cursor.execute(
+                                "SELECT status FROM stocks WHERE code = ?",
+                                (stock_code,)).fetchone()
+                            if _row is not None and str(_row[0] or '').strip().lower() \
+                                    in _delisted_vals:
+                                logger.error(
+                                    f"add_stock拒绝退市股无标记复活(锁内复核): {stock_code}")
+                                self.last_add_stock_error = \
+                                    'delisted_revive_requires_marker'
+                                return False
                         # 缺失字段不编造:新行 status 缺失存 unknown;
                         # 冲突时仅显式提供列覆盖,保留旧状态/旧字段防复活退市股
                         _cols = ['name','market','industry','list_date','delist_date','status']
-                        _provided = [c for c in _cols if stock_data.get(c) is not None]
+                        _provided = [c for c in _cols if _store_data.get(c) is not None]
                         _set = ', '.join(f"{c} = excluded.{c}" for c in _provided) or 'code = excluded.code'
                         cursor.execute(f'''
                             INSERT INTO stocks (code, name, market, industry, list_date, delist_date, status)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(code) DO UPDATE SET {_set}
                         ''', (
-                            stock_data.get('code'),
-                            stock_data.get('name'),
-                            stock_data.get('market'),
-                            stock_data.get('industry'),
-                            stock_data.get('list_date'),
-                            stock_data.get('delist_date'),
-                            stock_data.get('status') or 'unknown'
+                            _store_data.get('code'),
+                            _store_data.get('name'),
+                            _store_data.get('market'),
+                            _store_data.get('industry'),
+                            _store_data.get('list_date'),
+                            _store_data.get('delist_date'),
+                            _store_data.get('status') or 'unknown'
                         ))
 
                 logger.info(f"股票信息已添加到SQLite: {stock_code}")
-                self._cache_data(cache_key, dict(stock_data))
+                self._cache_data(cache_key, dict(_store_data))
                 self.invalidate_stock_info_cache()
                 return True
 
             logger.error("数据库不可用，无法添加股票信息")
+            self.last_add_stock_error = 'database_unavailable'
             return False
 
         except Exception as e:
             logger.error(f"添加股票信息失败: {e}")
+            self.last_add_stock_error = str(e)
             return False
 
     def update_stock(self, stock_code: str, data: Dict[str, Any]) -> bool:
@@ -6532,9 +6877,13 @@ class UnifiedDataManager:
             cache_key = f"stock_{stock_code}"
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.update_stock_info(stock_code, _applied)
-                from core.bool_parsing import strict_bool as _sb_upd
-                if _sb_upd(success.success if hasattr(success, 'success') else success):
+                try:
+                    success = self.duckdb_operations.update_stock_info(stock_code, _applied)
+                except Exception as _de:
+                    logger.warning(f"DuckDB更新异常回退SQLite: {stock_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_upd
+                if _rok_upd(success):
                     logger.info(f"股票信息已在DuckDB更新: {stock_code}")
                     cached_data = self._get_cached_data(cache_key)
                     if cached_data:
@@ -6585,8 +6934,13 @@ class UnifiedDataManager:
             deleted = False
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.delete_stock_info(stock_code)
-                if success:
+                try:
+                    success = self.duckdb_operations.delete_stock_info(stock_code)
+                except Exception as _de:
+                    logger.warning(f"DuckDB删除异常回退SQLite: {stock_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_del
+                if _rok_del(success):
                     logger.info(f"股票信息已从DuckDB删除: {stock_code}")
                     deleted = True
 
@@ -6625,11 +6979,15 @@ class UnifiedDataManager:
 
             if self.duckdb_available and self.duckdb_operations:
                 # R251 修复: insert_kline_data 已补齐, 传入资产库路径使写入/读取库一致
-                asset_type = self.asset_identifier.identify_asset_type(stock_code)
-                db_path = self.asset_manager.get_database_path(asset_type)
-                result = self.duckdb_operations.insert_kline_data(
-                    stock_code, period, data, database_path=db_path
-                )
+                try:
+                    asset_type = self.asset_identifier.identify_asset_type(stock_code)
+                    db_path = self.asset_manager.get_database_path(asset_type)
+                    result = self.duckdb_operations.insert_kline_data(
+                        stock_code, period, data, database_path=db_path
+                    )
+                except Exception as _de:
+                    logger.warning(f"DuckDB K线添加异常回退SQLite: {stock_code}: {_de}")
+                    result = None
                 from core.bool_parsing import receipt_ok as _receipt_ok
                 success = _receipt_ok(result) and not getattr(result, 'error_message', None) \
                     and not (isinstance(result, dict) and result.get('error_message'))
@@ -6749,8 +7107,16 @@ class UnifiedDataManager:
                 except TypeError:
                     if start_date or end_date:
                         logger.error('DuckDB删除接口不支持日期范围,拒绝扩大删除'); return False
-                    success = self.duckdb_operations.delete_kline_data(stock_code, period, database_path=db_path)
-                if success:
+                    try:
+                        success = self.duckdb_operations.delete_kline_data(stock_code, period, database_path=db_path)
+                    except Exception as _de:
+                        logger.warning(f"DuckDB K线删除异常回退SQLite: {stock_code}: {_de}")
+                        success = None
+                except Exception as _de:
+                    logger.warning(f"DuckDB K线删除异常回退SQLite: {stock_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_delk
+                if _rok_delk(success):
                     logger.info(f"K线数据已从DuckDB删除: {stock_code}")
                     deleted = True
 
@@ -6826,8 +7192,13 @@ class UnifiedDataManager:
             cache_key = f"market_{stock_code}_{trade_date}"
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.insert_market_data(market_data)
-                if success:
+                try:
+                    success = self.duckdb_operations.insert_market_data(market_data)
+                except Exception as _de:
+                    logger.warning(f"DuckDB行情添加异常回退SQLite: {stock_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_mkt
+                if _rok_mkt(success):
                     logger.info(f"行情数据已添加到DuckDB: {stock_code} ({trade_date})")
                     self._cache_data(cache_key, market_data)
                     return True
@@ -6914,9 +7285,13 @@ class UnifiedDataManager:
                 logger.error("update_market_data无可更新列拒绝")
                 return False
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.update_market_data(index_code, trade_date, _applied_m)
-                from core.bool_parsing import strict_bool as _sb_updm
-                if _sb_updm(success.success if hasattr(success, 'success') else success):
+                try:
+                    success = self.duckdb_operations.update_market_data(index_code, trade_date, _applied_m)
+                except Exception as _de:
+                    logger.warning(f"DuckDB行情更新异常回退SQLite: {index_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_updm
+                if _rok_updm(success):
                     logger.info(f"行情数据已在DuckDB更新: {index_code} ({trade_date})")
                     cached_data = self._get_cached_data(cache_key)
                     if cached_data:
@@ -6970,8 +7345,13 @@ class UnifiedDataManager:
             deleted = False
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.delete_market_data(index_code, date)
-                if success:
+                try:
+                    success = self.duckdb_operations.delete_market_data(index_code, date)
+                except Exception as _de:
+                    logger.warning(f"DuckDB行情删除异常回退SQLite: {index_code}: {_de}")
+                    success = None
+                from core.bool_parsing import receipt_ok as _rok_delm
+                if _rok_delm(success):
                     logger.info(f"行情数据已从DuckDB删除: {index_code}")
                     deleted = True
 

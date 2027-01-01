@@ -734,7 +734,8 @@ class IntelligentModelSelector:
             _entry = self.selection_cache.get(cache_key) if _cache_on else None
             if _entry is not None:
                 _age = (datetime.now() - _entry['timestamp']).total_seconds()
-                if -60 <= _age < getattr(self.config, 'cache_ttl', 300):
+                _sel=getattr(_entry.get('result'),'selected_models',None)
+                if 0 <= _age < getattr(self.config, 'cache_ttl', 300) and _sel:
                     logger.info("命中缓存，直接返回结果")
                     self.statistics['cache_hits'] += 1
                     # 不刷timestamp冒充新鲜:原结果时点保留,年龄可查
@@ -800,8 +801,8 @@ class IntelligentModelSelector:
             )
             
             # 8. 缓存结果(degraded 不缓存,瞬时失败不毒化后续选择)
-            if _cache_on and not result.selection_metadata.get('degraded'):
-                self._cache_result(cache_key, result)
+            if _cache_on and result.selected_models and not result.selection_metadata.get('degraded'):
+                self._cache_result(cache_key, result)  # 空选择不入正缓存
             
             # 9. 更新统计信息
             self._update_statistics(start_time, success=True)
@@ -1210,29 +1211,54 @@ class IntelligentModelSelector:
             return None
     
     def _assess_data_quality(self, request) -> float:
-        """数据完整性评分:仅按实际字段完整度/市场数据广度,无0.8先验底座。
-        接受SelectionRequest或dict(processed_data),此前dict传入恒异常返0。"""
+        """数据质量:字段须数值有限非bool、价格为正、量非负;
+        kline 非 dict 直接返 0(字符串/序列不冒充完整K线)。"""
         try:
+            import math as _m
             def _get(obj, name):
                 return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
             kline = _get(request, 'kline_data')
             market = _get(request, 'market_data')
+            if kline is not None and not isinstance(kline, dict):
+                return 0.0
+            def _valid_num(v, positive=False, nonnegative=False):
+                # 标量或序列:序列须非空且逐项有限非bool(封顶扫描)
+                if isinstance(v, (list, tuple)):
+                    if not v or len(v) > 100000:
+                        return False
+                    return all(_valid_num(x, positive, nonnegative) for x in v)
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    return False
+                if not _m.isfinite(float(v)):
+                    return False
+                if positive and v <= 0:
+                    return False
+                if nonnegative and v < 0:
+                    return False
+                return True
             parts = []
             if kline:
-                required = ['open', 'high', 'low', 'close', 'volume']
-                if isinstance(kline, dict):
-                    parts.append(sum(1 for f in required if kline.get(f) is not None) / len(required))
-                else:
-                    parts.append(1.0)  # 非dict序列视为已提供完整K线
+                _checks = [('open', True, False), ('high', True, False),
+                           ('low', True, False), ('close', True, False),
+                           ('volume', False, True)]
+                parts.append(sum(1 for f, pos, nonneg in _checks
+                                 if _valid_num(kline.get(f), pos, nonneg)) / len(_checks))
             if market:
-                parts.append(min(1.0, len(market) / 5))
+                if isinstance(market, dict):
+                    _valid_entries = sum(
+                        1 for v in market.values()
+                        if v is not None and not isinstance(v, bool)
+                        and not (isinstance(v, float) and not _m.isfinite(v)))
+                    parts.append(min(1.0, _valid_entries / 5))
+                else:
+                    parts.append(0.0)
             if not parts:
                 return 0.0
             return sum(parts) / len(parts)
         except Exception as e:
             logger.warning(f"数据质量评估失败: {e}")
             return 0.0
-    
+
     def _generate_cache_key(self, data: Dict[str, Any], prediction_type: str) -> str:
         """生成缓存键:DataFrame全量指纹(repr截断中间行会串键)"""
         import hashlib
@@ -1519,9 +1545,41 @@ class IntelligentModelSelector:
                         'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000
                     }
                 }
-            else:
+            elif isinstance(final_prediction, dict):
                 # 直接预测结果字典
                 prediction_dict = final_prediction.copy()
+                prediction_dict.update({
+                    'selection_metadata': {
+                        'selected_models': [s.model_type for s in selection_result.selected_models],
+                        'market_state': selection_result.market_state.__dict__,
+                        'selection_stability_score': float(np.mean([s.stability_score for s in selection_result.selected_models])) if selection_result.selected_models else 0.0,
+                        'confidence_calibrated': False,
+                        'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000
+                    }
+                })
+            else:
+                # 单模型ModelPrediction:构造dict,不得.copy()崩溃被fallback掩盖真预测
+                _md = final_prediction.metadata if isinstance(getattr(final_prediction, 'metadata', None), dict) else {}
+                prediction_dict = {
+                    'prediction': final_prediction.prediction_value,
+                    'confidence': None,
+                    'score': final_prediction.score,
+                    'confidence_source': getattr(final_prediction, 'confidence_source', 'stability_consistency_uncalibrated'),
+                    'confidence_calibrated': False,
+                    'model_type': final_prediction.model_type,
+                    'strategy': 'single_model',
+                    'timestamp': final_prediction.timestamp,
+                    'individual_predictions': [{
+                        'model_type': final_prediction.model_type,
+                        'prediction': final_prediction.prediction_value,
+                        'confidence': None,
+                        'score': final_prediction.score,
+                        'confidence_calibrated': False,
+                        'is_real': _md.get('is_real'),
+                        'using_fallback': _md.get('using_fallback'),
+                        'reason': _md.get('reason'),
+                    }],
+                }
                 prediction_dict.update({
                     'selection_metadata': {
                         'selected_models': [s.model_type for s in selection_result.selected_models],
@@ -1596,10 +1654,13 @@ class IntelligentModelSelector:
         return is_fresh_dt(cache_time, self.config.cache_ttl)
     
     def _get_cached_result(self, cache_key: str) -> Optional[Dict[str, Any]]:
-        """获取缓存结果"""
-        if cache_key in self.selection_cache:
+        """获取缓存结果(过期/未来/空结果不命中)"""
+        if cache_key in self.selection_cache and self._is_cache_valid(cache_key):
+            _r=self.selection_cache[cache_key].get('result')
+            if not _r:
+                return None
             import copy as _c
-            return _c.deepcopy(self.selection_cache[cache_key].get('result'))
+            return _c.deepcopy(_r)
         return None
     
     def _get_available_models(self, prediction_type: str, data: Dict[str, Any]) -> List[str]:

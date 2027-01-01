@@ -24,20 +24,20 @@ class GlobalRateLimiter:
         if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not _m.isfinite(min_interval) or min_interval < 0:
             raise ValueError(f'min_interval 须有限非负: {min_interval!r}')
         self.min_interval = float(min_interval)
-        self.last_request_time = 0
+        self.last_request_time = None  # 单调时钟戳,None=尚无请求
         self.lock = threading.Lock()
 
     def wait(self):
-        """等待到合适的时间再发送请求"""
+        """等待到合适的时间再发送请求(单调时钟:墙钟回拨/未来戳不锁死)"""
         with self.lock:
-            now = time.time()
-            elapsed = now - self.last_request_time
-
-            if elapsed < self.min_interval:
-                wait_time = max(0.0, min(self.min_interval, self.min_interval - elapsed))
-                time.sleep(wait_time)
-
-            self.last_request_time = time.time()
+            now = time.monotonic()
+            if self.last_request_time is not None:
+                elapsed = now - self.last_request_time
+                if elapsed < 0:
+                    elapsed = 0.0  # 坏未来戳按刚请求过处理,至多等一个间隔
+                if elapsed < self.min_interval:
+                    time.sleep(self.min_interval - elapsed)
+            self.last_request_time = time.monotonic()
 
 
 # 全局限流器实例（所有API共享）- 调整为更保守的策略
@@ -138,23 +138,23 @@ def get_ultra_conservative_headers():
 
 
 def is_connection_error(exception):
-    """
-    检测是否是连接相关错误
-    
-    Args:
-        exception: 异常对象
-        
-    Returns:
-        bool: 是否是连接错误
-    """
+    """连接错误判定:先看异常类型(连接/超时类),字符串只认具体连接
+    短语;裸'timeout/network/socket'子串不算(配置类ValueError含
+    timeout字样不得触发重试,尤其非幂等请求)。"""
+    _names = {c.__name__ for c in type(exception).__mro__}
+    if _names & {'ConnectionError', 'ConnectTimeout', 'ReadTimeout', 'Timeout',
+                 'ChunkedEncodingError', 'ProtocolError', 'NewConnectionError',
+                 'MaxRetryError', 'RemoteDisconnected', 'ConnectionResetError',
+                 'ConnectionAbortedError', 'ConnectionRefusedError',
+                 'BrokenPipeError', 'gaierror'}:
+        return True
+    if isinstance(exception, TimeoutError):
+        return True
     error_str = str(exception).lower()
-    connection_keywords = [
+    return any(k in error_str for k in (
         'connection aborted', 'remote disconnected', 'connection refused',
-        'timeout', 'network', 'socket', 'connection reset',
-        'remote end closed', 'connection broken'
-    ]
-    return any(keyword in error_str for keyword in connection_keywords)
-
+        'connection reset', 'remote end closed', 'connection broken',
+        'max retries exceeded', 'failed to establish a new connection'))
 
 def apply_anti_crawler_delay(min_delay: float = 0.5, max_delay: float = 2.0):
     """
@@ -164,107 +164,98 @@ def apply_anti_crawler_delay(min_delay: float = 0.5, max_delay: float = 2.0):
         min_delay: 最小延迟（秒）
         max_delay: 最大延迟（秒）
     """
-    delay = random.uniform(min_delay, max_delay)
-    time.sleep(delay)
+    import math as _m
+    for _v in (min_delay, max_delay):
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v) or _v < 0 or _v > 60:
+            raise ValueError(f'delay须有限0..60: {_v!r}')
+    if max_delay < min_delay:
+        raise ValueError('max_delay<min_delay')
+    time.sleep(random.uniform(float(min_delay), float(max_delay)))
+
+
+class _GeneratorResultError(TypeError):
+    pass
 
 
 def retry_on_connection_error(
     max_retries: int = 3,
     initial_delay: float = 2.0,
     backoff_factor: float = 1.5,
-    exceptions: Tuple[Type[Exception], ...] = (ConnectionError, TimeoutError, Exception),
+    exceptions=None,
     default_return: Any = None,
     log_prefix: str = "API调用",
-    use_anti_crawler: bool = True  # 是否使用反爬虫策略
+    use_anti_crawler: bool = True,
+    default_return_factory=None,
 ):
+    """重试装饰器:默认只重试连接/超时类异常,其他异常立即抛出不掩盖。
+
+    exceptions=None 用连接/超时判定;显式传入才按其类型重试。
+    default_return 每次失败 deepcopy 返回(活引用不污染),或用
+    default_return_factory 现场构造。生成器/协程结果拒绝假成功。
     """
-    重试装饰器 - 处理网络连接错误
+    import math as _m
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or not (1 <= max_retries <= 10):
+        raise ValueError(f'max_retries 须1..10整数: {max_retries!r}')
+    if isinstance(initial_delay, bool) or not isinstance(initial_delay, (int, float)) \
+            or not _m.isfinite(initial_delay) or not (0 <= initial_delay <= 300):
+        raise ValueError(f'initial_delay 须有限0..300: {initial_delay!r}')
+    if isinstance(backoff_factor, bool) or not isinstance(backoff_factor, (int, float)) \
+            or not _m.isfinite(backoff_factor) or not (0 <= backoff_factor <= 10):
+        raise ValueError(f'backoff_factor 须有限0..10: {backoff_factor!r}')
+    if exceptions is not None:
+        if not isinstance(exceptions, tuple) or not exceptions or any(
+                not (isinstance(e, type) and issubclass(e, BaseException)) for e in exceptions):
+            raise ValueError(f'exceptions须异常类元组: {exceptions!r}')
+    if default_return_factory is not None and not callable(default_return_factory):
+        raise ValueError('default_return_factory须可调用')
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    if not _ivb(use_anti_crawler):
+        raise ValueError(f'use_anti_crawler歧义: {use_anti_crawler!r}')
+    _anti = _sb(use_anti_crawler)
 
-    Args:
-        max_retries: 最大重试次数
-        initial_delay: 初始延迟（秒）
-        backoff_factor: 退避因子（每次重试延迟乘以此因子）
-        exceptions: 需要重试的异常类型元组
-        default_return: 失败时的默认返回值
-        log_prefix: 日志前缀
+    def _default():
+        if default_return_factory is not None:
+            return default_return_factory()
+        import copy as _copy
+        return _copy.deepcopy(default_return)
 
-    Returns:
-        装饰后的函数
-
-    Example:
-        @retry_on_connection_error(max_retries=3, initial_delay=2.0)
-        def fetch_data(symbol):
-            return ak.stock_zh_a_hist(symbol=symbol)
-    """
-    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
-        raise ValueError(f'max_retries 须 >=1 整数: {max_retries!r}')
     def decorator(func: Callable) -> Callable:
+        import inspect as _inspect
+        if _inspect.iscoroutinefunction(func) or _inspect.isasyncgenfunction(func):
+            raise TypeError('retry_on_connection_error不支持协程/异步生成器函数')
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            retry_delay = initial_delay
-            last_exception = None
-
+            retry_delay = float(initial_delay)
             for attempt in range(max_retries):
                 try:
-                    # 应用全局频率限制（避免并发请求过多）
                     _global_rate_limiter.wait()
-
                     result = func(*args, **kwargs)
+                    if _inspect.isawaitable(result) or hasattr(result, '__next__') or hasattr(result, '__anext__'):
+                        _close = getattr(result, 'close', None)
+                        if callable(_close):
+                            try: _close()
+                            except Exception: pass
+                        raise _GeneratorResultError('被重试函数返回生成器/协程,未执行不计成功')
                     if attempt > 0:
                         logger.info(f"{log_prefix}成功 (重试{attempt}次后)")
                     return result
-
-                except exceptions as e:
-                    last_exception = e
-
-                    # 判断是否是连接相关错误
-                    error_str = str(e).lower()
-                    is_connection_error = any(keyword in error_str for keyword in [
-                        'connection', 'remote', 'timeout', 'disconnect',
-                        'refused', 'reset', 'broken pipe', 'timed out',
-                        'aborted', 'closed connection', 'without response'
-                    ])
-                    
-                    # 检测是否是反爬虫导致的连接拒绝
-                    is_anti_crawler_blocked = any(keyword in error_str for keyword in [
-                        'aborted', 'closed connection', 'without response',
-                        'forbidden', 'blocked', 'rate limit'
-                    ])
-
-                    if attempt < max_retries - 1:
-                        if is_connection_error:
-                            # 显示详细错误信息便于诊断
-                            logger.warning(f"⚠️  {log_prefix}失败 (尝试 {attempt + 1}/{max_retries}): {str(e)[:200]}")
-                        else:
-                            logger.warning(f"⚠️  {log_prefix}失败 (尝试 {attempt + 1}/{max_retries}): {e}")
-
-                        # 针对反爬虫阻塞的特殊处理
-                        if is_anti_crawler_blocked:
-                            # 使用更长的延迟和更保守的策略
-                            actual_delay = retry_delay * 2 + random.uniform(2.0, 5.0)
-                            logger.warning(f"检测到反爬虫阻塞，使用保守策略，等待{actual_delay:.1f}秒后重试...")
-                            time.sleep(actual_delay)
-                        elif use_anti_crawler:
-                            # 普通反爬虫策略
-                            actual_delay = retry_delay + random.uniform(0, 1.0)
-                            logger.info(f"等待{actual_delay:.1f}秒后重试（含随机延迟）...")
-                            time.sleep(actual_delay)
-                        else:
-                            logger.info(f"等待{retry_delay:.1f}秒后重试...")
-                            time.sleep(retry_delay)
-
-                        retry_delay *= backoff_factor
-                    else:
-                        # 最后一次尝试也失败
-                        if is_connection_error:
-                            logger.error(f"❌ {log_prefix}最终失败 (已重试{max_retries}次): 网络连接不稳定")
-                            logger.info("建议: 1) 检查网络连接 2) 稍后再试 3) 使用其他数据源")
-                        else:
-                            logger.error(f"❌ {log_prefix}最终失败 (已重试{max_retries}次): {e}")
-
-            # 所有重试都失败，返回默认值
-            return default_return
-
+                except _GeneratorResultError:
+                    raise
+                except BaseException as e:
+                    if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    _retryable = (is_connection_error(e) if exceptions is None
+                                  else isinstance(e, exceptions))
+                    if not _retryable:
+                        raise
+                    if attempt >= max_retries - 1:
+                        logger.error(f"❌ {log_prefix}最终失败 (已重试{max_retries}次): {e}")
+                        return _default()
+                    logger.warning(f"⚠️  {log_prefix}失败 (尝试 {attempt + 1}/{max_retries}): {str(e)[:200]}")
+                    _sleep = retry_delay + (random.uniform(0, 1.0) if _anti else 0)
+                    time.sleep(min(_sleep, 300.0))
+                    retry_delay = min(retry_delay * float(backoff_factor), 300.0)
+            return _default()
         return wrapper
     return decorator
 
@@ -300,9 +291,21 @@ def batch_retry_wrapper(
             item_name="股票"
         )
     """
+    if not callable(func):
+        raise ValueError('func须可调用')
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or not (0 <= max_retries <= 10):
+        raise ValueError(f'max_retries须0..10整数: {max_retries!r}')
+    if isinstance(items, (str, bytes, dict)) or items is None:
+        raise ValueError('items须可迭代集合(非字符串/dict)')
+    try:
+        _items = list(items)
+    except TypeError:
+        raise ValueError('items须可迭代')
+    if len(_items) > 100000:
+        raise ValueError('items超上限100000')
     success_items = []
     failed_items = []
-    retry_queue = items.copy()
+    retry_queue = list(_items)
 
     for attempt in range(max_retries + 1):
         if not retry_queue:
@@ -397,15 +400,15 @@ def log_execution_time(func: Callable) -> Callable:
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         import time
-        start_time = time.time()
+        start_time = time.monotonic()
 
         try:
             result = func(*args, **kwargs)
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             logger.debug(f"⏱️  {func.__name__} 执行时间: {elapsed:.2f}秒")
             return result
         except Exception as e:
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             logger.error(f"❌ {func.__name__} 失败 (耗时{elapsed:.2f}秒): {e}")
             raise
 

@@ -75,9 +75,13 @@ def _validate_mode_config(config):
     for _k, _v in config.items():
         if _v is None and _k not in _NONE_OK_KEYS:
             raise ValueError(f'ModeContext配置{_k}显式None拒绝绕默认值')
+    from core.bool_parsing import is_valid_bool_value as _ivb
     for _k in _BOOL_KEYS:
         if _k in config and config[_k] is not None:
-            config[_k] = _sb(config[_k], default=(_k == 'risk_check_enabled'))
+            # 安全开关非法值不得静默关风控:enable_risk_control/
+            # risk_check_enabled 非法 fail-closed 默认 True(显式 false 才关)
+            _safety = _k in ('enable_risk_control', 'risk_check_enabled')
+            config[_k] = _sb(config[_k], default=_safety) if _ivb(config[_k]) else _safety
     config['enable_lookahead'] = False  # 未来函数永关
     for _k in _RATIO_KEYS:
         if _k in config and config[_k] is not None:
@@ -90,6 +94,55 @@ def _validate_mode_config(config):
             _v = config[_k]
             if isinstance(_v, bool) or not isinstance(_v, int) or _v <= 0:
                 raise ValueError(f'ModeContext配置{_k}须正整数: {_v!r}')
+    if 'symbol' in config and config['symbol'] is not None:
+        _sym = config['symbol']
+        if not isinstance(_sym, str) or not _sym.strip() \
+                or any(_c.isspace() for _c in _sym.strip()):
+            raise ValueError(f'ModeContext配置symbol须非空字符串: {_sym!r}')
+        config['symbol'] = _sym.strip()
+    for _sk in ('_source', '_strategy'):
+        if _sk in config and config[_sk] is not None:
+            _sv = config[_sk]
+            if not isinstance(_sv, str) or not _sv.strip():
+                raise ValueError(f'ModeContext配置{_sk}须非空字符串: {_sv!r}')
+            # 来源系统所有:外部声明一律标注未验证,不得编造实测来源;
+            # 系统内置文案(默认参数/继承Paper)原样保留
+            if not _sv.startswith(('默认参数(', '继承Paper Trading',
+                                   '未验证来源声明:')):
+                config[_sk] = f'未验证来源声明: {_sv.strip()}'
+    # 日期类型规范化:date/datetime/ISO/YYYMMDD统一ISO日期字符串
+    for _dk in ('start_date', 'end_date'):
+        if _dk in config and config[_dk] is not None:
+            _dv = config[_dk]
+            from datetime import date as _date_cls, datetime as _dt_cls
+            if isinstance(_dv, bool):
+                raise ValueError(f'ModeContext配置{_dk}日期类型非法: {_dv!r}')
+            if isinstance(_dv, _dt_cls):
+                config[_dk] = _dv.date().isoformat()
+            elif isinstance(_dv, _date_cls):
+                config[_dk] = _dv.isoformat()
+            elif isinstance(_dv, int):
+                _ds = str(_dv)
+                if len(_ds) != 8:
+                    raise ValueError(f'ModeContext配置{_dk}须YYYYMMDD: {_dv!r}')
+                try:
+                    config[_dk] = _dt_cls.strptime(_ds, '%Y%m%d').date().isoformat()
+                except Exception:
+                    raise ValueError(f'ModeContext配置{_dk}非法日历日期: {_dv!r}')
+            elif isinstance(_dv, str):
+                _ds = _dv.strip()
+                if _ds.isdigit() and len(_ds) == 8:
+                    try:
+                        config[_dk] = _dt_cls.strptime(_ds, '%Y%m%d').date().isoformat()
+                    except Exception:
+                        raise ValueError(f'ModeContext配置{_dk}非法日历日期: {_dv!r}')
+                else:
+                    try:
+                        config[_dk] = _dt_cls.fromisoformat(_ds).date().isoformat()
+                    except Exception:
+                        raise ValueError(f'ModeContext配置{_dk}不可解析日期: {_dv!r}')
+            else:
+                raise ValueError(f'ModeContext配置{_dk}日期类型非法: {type(_dv).__name__}')
     if 'data_delay' in config and config['data_delay'] is not None:
         _v = config['data_delay']
         if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
@@ -132,6 +185,36 @@ class ModeContext:
             _cmv=_cm.value if isinstance(_cm,TradingMode) else str(_cm)
             if _cmv!=self.mode.value:
                 raise ValueError(f'ModeContext config.mode与mode冲突: {_cmv!r} vs {self.mode.value!r}')
+        # metadata保留键互核:不得用metadata伪造mode/type/is_live/symbol/日期
+        _md = self.metadata
+        for _rk in ('mode', 'trading_mode'):
+            if _rk in _md and _md[_rk] is not None:
+                _mv = _md[_rk].value if isinstance(_md[_rk], TradingMode) else str(_md[_rk]).strip().lower()
+                if _mv != self.mode.value:
+                    raise ValueError(f'ModeContext metadata.{_rk}与mode冲突: {_md[_rk]!r} vs {self.mode.value!r}')
+        if 'type' in _md and _md['type'] is not None:
+            _type_ok = {'backtest': ('backtest',), 'paper': ('paper', 'paper_trading'),
+                        'live': ('live', 'live_trading')}[self.mode.value]
+            if str(_md['type']).strip().lower() not in _type_ok:
+                raise ValueError(f"ModeContext metadata.type与mode冲突: {_md['type']!r} vs {self.mode.value!r}")
+        for _bk, _expect in (('is_live', self.mode.is_live),
+                             ('is_real_trading', self.mode.is_real_trading),
+                             ('is_backtest', self.mode.is_backtest)):
+            if _bk in _md and _md[_bk] is not None:
+                from core.bool_parsing import strict_bool as _sb_md, is_valid_bool_value as _ivb_md
+                if not _ivb_md(_md[_bk]) or _sb_md(_md[_bk]) != _expect:
+                    raise ValueError(f'ModeContext metadata.{_bk}与mode冲突: {_md[_bk]!r}')
+        if 'symbol' in _md and _md['symbol'] is not None \
+                and self.config.get('symbol') is not None \
+                and str(_md['symbol']).strip() != str(self.config.get('symbol')).strip():
+            raise ValueError('ModeContext metadata.symbol与config.symbol冲突')
+        for _dk in ('start_date', 'end_date'):
+            if _dk in _md and _md[_dk] is not None and self.config.get(_dk) is not None:
+                _probe = _validate_mode_config({_dk: _md[_dk]})
+                if _probe[_dk] != self.config.get(_dk):
+                    raise ValueError(f'ModeContext metadata.{_dk}与config冲突')
+        if 'enable_lookahead' in _md and _md['enable_lookahead'] not in (None, False, 0, 'false', '0'):
+            raise ValueError('ModeContext metadata.enable_lookahead未来函数永关')
         _sd,_ed=self.config.get('start_date'),self.config.get('end_date')
         from datetime import date as _date
         _parsed={}
@@ -143,6 +226,14 @@ class ModeContext:
                     raise ValueError(f'ModeContext {_k}未来日期拒绝: {_v!r}')
         if 'start_date' in _parsed and 'end_date' in _parsed and _parsed['start_date']>_parsed['end_date']:
             raise ValueError('ModeContext start_date>end_date倒置拒绝')
+        if isinstance(self.start_time, str):
+            try:
+                self.start_time = datetime.fromisoformat(self.start_time.strip())
+            except Exception:
+                raise ValueError(f'ModeContext.start_time不可解析: {self.start_time!r}')
+        from datetime import date as _date_st
+        if isinstance(self.start_time, _date_st) and not isinstance(self.start_time, datetime):
+            self.start_time = datetime(self.start_time.year, self.start_time.month, self.start_time.day)
         if not isinstance(self.start_time, datetime):
             raise ValueError(f'ModeContext.start_time须datetime: {self.start_time!r}')
         _now=datetime.now(self.start_time.tzinfo) if getattr(self.start_time,'tzinfo',None) else datetime.now()
@@ -211,7 +302,11 @@ class ModeContext:
             '_strategy': 'MA5/MA20金叉死叉+止损止盈+仓位风控',
             '_source': '默认参数(未经验证,不得当实测绩效)',
         }
+        _user_source = kwargs.pop('_source', None)
+        kwargs.pop('_strategy', None)
         config.update(kwargs)
+        if _user_source is not None:
+            config['_source'] = _user_source  # _validate 标注未验证
         _validate_mode_config(config)
         return cls(
             mode=TradingMode.PAPER,
@@ -249,9 +344,13 @@ class ModeContext:
             'single_stock_ratio': 0.15,
             'max_positions': 5,
             'lot_size': 100,
-            '_source': '继承Paper Trading最优配置',
+            '_source': '默认参数(未经验证,不得当实测绩效)',
         }
+        _user_source = kwargs.pop('_source', None)
+        kwargs.pop('_strategy', None)
         config.update(kwargs)
+        if _user_source is not None:
+            config['_source'] = _user_source  # _validate 标注未验证
         _validate_mode_config(config)
         return cls(
             mode=TradingMode.LIVE,
@@ -290,8 +389,12 @@ class ModeContext:
         return _copy.deepcopy(self.metadata.get(key, default))
     
     def set_metadata(self, key: str, value: Any) -> None:
-        """设置元数据"""
-        self.metadata[key] = _copy.deepcopy(value)
+        """设置元数据(保留键互核,失败不落)"""
+        _new_md = _copy.deepcopy(self.metadata)
+        _new_md[key] = _copy.deepcopy(value)
+        ModeContext(mode=self.mode, config=_copy.deepcopy(self.config),
+                    start_time=self.start_time, metadata=_new_md)
+        self.metadata = _new_md
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -304,9 +407,21 @@ class ModeContext:
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ModeContext':
-        """从字典创建"""
+        """从字典创建。config 非 dict 静默变 {} 会让 live 上下文假恢复
+        成默认配置;顶层未知键忽略同理掩盖损坏存档,一律 raise。"""
+        if not isinstance(data, dict):
+            raise ValueError(f'ModeContext.from_dict 须 dict,收到{type(data).__name__}')
+        _unknown = set(data) - {'mode', 'config', 'start_time', 'metadata'}
+        if _unknown:
+            raise ValueError(f'ModeContext 未知顶层键拒绝假恢复: {sorted(map(str, _unknown))}')
+        if 'config' in data and not isinstance(data['config'], dict):
+            raise ValueError(
+                f"ModeContext config 须 dict,收到{type(data['config']).__name__}拒绝静默变空")
+        if 'metadata' in data and not isinstance(data['metadata'], dict):
+            raise ValueError(
+                f"ModeContext metadata 须 dict,收到{type(data['metadata']).__name__}")
         mode = TradingMode(data['mode'])
-        _cfg = _copy.deepcopy(data.get('config', {})) if isinstance(data.get('config', {}), dict) else {}
+        _cfg = _copy.deepcopy(data.get('config', {}))
         _validate_mode_config(_cfg)
         data = {**data, 'config': _cfg}
         context = cls(

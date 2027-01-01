@@ -80,6 +80,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
         # 初始化风险跟踪变量
         self.current_risk_exposure = 0
+        self.current_equity = None
         self.positions = {}  # 跟踪所有持仓
         self.peak_equity = 0
         self.current_drawdown = 0
@@ -140,6 +141,14 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
         self._param_errors.pop(key, None)
         self._refresh_param_error()
 
+    @staticmethod
+    def _valid_account_id(account_id) -> bool:
+        if isinstance(account_id, bool):
+            return False
+        if isinstance(account_id, int):
+            return True
+        return isinstance(account_id, str) and bool(account_id.strip())
+
     def update_portfolio_state(self, equity=None, positions=None,
                                risk_budget_used=None, peak_equity=None, account_id=None):
         """更新风险跟踪状态 (批次7: 此前状态字段初始化后从不更新,
@@ -151,6 +160,9 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
         敞口 = |持仓市值| 合计 / equity (equity 缺失时用市值合计
         作分母下限, 敞口=1 保守)。返回状态快照。"""
         import math as _m
+        if account_id is not None and not self._valid_account_id(account_id):
+            # 空/空白/bool身份不得当新账户重置峰值洗回撤;无任何副作用
+            return {'peak_equity':self.peak_equity,'current_drawdown':self.current_drawdown,'current_risk_exposure':self.current_risk_exposure,'position_count':self.position_count,'risk_budget_used':self.risk_budget_used,'error':'invalid_account_id'}
         if getattr(self,'_disposed',False):
             return {'peak_equity':self.peak_equity,'current_drawdown':self.current_drawdown,'current_risk_exposure':self.current_risk_exposure,'position_count':self.position_count,'risk_budget_used':self.risk_budget_used,'error':'disposed'}
         if account_id is None:
@@ -162,9 +174,9 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 if _mm.isfinite(float(equity)) and float(equity)>0 and self.peak_equity>0 and float(equity) < self.peak_equity*0.5:
                     self._peak_identity_unverified=True
         if account_id is not None:
-            _aid=str(account_id)
+            _aid=str(account_id).strip()
             if getattr(self,'_account_id',None) != _aid and (getattr(self,'_account_id',None) is not None or getattr(self,'_state_fed',False) or self.peak_equity>0 or self.positions):
-                self.peak_equity=0; self.current_drawdown=0; self.risk_budget_used=0
+                self.peak_equity=0; self.current_drawdown=0; self.risk_budget_used=0; self.current_equity=None
                 self.positions={}; self.position_count=0; self.current_risk_exposure=0; self._state_unknown=False; self._state_fed=False; self._peak_identity_unverified=False
             self._account_id=_aid
         def _fin(v):
@@ -185,20 +197,32 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             _bad = True
         if equity is not None and equity > 0:
             equity = float(equity)
+            self.current_equity = equity
             self.peak_equity = max(self.peak_equity, equity)
             self.current_drawdown = (
                 (self.peak_equity - equity) / self.peak_equity
                 if self.peak_equity > 0 else 0.0)
         if positions is not None:
-            if isinstance(positions, dict):
-                items = list(positions.items())
-            else:
-                items = [(str(p.get('stock_code') or p.get('symbol') or i), p)
-                         for i, p in enumerate(positions)]
+            _POS_CAP = 10000
+            if isinstance(positions, (str, bytes)):
+                self._state_unknown = True; _bad = True; positions = {}
+            def _iter_items(_pos=positions):
+                if isinstance(_pos, dict):
+                    yield from _pos.items()
+                else:
+                    for _i, _p in enumerate(_pos):
+                        yield (str(_p.get('stock_code') or _p.get('symbol') or _i)
+                               if isinstance(_p, dict) else str(_i)), _p
+            items = _iter_items()
             self.positions = {}
             total_mv = 0.0
             _eff_acct = str(account_id) if account_id is not None else getattr(self, '_account_id', None)
+            _pos_seen = 0
             for code, pos in items:
+                _pos_seen += 1
+                if _pos_seen > _POS_CAP:
+                    self._state_unknown = True; _bad = True
+                    break  # 流式硬上限:超限状态未知,不全量物化/不冒充完整敞口
                 # 账户+身份核验:他户持仓不计入本户敞口,身份列冲突不取首列
                 _pos_dict = pos if isinstance(pos, dict) else None
                 if _pos_dict is not None:
@@ -311,6 +335,10 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             self.last_position_size_error='disposed'; return 0
         try:
             if position_info:
+                if 'account_id' in position_info and position_info.get('account_id') is not None \
+                        and not self._valid_account_id(position_info.get('account_id')):
+                    self.last_position_size_error = 'invalid_account_id'
+                    return 0  # 空身份不重置回撤预算、不给仓位
                 self.update_portfolio_state(
                     equity=(position_info.get('equity') if position_info.get('equity') is not None else position_info.get('total_assets')),
                     positions=position_info.get('positions'),
@@ -349,8 +377,26 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             if isinstance(_rpt0, bool) or not isinstance(_rpt0, (int, float)) \
                     or not _m0.isfinite(_rpt0) or not (0 < _rpt0 <= 1):
                 return 0
-            # 1. 计算基础风险金额
-            risk_amount = available_cash * _rpt0
+            # 1. 计算基础风险金额:现金与权益预算取较小值,现金>>权益
+            # 不得按现金突破权益上限;权益缺失降级披露(旧契约按现金)
+            _equity = getattr(self, 'current_equity', None)
+            if position_info and (position_info.get('equity') is not None
+                                  or position_info.get('total_assets') is not None):
+                _eq_raw = position_info.get('equity') if position_info.get('equity') is not None else position_info.get('total_assets')
+                if isinstance(_eq_raw, bool) or not isinstance(_eq_raw, (int, float)) \
+                        or not _mf.isfinite(float(_eq_raw)) or float(_eq_raw) <= 0:
+                    self.last_position_size_error = 'equity非法拒绝给仓位'
+                    self.last_position_size_degraded = 'equity_invalid'
+                    return 0
+                _equity = float(_eq_raw)
+            if _equity is not None and (isinstance(_equity, bool)
+                    or not isinstance(_equity, (int, float))
+                    or not _mf.isfinite(float(_equity)) or float(_equity) <= 0):
+                self.last_position_size_error = 'equity状态非法拒绝给仓位'
+                self.last_position_size_degraded = 'equity_invalid'
+                return 0
+            _budget = min(float(available_cash), float(_equity)) if _equity is not None else float(available_cash)
+            risk_amount = _budget * _rpt0
 
             # 2. 计算基础头寸大小（保留精度到最后一步再取整）
             position_scale = self._calculate_position_scale()
@@ -365,7 +411,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             if isinstance(_rpt,bool) or not isinstance(_rpt,(int,float)) or not _m.isfinite(_rpt) or not (0 < _rpt <= 1):
                 return 0
             float_size = min(float_size,
-                             available_cash * _max_pos / current_price)
+                             _budget * _max_pos / current_price)
 
             # 3. 获取最小交易单位（支持不同市场：A股100、科创板200、美股1等）
             # 负/分数单位会向上取整突破现金上限或返回 float 股数,非法返0
@@ -377,7 +423,10 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             # 4. 按最小交易单位取整，不足1手则不交易
             if float_size < min_trade_unit:
                 return 0
-            self.last_position_size_degraded = None if getattr(self,'_state_fed',False) else 'portfolio_state_unfed'
+            self.last_position_size_degraded = (
+                None if (getattr(self,'_state_fed',False) and _equity is not None)
+                else 'portfolio_state_unfed' if not getattr(self,'_state_fed',False)
+                else 'equity_missing_cash_only')
             return int(float_size // min_trade_unit) * min_trade_unit
 
         except Exception as e:
@@ -546,6 +595,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
     def close(self) -> None:
         """R237 HVD-237-B-002: close - 业务事件 unsubscribe (R128-P1-3 AccountSwitchedEvent 链)"""
+        self._disposed = True  # 直调close同样终态,仓位计算不得复活
         try:
             # R128-P1-3 引用链: AccountSwitchedEvent 0 unsubscribe 修复
             if hasattr(self, '_indicator_service'):
@@ -565,6 +615,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-002: cleanup - 参数引用置 None"""
+        self._disposed = True  # 直调cleanup同样终态
         try:
             # 释放参数 (用 set_param 设置的 _key)
             for key in (

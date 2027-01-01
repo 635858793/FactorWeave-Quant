@@ -225,9 +225,16 @@ class ConfigurablePlugin(ABC):
             logger.info(f"[{level.upper()}] {message}")
 
 def create_config_file_path(plugin_name: str) -> str:
-    """创建配置文件路径"""
-    config_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'config', 'sentiment_plugins')
-    return os.path.join(config_dir, f"{plugin_name}.json")
+    """创建配置文件路径(plugin_name白名单+realpath前缀校验,防路径穿越)"""
+    import re as _re
+    if not isinstance(plugin_name, str) or not _re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', plugin_name):
+        raise ValueError(f'非法plugin_name: {plugin_name!r}')
+    config_dir = os.path.realpath(os.path.join(
+        os.path.dirname(__file__), '..', '..', 'config', 'sentiment_plugins'))
+    path = os.path.realpath(os.path.join(config_dir, f"{os.path.basename(plugin_name)}.json"))
+    if os.path.commonpath([path, config_dir]) != config_dir:
+        raise ValueError(f'配置文件路径越界: {plugin_name!r}')
+    return path
 
 def validate_api_key(api_key: str, required_format: str = None) -> tuple[bool, str]:
     """验证API Key格式"""

@@ -12,6 +12,7 @@ from ..plugin_types import AssetType, DataType
 from .unified_data_manager import UnifiedDataManager
 from .stock_service import StockService
 from ..tet_data_pipeline import StandardQuery, StandardData
+from core.bool_parsing import strict_bool, receipt_ok
 
 
 class AssetService:
@@ -53,6 +54,11 @@ class AssetService:
 
         logger.info("AssetService初始化完成")
 
+    def _tet_enabled(self) -> bool:
+        """tet_enabled strict 解析:"false"字符串不得因真值冒充启用。"""
+        return strict_bool(getattr(
+            getattr(self, 'unified_data_manager', None), 'tet_enabled', False))
+
     def get_historical_data(self, symbol: str, asset_type: Union[AssetType, str],
                             start_date: str = None, end_date: str = None,
                             period: str = "D", provider: str = None, **kwargs) -> pd.DataFrame:
@@ -90,7 +96,7 @@ class AssetService:
             logger.info(f" AssetService获取历史数据: {symbol} ({asset_type.value})")
 
             # 优先使用TET管道
-            if self.unified_data_manager.tet_enabled:
+            if self._tet_enabled():
                 logger.info(f" AssetService使用TET模式: {symbol}")
                 result = self.unified_data_manager.get_asset_data(
                     symbol=symbol,
@@ -128,54 +134,70 @@ class AssetService:
             self.last_query_error = str(e)
             _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
+    _MARKET_ALIASES = {'上海': 'SH', '上交所': 'SH', 'SH': 'SH', 'SSE': 'SH',
+                       '深圳': 'SZ', '深交所': 'SZ', 'SZ': 'SZ', 'SZSE': 'SZ',
+                       '北京': 'BJ', '北交所': 'BJ', 'BJ': 'BJ', 'BSE': 'BJ'}
+
+    @classmethod
+    def _norm_market(cls, value):
+        if value is None:
+            return None
+        _v = str(value).strip()
+        if _v in ('', 'all', '全部', 'ALL'):
+            return None
+        return cls._MARKET_ALIASES.get(_v, cls._MARKET_ALIASES.get(_v.upper(), _v.upper()))
+
     def get_asset_list(self, asset_type: Union[AssetType, str],
                        market: str = None, **filters) -> List[Dict[str, Any]]:
-        """
-        获取资产列表（OpenBB风格API）
-
-        类似于：obb.equity.search()
-
-        Args:
-            asset_type: 资产类型（支持AssetType枚举或字符串）
-            market: 市场过滤
-            **filters: 其他过滤条件
-
-        Returns:
-            List[Dict]: 标准化的资产列表
-
-        Examples:
-            # 获取股票列表
-            stocks = asset_service.get_asset_list(AssetType.STOCK_A, market="上海")
-            # 或使用字符串形式
-            stocks = asset_service.get_asset_list("stock_a", market="上海")
-
-            # 获取加密货币列表
-            cryptos = asset_service.get_asset_list(AssetType.CRYPTO)
-        """
-        # 确保asset_type是AssetType枚举
+        """获取资产列表;未知filter报错,market/filters全路径统一过滤不静默忽略。"""
+        _supported = {'status', 'name_contains', 'symbol', 'asset_type', 'market'}
+        _unknown = set(filters) - _supported
+        if _unknown:
+            raise ValueError(f"get_asset_list未知filter拒绝静默忽略: {sorted(_unknown)}")
+        if 'market' in filters:
+            if market is not None and self._norm_market(filters['market']) != self._norm_market(market):
+                raise ValueError("get_asset_list market参数与filter冲突")
+            market = filters.pop('market')
         if isinstance(asset_type, str):
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
                 raise ValueError(f"无效的资产类型: {asset_type!r},拒绝改道 STOCK_A")
-        
+        if 'asset_type' in filters:
+            _fat = filters.pop('asset_type')
+            _fat = _fat.value if isinstance(_fat, AssetType) else str(_fat)
+            if _fat != asset_type.value:
+                raise ValueError("get_asset_list asset_type参数与filter冲突")
         try:
             logger.info(f"获取资产列表: {asset_type.value}")
-
-            # 优先使用TET模式
-            if self.unified_data_manager.tet_enabled:
-                return self.unified_data_manager.get_asset_list(asset_type, market)
-
-            # 降级到专用服务
-            if asset_type in self.asset_service_mapping:
-                service = self.asset_service_mapping[asset_type]
-                if hasattr(service, 'get_stock_list'):
-                    raw_data = service.get_stock_list()
-                    return self._standardize_asset_list(raw_data, asset_type)
-
-            # 最后降级
-            return self.unified_data_manager._legacy_get_asset_list(asset_type, market)
-
+            if self._tet_enabled():
+                raw = self.unified_data_manager.get_asset_list(asset_type, market)
+            elif asset_type in self.asset_service_mapping and hasattr(
+                    self.asset_service_mapping[asset_type], 'get_stock_list'):
+                raw = self.asset_service_mapping[asset_type].get_stock_list()
+            else:
+                raw = self.unified_data_manager._legacy_get_asset_list(asset_type, market)
+            rows = self._standardize_asset_list(raw, asset_type)
+            _want_market = self._norm_market(market)
+            from core.symbol_identity import parse_symbol, symbols_match
+            out = []
+            for row in rows:
+                if _want_market:
+                    _row_market = self._norm_market(row.get('market'))
+                    if not _row_market:
+                        _row_market = parse_symbol(row.get('symbol'))[0]
+                    if _row_market != _want_market:
+                        continue
+                if 'status' in filters and str(row.get('status')) != str(filters['status']):
+                    continue
+                if 'name_contains' in filters and str(filters['name_contains']) not in str(row.get('name') or ''):
+                    continue
+                if 'symbol' in filters and not symbols_match(row.get('symbol'), filters['symbol']):
+                    continue
+                out.append(row)
+            return out
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"获取资产列表失败 {asset_type}: {e}")
             self.last_query_error = str(e)
@@ -183,52 +205,105 @@ class AssetService:
 
     def get_real_time_data(self, symbols: List[str],
                            asset_type: AssetType) -> Dict[str, Any]:
-        """
-        获取实时数据（OpenBB风格API）
-
-        类似于：obb.equity.price.quote(["AAPL", "MSFT"])
-
-        Args:
-            symbols: 交易代码列表
-            asset_type: 资产类型
-
-        Returns:
-            Dict[str, Any]: 实时数据字典
-
-        Examples:
-            # 获取多只股票实时数据
-            quotes = asset_service.get_real_time_data(["000001", "000002"], AssetType.STOCK_A)
-        """
+        """实时行情:逐行身份互核+时间戳新鲜度;错symbol/陈旧/degraded行拒绝挂请求symbol。"""
+        result = {}
+        _status = {}
         try:
-            self.logger.info(f"获取实时数据: {symbols} ({asset_type.value})")
-
-            result = {}
-
+            logger.info(f"获取实时数据: {symbols} ({asset_type.value})")
             for symbol in symbols:
                 try:
-                    if self.unified_data_manager.tet_enabled:
-                        data = self.unified_data_manager.get_asset_data(
-                            symbol=symbol,
-                            asset_type=asset_type,
-                            data_type=DataType.REAL_TIME_QUOTE
-                        )
-                        if data is not None and not getattr(data,'empty',True):
-                            result[symbol] = data.iloc[-1].to_dict()
-                        else:
-                            result[symbol] = None
-                    else:
-                        result[symbol] = None
-
+                    if not self._tet_enabled():
+                        result[symbol] = None; _status[symbol] = 'unavailable_tet_disabled'
+                        continue
+                    data = self.unified_data_manager.get_asset_data(
+                        symbol=symbol, asset_type=asset_type,
+                        data_type=DataType.REAL_TIME_QUOTE)
+                    row, status = self._validate_quote(symbol, data)
+                    result[symbol] = row; _status[symbol] = status
                 except Exception as e:
-                    self.logger.warning(f"获取 {symbol} 实时数据失败: {e}")
-                    result[symbol] = None
-
+                    logger.warning(f"获取 {symbol} 实时数据失败: {e}")
+                    result[symbol] = None; _status[symbol] = f'error:{e}'
+            self.last_quote_status = _status
             return result
-
         except Exception as e:
-            self.logger.error(f"获取实时数据失败: {e}")
-            self.last_query_error=str(e)
+            logger.error(f"获取实时数据失败: {e}")
+            self.last_query_error = str(e)
+            self.last_quote_status = {s: f'error:{e}' for s in symbols}
             return {s: None for s in symbols}
+
+    @staticmethod
+    def _validate_quote(symbol, data):
+        """返回(row|None,status)。身份/新鲜度/degraded任一不过即拒绝。"""
+        from core.bool_parsing import strict_bool
+        from core.symbol_identity import symbols_match
+        if data is None:
+            return None, 'empty'
+        _attrs = getattr(data, 'attrs', {}) or {}
+        for _k in ('error',):
+            if _attrs.get(_k):
+                return None, f'error:{_attrs[_k]}'
+        for _k in ('degraded', 'partial', 'stale'):
+            if strict_bool(_attrs.get(_k)):
+                return None, _k
+        if str(_attrs.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale', 'error', 'failed'):
+            return None, str(_attrs['status']).lower()
+        if isinstance(data, dict):
+            rows = [data]
+        elif isinstance(data, (list, tuple)):
+            rows = [r for r in data if isinstance(r, dict)]
+            if len(rows) != len(data):
+                return None, 'invalid_rows'
+        elif hasattr(data, 'to_dict'):
+            if getattr(data, 'empty', True):
+                return None, 'empty'
+            rows = data.to_dict('records')
+        else:
+            return None, 'invalid_type'
+        if not rows:
+            return None, 'empty'
+        # 身份全列逐行互核;无身份列=未知标的拒绝
+        _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                    if any(c in r for r in rows)]
+        if not _id_cols:
+            return None, 'identity_unknown'
+        for r in rows:
+            for c in _id_cols:
+                if c not in r or not symbols_match(r[c], symbol):
+                    return None, 'identity_mismatch'
+            for _k in ('degraded', 'partial', 'stale'):
+                if strict_bool(r.get(_k)):
+                    return None, _k
+            if str(r.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale'):
+                return None, str(r['status']).lower()
+        # 时间戳:须可解析,取最新行(不盲取末行);重复最新时刻冲突拒绝;未来/陈旧拒绝
+        _ts_col = next((c for c in ('timestamp', 'datetime', 'time', 'date', 'trade_date')
+                        if any(c in r for r in rows)), None)
+        if _ts_col is None:
+            return None, 'timestamp_unknown'
+        import pandas as _pd
+        _parsed = []
+        for r in rows:
+            try:
+                _t = _pd.to_datetime(r.get(_ts_col), errors='raise')
+            except Exception:
+                return None, 'timestamp_invalid'
+            if _t is None or _pd.isna(_t):
+                return None, 'timestamp_invalid'
+            _parsed.append(_pd.Timestamp(_t))
+        _latest = max(_parsed)
+        _winners = [r for r, t in zip(rows, _parsed) if t == _latest]
+        if len(_winners) > 1 and any(w != _winners[0] for w in _winners[1:]):
+            return None, 'duplicate_timestamp_conflict'
+        _now = _pd.Timestamp.now(tz=_latest.tz) if _latest.tz is not None else _pd.Timestamp.now()
+        _age = (_now - _latest).total_seconds()
+        if _age < -300:
+            return None, 'future_quote'
+        if _age > 15 * 60:
+            return None, 'stale'
+        row = dict(_winners[0])
+        row['_quote_status'] = 'fresh'
+        row['_quote_age_seconds'] = _age
+        return row, 'fresh'
 
     def get_market_list(self, asset_type: AssetType = None) -> List[Dict[str, Any]]:
         """
@@ -241,7 +316,7 @@ class AssetService:
             List[Dict]: 市场信息列表
         """
         try:
-            if self.unified_data_manager.tet_enabled and self.unified_data_manager.tet_pipeline:
+            if self._tet_enabled() and self.unified_data_manager.tet_pipeline:
                 # 通过TET管道获取市场列表
                 markets = []
 
@@ -294,8 +369,12 @@ class AssetService:
             # 处理不同格式的原始数据
             if isinstance(raw_data, pd.DataFrame):
                 for row_dict in raw_data.to_dict('records'):
+                    _ids = [row_dict[c] for c in ('symbol','code','stock_code','ts_code','ticker') if row_dict.get(c) not in (None,'')]
+                    from core.symbol_identity import identity_conflict as _ic
+                    if _ids and _ic(_ids):
+                        continue  # 身份别名冲突行丢弃不串号
                     standardized.append({
-                        'symbol': row_dict.get('symbol', row_dict.get('code', '')),
+                        'symbol': _ids[0] if _ids else '',
                         'name': row_dict.get('name', row_dict.get('名称', '')),
                         'asset_type': asset_type.value,
                         'market': row_dict.get('market', row_dict.get('市场', '')),
@@ -304,8 +383,12 @@ class AssetService:
             elif isinstance(raw_data, list):
                 for item in raw_data:
                     if isinstance(item, dict):
+                        _ids = [item[c] for c in ('symbol','code','stock_code','ts_code','ticker') if item.get(c) not in (None,'')]
+                        from core.symbol_identity import identity_conflict as _ic
+                        if _ids and _ic(_ids):
+                            continue
                         standardized.append({
-                            'symbol': item.get('symbol', item.get('code', '')),
+                            'symbol': _ids[0] if _ids else '',
                             'name': item.get('name', item.get('名称', '')),
                             'asset_type': asset_type.value,
                             'market': item.get('market', item.get('市场', '')),
@@ -369,7 +452,7 @@ class AssetService:
             List[AssetType]: 支持的资产类型
         """
         try:
-            if self.unified_data_manager.tet_enabled and self.unified_data_manager.tet_pipeline:
+            if self._tet_enabled() and self.unified_data_manager.tet_pipeline:
                 # 通过TET管道查询所有支持的资产类型
                 router = self.unified_data_manager.tet_pipeline.router
                 supported_types = set()
@@ -405,7 +488,7 @@ class AssetService:
         try:
             providers = []
 
-            if self.unified_data_manager.tet_enabled and self.unified_data_manager.tet_pipeline:
+            if self._tet_enabled() and self.unified_data_manager.tet_pipeline:
                 router = self.unified_data_manager.tet_pipeline.router
 
                 for source_id in router.data_sources:
@@ -424,7 +507,7 @@ class AssetService:
                                 'description': getattr(source.plugin, 'description', ''),
                                 'supported_asset_types': [t.value for t in source.plugin.get_supported_asset_types()],
                                 'supported_data_types': [t.value for t in source.plugin.get_supported_data_types()],
-                                'status': 'active' if source.is_connected() else 'inactive'
+                                'status': 'active' if strict_bool(source.is_connected()) else 'inactive'
                             }
 
                             providers.append(provider_info)
@@ -435,7 +518,7 @@ class AssetService:
             return providers
 
         except Exception as e:
-            self.logger.error(f"获取提供商信息失败: {e}")
+            logger.error(f"获取提供商信息失败: {e}")
             return []
 
     def health_check(self) -> Dict[str, Any]:
@@ -451,7 +534,7 @@ class AssetService:
             status = {
                 'service_name': 'AssetService',
                 'status': 'healthy',
-                'tet_enabled': self.unified_data_manager.tet_enabled,
+                'tet_enabled': self._tet_enabled(),
                 'supported_asset_types': [t.value for t in self.get_supported_asset_types()],
                 'provider_count': 0,
                 'issues': []
@@ -459,7 +542,7 @@ class AssetService:
 
             try:
                 # 检查TET管道状态
-                if not self.unified_data_manager.tet_enabled:
+                if not self._tet_enabled():
                     status['issues'].append('TET数据管道未启用')
                     status['status'] = 'degraded'
 
@@ -481,14 +564,21 @@ class AssetService:
                     status['issues'].append('统一数据管理器不可用')
                     status['status'] = 'error'
 
-                # 检查各个子服务状态
+                # 检查各个子服务状态(单个子服务抛错只降级该项,不吞全表)
+                def _health_of(_svc, _missing):
+                    if not _svc:
+                        return _missing
+                    try:
+                        return _svc.health_check()
+                    except Exception as _e:
+                        return {'status': 'error', 'error': str(_e)}
                 service_states = {
-                    'unified_data_manager': self.unified_data_manager.health_check() if self.unified_data_manager else {'status': 'not_configured'},
-                    'stock_service': self.stock_service.health_check() if self.stock_service else False,
-                    'crypto_service': self.crypto_service.health_check() if getattr(self,'crypto_service',None) else {'status':'not_configured'},
-                    'forex_service': self.forex_service.health_check() if getattr(self,'forex_service',None) else {'status':'not_configured'},
-                    'fund_service': self.fund_service.health_check() if getattr(self,'fund_service',None) else {'status':'not_configured'},
-                    'futures_service': self.futures_service.health_check() if getattr(self,'futures_service',None) else {'status':'not_configured'}
+                    'unified_data_manager': _health_of(self.unified_data_manager, {'status': 'not_configured'}),
+                    'stock_service': _health_of(self.stock_service, False),
+                    'crypto_service': _health_of(getattr(self, 'crypto_service', None), {'status': 'not_configured'}),
+                    'forex_service': _health_of(getattr(self, 'forex_service', None), {'status': 'not_configured'}),
+                    'fund_service': _health_of(getattr(self, 'fund_service', None), {'status': 'not_configured'}),
+                    'futures_service': _health_of(getattr(self, 'futures_service', None), {'status': 'not_configured'})
                 }
 
                 # 子服务状态全量披露进返回体:not_configured 不得藏在 healthy 后面
@@ -501,15 +591,36 @@ class AssetService:
                         f"子服务未配置: {', '.join(status['not_configured'])}")
                     if status.get('status') == 'healthy':
                         status['status'] = 'degraded'
+                def _state_ok(_state):
+                    """子服务健康回执标记互核:status healthy/ok 也须
+                    degraded/partial/error/errors/success/ok/issues 全部
+                    一致无异常,任一降级/失败标记一律不健康。"""
+                    if isinstance(_state, dict):
+                        _st = str(_state.get('status') or '').strip().lower()
+                        if _st not in ('healthy', 'ok', 'not_configured'):
+                            return False
+                        if _state.get('issues'):
+                            return False
+                        _probe = dict(_state)
+                        _probe['status'] = 'healthy'  # not_configured已单独披露降级
+                        return receipt_ok(_probe)
+                    return strict_bool(_state)
+
                 all_healthy = True
                 for service_name, state in service_states.items():
-                    _ok = state.get('status') in ('healthy', 'ok', 'not_configured') if isinstance(state, dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(state)
-                    if not _ok:
+                    if not _state_ok(state):
                         logger.warning(f"服务 {service_name} 状态异常: {state}")
                         all_healthy = False
-                        status['issues'].append(f'{service_name}状态异常')
+                        if isinstance(state, dict):
+                            _detail = (f"status={state.get('status')!r} "
+                                       f"degraded={state.get('degraded')!r} "
+                                       f"error={state.get('error')!r} "
+                                       f"success={state.get('success')!r}")
+                        else:
+                            _detail = repr(state)
+                        status['issues'].append(f'{service_name}状态异常: {_detail}')
 
-                if all_healthy:
+                if all_healthy and status.get('status') == 'healthy':
                     logger.info("所有资产服务健康状态正常")
                 else:
                     logger.warning("部分资产服务状态异常")

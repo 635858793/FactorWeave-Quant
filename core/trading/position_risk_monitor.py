@@ -63,21 +63,28 @@ class PositionRiskMonitor:
 
     # 降级披露按线程隔离:多标的并发不串号(共享字段曾把B的invalid_price
     # 贴到A的有效止损上);组件自身last_*共享,计算段另用_calc_lock串行
+    def _tls_obj(self):
+        _tls = self.__dict__.get('_tls')
+        if _tls is None:
+            _tls = threading.local()
+            self.__dict__['_tls'] = _tls
+        return _tls
+
     @property
     def last_degraded(self):
-        return getattr(self._tls, 'last_degraded', None)
+        return getattr(self._tls_obj(), 'last_degraded', None)
 
     @last_degraded.setter
     def last_degraded(self, value):
-        self._tls.last_degraded = value
+        self._tls_obj().last_degraded = value
 
     @property
     def last_components(self):
-        return getattr(self._tls, 'last_components', [])
+        return getattr(self._tls_obj(), 'last_components', [])
 
     @last_components.setter
     def last_components(self, value):
-        self._tls.last_components = value
+        self._tls_obj().last_components = value
 
     def _init_components(self):
         """懒初始化量化组件 (延迟 import 防循环依赖; 单个失败不影响整体)"""
@@ -145,7 +152,7 @@ class PositionRiskMonitor:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if self._kdata_usable(kdata, stock_code):
+            if self._kdata_usable(kdata, stock_code, current_price):
                 try:
                     with self._calc_lock:
                         stop = self._stop_loss.calculate_stop_price(kdata, current_price, pos_info)
@@ -195,7 +202,7 @@ class PositionRiskMonitor:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if self._kdata_usable(kdata, stock_code):
+            if self._kdata_usable(kdata, stock_code, current_price):
                 try:
                     _tp_info = dict(position_info or {})
                     if 'position' in _tp_info and _tp_info['position'] != position:
@@ -242,8 +249,16 @@ class PositionRiskMonitor:
                 position_info or {})
             if isinstance(_n, bool) or not isinstance(_n, (int, float)) or not math.isfinite(_n) or _n < 0:
                 self.last_sizing_error = 'invalid_result'; return 0
+            _qty = int(_n)
+            _max_qty = available_cash / current_price
+            if _qty > _max_qty:
+                # 超可用现金上限不静默钳制:返0+披露,调用方不得按建议下单
+                self.last_sizing_error = (
+                    f'sizing_exceeds_available_cash:{_qty}>{_max_qty}')
+                logger.warning(self.last_sizing_error)
+                return 0
             self.last_sizing_error = None
-            return int(_n)
+            return _qty
         except Exception as e:
             logger.warning(f"资金管理计算异常, 返回 0: {e}")
             self.last_sizing_error = str(e)
@@ -283,7 +298,7 @@ class PositionRiskMonitor:
             return {'long': None, 'short': None, 'net': None,
                     'assessed': False, 'error': str(e)}
 
-    def _kdata_usable(self, kdata, stock_code=None) -> bool:
+    def _kdata_usable(self, kdata, stock_code=None, current_price=None) -> bool:
         """自适应组件可用门: 根数>=21 且末根10日内, 陈旧/不足降级固定比例。
         无日期列无法验新鲜度同样降级, 不以陈旧K线冒充自适应。"""
         try:
@@ -296,27 +311,114 @@ class PositionRiskMonitor:
                 return False
             if kdata is None or len(kdata) < 21:
                 return False
-            if 'date' in kdata.columns:
-                dates = pd.to_datetime(kdata['date'], errors='coerce')
-            elif 'datetime' in kdata.columns:
-                dates = pd.to_datetime(kdata['datetime'], errors='coerce')
-            elif isinstance(kdata.index, pd.DatetimeIndex):
-                dates = pd.Series(kdata.index)
-            else:
+            _attrs = getattr(kdata, 'attrs', None) or {}
+            if isinstance(_attrs, dict):
+                for _k in ('degraded', 'partial', 'error', 'failed'):
+                    _v = _attrs.get(_k)
+                    if _v is True or (isinstance(_v, str) and _v.strip()
+                                      and _v.strip().lower() not in ('false','0','none','null','no')):
+                        try: self.last_degraded = f'kdata_attrs_{_k}:{_v}'
+                        except Exception: pass
+                        return False
+                if _attrs.get('assessed') is False:
+                    try: self.last_degraded = 'kdata_attrs_assessed_false'
+                    except Exception: pass
+                    return False
+                _acov = _attrs.get('coverage', _attrs.get('returns_coverage'))
+                if _acov is not None and isinstance(_acov, (int, float)) \
+                        and not isinstance(_acov, bool) and float(_acov) < 0.9:
+                    try: self.last_degraded = f'kdata_attrs_coverage:{_acov}'
+                    except Exception: pass
+                    return False
+            # 多时间轴逐行互核:只看首轴会让陈旧/冲突的其它轴被掩盖,
+            # 任一轴坏/冲突即降级(不可用),不借错位K线算止损
+            _axes = {}
+            for _tc in ('date', 'datetime', 'trade_date', 'timestamp', 'time'):
+                if _tc in kdata.columns:
+                    _col = kdata[_tc]
+                    if pd.api.types.is_numeric_dtype(_col) \
+                            and not pd.api.types.is_bool_dtype(_col):
+                        _txt = _col.map(
+                            lambda _v: str(int(_v)) if pd.notna(_v)
+                            and float(_v) == int(float(_v)) else str(_v))
+                        _axes[_tc] = pd.Series(pd.to_datetime(
+                            _txt, format='%Y%m%d', errors='coerce'))
+                    else:
+                        _axes[_tc] = pd.Series(
+                            pd.to_datetime(_col, errors='coerce').values)
+            if isinstance(kdata.index, pd.DatetimeIndex):
+                _axes['index'] = pd.Series(kdata.index)
+            if not _axes:
                 return False
+            _ref = None
+            for _an, _ax in _axes.items():
+                if _ax.isna().any() or _ax.duplicated().any() \
+                        or not _ax.is_monotonic_increasing:
+                    try: self.last_degraded = f'kdata_time_axis_invalid:{_an}'
+                    except Exception: pass
+                    return False
+                _raw_ax = pd.DatetimeIndex(_ax)
+                _norm = (_raw_ax.tz_convert('UTC').tz_localize(None)
+                         if _raw_ax.tz is not None else _raw_ax)
+                if _ref is None:
+                    _ref = _norm
+                    _ref_raw = _raw_ax
+                elif (_ref_raw.normalize().tz_localize(None).values
+                        if _ref_raw.tz is not None else _ref_raw.normalize().values).__ne__(
+                        _raw_ax.normalize().tz_localize(None).values
+                        if _raw_ax.tz is not None else _raw_ax.normalize().values).any() \
+                        or (not bool((_ref_raw == _ref_raw.normalize()).all())
+                            and not bool((_raw_ax == _raw_ax.normalize()).all())
+                            and bool((abs(((_ref - _norm).total_seconds()
+                                            if (_ref_raw.tz is None) == (_raw_ax.tz is None)
+                                            else (_ref_raw.tz_convert('UTC').tz_localize(None)
+                                                  - _raw_ax.tz_convert('UTC').tz_localize(None)).total_seconds()
+                                            if _ref_raw.tz is not None and _raw_ax.tz is not None
+                                            else (_ref_raw.tz_localize(_raw_ax.tz).tz_convert('UTC').tz_localize(None) - _norm).total_seconds()
+                                            if _ref_raw.tz is None
+                                            else (_ref - _raw_ax.tz_localize(_ref_raw.tz).tz_convert('UTC').tz_localize(None)).total_seconds())) > 1).any())):
+                    try: self.last_degraded = f'kdata_time_axis_conflict:{_an}'
+                    except Exception: pass
+                    return False
+            dates = next(iter(_axes.values()))
             _id_seen=set()
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if _idc in kdata.columns:
-                    _vals=[str(v).strip().upper() for v in kdata[_idc] if str(v).strip() and str(v).strip().lower()!='nan']
+                    _raw_id=list(kdata[_idc])
+                    if any(not isinstance(v, str) or not v.strip()
+                           or v.strip().lower() in ('nan','none','<na>','true','false')
+                           for v in _raw_id):
+                        try: self.last_degraded = 'kdata_identity_type_invalid'
+                        except Exception: pass
+                        return False
+                    _vals=[v.strip().upper() for v in _raw_id]
                     if len(_vals)!=len(kdata) or len(set(_vals))!=1:
                         return False
                     _id_seen |= set(_vals)
-            if len({v.split('.')[0] for v in _id_seen})>1 or len({v.split('.',1)[1] for v in _id_seen if '.' in v})>1:
-                return False  # 多身份列冲突(裸码/后缀)不冒充单股
-            if True:
-                _sc=str(stock_code).strip().upper()
-                # ts_code全称与裸code须同标的:任一身份与请求同名或同裸码且后缀不冲突
-                if not _id_seen or any(_v.split('.')[0]!=_sc.split('.')[0] or ('.' in _v and '.' in _sc and _v!=_sc) for _v in _id_seen):
+            if not _id_seen:
+                return False
+            # 身份互核:6位A股裸码按代码段推断市场(000001=深市),
+            # 数据/请求任一侧后缀与推断市场不一致即借错市场K线,拒绝。
+            from core.symbol_identity import a_share_market_code as _amc, parse_symbol as _ps
+            def _effective(_raw):
+                _mkt, _code = _ps(_raw)
+                if not _code or _mkt == 'CONFLICT':
+                    return None
+                if len(_code) == 6 and _code.isdigit():
+                    _inferred = _amc(_code)[0]
+                    if _inferred is not None:
+                        if _mkt is not None and _mkt != _inferred:
+                            return None  # 后缀与代码段市场冲突(如000001.SH冒充深市)
+                        _mkt = _inferred
+                return (_mkt, _code)
+            _req = _effective(str(stock_code).strip().upper())
+            if _req is None:
+                return False
+            for _v in _id_seen:
+                _got = _effective(_v)
+                if _got is None or _got[1] != _req[1]:
+                    return False
+                if _got[0] is not None and _req[0] is not None and _got[0] != _req[0]:
                     return False
             _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
             if len(_ohlc)<4:
@@ -337,11 +439,55 @@ class PositionRiskMonitor:
                 return False
             if not dates.dropna().is_monotonic_increasing:
                 return False
+            # 成交量检查:缺失披露降级仍可用ATR;坏量/末根零量/过半零量
+            # (停牌陈旧价)不可用降级固定比例
+            if 'volume' in kdata.columns:
+                _vol_raw = kdata['volume']
+                if _vol_raw.dtype == bool or (_vol_raw.dtype == object and _vol_raw.map(lambda v: isinstance(v, bool)).any()):
+                    try: self.last_degraded = 'kdata_volume_bool'
+                    except Exception: pass
+                    return False
+                _vol = pd.to_numeric(_vol_raw, errors='coerce')
+                if not bool((_vol.notna() & _np.isfinite(_vol) & (_vol >= 0)).all()):
+                    try: self.last_degraded = 'kdata_volume_invalid'
+                    except Exception: pass
+                    return False
+                if float(_vol.iloc[-1]) <= 0 or float((_vol <= 0).mean()) > 0.5:
+                    try: self.last_degraded = 'kdata_volume_zero_suspended'
+                    except Exception: pass
+                    return False
+            else:
+                try:
+                    if not getattr(self, 'last_degraded', None):
+                        self.last_degraded = 'kdata_volume_missing'
+                except Exception:
+                    pass
+            # 现价与K线末收脱节披露降级:偏离>25%不用陈旧/错票K线算自适应
+            if current_price is not None:
+                if isinstance(current_price, bool) or not isinstance(current_price, (int, float)) \
+                        or not math.isfinite(float(current_price)) or float(current_price) <= 0:
+                    try: self.last_degraded = 'current_price_invalid'
+                    except Exception: pass
+                    return False
+                _last_close = float(_num['close'].iloc[-1])
+                if abs(float(current_price) / _last_close - 1.0) > 0.25:
+                    try: self.last_degraded = 'kdata_price_dislocated'
+                    except Exception: pass
+                    return False
             last = pd.Timestamp(dates.iloc[-1])
-            if pd.isna(last) or dates.max()>pd.Timestamp.now()+pd.Timedelta(hours=1):
+            if pd.isna(last):
                 return False
-            stale = (pd.Timestamp.now().normalize() - last.normalize()).days
-            return 0 <= stale <= 10
+            _now = pd.Timestamp.now(tz=last.tz) if last.tz is not None else pd.Timestamp.now()
+            if last > _now + pd.Timedelta(hours=1):
+                try: self.last_degraded = 'kdata_future'
+                except Exception: pass
+                return False
+            stale = (_now.normalize() - last.normalize()).days
+            if not (0 <= stale <= 10):
+                try: self.last_degraded = 'kdata_stale'
+                except Exception: pass
+                return False
+            return True
         except Exception:
             return False
 

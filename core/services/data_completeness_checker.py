@@ -39,6 +39,9 @@ class CompletenessCheckResult:
     # coverage != full 且无缺失时 status='unknown', 不冒充 complete。
     calendar_coverage: str = 'approx'
     unknown_dates: Set[datetime] = None
+    holidays_applied: bool = False  # skip_holidays真应用(参考bar)才True
+    degraded: bool = False
+    evaluated: bool = True
 
 
 @dataclass
@@ -85,8 +88,11 @@ class DataCompletenessChecker:
         Returns:
             CompletenessCheckResult with detailed information about data completeness
         """
+        if not isinstance(skip_weekends, bool) or not isinstance(skip_holidays, bool):
+            raise ValueError("skip_weekends/skip_holidays须为bool")
+        if start_date > end_date:
+            raise ValueError("完整性检查start_date>end_date")
         try:
-            # Get existing data dates
             existing_dates = await self._get_existing_data_dates(symbol, start_date, end_date)
 
             # Generate expected trading dates (真实参考 bar 优先)
@@ -97,7 +103,8 @@ class DataCompletenessChecker:
             missing_dates = expected_dates - existing_dates
             completeness_percentage = ((len(expected_dates) - len(missing_dates)) / len(expected_dates) * 100 if expected_dates and calendar_coverage=='full' and not unknown_dates else None)
 
-            # Determine status
+            _holidays_applied = (not skip_holidays) or calendar_source == 'reference_bars'
+            _degraded = bool(skip_holidays and not _holidays_applied)
             if not expected_dates:
                 status = 'unknown'
             elif len(missing_dates) == 0:
@@ -123,7 +130,10 @@ class DataCompletenessChecker:
                 expected_count=len(expected_dates),
                 calendar_source=calendar_source,
                 calendar_coverage=calendar_coverage,
-                unknown_dates=unknown_dates
+                unknown_dates=unknown_dates,
+                holidays_applied=_holidays_applied,
+                degraded=_degraded,
+                evaluated=bool(expected_dates) and calendar_coverage == 'full' and not unknown_dates and not _degraded
             )
 
             # Publish event
@@ -178,7 +188,8 @@ class DataCompletenessChecker:
                 return_results[symbol] = CompletenessCheckResult(
                     symbol=symbol, start_date=start_date, end_date=end_date,
                     missing_dates=set(), completeness_percentage=None,
-                    status='error', expected_count=0, unknown_dates=set())
+                    status='error', expected_count=0, unknown_dates=set(),
+                    holidays_applied=False, degraded=True, evaluated=False)
                 continue
             return_results[symbol] = result
 
@@ -258,6 +269,11 @@ class DataCompletenessChecker:
         Returns:
             Dictionary with detailed missing data information
         """
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError(f"threshold须为[0,1]有限数: {threshold!r}")
+        import math as _m
+        if not _m.isfinite(float(threshold)) or not (0 <= float(threshold) <= 1):
+            raise ValueError(f"threshold须为[0,1]有限数: {threshold!r}")
         completeness_results = await self.check_multiple_stocks_completeness(
             symbols, start_date, end_date, skip_holidays=True
         )
@@ -282,6 +298,9 @@ class DataCompletenessChecker:
                     'status': result.status,
                     'unknown_count': len(result.unknown_dates or set()),
                     'calendar_coverage': result.calendar_coverage,
+                    'holidays_applied': getattr(result, 'holidays_applied', False),
+                    'degraded': getattr(result, 'degraded', False),
+                    'evaluated': getattr(result, 'evaluated', result.status == 'complete'),
                 }
 
         return report

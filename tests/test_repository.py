@@ -540,7 +540,7 @@ class TestMarketRepository:
         result = market_repo.get_market_indices()
 
         assert len(result) == 2
-        assert result[0]['code'] == '000001'
+        assert result[0] == '000001'  # iter192: 按签名返list[str]
 
     def test_add_market_data_success(self, market_repo, sample_market_data):
         """测试成功添加市场数据"""

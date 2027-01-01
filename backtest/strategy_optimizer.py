@@ -104,8 +104,9 @@ class ParameterGrid:
     """参数网格生成器"""
     
     def __init__(self, param_grid: Dict[str, Any]):
-        if not isinstance(param_grid, dict):
-            raise ValueError(f'param_grid须dict: {type(param_grid).__name__}')
+        if not isinstance(param_grid, dict) or not param_grid:
+            # 空网格拒绝(iter190):{}生成[{}]假优化一组合
+            raise ValueError(f'param_grid须非空dict: {type(param_grid).__name__}')
         for _k, _v in param_grid.items():
             if not isinstance(_k, str) or not _k.strip():
                 raise ValueError(f'参数名须非空字符串: {_k!r}')
@@ -134,6 +135,10 @@ class ParameterGrid:
                                 pass
                         raise ValueError(
                             f'参数{_k}候选值类型非法: {type(_c).__name__}')
+            if isinstance(_v, range) and len(_v) == 0:
+                raise ValueError(f'参数{_k}候选为空,拒绝空网格')
+            if _cands is not None and len(_cands) == 0:
+                raise ValueError(f'参数{_k}候选为空,拒绝空网格')
             if isinstance(_v, dict):
                 _unknown = set(_v) - {'start', 'end', 'step', 'values'}
                 if _unknown:
@@ -142,6 +147,13 @@ class ParameterGrid:
                     raise ValueError(f'参数{_k} values与start/end并存拒绝吞值')
                 if ('start' in _v) != ('end' in _v):
                     raise ValueError(f'参数{_k} start/end须成对')
+                if 'values' not in _v and 'start' not in _v:
+                    # {}/{'step':5} 无候选来源,不得把dict本身当候选值
+                    raise ValueError(
+                        f'参数{_k} dict规格须含values或start/end: '
+                        f'{sorted(_v)}')
+                if 'values' in _v and 'step' in _v:
+                    raise ValueError(f'参数{_k} values与step并存拒绝吞值')
                 if 'start' in _v:
                     for _f in ('start', 'end', 'step'):
                         _fv = _v.get(_f, 1)
@@ -149,9 +161,13 @@ class ParameterGrid:
                             raise ValueError(f'参数{_k}.{_f}须整数: {_fv!r}')
                     if _v.get('step', 1) == 0:
                         raise ValueError(f'参数{_k}.step不能为0')
+                    if len(range(_v['start'], _v['end'], _v.get('step', 1))) == 0:
+                        raise ValueError(f'参数{_k}候选为空,拒绝空网格')
                 if 'values' in _v and not isinstance(
                         _v['values'], (list, tuple, range)):
                     raise ValueError(f'参数{_k}.values须list/tuple/range')
+                if 'values' in _v and len(_v['values']) == 0:
+                    raise ValueError(f'参数{_k}候选为空,拒绝空网格')
         import copy as _cp; self.param_grid = _cp.deepcopy(param_grid)
     
     def total_count(self, cap=100000):
@@ -165,6 +181,8 @@ class ParameterGrid:
                 n=len(range(v['start'],v['end'],step))
             elif isinstance(v,dict) and 'values' in v: n=len(v['values'])
             elif isinstance(v,(list,tuple)): n=len(v)
+            elif isinstance(v,dict):
+                raise ValueError(f'参数dict规格须含values或start/end: {sorted(v)}')
             else: n=1
             if n==0: return 0
             total*=n
@@ -225,6 +243,8 @@ class ParameterGrid:
                 return list(_r)
             elif 'values' in value:
                 import copy as _cp; return _cp.deepcopy(list(value['values']))
+            raise ValueError(
+                f'参数dict规格须含values或start/end: {sorted(value)}')
         import copy as _cp; return [_cp.deepcopy(value)]
 
 
@@ -388,10 +408,11 @@ class StrategyParameterOptimizer:
         
         for i, params in enumerate(param_combinations):
             try:
-                metrics, score = objective_function(params)
+                import copy as _cp_params
+                metrics, score = objective_function(_cp_params.deepcopy(params))
                 
                 result = OptimizationResult(
-                    parameters=params.copy(),
+                    parameters=_cp_params.deepcopy(params),
                     metrics=metrics,
                     score=score,
                     rank=i + 1
@@ -424,10 +445,11 @@ class StrategyParameterOptimizer:
         
         for i, params in enumerate(param_combinations):
             try:
-                metrics, score = objective_function(params)
+                import copy as _cp_params
+                metrics, score = objective_function(_cp_params.deepcopy(params))
                 
                 result = OptimizationResult(
-                    parameters=params.copy(),
+                    parameters=_cp_params.deepcopy(params),
                     metrics=metrics,
                     score=score,
                     rank=i + 1
@@ -530,21 +552,55 @@ class StrategyParameterOptimizer:
             import math as _m
             if any(isinstance(v, bool) or (isinstance(v, float) and not _m.isfinite(v)) for v in expanded):
                 raise ValueError(f"参数维度 {name} 含bool/NaN/Inf拒绝")
-            all_numeric = all(isinstance(v, (int, float)) for v in expanded)
-            if all_numeric and all(isinstance(v, int) for v in expanded):
+            # 离散候选集(list/tuple/values列表/标量)必须 ORDINAL values
+            # 规格:展开成连续/整数区间会选到网格外参数,冒充网格内选优。
+            # 只有 range/start-end 步长1 的真区间才用 DISCRETE bounds;
+            # 步长!=1 的 range 同样是候选集,走 ORDINAL。
+            _is_candidate = (
+                isinstance(values, (list, tuple))
+                or (isinstance(values, dict) and 'values' in values
+                    and isinstance(values['values'], (list, tuple)))
+                or not isinstance(values, (range, dict)))
+            _step = None
+            if isinstance(values, range):
+                _step = values.step
+            elif isinstance(values, dict) and 'values' in values \
+                    and isinstance(values['values'], range):
+                _step = values['values'].step
+            elif isinstance(values, dict) and {'start', 'end'} <= set(values):
+                _step = values.get('step', 1)
+            if _is_candidate or (_step is not None and _step != 1):
+                if not _is_candidate and _step != 1:
+                    # _expand 对超大 range 只返首尾,ORDINAL 会丢中间候选
+                    try:
+                        if isinstance(values, range):
+                            _full_len = len(values)
+                        elif isinstance(values.get('values'), range):
+                            _full_len = len(values['values'])
+                        else:
+                            _full_len = len(range(
+                                values['start'], values['end'], _step))
+                    except Exception:
+                        _full_len = None
+                    if _full_len is None or _full_len > 1000000 \
+                            or _full_len != len(expanded):
+                        raise ValueError(
+                            f"参数维度 {name} 步长网格过大,拒绝展开搜索空间")
+                import copy as _cp_spec
+                specs.append(ParameterSpec(
+                    name, OptParameterType.ORDINAL,
+                    values=_cp_spec.deepcopy(list(expanded))
+                ))
+            elif all(isinstance(v, int) for v in expanded):
                 specs.append(ParameterSpec(
                     name, OptParameterType.DISCRETE,
                     bounds=(int(min(expanded)), int(max(expanded)))
                 ))
-            elif all_numeric:  # float grid: int() bounds collapsed to (0,0)
-                specs.append(ParameterSpec(
-                    name, OptParameterType.CONTINUOUS,
-                    bounds=(float(min(expanded)), float(max(expanded)))
-                ))
             else:
+                import copy as _cp_spec
                 specs.append(ParameterSpec(
                     name, OptParameterType.ORDINAL,
-                    values=expanded
+                    values=_cp_spec.deepcopy(list(expanded))
                 ))
         return specs
 
@@ -561,8 +617,7 @@ class StrategyParameterOptimizer:
         run.total_iterations = config.max_iterations
         specs = self._param_grid_to_specs(param_grid)
         if not specs:
-            self.logger.warning("贝叶斯优化: 参数网格为空")
-            return []
+            raise ValueError('贝叶斯优化参数网格为空,拒绝[{}]假优化(iter190)')
 
         # scores are higher=better for every objective (drawdown=-abs(dd))
 
@@ -593,7 +648,7 @@ class StrategyParameterOptimizer:
             key = tuple(sorted((k,type(v).__name__,v) for k,v in trial.params.items()))
             metrics = metrics_map.get(key)
             results.append(OptimizationResult(
-                parameters=trial.params.copy(),
+                parameters=__import__('copy').deepcopy(trial.params),
                 metrics=metrics,
                 score=trial.score,
                 rank=i + 1,
@@ -937,7 +992,7 @@ class StrategyParameterOptimizer:
                 train_end=train_data_index[-1],
                 test_start=test_tail_index[0],
                 test_end=test_tail_index[-1],
-                best_params=best_params.copy(),
+                best_params=__import__('copy').deepcopy(best_params),
                 train_metrics=train_run.best_result.metrics,
                 test_metrics={k: v for k, v in oos_result.items()
                               if k != "daily_returns"},
@@ -952,7 +1007,7 @@ class StrategyParameterOptimizer:
             _oos_positions.update(range(test_start_idx, test_start_idx + test_size))
             results["windows"].append(window)
             results["oos_performance"].append(oos_result)
-            results["optimized_params"].append(best_params.copy())
+            results["optimized_params"].append(__import__('copy').deepcopy(best_params))
 
             self.logger.info(
                 f"窗口 {window_index}: "
@@ -992,14 +1047,29 @@ class StrategyParameterOptimizer:
         objective_function: Callable[[Dict[str, Any]], Tuple[TradingPerformanceMetrics, float]],
         params: Dict[str, Any]
     ) -> Dict[str, Any]:
-        metrics, score = objective_function(params)
-        return {
-            "sharpe": metrics.sharpe_ratio,
-            "total_return": metrics.total_return,
-            "max_drawdown": metrics.max_drawdown,
-            "win_rate": metrics.win_rate,
-            "score": score
+        import copy as _cp_eval, math as _m_eval
+        metrics, score = objective_function(_cp_eval.deepcopy(params))
+        _raw = {
+            "sharpe": getattr(metrics, 'sharpe_ratio', None),
+            "total_return": getattr(metrics, 'total_return', None),
+            "max_drawdown": getattr(metrics, 'max_drawdown', None),
+            "win_rate": getattr(metrics, 'win_rate', None),
+            "score": score,
         }
+        _out, _bad = {}, []
+        for _k, _v in _raw.items():
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m_eval.isfinite(float(_v)):
+                _out[_k] = None  # NaN/Inf/bool未评估,不原样交付假指标
+                _bad.append(_k)
+            else:
+                _out[_k] = float(_v)
+        _out['degraded'] = bool(_bad)
+        _out['status'] = ('unevaluated' if len(_bad) == len(_raw)
+                          else 'partial' if _bad else 'evaluated')
+        if _bad:
+            _out['unevaluated_fields'] = _bad
+        return _out
 
     def _calculate_aggregate_metrics(self, results: Dict[str, Any]) -> Dict[str, Any]:
         windows = results.get("windows", [])
@@ -1095,60 +1165,88 @@ class StrategyParameterOptimizer:
         return variance ** 0.5
 
     def _check_overfitting(self, train_result: dict, walk_forward_result: dict = None) -> dict:
+        """过拟合检查(iter190类型校验+口径标注):启发式(Sharpe异常/
+        数据参数比)只是partial,样本外对比才是evaluated;
+        类型非法一律unevaluated不抛TypeError也不假False。"""
         warnings = []
+        basis = []
         is_overfit = False
-
-        train_sharpe = train_result.get('sharpe_ratio', 0)
         import math as _m
-        if not isinstance(train_sharpe,(int,float)) or isinstance(train_sharpe,bool) or not _m.isfinite(train_sharpe):
+        def _uneval(_msg):
             return {'is_overfit': None, 'status': 'unevaluated',
-                    'warnings': ['训练Sharpe非有限,过拟合未评估']}
-
+                    'basis': basis, 'warnings': warnings + [_msg]}
+        if not isinstance(train_result, dict):
+            return _uneval('train_result须dict,过拟合未评估')
+        if walk_forward_result is not None and not isinstance(walk_forward_result, dict):
+            return _uneval('walk_forward_result须dict/None,过拟合未评估')
+        train_sharpe = train_result.get('sharpe_ratio')  # 缺失=None未评估,不默认0判不过拟合
+        if not isinstance(train_sharpe, (int, float)) or isinstance(train_sharpe, bool) or not _m.isfinite(train_sharpe):
+            return _uneval('训练Sharpe非有限/非数值,过拟合未评估')
+        def _count(_name):
+            _v = train_result.get(_name, 0)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(_v) or _v < 0 or int(_v) != _v:
+                return None
+            return int(_v)
+        train_bars, n_params = _count('train_bars'), _count('n_params')
+        if train_bars is None or n_params is None:
+            return _uneval('train_bars/n_params须非负整数,过拟合未评估')
+        basis.append('train_sharpe_heuristic')
         if train_sharpe > 3.0:
             warnings.append(f'训练集Sharpe={train_sharpe:.2f}异常高，可能过拟合')
             is_overfit = True
-
-        train_bars = train_result.get('train_bars', 0)
-        n_params = train_result.get('n_params', 0)
-        if train_bars > 0 and n_params > 0 and train_bars / n_params < 30:
-            warnings.append(f'数据点/参数比={train_bars/n_params:.1f}<30，过拟合风险高')
-            is_overfit = True
-
+        if train_bars > 0 and n_params > 0:
+            basis.append('bars_per_param_ratio')
+            if train_bars / n_params < 30:
+                warnings.append(f'数据点/参数比={train_bars/n_params:.1f}<30，过拟合风险高')
+                is_overfit = True
+        _oos_evaluated = False
         if walk_forward_result:
-            _agg = walk_forward_result.get('aggregate_metrics', {}) or {}
+            _agg = walk_forward_result.get('aggregate_metrics', {})
+            if _agg is None:
+                _agg = {}
+            if not isinstance(_agg, dict):
+                return _uneval('aggregate_metrics须dict,过拟合未评估')
+            basis.append('walk_forward_oos')
             oos_sharpe = _agg.get('avg_sharpe')
-            # Q15: OOS <= 0 (or missing) is the loudest overfit alarm;
-            # the old `oos_sharpe > 0` guard silenced exactly that case.
-            if oos_sharpe is not None and (not isinstance(oos_sharpe,(int,float)) or isinstance(oos_sharpe,bool) or not _m.isfinite(oos_sharpe)):
-                warnings.append('样本外Sharpe非有限,无法验证过拟合'); is_overfit=True; oos_sharpe=None
+            if oos_sharpe is not None and (not isinstance(oos_sharpe, (int, float)) or isinstance(oos_sharpe, bool) or not _m.isfinite(oos_sharpe)):
+                warnings.append('样本外Sharpe非有限,无法验证过拟合'); is_overfit = True; oos_sharpe = None
             if oos_sharpe is None:
                 warnings.append('样本外Sharpe缺失，无法验证过拟合')
                 is_overfit = True
-            elif oos_sharpe <= 0:
-                warnings.append(
-                    f'样本外Sharpe={oos_sharpe:.2f}<=0，样本内收益样本外不成立，严重过拟合')
-                is_overfit = True
-            elif train_sharpe > 0:
-                degradation = (train_sharpe - oos_sharpe) / train_sharpe
-                if degradation > 0.5:
-                    warnings.append(f'样本外Sharpe退化{degradation:.0%}，严重过拟合')
+            else:
+                _oos_evaluated = True
+                if oos_sharpe <= 0:
+                    warnings.append(
+                        f'样本外Sharpe={oos_sharpe:.2f}<=0，样本内收益样本外不成立，严重过拟合')
                     is_overfit = True
-                elif degradation > 0.3:
-                    warnings.append(f'样本外Sharpe退化{degradation:.0%}，可能存在过拟合')
-            oos_return = _agg.get('compounded_oos_return',
-                                  _agg.get('avg_total_return'))
-            if oos_return is not None and (not isinstance(oos_return,(int,float)) or isinstance(oos_return,bool) or not _m.isfinite(oos_return)):
-                warnings.append('样本外收益非有限,无法验证'); is_overfit=True
+                elif train_sharpe > 0:
+                    degradation = (train_sharpe - oos_sharpe) / train_sharpe
+                    if degradation > 0.5:
+                        warnings.append(f'样本外Sharpe退化{degradation:.0%}，严重过拟合')
+                        is_overfit = True
+                    elif degradation > 0.3:
+                        warnings.append(f'样本外Sharpe退化{degradation:.0%}，可能存在过拟合')
+            oos_return = _agg.get('compounded_oos_return', _agg.get('avg_total_return'))
+            if oos_return is not None and (not isinstance(oos_return, (int, float)) or isinstance(oos_return, bool) or not _m.isfinite(oos_return)):
+                warnings.append('样本外收益非有限,无法验证'); is_overfit = True
             elif oos_return is not None and oos_return < 0:
                 warnings.append(
                     f'样本外复合收益={oos_return:.2%}<0，策略样本外亏损')
                 is_overfit = True
-
-        _evaluated = bool(walk_forward_result) or (train_bars > 0 and n_params > 0) or train_sharpe > 3.0
-        if not _evaluated:
-            return {'is_overfit': None, 'status': 'unevaluated',
-                    'warnings': ['无样本外/样本量信息,过拟合未评估']}
-        return {'is_overfit': is_overfit, 'status': 'evaluated', 'warnings': warnings}
+        if _oos_evaluated:
+            return {'is_overfit': is_overfit, 'status': 'evaluated',
+                    'basis': basis, 'warnings': warnings}
+        if walk_forward_result:
+            # 有WF但OOS缺失/非有限:已报警,口径仍非完整评估
+            return {'is_overfit': is_overfit, 'status': 'partial',
+                    'basis': basis, 'warnings': warnings}
+        if train_bars > 0 and n_params > 0 or train_sharpe > 3.0:
+            warnings.append('无样本外验证,仅启发式检查(partial),不得当完整过拟合评估')
+            return {'is_overfit': is_overfit, 'status': 'partial',
+                    'basis': basis, 'warnings': warnings}
+        return {'is_overfit': None, 'status': 'unevaluated', 'basis': basis,
+                'warnings': warnings + ['无样本外/样本量信息,过拟合未评估']}
 
 
 
@@ -1167,7 +1265,11 @@ def create_objective_function(
                 strategy_id, market_data, context, params
             )
             
-            if result and result.get('status') == 'completed':
+            # 完整回执互核:status=completed但success=False/degraded/
+            # partial/error并存不得选优,异常抛错计失败组合
+            from core.bool_parsing import receipt_ok as _rok_obj
+            if isinstance(result, dict) and result.get('status') == 'completed' \
+                    and _rok_obj(result):
                 metrics = result.get('metrics')
                 if metrics is None:
                     raise RuntimeError('objective: completed but metrics missing')
@@ -1186,9 +1288,14 @@ def create_objective_function(
                 else:
                     raise ValueError(f"未知优化目标拒绝静默回退Sharpe: {objective!r}")
                 
-                return metrics, score
+                import math as _m_obj
+                if isinstance(score, bool) or not isinstance(score, (int, float)) \
+                        or not _m_obj.isfinite(float(score)):
+                    raise RuntimeError(f'objective: score非有限拒绝选优: {score!r}')
+                return metrics, float(score)
             else:
-                raise RuntimeError(f"objective: backtest not completed: {result and result.get('status')}")
+                _st = result.get('status') if isinstance(result, dict) else type(result).__name__
+                raise RuntimeError(f"objective: backtest not completed/receipt conflict: {_st}")
         except Exception as e:
             logger.error(f"目标函数执行失败: {e}")
             raise

@@ -295,7 +295,20 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         if fn is None:
             return False, "底层数据源不支持配置验证"
         result = fn(config)
-        return result if isinstance(result, tuple) else (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result), "")
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        if isinstance(result, tuple):
+            if len(result) != 2:
+                return False, f"底层validate_config回执元组长度非法: {len(result)}"
+            _ok, _msg = result
+            if not _ivb(_ok):
+                return False, f"底层validate_config成功标记歧义拒绝: {_ok!r}"
+            return bool(_sb(_ok)), ("" if _msg is None else str(_msg))
+        if isinstance(result, dict):
+            from core.bool_parsing import receipt_ok as _rok
+            return bool(_rok(result)), str(result.get('error') or result.get('message') or "")
+        if not _ivb(result):
+            return False, f"底层validate_config回执歧义拒绝: {result!r}"
+        return bool(_sb(result)), ""
 
     def update_config(self, config: Dict[str, Any]) -> bool:
         """更新配置：转发底层，无底层实现返回False不空转假成功"""
@@ -303,7 +316,7 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         if fn is None:
             logger.warning(f"传统数据源 {self.source_id} 不支持配置更新，未应用")
             return False
-        return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(fn(config))
+        return bool(__import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(fn(config)))
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

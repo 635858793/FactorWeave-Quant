@@ -169,7 +169,10 @@ class PluginInfo:
     def enabled(self, value: bool):
         """设置插件启用状态;ERROR等状态不被覆盖伪装成禁用"""
         if self.status in (PluginStatus.ENABLED, PluginStatus.DISABLED, PluginStatus.LOADED):
-            self.status = PluginStatus.ENABLED if value else PluginStatus.DISABLED
+            # strict_bool:'false' 字符串不得真值加载/启用插件
+            from core.bool_parsing import strict_bool as _sb_plug
+            self.status = (PluginStatus.ENABLED if _sb_plug(value)
+                           else PluginStatus.DISABLED)
 
     @property
     def type(self) -> Optional[PluginType]:
