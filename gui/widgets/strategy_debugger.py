@@ -434,11 +434,15 @@ class DebuggerThread(QThread, bdb.Bdb):
     
     def get_state(self) -> DebugState:
         with QMutexLocker(self._state_lock):
-            return self._state
-    
+            import copy as _cp_state
+            return _cp_state.deepcopy(self._state)
+
     def set_state(self, state: DebugState):
+        if not isinstance(state, DebugState):
+            raise ValueError(f"state须DebugState枚举拒绝毒化: {state!r}")
         with QMutexLocker(self._state_lock):
-            self._state = state
+            import copy as _cp_state2
+            self._state = _cp_state2.deepcopy(state)
     
     def continue_execution(self):
         """继续执行"""

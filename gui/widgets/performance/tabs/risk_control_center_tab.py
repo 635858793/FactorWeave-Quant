@@ -444,8 +444,9 @@ class ModernRiskControlCenterTab(QWidget):
             logger.debug(f"保存风险历史数据失败: {e}")
 
     def _get_risk_level_text(self, risk_value) -> str:
-        """根据风险值获取风险等级文本"""
-        if risk_value is None or not math.isfinite(risk_value):
+        """根据风险值获取风险等级文本;NaN/非数值显未评估,不显0.0低风险"""
+        if isinstance(risk_value, bool) or not isinstance(risk_value, (int, float)) \
+                or not math.isfinite(risk_value):
             return "未评估"
         if risk_value < 15:
             return "低风险"
@@ -492,7 +493,8 @@ class ModernRiskControlCenterTab(QWidget):
     def _update_risk_level(self, risk_value):
         """更新风险等级显示 - 基于行业标准的动态阈值"""
         try:
-            if risk_value is None or not math.isfinite(risk_value):
+            if isinstance(risk_value, bool) or not isinstance(risk_value, (int, float)) \
+                    or not math.isfinite(risk_value):
                 self.risk_level_label.setText("当前风险等级: 未评估 (无有效风险指标)")
                 self.risk_level_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #7f8c8d;")
                 self.risk_level_bar.setValue(0)
@@ -1193,12 +1195,18 @@ class ModernRiskControlCenterTab(QWidget):
 
                 self.risk_history_table.setItem(row, 2, level_item)
 
-                # 风险值
-                risk_value_item = QTableWidgetItem(f"{record.current_value:.2f}")
+                # 风险值:NaN/非有限显未评估,不显 nan/0.0 冒充低风险
+                _rv = record.current_value
+                risk_value_item = QTableWidgetItem(
+                    f"{_rv:.2f}" if isinstance(_rv, (int, float))
+                    and not isinstance(_rv, bool) and math.isfinite(_rv) else "未评估")
                 self.risk_history_table.setItem(row, 3, risk_value_item)
 
                 # 阈值
-                threshold_item = QTableWidgetItem(f"{record.threshold_value:.2f}")
+                _tv = record.threshold_value
+                threshold_item = QTableWidgetItem(
+                    f"{_tv:.2f}" if isinstance(_tv, (int, float))
+                    and not isinstance(_tv, bool) and math.isfinite(_tv) else "—")
                 self.risk_history_table.setItem(row, 4, threshold_item)
 
                 # 状态

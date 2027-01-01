@@ -1797,7 +1797,8 @@ class StrategyManagerDialog(BaseDialog):
                 if existing: QMessageBox.warning(self, "警告", f"策略ID '{strategy_id}' 已存在"); return
                 success = self.strategy_service.create_strategy_config(strategy_id=strategy_id, plugin_type=config_data['plugin_type'],
                                                                       parameters=config_data.get('parameters', {}), metadata=config_data.get('metadata', {}))
-                if success: QMessageBox.information(self, "成功", f"策略创建成功！\n策略ID: {strategy_id}"); self._load_strategies()
+                from core.bool_parsing import receipt_ok as _rok_sm
+                if _rok_sm(success): QMessageBox.information(self, "成功", f"策略创建成功！\n策略ID: {strategy_id}"); self._load_strategies()
                 else: QMessageBox.warning(self, "警告", "策略创建失败")
         except Exception as e: logger.error(f"创建策略失败: {e}"); show_user_error(self, "错误", e, context='创建策略失败:', level='critical')
 
@@ -1821,7 +1822,8 @@ class StrategyManagerDialog(BaseDialog):
             existing = self.strategy_service.get_strategy_config(strategy_id)
             _raw_enabled = strategy_data.get('enabled', None)
             if _raw_enabled is None:
-                enabled = bool(getattr(existing, 'enabled', False)) if existing else False
+                from core.bool_parsing import strict_bool as _sb_sm
+                enabled = _sb_sm(getattr(existing, 'enabled', False)) if existing else False
             elif isinstance(_raw_enabled, bool):
                 enabled = _raw_enabled
             elif isinstance(_raw_enabled, str):
@@ -1840,7 +1842,8 @@ class StrategyManagerDialog(BaseDialog):
             else:
                 success = self.strategy_service.create_strategy_config(strategy_id=strategy_id, plugin_type=strategy_data['plugin_type'],
                                                                       parameters=parameters, metadata=metadata, enabled=enabled)
-            if success: QMessageBox.information(self, "成功", f"策略导入成功！\n策略ID: {strategy_id}"); self._load_strategies()
+            from core.bool_parsing import receipt_ok as _rok_sm
+            if _rok_sm(success): QMessageBox.information(self, "成功", f"策略导入成功！\n策略ID: {strategy_id}"); self._load_strategies()
             else: QMessageBox.warning(self, "警告", "策略导入失败")
         except json.JSONDecodeError as e: show_user_error(self, "错误", e, context='JSON解析失败:', level='critical')
         except Exception as e: logger.error(f"导入策略失败: {e}"); show_user_error(self, "错误", e, context='导入策略失败:', level='critical')
@@ -1871,7 +1874,10 @@ class StrategyManagerDialog(BaseDialog):
             dialog = _StrategyConfigDialog(self, strategy_config)
             if dialog.exec_() == QDialog.Accepted:
                 config_data = dialog.get_config_data()
-                success = self.strategy_service.update_strategy_config(strategy_id=strategy_id, plugin_type=config_data['plugin_type'],
+                # 服务层update签名无plugin_type(身份不可改);改了明示拒绝不静默丢弃
+                if config_data.get('plugin_type') != strategy_config.plugin_type:
+                    QMessageBox.warning(self, "警告", f"插件类型不可修改({strategy_config.plugin_type} vs {config_data.get('plugin_type')})，请新建策略"); return
+                success = self.strategy_service.update_strategy_config(strategy_id=strategy_id,
                                                                       parameters=config_data['parameters'], metadata=config_data.get('metadata', {}))
                 if success: QMessageBox.information(self, "成功", "策略更新成功"); self._load_strategies()
                 else: QMessageBox.warning(self, "警告", "策略更新失败")
@@ -1912,8 +1918,7 @@ class StrategyManagerDialog(BaseDialog):
                     try:
                         strategy_config = self.strategy_service.get_strategy_config(strategy_id)
                         if strategy_config:
-                            strategy_config.metadata['default_account_id'] = selected_account
-                            if self.strategy_service.update_strategy_config(strategy_config): success_count += 1
+                            if self.strategy_service.update_strategy_config(strategy_id, metadata={'default_account_id': selected_account}): success_count += 1
                             else: failed_count += 1
                         else: failed_count += 1
                     except Exception as e: logger.error(f"更新策略 {strategy_id} 失败: {e}"); failed_count += 1
@@ -2062,7 +2067,7 @@ class StrategyManagerDialog(BaseDialog):
                         elapsed = int(time.time() - self.backtest_start_time) if hasattr(self, 'backtest_start_time') else 0
                         self.backtest_status_label.setText(f"回测进行中... {int(progress * 100) if progress is not None else '--'}% (已运行{elapsed}秒)")
                     elif status == 'completed':
-                        self.backtest_status_label.setText("回测完成"); self.backtest_progress_bar.setValue(100); self._reset_backtest_ui(); self._load_backtest_results(self.current_backtest_id); self.backtest_timer.stop()
+                        self.backtest_status_label.setText("回测完成" if progress is not None and progress>=1 else "回测完成（进度未评估）"); self.backtest_progress_bar.setValue(100 if progress is not None and progress>=1 else (int(max(0,min(1,progress))*100) if progress is not None else 0)); self._reset_backtest_ui(); self._load_backtest_results(self.current_backtest_id); self.backtest_timer.stop()
                     elif status in ('error', 'failed'): self.backtest_status_label.setText("回测失败"); self._reset_backtest_ui(); self.backtest_timer.stop()
                     elif status in ('cancelled', 'cancelling'): 
                         if status == 'cancelled': self.backtest_status_label.setText("回测已取消"); self._reset_backtest_ui(); self.backtest_timer.stop()
@@ -2088,8 +2093,9 @@ class StrategyManagerDialog(BaseDialog):
                     self.backtest_status_label.setText("批量回测状态不可用"); self._reset_backtest_ui(); self.batch_backtest_timer.stop(); return
                 if status_list:
                     _ps=[s.get('progress') for s in status_list]
-                    _ps=[p for p in _ps if isinstance(p,(int,float)) and not isinstance(p,bool) and p==p and abs(p)!=float('inf')]
-                    if _ps: self.backtest_progress_bar.setValue(int(max(0,min(1,sum(_ps)/len(_ps))) * 100))
+                    _valid=[p for p in _ps if isinstance(p,(int,float)) and not isinstance(p,bool) and p==p and abs(p)!=float('inf')]
+                    # NaN进度按未评估计入分母,不封顶100%
+                    self.backtest_progress_bar.setValue(int(max(0,min(1,sum(max(0,min(1,p)) for p in _valid)/len(_ps))) * 100) if _ps else 0)
                     completed = sum(1 for s in status_list if s.get('status') == 'completed')
                     running = sum(1 for s in status_list if s.get('status') in ('running','cancelling'))
                     errors = sum(1 for s in status_list if s.get('status') not in ('running','cancelling','completed','pending','queued'))

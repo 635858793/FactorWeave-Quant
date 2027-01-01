@@ -27,16 +27,16 @@ class RiskGauge(QWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.value = 0.0
+        self.value = None  # None=未评估,禁止以0.0绿色低风险冒充
         self.max_value = 100.0
         self.setMinimumSize(120, 120)
         
     def set_value(self, value):
-        """设置值;非有限/非数显0位待上层标未评估,禁止NaN钳成满格"""
+        """设置值;非有限/非数进入未评估态(灰色、无指针),不显0.0低风险"""
         import math as _m
         if isinstance(value, bool) or not isinstance(value, (int, float)) \
                 or not _m.isfinite(float(value)):
-            self.value = 0.0
+            self.value = None
         else:
             self.value = max(0, min(self.max_value, float(value)))
         self.update()
@@ -55,6 +55,16 @@ class RiskGauge(QWidget):
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(center, radius, radius)
         
+        if self.value is None:
+            # 未评估:灰色圆+文案,不画低风险指针/绿色
+            painter.setBrush(QBrush(QColor(200, 200, 200)))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(center, radius, radius)
+            painter.setFont(QFont("Arial", 10, QFont.Bold))
+            painter.setPen(QColor(90, 90, 90))
+            painter.drawText(rect, Qt.AlignCenter, "未评估")
+            return
+
         # 绘制风险等级颜色
         if self.value <= 30:
             color = QColor(144, 238, 144)  # 绿色 - 低风险
@@ -439,7 +449,7 @@ class RiskAssessmentPanel(QWidget):
                 or isinstance(risk_value, bool)
                 or not isinstance(risk_value, (int, float))
                 or not _m.isfinite(float(risk_value))):
-            self.risk_gauge.set_value(0)
+            self.risk_gauge.set_value(None)  # 未评估灰色态,不传0冒充低风险
             self.risk_level_label.setText("未评估")
             self.risk_level_label.setStyleSheet("color: gray; font-weight: bold;")
             return
@@ -516,7 +526,8 @@ class RiskAssessmentPanel(QWidget):
 
     def _update_detail_table(self):
         """更新详细指标表格"""
-        if self._risk_data and self._risk_data.get('data_available') is not False:
+        from core.bool_parsing import strict_bool as _sb_risk
+        if self._risk_data and _sb_risk(self._risk_data.get('data_available')):
             import math as _m121
             def _ok(v):
                 return isinstance(v,(int,float)) and not isinstance(v,bool) and _m121.isfinite(v)
@@ -554,7 +565,8 @@ class RiskAssessmentPanel(QWidget):
             self.breakdown_chart.setText("暂无风险数据")
             return
 
-        if not self._risk_data.get('breakdown_available'):
+        from core.bool_parsing import strict_bool as _sb_risk2
+        if not _sb_risk2(self._risk_data.get('breakdown_available')):
             self.breakdown_chart.setText("风险分解未评估"); return
         _pcts = [self._risk_data.get(k) for k in
                  ('market_risk_pct', 'liquidity_risk_pct', 'credit_risk_pct',

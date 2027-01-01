@@ -57,6 +57,7 @@ except ImportError:
 
 from loguru import logger
 from core.utils.user_error import show_user_error
+from core.bool_parsing import strict_bool as _strict_bool
 
 
 class QualityMetricType(Enum):
@@ -1465,7 +1466,7 @@ class DataQualityControlCenter(QWidget):
                         # 尝试自动修复
                         repair_result = self.anomaly_detector.auto_repair_anomaly(issue.id)
 
-                        if repair_result and repair_result.success:
+                        if repair_result and _strict_bool(getattr(repair_result, 'success', False)):
                             cleaning_results['repaired_count'] += 1
                             cleaning_results['repairs'].append({
                                 'issue_id': issue.id,
@@ -1558,11 +1559,15 @@ class DataQualityControlCenter(QWidget):
                 for dimension, score_obj in quality_report.dimension_scores.items():
                     metric_type = self._map_dimension_to_metric_type(dimension)
                     if metric_type:
-                        score = getattr(score_obj, 'score', 0.0) if hasattr(score_obj, 'score') else score_obj
+                        score = getattr(score_obj, 'score', None) if hasattr(score_obj, 'score') else score_obj
+                        import math as _m
+                        _ok = isinstance(score, (int, float)) and not isinstance(score, bool) \
+                            and _m.isfinite(float(score)) and 0 <= float(score) <= 1
                         metrics[metric_type.value] = {
-                            'value': score,
+                            'value': float(score) if _ok else None,
                             'threshold': 0.8,
-                            'status': 'good' if score >= 0.8 else 'warning' if score >= 0.6 else 'critical'
+                            'status': ('good' if score >= 0.8 else 'warning' if score >= 0.6 else 'critical') if _ok else 'unknown',
+                            'degraded': not _ok,
                         }
             return metrics
         except Exception as e:
@@ -1608,9 +1613,9 @@ class DataQualityControlCenter(QWidget):
                 if key in dim_str:
                     return metric_type
 
-            return QualityMetricType.COMPLETENESS  # 默认值
+            return None  # 未知维度不冒充完整性
         except Exception:
-            return QualityMetricType.COMPLETENESS
+            return None
 
     def _update_quality_metrics_from_scan(self, scan_results: Dict[str, Any]):
         """从扫描结果更新质量指标"""
@@ -1619,14 +1624,14 @@ class DataQualityControlCenter(QWidget):
             for metric_name, metric_data in metrics_data.items():
                 metric_type = None
                 for mt in QualityMetricType:
-                    if mt.value == metric_name:
+                    if mt.value == str(metric_name).rsplit(':', 1)[-1]:
                         metric_type = mt
                         break
 
                 if metric_type:
                     self.quality_metrics[metric_type] = QualityMetric(
                         metric_type=metric_type,
-                        value=metric_data.get('value', 0.0),
+                        value=metric_data.get('value'),
                         threshold=metric_data.get('threshold', 0.8),
                         timestamp=datetime.now()
                     )
@@ -1671,7 +1676,7 @@ class DataQualityControlCenter(QWidget):
 
             for repair in repairs:
                 issue_id = repair.get('issue_id')
-                success = repair.get('success', False)
+                success = _strict_bool(repair.get('success', False))
 
                 # 查找对应的问题并更新状态
                 for issue in self.quality_issues:

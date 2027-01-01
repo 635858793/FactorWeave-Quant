@@ -18,6 +18,7 @@ from PyQt5.QtGui import QColor, QFont
 from gui.widgets.performance.components.metric_card import ModernMetricCard
 from gui.widgets.performance.components.performance_chart import ModernPerformanceChart
 from loguru import logger
+from core.bool_parsing import strict_bool as _strict_bool
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
 THEME_MANAGER_AVAILABLE = False
@@ -393,16 +394,22 @@ class ModernTradingExecutionMonitorTab(QWidget):
 
             score = 0
             _wsum = 0.0
+            _all_w = sum(abs(w) for w in weights.values())
             import math as _math
             for metric, weight in weights.items():
                 if metric in metrics and metrics[metric] is not None \
+                        and not isinstance(metrics[metric], bool) \
+                        and isinstance(metrics[metric], (int, float)) \
                         and _math.isfinite(float(metrics[metric])):
                     value = float(metrics[metric])
+                    # 量域:正向0-100,负向(滑点/延迟/成本)须>=0;负滑点不给满分,越界不钳制冒充
+                    if weight > 0 and not (0 <= value <= 100):
+                        continue
+                    if weight < 0 and value < 0:
+                        continue
                     _wsum += abs(weight)
-
                     if weight > 0:
-                        # 正向指标：直接加权 (值域0-100)
-                        normalized_value = min(value, 100)
+                        normalized_value = value
                         score += normalized_value * weight
                     else:
                         # 负向指标：需要根据指标类型进行标准化
@@ -448,9 +455,12 @@ class ModernTradingExecutionMonitorTab(QWidget):
 
                         score += max(0, min(100, normalized_value)) * abs(weight)
 
-            if _wsum <= 0:
+            if _wsum <= 0 or _all_w <= 0:
+                self.last_execution_coverage = 0.0
                 return None  # 无实测指标未评估,不报0分
-            return max(0, min(100, score / _wsum))
+            # 按覆盖封顶:单指标不得重归一满分
+            self.last_execution_coverage = _wsum / _all_w
+            return max(0, min(100, score / _all_w))
 
         except Exception as e:
             logger.error(f"计算执行质量评分失败: {e}")
@@ -459,7 +469,9 @@ class ModernTradingExecutionMonitorTab(QWidget):
     def _update_execution_score(self, score):
         """更新执行质量评分显示;None=未评估"""
         try:
-            if score is None:
+            import math as _m
+            if score is None or isinstance(score, bool) or not isinstance(score, (int, float)) \
+                    or not _m.isfinite(float(score)) or not (0 <= float(score) <= 100):
                 self.execution_score_label.setText("执行质量评分: N/A (未评估)")
                 self.execution_score_bar.setValue(0)
                 return
@@ -768,9 +780,9 @@ class ModernTradingExecutionMonitorTab(QWidget):
         try:
             if not records:
                 self.total_orders_label.setText("总订单数: 0")
-                self.success_rate_label.setText("成功率: 0%")
-                self.avg_slippage_label.setText("平均滑点: 0%")
-                self.avg_latency_label.setText("平均延迟: 0ms")
+                self.success_rate_label.setText("成功率: N/A (无订单)")
+                self.avg_slippage_label.setText("平均滑点: N/A")
+                self.avg_latency_label.setText("平均延迟: N/A")
                 return
 
             # 计算统计信息
@@ -779,17 +791,19 @@ class ModernTradingExecutionMonitorTab(QWidget):
             success_rate = (filled_orders / total_orders) * 100 if total_orders > 0 else 0
 
             # 计算平均滑点和延迟
-            slippages = [abs(r.slippage_pct) for r in records if r.slippage_pct != 0]
-            latencies = [r.latency_ms for r in records if r.latency_ms > 0]
-
-            avg_slippage = sum(slippages) / len(slippages) if slippages else 0
-            avg_latency = sum(latencies) / len(latencies) if latencies else 0
-
-            # 更新标签
+            import math as _m
+            slippages = [abs(float(r.slippage_pct)) for r in records
+                         if isinstance(r.slippage_pct, (int, float)) and not isinstance(r.slippage_pct, bool)
+                         and _m.isfinite(float(r.slippage_pct))]
+            latencies = [float(r.latency_ms) for r in records
+                         if isinstance(r.latency_ms, (int, float)) and not isinstance(r.latency_ms, bool)
+                         and _m.isfinite(float(r.latency_ms)) and float(r.latency_ms) >= 0]
             self.total_orders_label.setText(f"总订单数: {total_orders}")
             self.success_rate_label.setText(f"成功率: {success_rate:.1f}%")
-            self.avg_slippage_label.setText(f"平均滑点: {avg_slippage:.2f}%")
-            self.avg_latency_label.setText(f"平均延迟: {avg_latency:.0f}ms")
+            self.avg_slippage_label.setText(
+                f"平均滑点: {sum(slippages)/len(slippages):.2f}%" if slippages else "平均滑点: N/A")
+            self.avg_latency_label.setText(
+                f"平均延迟: {sum(latencies)/len(latencies):.0f}ms" if latencies else "平均延迟: N/A")
 
         except Exception as e:
             logger.error(f"更新执行统计信息失败: {e}")
@@ -806,14 +820,18 @@ class ModernTradingExecutionMonitorTab(QWidget):
             vwap_deviation = self._calculate_vwap_deviation(order_data)
 
             # 计算执行质量评分
+            _status = order_data.get('status')
+            _fill = 100.0 if _status == 'filled' else (0.0 if _status in ('cancelled', 'rejected', 'expired') else None)
+            _slip = order_data.get('slippage')
+            import math as _m
             execution_metrics = {
-                '平均延迟': order_data.get('latency', 0),
-                '成交率': 100.0 if order_data.get('status') == 'filled' else 0.0,
-                '平均滑点': abs(order_data.get('slippage', 0)),
-                '交易成本': order_data.get('cost', 0),
-                '市场冲击': order_data.get('market_impact', 0),
-                # 执行效率无实测来源,不编造90分参与评分
-                '订单完成率': 100.0 if order_data.get('status') == 'filled' else 0.0
+                '平均延迟': order_data.get('latency'),
+                '成交率': _fill,
+                '平均滑点': abs(float(_slip)) if isinstance(_slip, (int, float))
+                    and not isinstance(_slip, bool) and _m.isfinite(float(_slip)) else None,
+                '交易成本': order_data.get('cost'),
+                '市场冲击': order_data.get('market_impact'),
+                '订单完成率': _fill
             }
             quality_score = self._calculate_execution_score(execution_metrics)
 
@@ -844,7 +862,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
             history_manager = get_performance_history_manager()
             success = history_manager.save_execution_record(record)
 
-            if success:
+            if _strict_bool(success):
                 logger.debug(f"执行历史记录已保存: {record.order_id}")
             else:
                 logger.warning(f"执行历史记录保存失败: {record.order_id}")

@@ -151,6 +151,8 @@ class FundamentalAnalysisTab(QWidget):
         self.announcement_parser = announcement_parser
         self.current_symbol = None
         self._fetch_generation = 0
+        self._fetch_tasks = set()  # 在途 fetch 回执跟踪,防任务被 GC/异常无声丢失
+        self._fetch_errors = []
 
         # 数据缓存
         self.financial_data_cache = {}
@@ -677,14 +679,53 @@ class FundamentalAnalysisTab(QWidget):
     def _clear_ratings(self):
         self.rating_table.setRowCount(0)
         for _l in self.rating_stats_labels.values(): _l.setText("--")
+    @staticmethod
+    def _records_identity_bad(records, symbol) -> bool:
+        """全身份键互核:任一键空/冲突/与当前标的不一致即坏(不只首列)。"""
+        from core.symbol_identity import identity_conflict
+        for _r in (records or []):
+            if not isinstance(_r, dict):
+                return True
+            _present = [k for k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                        if k in _r]
+            if not _present:
+                continue
+            _vals = [_r[k] for k in _present]
+            if any(v is None or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                   for v in _vals) or identity_conflict(_vals + [symbol]):
+                return True
+        return False
+
     def _schedule_fetch(self, coro):
         try:
-            asyncio.get_running_loop()
+            _loop = asyncio.get_running_loop()
         except RuntimeError:
             coro.close()
             self.error_occurred.emit("基本面数据通道未接入事件循环,无法刷新(旧数据已清除)")
             return False
-        asyncio.create_task(coro); return True
+        _task = _loop.create_task(coro)
+        if not hasattr(self, '_fetch_tasks'):
+            self._fetch_tasks = set(); self._fetch_errors = []
+        self._fetch_tasks.add(_task)
+        if hasattr(self, 'refresh_btn'):
+            self.refresh_btn.setEnabled(False)
+            self.refresh_btn.setText("刷新中...")
+        def _done(_t, _self=self):
+            _self._fetch_tasks.discard(_t)
+            if _t.cancelled():
+                _err = "基本面数据获取已取消"
+                _self._fetch_errors.append(_err)
+                _self.error_occurred.emit(_err)
+            elif _t.exception() is not None:
+                _err = f"基本面数据获取失败: {_t.exception()}"
+                _self._fetch_errors.append(_err)
+                _self.error_occurred.emit(_err)
+                logger.error(_err)
+            if not _self._fetch_tasks and hasattr(_self, 'refresh_btn'):
+                _self.refresh_btn.setEnabled(True)
+                _self.refresh_btn.setText("刷新数据")
+        _task.add_done_callback(_done)
+        return True
     def _on_symbol_changed(self, symbol: str):
         """股票代码变更处理"""
         if symbol and symbol != self.current_symbol:
@@ -747,10 +788,7 @@ class FundamentalAnalysisTab(QWidget):
             _idbad=False
             try:
                 _recs=self._records_from(income_data) if not _empty else []
-                for _r in (_recs or []):
-                    if isinstance(_r,dict):
-                        _v=_r.get('symbol') or _r.get('code') or _r.get('stock_code') or _r.get('ts_code')
-                        if _v and not __import__('core.symbol_identity',fromlist=['symbols_match']).symbols_match(_v,_sym): _idbad=True
+                _idbad=self._records_identity_bad(_recs, _sym)
             except Exception: _idbad=True
             if not _empty and not _idbad:
                 self._fin_key=(_sym,_rt,periods)
@@ -786,7 +824,11 @@ class FundamentalAnalysisTab(QWidget):
 
             if _gen != self._fetch_generation or _sym != self.current_symbol:
                 return
-            if announcements is not None:
+            if announcements is not None and self._records_identity_bad(
+                    self._records_from(announcements), _sym):
+                self._clear_announcements()
+                self.error_occurred.emit("公告身份列冲突,已丢弃")
+            elif announcements is not None:
                 self._ann_key=(_sym,str(start_date),str(end_date))
                 if announcements: self.announcement_cache[self._ann_key] = announcements
                 else: self.announcement_cache.pop(self._ann_key,None); self._clear_announcements()
@@ -820,7 +862,10 @@ class FundamentalAnalysisTab(QWidget):
 
             if _gen != self._fetch_generation or _sym != self.current_symbol:
                 return
-            if ratings:
+            if ratings and self._records_identity_bad(self._records_from(ratings), _sym):
+                self._clear_ratings()
+                self.error_occurred.emit("评级身份列冲突,已丢弃")
+            elif ratings:
                 self._rating_key=(_sym,str(start_date),str(end_date)); self.rating_cache[self._rating_key] = ratings
                 while len(self.rating_cache) > 128:
                     self.rating_cache.pop(next(iter(self.rating_cache)))
@@ -862,8 +907,9 @@ class FundamentalAnalysisTab(QWidget):
         out=[]
         for r in records[:500]:
             if not isinstance(r,dict): continue
-            _sym=r.get('symbol') or r.get('code') or r.get('stock_code')
-            if _sym and self.current_symbol and not __import__('core.symbol_identity',fromlist=['symbols_match']).symbols_match(_sym,self.current_symbol):
+            _ids=[r.get(k) for k in ('symbol','code','stock_code','ts_code') if k in r]
+            _sm=__import__('core.symbol_identity',fromlist=['symbols_match']).symbols_match
+            if not self.current_symbol or not _ids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _sm(str(v),str(self.current_symbol)) for v in _ids) or any(not _sm(str(a),str(b)) for i,a in enumerate(_ids) for b in _ids[i+1:]):
                 continue
             out.append(r)
         return out

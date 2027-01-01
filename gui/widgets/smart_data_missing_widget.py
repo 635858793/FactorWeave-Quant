@@ -49,6 +49,7 @@ except ImportError as e:
     CORE_AVAILABLE = False
 
 logger = logger.bind(module=__name__) if logger else None
+from core.bool_parsing import strict_bool as _strict_bool
 
 
 class DataMissingReason(Enum):
@@ -447,10 +448,10 @@ class SmartDataMissingPrompt(QWidget):
         """外部下载链路回调; 无回调不报完成, success=False 不报成功。"""
         self.progress_bar.setVisible(False)
         self._download_pending = False
-        if success:
+        if _strict_bool(success):
             QMessageBox.information(
                 self, "下载完成",
-                message or f"数据下载已完成！\n股票: {self.current_missing_info.symbol}")
+                message or f"数据下载已完成！\n股票: {getattr(self.current_missing_info, 'symbol', '未知')}")
             self.close_prompt()
         else:
             QMessageBox.warning(

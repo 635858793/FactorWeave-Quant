@@ -288,16 +288,20 @@ class AIStatusWidget(QWidget):
             metrics = info.get('performance_metrics') or {}
             def _num(key):
                 v = metrics.get(key)
+                if v is None or isinstance(v, bool):
+                    return None  # bool 不冒充 1.0 准确率/计数
                 try:
-                    return float(v) if v is not None else None
+                    _f = float(v)
                 except (TypeError, ValueError):
                     return None
+                return _f if _f == _f and abs(_f) != float('inf') else None
             acc = _num('prediction_accuracy')
-            self._service_accuracy = max(0.0, min(1.0, acc)) if acc is not None and acc==acc and abs(acc)!=float('inf') else None  # NaN不钳满分
+            # 越界(如百分数85)不钳成满分,未知显示--
+            self._service_accuracy = acc if acc is not None and 0.0 <= acc <= 1.0 else None
             total = _num('total_predictions')
-            self._service_total_predictions = int(total) if total is not None and total==total and abs(total)!=float('inf') else None
+            self._service_total_predictions = int(total) if total is not None and total >= 0 and total == int(total) else None
             failed = _num('failed_predictions')
-            err = (failed / total) if (failed is not None and total) else None
+            err = (failed / total) if (failed is not None and total and 0 <= failed <= total) else None
             for name in info.get('available_models') or []:
                 # 服务只给聚合指标：不把同一总数/准确率复制到每个模型冒充单模型数据
                 models[str(name)] = AIModelInfo(
@@ -348,16 +352,21 @@ class AIStatusWidget(QWidget):
             status_item.setBackground(QColor(status_colors.get(model.status, "#95a5a6")))
             self.models_table.setItem(row, 2, status_item)
 
-            # 准确率
-            accuracy_item = QTableWidgetItem("—" if model.accuracy is None else f"{model.accuracy:.1%}")
+            # 准确率/错误率:None/bool/NaN/越界显—,不显0.0%假零
+            def _pct(_v):
+                return (f"{_v:.1%}" if isinstance(_v, (int, float))
+                        and not isinstance(_v, bool) and _v == _v
+                        and abs(_v) != float('inf') and 0.0 <= _v <= 1.0 else "—")
+            accuracy_item = QTableWidgetItem(_pct(model.accuracy))
             self.models_table.setItem(row, 3, accuracy_item)
 
-            # 预测次数
-            count_item = QTableWidgetItem("—" if model.prediction_count is None else str(model.prediction_count))
+            # 预测次数:未知显—,不显0
+            _cnt = model.prediction_count
+            count_item = QTableWidgetItem(
+                str(_cnt) if isinstance(_cnt, int) and not isinstance(_cnt, bool) and _cnt >= 0 else "—")
             self.models_table.setItem(row, 4, count_item)
 
-            # 错误率
-            error_item = QTableWidgetItem("—" if model.error_rate is None else f"{model.error_rate:.1%}")
+            error_item = QTableWidgetItem(_pct(model.error_rate))
             self.models_table.setItem(row, 5, error_item)
 
             # 最后训练时间
@@ -380,7 +389,7 @@ class AIStatusWidget(QWidget):
             known_acc = [m.accuracy for m in self.ai_models.values() if m.accuracy is not None]
             acc = sum(known_acc) / len(known_acc) if known_acc else None
         self.active_models_lcd.display(active_count)
-        self.predictions_today_lcd.display(total if total is not None else 0)
+        self.predictions_today_lcd.display(total if total is not None else "--")  # 未知计数显--不假零
         self.predictions_today_lcd.setToolTip("服务未返回预测计数" if total is None else "")
         if acc is None:
             self.accuracy_progress.setValue(0)
@@ -615,7 +624,7 @@ class PredictionDisplayWidget(QWidget):
 
         # 平均置信度
         stats_layout.addWidget(QLabel("平均未校准评分:"), 1, 0)
-        self.avg_confidence_label = QLabel("0%")
+        self.avg_confidence_label = QLabel("--")  # 置信度缺失显未评估,不填0/0.5
         stats_layout.addWidget(self.avg_confidence_label, 1, 1)
 
         # 成功率
@@ -1030,20 +1039,20 @@ class UserBehaviorWidget(QWidget):
                         stats = {}
 
                     # 从stats中提取数据并更新UI（使用安全的get方法）
-                    total_actions = stats.get('total_actions', 0) or 0
-                    self.samples_label.setText(f"{total_actions:,}")
+                    _ta = stats.get('total_actions')
+                    total_actions = _ta if isinstance(_ta, int) and not isinstance(_ta, bool) and _ta >= 0 else None
+                    self.samples_label.setText(f"{total_actions:,}" if total_actions is not None else "--")
 
-                    preferred_patterns = stats.get('preferred_patterns', [])
-                    if not isinstance(preferred_patterns, (list, dict)):
-                        preferred_patterns = []
-                    patterns_count = len(preferred_patterns) if isinstance(preferred_patterns, list) else (len(preferred_patterns) if isinstance(preferred_patterns, dict) else 0)
-                    self.patterns_label.setText(str(patterns_count))
+                    preferred_patterns = stats.get('preferred_patterns')
+                    patterns_count = len(preferred_patterns) if isinstance(preferred_patterns, (list, dict)) else None
+                    self.patterns_label.setText(str(patterns_count) if patterns_count is not None else "--")
 
                     recommendation_accuracy = stats.get('recommendation_acceptance_rate')
                     import math as _m121
                     if (isinstance(recommendation_accuracy, (int, float))
                             and not isinstance(recommendation_accuracy, bool)
-                            and _m121.isfinite(recommendation_accuracy)):
+                            and _m121.isfinite(recommendation_accuracy)
+                            and 0.0 <= recommendation_accuracy <= 1.0):
                         self.recommendation_accuracy_label.setText(f"{recommendation_accuracy:.1%}")
                     else:
                         self.recommendation_accuracy_label.setText("--")
@@ -1060,7 +1069,7 @@ class UserBehaviorWidget(QWidget):
                         self.last_update_label.setText("从未更新")
 
                     # 更新进度条
-                    if total_actions > 0:
+                    if total_actions:
                         overall_progress = min(100, max(0, int((total_actions / 1000) * 100)))
                         self.overall_progress.setValue(overall_progress)
 
@@ -1070,7 +1079,7 @@ class UserBehaviorWidget(QWidget):
                         preference_progress = min(100, max(0, int((len(preferences) / 10) * 100)))
                         self.preference_progress.setValue(preference_progress)
 
-                        pattern_progress = min(100, max(0, int((patterns_count / 20) * 100)))
+                        pattern_progress = min(100, max(0, int(((patterns_count or 0) / 20) * 100)))
                         self.pattern_progress.setValue(pattern_progress)
                     else:
                         self.overall_progress.setValue(0)
@@ -1091,7 +1100,7 @@ class UserBehaviorWidget(QWidget):
                         peak_hour = time_patterns.get('peak_hour', 'N/A')
                         insights_lines.append(f"• 活跃时段: {peak_hour}点")
 
-                    if recommendation_accuracy > 0:
+                    if isinstance(recommendation_accuracy, (int, float)) and not isinstance(recommendation_accuracy, bool) and 0 < recommendation_accuracy <= 1:
                         insights_lines.append(f"• AI推荐接受率: {recommendation_accuracy:.1%}")
 
                     if insights_lines:
@@ -1109,17 +1118,24 @@ class UserBehaviorWidget(QWidget):
                     return
 
             if user_profile:
-                # 更新学习样本数
-                total_actions = getattr(user_profile, 'total_actions', 0)
-                self.samples_label.setText(f"{total_actions:,}")
+                # 更新学习样本数(缺失/非法显--,不假零不崩)
+                _ta2 = getattr(user_profile, 'total_actions', None)
+                total_actions = _ta2 if isinstance(_ta2, int) and not isinstance(_ta2, bool) and _ta2 >= 0 else None
+                self.samples_label.setText(f"{total_actions:,}" if total_actions is not None else "--")
 
-                # 更新识别模式数
-                patterns_count = len(getattr(user_profile, 'preferred_patterns', []))
-                self.patterns_label.setText(str(patterns_count))
+                _pp = getattr(user_profile, 'preferred_patterns', None)
+                patterns_count = len(_pp) if isinstance(_pp, (list, dict)) else None
+                self.patterns_label.setText(str(patterns_count) if patterns_count is not None else "--")
 
-                # 更新推荐准确率
-                recommendation_accuracy = getattr(user_profile, 'recommendation_acceptance_rate', 0.0)
-                self.recommendation_accuracy_label.setText(f"{recommendation_accuracy:.1%}")
+                # 更新推荐准确率(None/越界显--,不显0.0%)
+                recommendation_accuracy = getattr(user_profile, 'recommendation_acceptance_rate', None)
+                import math as _m_acc
+                self.recommendation_accuracy_label.setText(
+                    f"{recommendation_accuracy:.1%}"
+                    if isinstance(recommendation_accuracy, (int, float))
+                    and not isinstance(recommendation_accuracy, bool)
+                    and _m_acc.isfinite(recommendation_accuracy)
+                    and 0.0 <= recommendation_accuracy <= 1.0 else "--")
 
                 # 更新最后更新时间
                 last_updated = getattr(user_profile, 'last_updated', None)
@@ -1129,7 +1145,7 @@ class UserBehaviorWidget(QWidget):
                     self.last_update_label.setText("从未更新")
 
                 # 更新学习进度（基于样本数估算）
-                if total_actions > 0:
+                if total_actions:
                     # 假设1000个样本为100%进度
                     overall_progress = min(100, int((total_actions / 1000) * 100))
                     self.overall_progress.setValue(overall_progress)
@@ -1139,7 +1155,7 @@ class UserBehaviorWidget(QWidget):
                     self.preference_progress.setValue(preference_progress)
 
                     # 操作模式进度（基于模式数）
-                    pattern_progress = min(100, int((patterns_count / 20) * 100))
+                    pattern_progress = min(100, int(((patterns_count or 0) / 20) * 100))
                     self.pattern_progress.setValue(pattern_progress)
 
                 # 修复：获取真实行为洞察（behavior_analysis是字典，不是对象）
@@ -1177,7 +1193,7 @@ class UserBehaviorWidget(QWidget):
                             insights_lines.append(f"• 偏好配置: {list(prefs.keys())[0] if prefs else 'N/A'}")
 
                     # 获取推荐准确率
-                    if recommendation_accuracy > 0:
+                    if isinstance(recommendation_accuracy, (int, float)) and not isinstance(recommendation_accuracy, bool) and 0 < recommendation_accuracy <= 1:
                         insights_lines.append(f"• AI推荐接受率: {recommendation_accuracy:.1%}")
 
                 # 修复：获取用户推荐
@@ -1191,8 +1207,8 @@ class UserBehaviorWidget(QWidget):
                     self.insights_text.setText("暂无用户行为数据，系统将开始学习您的使用习惯")
             else:
                 # 没有用户画像，显示默认信息
-                self.samples_label.setText("0")
-                self.patterns_label.setText("0")
+                self.samples_label.setText("--")
+                self.patterns_label.setText("--")
                 self.recommendation_accuracy_label.setText("--/未评估")
                 self.last_update_label.setText("从未更新")
                 self.overall_progress.setValue(0)
@@ -1311,8 +1327,11 @@ class AIFeaturesControlPanel(QWidget):
 
         # AI总开关
         self.ai_master_switch = QCheckBox("启用AI功能")
+        # strict_bool 显示:存量 'false' 字符串不得显启用
         self.ai_master_switch.setChecked(
-            QSettings("FactorWeave", "AI").value("master_enabled", True, type=bool))
+            __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                QSettings("FactorWeave", "AI").value("master_enabled", True),
+                default=True))
         self.ai_master_switch.setStyleSheet("""
             QCheckBox {
                 font-size: 14px;
@@ -1619,14 +1638,18 @@ class AIFeaturesControlPanel(QWidget):
         """刷新AI缓存统计"""
         try:
             if self.ai_prediction_service:
-                cache_hits = getattr(self.ai_prediction_service, '_cache_hits', 0)
-                cache_misses = getattr(self.ai_prediction_service, '_cache_misses', 0)
-                cache_size = len(getattr(self.ai_prediction_service, '_predictions_cache', {}))
+                def _cnt_attr(_name):
+                    _v = getattr(self.ai_prediction_service, _name, None)
+                    return _v if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0 else None
+                cache_hits = _cnt_attr('_cache_hits')
+                cache_misses = _cnt_attr('_cache_misses')
+                _pc = getattr(self.ai_prediction_service, '_predictions_cache', None)
+                cache_size = len(_pc) if isinstance(_pc, dict) else None
 
-                total = cache_hits + cache_misses
-                self.ai_cache_hits_label.setText(str(cache_hits))
-                self.ai_cache_misses_label.setText(str(cache_misses))
-                self.ai_cache_size_label.setText(str(cache_size))
+                total = (cache_hits + cache_misses) if cache_hits is not None and cache_misses is not None else 0
+                self.ai_cache_hits_label.setText(str(cache_hits) if cache_hits is not None else "--")
+                self.ai_cache_misses_label.setText(str(cache_misses) if cache_misses is not None else "--")
+                self.ai_cache_size_label.setText(str(cache_size) if cache_size is not None else "--")
                 # 零样本命中率未知,不得假零
                 self.ai_cache_hit_rate_label.setText(
                     f"{cache_hits / total * 100:.1f}%" if total > 0 else "--")
@@ -1866,7 +1889,12 @@ class AIFeaturesControlPanel(QWidget):
                     if isinstance(rec_config, dict):
                         return rec_config.get(key, default)
                     return getattr(rec_config, key, default)
-                confidence = recommendation.confidence_score
+                _conf_raw = recommendation.confidence_score
+                import math as _m_conf
+                confidence = (_conf_raw if isinstance(_conf_raw, (int, float))
+                              and not isinstance(_conf_raw, bool)
+                              and _m_conf.isfinite(_conf_raw) else None)
+                _conf_text = f"{confidence:.3f}" if confidence is not None else "--"
                 expected_perf = recommendation.expected_performance
                 rationale = recommendation.optimization_rationale
 
@@ -1874,7 +1902,7 @@ class AIFeaturesControlPanel(QWidget):
                                       or str(expected_perf.get('source', '')).startswith('default')):
                     result_lines.append("⚠️ 预期指标为经验估算（默认先验，非模型预测）\n")
                 # 添加：检查推荐是否基于真实数据（基于置信度判断）
-                if confidence < 0.3:
+                if confidence is not None and confidence < 0.3:
                     result_lines.append("⚠️ 注意：此推荐基于有限的历史数据，未校准评分较低。建议在测试环境验证后再应用。\n")
 
                 changes_count = 0
@@ -1884,35 +1912,39 @@ class AIFeaturesControlPanel(QWidget):
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 批处理大小优化")
                     result_lines.append(f"   • 建议值: {_cfg('batch_size')} (当前: {task_config.batch_size})")
-                    if expected_perf and 'throughput' in expected_perf:
-                        result_lines.append(f"   • 预期吞吐量: {expected_perf.get('throughput', 0):.2f}")
-                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
+                    _thr = expected_perf.get('throughput') if isinstance(expected_perf, dict) else None
+                    if isinstance(_thr, (int, float)) and not isinstance(_thr, bool) and _thr == _thr and abs(_thr) != float('inf'):
+                        result_lines.append(f"   • 预期吞吐量: {_thr:.2f}")
+                    result_lines.append(f"   • 未校准评分: {_conf_text}\n")
 
                 # 工作线程数推荐
                 if _cfg('max_workers') != task_config.max_workers:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 工作线程数调整")
                     result_lines.append(f"   • 建议值: {_cfg('max_workers')} (当前: {task_config.max_workers})")
-                    if expected_perf and 'execution_time' in expected_perf:
-                        exec_time = expected_perf.get('execution_time', 0)
-                        result_lines.append(f"   • 预期执行时间: {exec_time:.2f}秒")
-                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
+                    _et = expected_perf.get('execution_time') if isinstance(expected_perf, dict) else None
+                    if isinstance(_et, (int, float)) and not isinstance(_et, bool) and _et == _et and abs(_et) != float('inf'):
+                        result_lines.append(f"   • 预期执行时间: {_et:.2f}秒")
+                    result_lines.append(f"   • 未校准评分: {_conf_text}\n")
 
                 # 数据源推荐
                 if _cfg('data_source') != task_config.data_source:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 数据源选择")
                     result_lines.append(f"   • 推荐: {_cfg('data_source')} (当前: {task_config.data_source})")
-                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
+                    result_lines.append(f"   • 未校准评分: {_conf_text}\n")
 
                 # 成功率预测
-                if expected_perf and 'success_rate' in expected_perf:
-                    success_rate = expected_perf.get('success_rate', 0)
+                def _rate_text(_v):
+                    return (f"{_v:.1%}" if isinstance(_v, (int, float))
+                            and not isinstance(_v, bool) and _v == _v
+                            and abs(_v) != float('inf') and 0.0 <= _v <= 1.0 else "--")
+                if isinstance(expected_perf, dict) and ('success_rate' in expected_perf or 'error_rate' in expected_perf):
                     result_lines.append(f"\n预期性能指标:")
-                    result_lines.append(f"   • 成功率: {success_rate:.1%}")
+                    if 'success_rate' in expected_perf:
+                        result_lines.append(f"   • 成功率: {_rate_text(expected_perf.get('success_rate'))}")
                     if 'error_rate' in expected_perf:
-                        error_rate = expected_perf.get('error_rate', 0)
-                        result_lines.append(f"   • 错误率: {error_rate:.1%}")
+                        result_lines.append(f"   • 错误率: {_rate_text(expected_perf.get('error_rate'))}")
 
                 # 显示推荐理由
                 if rationale:
@@ -1922,7 +1954,10 @@ class AIFeaturesControlPanel(QWidget):
                 if recommendation.risk_assessment:
                     result_lines.append(f"\n风险评估:")
                     for risk_name, risk_value in recommendation.risk_assessment.items():
-                        result_lines.append(f"   • {risk_name}: {risk_value:.2f}")
+                        _rv = (f"{risk_value:.2f}" if isinstance(risk_value, (int, float))
+                               and not isinstance(risk_value, bool) and risk_value == risk_value
+                               and abs(risk_value) != float('inf') else "--")
+                        result_lines.append(f"   • {risk_name}: {_rv}")
 
                 if changes_count == 0:
                     if default_config_created:

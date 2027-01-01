@@ -778,7 +778,7 @@ class EnhancedBatchAnalysisMixin:
 
         if not valid:
             # 全部结果数据不可用, 显示"暂无数据"并跳过数值计算
-            self.batch_profitable_combinations_label.setText("0")
+            self.batch_profitable_combinations_label.setText("--")
             self.batch_best_return_label.setText("暂无数据")
             self.batch_worst_return_label.setText("暂无数据")
             self.batch_avg_return_label.setText("暂无数据")

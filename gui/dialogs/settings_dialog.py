@@ -521,7 +521,10 @@ class SettingsDialog(BaseDialog):
             ai_service = container.get_service(AIPredictionService)
 
             if ai_service:
-                ai_service.clear_cache()
+                from core.bool_parsing import receipt_ok as _rok_cc
+                if not _rok_cc(ai_service.clear_cache(), none_ok=True):
+                    QMessageBox.warning(self, "警告", "AI预测缓存清理失败")
+                    return
                 QMessageBox.information(self, "成功", "AI预测缓存已清理")
                 self.ai_status_label.setText("缓存已清理")
             else:
@@ -710,7 +713,8 @@ class SettingsDialog(BaseDialog):
 
             saved = False
             if self.config_service:
-                saved = all([
+                from core.bool_parsing import receipt_ok as _rok_q
+                saved = all(_rok_q(_r) for _r in [
                     self.config_service.set('duckdb.performance_mode', mode),
                     self.config_service.set('duckdb.memory_limit_gb', memory_gb),
                     self.config_service.set('duckdb.thread_count', threads),
@@ -721,7 +725,8 @@ class SettingsDialog(BaseDialog):
             # R288 修复：原 DuckDBPerformanceOptimizer 在自建独立连接上 SET 配置，
             # 与业务连接池脱节（"假生效"）。改为注入全局 DuckDBConnectionManager，
             # 业务连接（get_pool config=None 分支）经 _apply_config 真正生效。
-            success = self._apply_duckdb_config_to_manager(memory_gb, threads)
+            from core.bool_parsing import receipt_ok as _rok_d
+            success = _rok_d(self._apply_duckdb_config_to_manager(memory_gb, threads))
 
             if success:
                 self.duckdb_status_label.setText(f"状态: 已应用{'并保存' if saved else '未保存'} {mode} (内存: {memory_gb}GB, 线程: {threads})")
@@ -753,7 +758,8 @@ class SettingsDialog(BaseDialog):
             self.memory_limit_spin.setValue(8)
             self.thread_count_spin.setValue(4)
 
-            saved = bool(self.config_service) and all([
+            from core.bool_parsing import receipt_ok as _rok_r
+            saved = bool(self.config_service) and all(_rok_r(_r) for _r in [
                 self.config_service.set('duckdb.performance_mode', '自动优化 (推荐)'),
                 self.config_service.set('duckdb.memory_limit_gb', 8),
                 self.config_service.set('duckdb.thread_count', 4)])
@@ -761,7 +767,8 @@ class SettingsDialog(BaseDialog):
                 logger.warning("DuckDB默认配置保存失败(配置服务不可用或落盘失败)")
 
             # R288 修复：见 _apply_duckdb_config_to_manager（注入全局 manager，业务池真正生效）
-            success = self._apply_duckdb_config_to_manager(8, 4)
+            from core.bool_parsing import receipt_ok as _rok_d2
+            success = _rok_d2(self._apply_duckdb_config_to_manager(8, 4))
 
             if success:
                 self.duckdb_status_label.setText("状态: 已重置并应用默认配置 (内存: 8GB, 线程: 4)")
@@ -1266,9 +1273,11 @@ class SettingsDialog(BaseDialog):
         }
 
         _save_failures = []
+        from core.bool_parsing import receipt_ok as _rok_save
         for category, config in settings.items():
             for key, value in config.items():
-                if not self.config_service.set(f'{category}.{key}', value):
+                # 回执判定:保存返 'false'/失败dict 不得弹成功
+                if not _rok_save(self.config_service.set(f'{category}.{key}', value)):
                     _save_failures.append(f'{category}.{key}')
         if _save_failures:
             from core.utils.user_error import show_user_error
@@ -1282,7 +1291,8 @@ class SettingsDialog(BaseDialog):
         _apply_failures = []
         if self.theme_service and self.theme_combo.currentText():
             theme_name = self.theme_combo.currentText()
-            if self.theme_service.set_theme(theme_name) is False:
+            from core.bool_parsing import receipt_ok as _rok_theme
+            if not _rok_theme(self.theme_service.set_theme(theme_name), none_ok=True):
                 _apply_failures.append('主题应用失败')
             else:
                 self.theme_changed.emit(theme_name)
@@ -1327,7 +1337,8 @@ class SettingsDialog(BaseDialog):
                 # max_size语义为条目数:MB按约1KB/条估算并明示,不冒充字节上限
                 cache_size = int(cache_size_mb * 1024)
                 _r = cache_service.update_config({'max_size': cache_size})
-                if _r is False:
+                from core.bool_parsing import receipt_ok as _rok_cache
+                if not _rok_cache(_r, none_ok=True):
                     return False
                 logger.info(f"缓存配置已应用: 约{cache_size} 条目(按{cache_size_mb}MB估算)")
                 return True
@@ -1355,7 +1366,8 @@ class SettingsDialog(BaseDialog):
             threads = duckdb_config.get('thread_count', 4)
 
             # R288 修复：见 _apply_duckdb_config_to_manager（注入全局 manager，业务池真正生效）
-            success = self._apply_duckdb_config_to_manager(memory_gb, threads)
+            from core.bool_parsing import receipt_ok as _rok_d
+            success = _rok_d(self._apply_duckdb_config_to_manager(memory_gb, threads))
 
             if success:
                 logger.info(f"DuckDB运行时配置已应用: 内存={memory_gb}GB, 线程={threads}, 模式={mode}")

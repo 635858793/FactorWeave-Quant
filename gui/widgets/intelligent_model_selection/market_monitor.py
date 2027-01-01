@@ -799,7 +799,7 @@ class MarketStateMonitor(QWidget):
                     quote = provider.get_real_quote(symbol)
                     if quote:
                         quote = dict(quote)
-                        quote.setdefault('symbol', symbol)
+                        # 不给无身份行情贴请求身份冒充核对通过
                         quotes.append((symbol, quote))
                 except Exception:
                     continue
@@ -813,9 +813,9 @@ class MarketStateMonitor(QWidget):
             import math as _m
             _valid = []
             for _sym, q in quotes:
-                _qs = str(q.get('symbol') or q.get('code') or '').strip()
+                _qids=[q.get(k) for k in ('symbol','code','stock_code','ts_code') if k in q]
                 from core.symbol_identity import symbols_match as _sm
-                if _qs and not _sm(_qs, _sym):
+                if not _qids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') or not _sm(str(v),_sym) for v in _qids) or any(not _sm(str(a),str(b)) for i,a in enumerate(_qids) for b in _qids[i+1:]):
                     continue
                 _cp = q.get('change_pct')
                 if isinstance(_cp, bool) or not isinstance(_cp, (int, float)) or not _m.isfinite(_cp):

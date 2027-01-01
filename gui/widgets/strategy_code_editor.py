@@ -2265,25 +2265,16 @@ class MyStrategy(BaseStrategy):
     """自定义策略"""
 
     def __init__(self, params: Dict = None):
-        super().__init__(params)
-        self.name = "我的策略"
+        # 基类签名 BaseStrategy(name, strategy_type);params 不是 name
+        super().__init__("我的策略")
+        self.params = params or {}
 
-    def initialize(self):
-        """初始化策略"""
+    def _init_default_parameters(self):
         pass
 
-    def on_bar(self, bar: Dict):
-        """K线回调"""
-        pass
-
-    def on_tick(self, tick: Dict):
-        """Tick回调"""
-        pass
-
-    def calculate_signals(self, data: pd.DataFrame) -> List[Dict]:
-        """计算信号"""
-        signals = []
-        return signals
+    def generate_signals(self, data: pd.DataFrame):
+        """生成信号(基类抽象方法,签名 generate_signals(data))"""
+        return []
 '''
         self.code_editor.setPlainText(template)
         self._update_outline()
@@ -2336,9 +2327,13 @@ from core.strategy.base_strategy import BaseStrategy
 
 class BasicStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
-    
-    def calculate_signals(self, data):
+        super().__init__("基础策略")
+        self.params = params or {}
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         return []
 ''',
             '均线策略模板': '''"""均线策略模板"""
@@ -2347,11 +2342,15 @@ import pandas as pd
 
 class MAStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("均线策略")
+        params = params or {}
         self.fast_period = params.get('fast_period', 5)
         self.slow_period = params.get('slow_period', 20)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         data['ma_fast'] = data['close'].rolling(self.fast_period).mean()
         data['ma_slow'] = data['close'].rolling(self.slow_period).mean()
@@ -2362,12 +2361,16 @@ from core.strategy.base_strategy import BaseStrategy
 
 class MACDStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("MACD策略")
+        params = params or {}
         self.fast = params.get('fast', 12)
         self.slow = params.get('slow', 26)
         self.signal = params.get('signal', 9)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 ''',
@@ -2376,10 +2379,14 @@ from core.strategy.base_strategy import BaseStrategy
 
 class RSIStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("RSI策略")
+        params = params or {}
         self.period = params.get('period', 14)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 ''',
@@ -2388,11 +2395,15 @@ from core.strategy.base_strategy import BaseStrategy
 
 class BollingerStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("布林带策略")
+        params = params or {}
         self.period = params.get('period', 20)
         self.std_dev = params.get('std_dev', 2)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 '''
@@ -2406,9 +2417,13 @@ from core.strategy.base_strategy import BaseStrategy
 
 class BasicStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
-    
-    def calculate_signals(self, data):
+        super().__init__("基础策略")
+        self.params = params or {}
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         return []
 ''',
             '均线策略模板': '''"""均线策略模板"""
@@ -2417,11 +2432,15 @@ import pandas as pd
 
 class MAStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("均线策略")
+        params = params or {}
         self.fast_period = params.get('fast_period', 5)
         self.slow_period = params.get('slow_period', 20)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         data['ma_fast'] = data['close'].rolling(self.fast_period).mean()
         data['ma_slow'] = data['close'].rolling(self.slow_period).mean()
@@ -2432,12 +2451,16 @@ from core.strategy.base_strategy import BaseStrategy
 
 class MACDStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("MACD策略")
+        params = params or {}
         self.fast = params.get('fast', 12)
         self.slow = params.get('slow', 26)
         self.signal = params.get('signal', 9)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 ''',
@@ -2446,10 +2469,14 @@ from core.strategy.base_strategy import BaseStrategy
 
 class RSIStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("RSI策略")
+        params = params or {}
         self.period = params.get('period', 14)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 ''',
@@ -2458,11 +2485,15 @@ from core.strategy.base_strategy import BaseStrategy
 
 class BollingerStrategy(BaseStrategy):
     def __init__(self, params=None):
-        super().__init__(params)
+        super().__init__("布林带策略")
+        params = params or {}
         self.period = params.get('period', 20)
         self.std_dev = params.get('std_dev', 2)
-    
-    def calculate_signals(self, data):
+
+    def _init_default_parameters(self):
+        pass
+
+    def generate_signals(self, data):
         signals = []
         return signals
 '''

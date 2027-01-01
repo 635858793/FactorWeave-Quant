@@ -240,8 +240,13 @@ class AdaptivePoolMonitorWidget(QWidget):
 
     def _update_status_overview(self, status: Dict[str, Any]):
         """更新状态概览"""
-        # 运行状态
-        if status['running']:
+        # 运行状态:running strict_bool("false"不冒充运行中),缺失/歧义显未知
+        from core.bool_parsing import strict_bool as _sb_run, is_valid_bool_value as _ivb_run
+        _running = status.get('running') if isinstance(status, dict) else None
+        if _running is None or not _ivb_run(_running):
+            self.status_label.setText("状态: --未知")
+            self.status_label.setStyleSheet("font-size: 13px; font-weight: bold; color: #95a5a6;")
+        elif _sb_run(_running):
             self.status_label.setText("状态: 运行中")
             self.status_label.setStyleSheet("font-size: 13px; font-weight: bold; color: #27ae60;")
         else:
