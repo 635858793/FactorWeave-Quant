@@ -480,9 +480,10 @@ class ConnectionPoolConfigWidget(QWidget):
                 memory_limit_gb=self.memory_spin.value() or None,
                 threads=self.threads_spin.value() or None
             )
-            if self.db.reload_pool(pool_config):
-                saved_pool = self.config_manager.save_pool_config(pool_config)
-                saved_opt = self.config_manager.save_optimization_config(opt_config)
+            from core.bool_parsing import receipt_ok as _rok
+            if _rok(self.db.reload_pool(pool_config)):
+                saved_pool = _rok(self.config_manager.save_pool_config(pool_config))
+                saved_opt = _rok(self.config_manager.save_optimization_config(opt_config))
                 if saved_pool and saved_opt:
                     self.status_label.setText("配置已成功应用！")
                     QMessageBox.information(self, "成功", "连接池配置已更新并立即生效！")
@@ -513,8 +514,9 @@ class ConnectionPoolConfigWidget(QWidget):
                 default_config = ConnectionPoolConfig()
                 
                 saved = False
-                if self.db and self.db.reload_pool(default_config):
-                    saved = self.config_manager.save_pool_config(default_config) if self.config_manager else False
+                from core.bool_parsing import receipt_ok as _rok
+                if self.db and _rok(self.db.reload_pool(default_config)):
+                    saved = _rok(self.config_manager.save_pool_config(default_config)) if self.config_manager else False
                     self.load_config()
                     if saved:
                         self.status_label.setText("已重置为默认配置")

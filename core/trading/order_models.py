@@ -23,6 +23,36 @@ INTERNAL_ORDER_METADATA_KEYS = frozenset({
     'last_unknown_ctp_status', 'last_unknown_xtp_status', 'cancel_requested',
     'persist_pending', 'trading_mode', 'live_mode', 'is_live', 'account_id',
     'modified_from_order_id',
+    # 资金模型台账(保证金/受限卖出款/平仓释放):只能系统写入,
+    # 调用方预置可伪造已冻结保证金或平仓入场成本绕结算
+    'reserved_funds_model', 'reserved_margin_amount', 'reserved_fee_estimate',
+    'margin_held_amount', 'restricted_proceeds_amount',
+    'close_entry_value', 'close_margin_amount', 'close_restricted_amount',
+    'close_settled_qty', 'sell_settled_qty',
+    'reserved_account_id', 'reserved_stock_code', 'reserved_side',
+    'reserved_order_price', 'reserved_order_quantity',
+    'reserved_contract_multiplier', 'reserved_asset_type',
+    'reserved_margin_ratio', 'funds_model_degraded',
+})
+
+# 资金台账数值键(有限非负);单调键不得回退(防重复结算/解冻)
+LEDGER_NUMERIC_KEYS = (
+    'reserved_amount', 'reserved_released', 'reserved_settled',
+    'sell_settled_qty', 'reserved_margin_amount', 'reserved_fee_estimate',
+    'margin_held_amount', 'restricted_proceeds_amount',
+    'close_entry_value', 'close_margin_amount', 'close_restricted_amount',
+    'close_settled_qty',
+)
+LEDGER_MONOTONIC_KEYS = (
+    'reserved_released', 'reserved_settled', 'sell_settled_qty',
+    'margin_held_amount', 'restricted_proceeds_amount', 'close_settled_qty',
+)
+LEDGER_STRING_KEYS = ('reserved_funds_model', 'funds_model_degraded')
+FUNDS_MODELS = frozenset({
+    'cash_buy', 'cash_sell', 'margin_open', 'margin_open_short',
+    'margin_open_short_restricted', 'margin_close_long',
+    'margin_close_short', 'restricted_close_short',
+    'cash_close_fallback', 'cash_sell_fallback_entry_unknown',
 })
 
 
@@ -106,6 +136,127 @@ class Order:
     expiry_date: Optional[datetime] = None
     option_type: Optional[str] = None
 
+    def __post_init__(self):
+        # 直构与 from_dict 同一校验,不得绕过:身份/枚举/数值域/状态-成交
+        # 一致/时间不未来/stop 类须 stop_price/client_order_id 冲突
+        for _k in ('order_id', 'strategy_id', 'stock_code', 'user_id',
+                   'account_id'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_k}须非空字符串: {_v!r}')
+            if any(_c.isspace() for _c in _v.strip()):
+                raise ValueError(f'{_k}含空白字符拒绝: {_v!r}')
+            setattr(self, _k, _v.strip())
+        if not isinstance(self.asset_type, AssetType):
+            raise ValueError(f'asset_type须AssetType枚举: {self.asset_type!r}')
+        if not isinstance(self.order_type, OrderType):
+            raise ValueError(f'order_type须OrderType枚举: {self.order_type!r}')
+        if not isinstance(self.order_category, OrderCategory):
+            raise ValueError(
+                f'order_category须OrderCategory枚举: {self.order_category!r}')
+        if not isinstance(self.order_status, OrderStatus):
+            raise ValueError(f'order_status须OrderStatus枚举: {self.order_status!r}')
+        def _fin(v, name, minimum=None, strict_positive=False):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v):
+                raise ValueError(f'{name}非有限数值: {v!r}')
+            if minimum is not None and v < minimum:
+                raise ValueError(f'{name}低于下限{minimum}: {v!r}')
+            if strict_positive and v <= 0:
+                raise ValueError(f'{name}须为正: {v!r}')
+            return v
+        _fin(self.order_price, 'order_price', 0)
+        _fin(self.filled_price, 'filled_price', 0)
+        _fin(self.commission, 'commission', 0)
+        for _k in ('stop_price', 'strike_price'):
+            if getattr(self, _k) is not None:
+                _fin(getattr(self, _k), _k, strict_positive=True)
+        if self.order_category in (OrderCategory.STOP,
+                                   OrderCategory.STOP_LIMIT) \
+                and self.stop_price is None:
+            raise ValueError('stop/stop_limit订单缺stop_price拒绝')
+        for _k in ('order_quantity', 'filled_quantity'):
+            _v = getattr(self, _k)
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                raise ValueError(f'{_k}须非负整数: {_v!r}')
+        if self.order_quantity == 0:
+            raise ValueError('order_quantity须为正')
+        if self.filled_quantity > self.order_quantity:
+            raise ValueError('filled_quantity超过order_quantity')
+        _st = self.order_status.value
+        _fq, _oq = self.filled_quantity, self.order_quantity
+        if _st == 'filled' and _fq != _oq:
+            raise ValueError('filled状态成交量须等于委托量')
+        if _st == 'partially_filled' and not (0 < _fq < _oq):
+            raise ValueError('partially_filled成交量须介于0与委托量之间')
+        if _st in ('pending', 'submitted', 'rejected') and _fq != 0:
+            raise ValueError(f'{_st}状态成交量须为0')
+        if _st in ('failed', 'expired', 'cancelled') and _fq >= _oq:
+            raise ValueError(f'{_st}满量成交状态不一致')
+        if _fq > 0 and not float(self.filled_price) > 0:
+            raise ValueError('有成交量时filled_price须为正')
+        if _st in ('filled', 'partially_filled') \
+                and not float(self.order_price) > 0:
+            raise ValueError('已成交订单order_price须为正')
+        if isinstance(self.contract_multiplier, bool) \
+                or not isinstance(self.contract_multiplier, int) \
+                or self.contract_multiplier <= 0:
+            raise ValueError('contract_multiplier须正整数')
+        _fin(self.margin_ratio, 'margin_ratio', 0)
+        if float(self.margin_ratio) > 1:
+            raise ValueError('margin_ratio超过1')
+        for _k in ('error_message', 'error_code'):
+            _v = getattr(self, _k)
+            if _v is not None and not isinstance(_v, str):
+                raise ValueError(f'{_k}须字符串或None: {_v!r}')
+        if self.option_type is not None:
+            if not isinstance(self.option_type, str) \
+                    or self.option_type.strip().lower() not in ('call', 'put'):
+                raise ValueError(f'option_type须call/put: {self.option_type!r}')
+            self.option_type = self.option_type.strip().lower()
+        if not isinstance(self.tags, list) \
+                or not all(isinstance(_t, str) for _t in self.tags):
+            raise ValueError('tags须字符串列表')
+        self.tags = list(self.tags)
+        if not isinstance(self.metadata, dict):
+            raise ValueError('metadata须dict')
+        self.metadata = __import__('copy').deepcopy(self.metadata)
+        _md_client = self.metadata.get('client_order_id')
+        if self.client_order_id is not None:
+            if not isinstance(self.client_order_id, str) \
+                    or not self.client_order_id.strip():
+                raise ValueError(
+                    f'client_order_id须非空字符串: {self.client_order_id!r}')
+            self.client_order_id = self.client_order_id.strip()
+            if _md_client is not None \
+                    and str(_md_client).strip() != self.client_order_id:
+                raise ValueError('client_order_id与metadata冲突拒绝静默取一')
+        elif _md_client is not None:
+            if not isinstance(_md_client, str) or not _md_client.strip():
+                raise ValueError('metadata.client_order_id须非空字符串')
+            self.client_order_id = _md_client.strip()
+        for _k in ('create_time', 'update_time', 'execute_time',
+                   'expiry_date'):
+            _v = getattr(self, _k)
+            if _v is None:
+                if _k in ('create_time', 'update_time'):
+                    raise ValueError(f'{_k}缺失')
+                continue
+            if not isinstance(_v, datetime):
+                raise ValueError(f'{_k}须datetime: {_v!r}')
+            if _k != 'expiry_date':
+                _now = datetime.now(_v.tzinfo) if _v.tzinfo else datetime.now()
+                if (_v - _now).total_seconds() > 60:
+                    raise ValueError(f'{_k}在未来拒绝')
+        try:
+            if self.update_time < self.create_time:
+                raise ValueError('update_time早于create_time')
+            if self.execute_time is not None \
+                    and self.execute_time < self.create_time:
+                raise ValueError('execute_time早于create_time')
+        except TypeError as _te:
+            raise ValueError(f'订单时间时区不兼容: {_te}') from _te
+
     @property
     def remaining_quantity(self) -> int:
         """剩余数量"""
@@ -138,13 +289,13 @@ class Order:
 
     @property
     def total_value(self) -> float:
-        """订单总价值"""
-        return self.order_price * self.order_quantity
+        """订单名义价值(含合约乘数,期货不得按1缩小敞口)"""
+        return self.order_price * self.order_quantity * self.contract_multiplier
 
     @property
     def filled_value(self) -> float:
-        """已成交价值"""
-        return self.filled_price * self.filled_quantity
+        """已成交名义价值(含合约乘数)"""
+        return self.filled_price * self.filled_quantity * self.contract_multiplier
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -195,9 +346,57 @@ class Order:
             return parsed
         raise ValueError("metadata须为dict")
 
+    _FROM_DICT_KEYS = frozenset({
+        'order_id', 'strategy_id', 'asset_type', 'stock_code', 'order_type',
+        'order_category', 'order_price', 'order_quantity', 'order_status',
+        'create_time', 'update_time', 'execute_time', 'filled_quantity',
+        'filled_price', 'commission', 'error_message', 'error_code',
+        'stop_price', 'user_id', 'account_id', 'tags', 'metadata',
+        'client_order_id', 'contract_multiplier', 'margin_ratio',
+        'strike_price', 'expiry_date', 'option_type'})
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Order':
         """从字典创建:毒化数值/状态拒绝,不进活跃订单与风控"""
+        if not isinstance(data, dict):
+            raise ValueError(f'Order.from_dict须dict: {type(data).__name__}')
+        _unknown = set(data) - cls._FROM_DICT_KEYS
+        if _unknown:
+            raise ValueError(f'Order.from_dict未知键拒绝静默丢弃: {sorted(map(str, _unknown))}')
+        for _req in ('order_id', 'strategy_id', 'asset_type', 'stock_code',
+                     'order_type', 'order_category', 'order_price',
+                     'order_quantity', 'order_status', 'create_time',
+                     'update_time', 'user_id', 'account_id'):
+            if _req not in data or data[_req] is None:
+                raise ValueError(f'Order.from_dict缺{_req}拒绝编造')
+        for _k in ('order_id', 'strategy_id', 'stock_code', 'user_id',
+                   'account_id', 'asset_type', 'order_type',
+                   'order_category', 'order_status'):
+            if not isinstance(data[_k], str) or not data[_k].strip():
+                raise ValueError(f'{_k}须非空字符串: {data[_k]!r}')
+        if str(data['order_category']).strip().lower() in ('stop', 'stop_limit') \
+                and data.get('stop_price') is None:
+            raise ValueError('stop/stop_limit订单缺stop_price拒绝')
+        _md = cls._parse_metadata(data.get('metadata', '{}'))
+        if data.get('client_order_id') is not None \
+                and _md.get('client_order_id') is not None \
+                and str(data['client_order_id']).strip() \
+                != str(_md['client_order_id']).strip():
+            raise ValueError('client_order_id与metadata冲突拒绝静默取一')
+        def _dt(v, name):
+            if isinstance(v, datetime):
+                return v
+            if isinstance(v, str) and v.strip():
+                return datetime.fromisoformat(v.strip())
+            raise ValueError(f'{name}须ISO字符串/datetime: {v!r}')
+        data = {**data,
+                'stock_code': data['stock_code'].strip(),
+                'create_time': _dt(data['create_time'], 'create_time').isoformat(),
+                'update_time': _dt(data['update_time'], 'update_time').isoformat()}
+        if data.get('execute_time'):
+            data['execute_time'] = _dt(data['execute_time'], 'execute_time').isoformat()
+        if data.get('expiry_date'):
+            data['expiry_date'] = _dt(data['expiry_date'], 'expiry_date').isoformat()
         def _fin(v, name, minimum=None):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 raise ValueError(f"{name}非有限: {v!r}")
@@ -296,9 +495,7 @@ class Order:
             account_id=data['account_id'],
             tags=list(_tags),
             metadata=cls._parse_metadata(data.get('metadata', '{}')),
-            client_order_id=(data.get('client_order_id')
-                             or cls._parse_metadata(
-                                 data.get('metadata', '{}')).get('client_order_id')),
+            client_order_id=data.get('client_order_id'),
             contract_multiplier=data.get('contract_multiplier', 1),
             margin_ratio=data.get('margin_ratio', 0.0),
             strike_price=data.get('strike_price'),
@@ -332,7 +529,30 @@ class OrderRequest:
 
     def validate(self) -> bool:
         """验证订单请求:NaN/Inf/bool不得穿透比较闸门"""
-        if not isinstance(self.stock_code, str) or not self.stock_code.strip():
+        if not isinstance(self.stock_code, str) or not self.stock_code.strip() \
+                or any(_c.isspace() for _c in self.stock_code.strip()):
+            return False
+        for _k in ('strategy_id', 'user_id', 'account_id'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip() \
+                    or any(_c.isspace() for _c in _v.strip()):
+                return False
+        if not isinstance(self.tags, list) \
+                or not all(isinstance(_t, str) for _t in self.tags):
+            return False
+        if not isinstance(self.metadata, dict):
+            return False
+        if self.client_order_id is not None and (
+                not isinstance(self.client_order_id, str)
+                or not self.client_order_id.strip()):
+            return False
+        _md_client = self.metadata.get('client_order_id')
+        if self.client_order_id and _md_client is not None \
+                and str(_md_client).strip() != self.client_order_id.strip():
+            return False
+        if self.option_type is not None and (
+                not isinstance(self.option_type, str)
+                or self.option_type.strip().lower() not in ('call', 'put')):
             return False
         if not isinstance(self.asset_type, AssetType) or not isinstance(self.order_type, OrderType) or not isinstance(self.order_category, OrderCategory):
             return False
@@ -365,6 +585,38 @@ class OrderFill:
     fill_time: datetime
     commission: float = 0.0
 
+    def __post_init__(self):
+        for _k in ('fill_id', 'order_id', 'stock_code'):
+            _v = getattr(self, _k)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_k}须非空字符串: {_v!r}')
+            if any(_c.isspace() for _c in _v.strip()):
+                raise ValueError(f'{_k}含空白字符拒绝: {_v!r}')
+            setattr(self, _k, _v.strip())
+        if isinstance(self.fill_price, bool) \
+                or not isinstance(self.fill_price, (int, float)) \
+                or not math.isfinite(self.fill_price) or self.fill_price <= 0:
+            raise ValueError(f'fill_price非法: {self.fill_price!r}')
+        if isinstance(self.fill_quantity, bool) \
+                or not isinstance(self.fill_quantity, int) \
+                or self.fill_quantity <= 0:
+            raise ValueError(f'fill_quantity须正整数: {self.fill_quantity!r}')
+        if isinstance(self.commission, bool) \
+                or not isinstance(self.commission, (int, float)) \
+                or not math.isfinite(self.commission) or self.commission < 0:
+            raise ValueError(f'commission非法: {self.commission!r}')
+        # 佣金合理性:不得超过成交额与最低佣金宽容上限(100)的较大者,
+        # 成交额1佣金99999类毒化/串号记录拒绝
+        if float(self.commission) > max(100.0, float(self.fill_value)):
+            raise ValueError(
+                f'commission {self.commission} 超过成交额 {self.fill_value} 合理上限拒绝')
+        if not isinstance(self.fill_time, datetime):
+            raise ValueError(f'fill_time须datetime: {self.fill_time!r}')
+        _now = datetime.now(self.fill_time.tzinfo) \
+            if self.fill_time.tzinfo else datetime.now()
+        if (self.fill_time - _now).total_seconds() > 60:
+            raise ValueError('fill_time在未来拒绝')
+
     @property
     def fill_value(self) -> float:
         """成交价值"""
@@ -385,6 +637,16 @@ class OrderFill:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'OrderFill':
         import math
+        if not isinstance(data, dict):
+            raise ValueError('OrderFill.from_dict须dict')
+        _unknown = set(data) - {'fill_id', 'order_id', 'stock_code',
+                                'fill_price', 'fill_quantity', 'fill_time',
+                                'commission'}
+        if _unknown:
+            raise ValueError(f'OrderFill.from_dict未知键拒绝: {sorted(map(str, _unknown))}')
+        for _k in ('fill_id', 'order_id', 'stock_code'):
+            if not isinstance(data.get(_k), str) or not data[_k].strip():
+                raise ValueError(f'{_k}须非空字符串: {data.get(_k)!r}')
         fp=data['fill_price']; fq=data['fill_quantity']; comm=data.get('commission',0.0)
         if isinstance(fp,bool) or not isinstance(fp,(int,float)) or not math.isfinite(fp) or fp<=0: raise ValueError('fill_price非法')
         if isinstance(fq,bool) or not isinstance(fq,int) or fq<=0: raise ValueError('fill_quantity须正整数')
@@ -418,3 +680,58 @@ class OrderQuery:
     sort_by: str = "create_time"
     sort_order: str = "desc"
     updated_since: Optional[datetime] = None  # update_time>=,今日成交两阶段取数
+
+    def __post_init__(self):
+        self.validate()
+
+    def validate(self):
+        """身份/枚举过滤校验:None=不过滤;空/空白/非字符串身份与
+        未知枚举一律拒绝,不得被真值判断丢弃后扩大为全表查询。
+        合法枚举值字符串归一为枚举(兼容旧调用)。构造后被变异的
+        查询对象由仓储在执行前再调本方法复核。"""
+        for _k in ('strategy_id', 'stock_code', 'user_id', 'account_id'):
+            _v = getattr(self, _k)
+            if _v is not None and (not isinstance(_v, str) or not _v.strip()):
+                raise ValueError(f'OrderQuery.{_k}须非空字符串或None: {_v!r}')
+        for _k, _enum in (('asset_type', AssetType),
+                          ('order_type', OrderType),
+                          ('order_status', OrderStatus)):
+            _v = getattr(self, _k)
+            if _v is None or isinstance(_v, _enum):
+                continue
+            if isinstance(_v, str) and _v.strip():
+                try:
+                    setattr(self, _k, _enum(_v.strip()))
+                    continue
+                except ValueError:
+                    pass
+            raise ValueError(f'OrderQuery.{_k}须{_enum.__name__}枚举或None: {_v!r}')
+        if self.order_statuses is not None:
+            if isinstance(self.order_statuses, (str, bytes)) \
+                    or not isinstance(self.order_statuses, (list, tuple)) \
+                    or not self.order_statuses:
+                raise ValueError('OrderQuery.order_statuses须非空枚举列表或None')
+            _norm = []
+            for _v in self.order_statuses:
+                if isinstance(_v, OrderStatus):
+                    _norm.append(_v)
+                elif isinstance(_v, str) and _v.strip():
+                    try:
+                        _norm.append(OrderStatus(_v.strip()))
+                    except ValueError:
+                        raise ValueError(
+                            f'OrderQuery.order_statuses含未知状态: {_v!r}')
+                else:
+                    raise ValueError(
+                        f'OrderQuery.order_statuses须OrderStatus枚举: {_v!r}')
+            if len(set(_norm)) != len(_norm):
+                raise ValueError('OrderQuery.order_statuses含重复状态')
+            self.order_statuses = _norm
+            if self.order_status is not None \
+                    and self.order_status not in _norm:
+                raise ValueError('OrderQuery.order_status与order_statuses冲突')
+        for _k in ('start_time', 'end_time', 'updated_since'):
+            _v = getattr(self, _k)
+            if _v is not None and not isinstance(_v, datetime):
+                raise ValueError(f'OrderQuery.{_k}须datetime或None: {_v!r}')
+        return self

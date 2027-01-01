@@ -67,41 +67,135 @@ def _sym_col_of(df):
     return next((c for c in ('symbol','code','stock_code','ts_code','ticker')
                  if c in df.columns), None)
 
+_IDENTITY_COLS = ('symbol','code','stock_code','ts_code','ticker')
+_MISSING_ID = ('', 'nan', 'none', 'null', '<na>', 'nat')
+
+def _row_identity_keys(df):
+    """每行全身份列互核规范键;任一列空/冲突/无效 -> None(未知行)。无身份列返 None。"""
+    _cols = [c for c in _IDENTITY_COLS if c in df.columns]
+    if not _cols:
+        return None
+    from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code
+    _keys = []
+    for _i in range(len(df)):
+        _vals = [df[c].iloc[_i] for c in _cols]
+        if any(v is None or (isinstance(v, float) and v != v)
+               or str(v).strip().lower() in _MISSING_ID for v in _vals) \
+                or identity_conflict(_vals):
+            _keys.append(None); continue
+        _market = _code = None
+        for _v in _vals:
+            _m, _c = parse_symbol(_v)
+            if _c: _code = _c
+            if _m and _m != 'CONFLICT': _market = _m
+        if not _code:
+            _keys.append(None); continue
+        if _market is None and len(_code) == 6 and _code.isdigit():
+            _market = a_share_market_code(_code)[0]
+        _keys.append(f"{_code}.{_market}" if _market else _code)
+    return _keys
+
+
+def _return_price_series(df):
+    """收益/标签价格基准:优先 adj_close(除权除息不产生假跳空收益)。
+
+    返回 (series, basis)。adj_close 存在但部分行无效时该行收益为 NaN,
+    不与未复权 close 混算;无 adj_close 时退回 close 并由调用方标 degraded。
+    """
+    if 'adj_close' in df.columns:
+        _adj = pd.to_numeric(df['adj_close'], errors='coerce')
+        _adj = _adj.where(np.isfinite(_adj) & (_adj > 0))
+        if _adj.notna().any():
+            return _adj, 'adj_close'
+    return df['close'], 'close_unadjusted'
+
+def _reject_bool_price(df, cols=('open','high','low','close','volume','adj_close')):
+    """bool 价格拒:bool dtype 或 object 列内 bool 值不得 to_numeric 成 1.0/0.0。"""
+    for _c in cols:
+        if _c not in df.columns:
+            continue
+        if str(df[_c].dtype) in ('bool', 'boolean'):
+            raise ValueError(f'{_c} bool列拒绝冒充价格')
+        if df[_c].dtype == object and any(isinstance(v, bool) for v in df[_c]):
+            raise ValueError(f'{_c} 含bool值拒绝冒充价格')
+
 def _identity_unknown_mask(df, sc):
-    """空/空白/NaN身份=未知;多身份列逐行互核,冲突行按未知不填充。"""
-    import numpy as _np
-    _unknown = df[sc].isna() | (df[sc].astype(str).str.strip() == '') \
-        | (df[sc].astype(str).str.strip().str.lower().isin(('nan', 'none', 'null')))
-    _id_cols = [c for c in ('symbol','code','stock_code','ts_code','ticker') if c in df.columns]
-    if len(_id_cols) > 1:
-        from core.symbol_identity import symbols_match
-        _conflict = []
-        for _i in range(len(df)):
-            _vals = [str(df[c].iloc[_i]).strip() for c in _id_cols
-                     if not pd.isna(df[c].iloc[_i]) and str(df[c].iloc[_i]).strip()]
-            _bad = any(not symbols_match(_vals[0], v) for v in _vals[1:]) if len(_vals) > 1 else False
-            _conflict.append(_bad)
-        _unknown = _unknown | pd.Series(_conflict, index=df.index)
-    return _unknown
+    """任一身份列空/冲突=未知行(全列互核,不只首列)。"""
+    _keys = _row_identity_keys(df)
+    if _keys is None:
+        return pd.Series(False, index=df.index)
+    return pd.Series([k is None for k in _keys], index=df.index)
+
+def _canonical_key_series(df):
+    """规范身份键Series(alias同股同键);无身份列返None,未知行键None。"""
+    _keys = _row_identity_keys(df)
+    if _keys is None:
+        return None
+    return pd.Series(_keys, index=df.index, dtype=object)
+
+def _check_canonical_dup(df, dates, ctx):
+    """同规范键同日期重复整批拒绝(alias写法不同也算重复)。"""
+    _ks = _canonical_key_series(df)
+    if _ks is None:
+        _tmp = pd.DataFrame({'_d': pd.DatetimeIndex(dates)})
+        if _tmp.duplicated().any():
+            raise ValueError(f'日期重复,{ctx}')
+        return
+    _tmp = pd.DataFrame({'_k': _ks.values, '_d': pd.DatetimeIndex(dates)})
+    _tmp = _tmp[_tmp['_k'].notna()]
+    if _tmp.duplicated().any():
+        raise ValueError(f'symbol-date重复(规范键),{ctx}')
+
+def _sort_canonical(df, dates):
+    """按规范键+日期排序(alias不拆序列);未知键排最后保持原序。"""
+    _ks = _canonical_key_series(df)
+    _tmp = df.assign(_sort_date=pd.DatetimeIndex(dates))
+    if _ks is not None:
+        _tmp = _tmp.assign(_sort_key=_ks.where(_ks.notna(), '\uffff').values)
+        _tmp = _tmp.sort_values(['_sort_key', '_sort_date'], kind='mergesort')
+        return _tmp.drop(columns=['_sort_key', '_sort_date'])
+    return _tmp.sort_values(['_sort_date'], kind='mergesort').drop(columns=['_sort_date'])
+
+_DATE_ALIASES=('date','datetime','trade_date','timestamp','time','report_date','announce_date','announcement_date','disclosure_date','日期','报告期')
+def _validate_date_aliases(df):
+    _cols=[c for c in _DATE_ALIASES if c in df.columns]
+    _parsed={}
+    for _c in _cols:
+        _d=pd.to_datetime(df[_c],errors='coerce')
+        if _d.isna().any(): raise ValueError(f'日期别名{_c}含无效日期,拒绝')
+        _dn=pd.DatetimeIndex(_d).tz_localize(None) if getattr(_d.dtype,'tz',None) is not None else pd.DatetimeIndex(_d)
+        if len(_dn) and _dn.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
+            raise ValueError(f'日期别名{_c}含未来日期,拒绝')
+        _parsed[_c]=_dn.normalize()
+    if _cols:
+        _first=_parsed[_cols[0]]
+        for _c in _cols[1:]:
+            if (_parsed[_c]!=_first).any():
+                raise ValueError(f'日期别名冲突整批拒绝: {_cols}')
+        if isinstance(df.index,pd.DatetimeIndex) and len(df):
+            _idx=df.index.tz_localize(None) if df.index.tz is not None else df.index
+            if (_idx.normalize()!=_first).any():
+                raise ValueError('日期列与DatetimeIndex冲突拒绝')
+    elif isinstance(df.index,pd.DatetimeIndex) and len(df):
+        _idx=df.index.tz_localize(None) if df.index.tz is not None else df.index
+        if _idx.isna().any(): raise ValueError('DatetimeIndex含NaT拒绝')
+        if _idx.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
+            raise ValueError('未来DatetimeIndex拒绝')
+    return _cols
 
 def _sort_panel(df):
+    _validate_date_aliases(df)
     _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
     if not _dc:
         if isinstance(df.index,pd.DatetimeIndex):
             if df.index.isna().any(): raise ValueError('DatetimeIndex含NaT,拒绝填充/滤波')
-            _sc=_sym_col_of(df)
-            _tmp=df.assign(_sd=df.index)
-            _keys=([_sc] if _sc else [])+['_sd']
-            if _tmp.duplicated(subset=_keys).any(): raise ValueError('symbol-index重复,拒绝填充/滤波')
-            return _tmp.sort_values(_keys,kind='mergesort').drop(columns=['_sd'])
+            _check_canonical_dup(df, df.index, '拒绝填充/滤波')
+            return _sort_canonical(df, df.index)
         return df
     _d=pd.to_datetime(df[_dc],errors='coerce')
     if _d.isna().any(): raise ValueError('日期列含无效日期,拒绝填充/滤波')
-    _sc=_sym_col_of(df)
-    _keys=([_sc] if _sc else [])+['_sd']
-    _out=df.assign(_sd=_d)
-    if _out.duplicated(subset=_keys).any(): raise ValueError('symbol-date重复,拒绝填充/滤波')
-    return _out.sort_values(_keys,kind='mergesort').drop(columns=['_sd'])
+    _check_canonical_dup(df, pd.DatetimeIndex(_d), '拒绝填充/滤波')
+    return _sort_canonical(df, pd.DatetimeIndex(_d))
 
 def _validate_label_params(period, threshold):
     if isinstance(period,bool) or not isinstance(period,int) or not 1<=period<=250:
@@ -119,6 +213,7 @@ def optimize_data_quality(df):
     返回:
         DataFrame: 处理后的DataFrame
     """
+    _reject_bool_price(df)
     # 复制DataFrame以避免修改原始数据
     df_clean = _sort_panel(df.copy())
 
@@ -128,7 +223,7 @@ def optimize_data_quality(df):
     # 价格列不填:停牌NaN close变陈旧价会冒充真实价格进回测。
     _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
                    if c in df_clean.columns]
-    _never_fill = set(_price_cols) | {'target','future_return','label','y','next_return','signal','date','datetime','trade_date','timestamp','symbol','code','stock_code','ts_code','ticker','is_latest'} | {c for c in df_clean.columns if isinstance(c,str) and c.startswith('future_')}
+    _never_fill = set(_price_cols) | {'target','future_return','label','y','next_return','signal','date','datetime','trade_date','timestamp','symbol','code','stock_code','ts_code','ticker','is_latest'} | {c for c in df_clean.columns if _is_future_col(c)}
     _fill_cols = [c for c in df_clean.columns if c not in _never_fill]
     _nan_before = int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0
     _sc = _sym_col_of(df_clean)
@@ -136,7 +231,7 @@ def optimize_data_quality(df):
     _orig_fill = df_clean[_fill_cols].copy() if _fill_cols else None
     if _fill_cols:
         if _sc:
-            _key = df_clean[_sc].where(~_unknown)
+            _key = _canonical_key_series(df_clean)
             df_clean[_fill_cols] = df_clean.groupby(_key,sort=False,dropna=True)[_fill_cols].ffill(limit=20)
         else:
             df_clean[_fill_cols] = df_clean[_fill_cols].ffill(limit=20)
@@ -151,12 +246,12 @@ def optimize_data_quality(df):
     # 处理异常值:因果滚动钳位(全样本均值±3σ含未来泄漏),计数披露
     _clipped = 0
     _never_clamp = {'open','high','low','close','volume','target','future_return',
-                    'label','y','next_return','signal','is_latest','code','stock_code','ts_code','ticker','symbol','timestamp','date','datetime','trade_date','time'}
+                    'label','y','next_return','signal','is_latest','code','stock_code','ts_code','ticker','symbol','timestamp','date','datetime','trade_date','time'} | {c for c in df_clean.columns if _is_future_col(c)}
     for col in df_clean.select_dtypes(include=[np.number]).columns:
         if col not in _never_clamp:
             _before = df_clean[col].copy()
             if _sc:
-                _key = df_clean[_sc].where(~_unknown)
+                _key = _canonical_key_series(df_clean)
                 df_clean[col] = df_clean.groupby(_key,sort=False,dropna=True)[col].transform(detect_and_handle_outliers)
             else:
                 df_clean[col] = detect_and_handle_outliers(df_clean[col])
@@ -164,7 +259,18 @@ def optimize_data_quality(df):
                 df_clean.loc[_unknown, col] = _before.loc[_unknown]
             _clipped += int(((_before != df_clean[col]) & _before.notna() & df_clean[col].notna()).sum())
     df_clean.attrs['clipped_cells'] = _clipped
-    if _clipped:
+    # 坏价/未知身份统一 degraded 计数(不静默当有效)
+    _bad_price = 0
+    for _pc in _price_cols:
+        _num = pd.to_numeric(df_clean[_pc], errors='coerce')
+        if _pc == 'volume':
+            _bad_price += int(((_num < 0) | (_num.notna() & ~np.isfinite(_num))).sum())
+        else:
+            _bad_price += int(((_num <= 0) | (_num.notna() & ~np.isfinite(_num))).sum())
+    _unknown_rows = int(_unknown.sum()) if _unknown is not None else 0
+    df_clean.attrs['bad_price_cells'] = _bad_price
+    df_clean.attrs['unknown_identity_rows'] = _unknown_rows
+    if _clipped or _bad_price or _unknown_rows:
         df_clean.attrs['degraded'] = True
 
     return df_clean
@@ -237,7 +343,7 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
     _unknown = _identity_unknown_mask(df_filtered, _sc) if _sc else None
     _orig_cols = df_filtered[columns].copy() if columns else None
     for col in columns:
-        _src = df.groupby(_sc, sort=False, dropna=True)[col] if _sc else df[col]
+        _src = df.groupby(_canonical_key_series(df), sort=False, dropna=True)[col] if _sc else df[col]
         if method == 'sma':
             df_filtered[col] = _src.rolling(window=window, center=False).mean() if not _sc else _src.transform(lambda x: x.rolling(window=window, center=False).mean())
         elif method == 'ewm':
@@ -258,14 +364,16 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
     if _fill:
         _scf=_sym_col_of(df_filtered)
         _orig_fill=df_filtered[_fill].copy()
-        df_filtered[_fill]=df_filtered.groupby(_scf,sort=False,dropna=True)[_fill].ffill(limit=20) if _scf else df_filtered[_fill].ffill(limit=20)
+        df_filtered[_fill]=df_filtered.groupby(_canonical_key_series(df_filtered),sort=False,dropna=True)[_fill].ffill(limit=20) if _scf else df_filtered[_fill].ffill(limit=20)
         if _scf:
             _u=_identity_unknown_mask(df_filtered,_scf)
             if _u.any(): df_filtered.loc[_u,_fill]=_orig_fill.loc[_u]
     df_filtered.attrs = dict(getattr(df_filtered, 'attrs', {}) or {})
     _n = _n - (int(df_filtered[_fill].isna().sum().sum()) if _fill else 0)
     df_filtered.attrs['filled_cells'] = _n
-    if _n:
+    _unknown_rows = int(_unknown.sum()) if _unknown is not None else 0
+    df_filtered.attrs['unknown_identity_rows'] = _unknown_rows
+    if _n or _unknown_rows:
         df_filtered.attrs['degraded'] = True
 
     return df_filtered
@@ -338,30 +446,37 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
         DataFrame, list: 处理后的DataFrame和特征列表
     """
     _validate_label_params(future_period, threshold)
+    _reject_bool_price(df)
     df = df.copy()
+    _validate_date_aliases(df)
     _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
     _sc0=_sym_col_of(df)
     if _dc:
         _d=pd.to_datetime(df[_dc],errors='coerce')
         if _d.isna().any(): raise ValueError('日期列含无效日期,拒绝标签生成')
-        df['_sort_date']=_d
-        _keys=([_sc0] if _sc0 else [])+['_sort_date']
-        if df.duplicated(subset=_keys).any(): raise ValueError('symbol-date重复,拒绝标签生成')
-        df=df.sort_values(_keys,kind='mergesort').drop(columns=['_sort_date'])
+        _check_canonical_dup(df, pd.DatetimeIndex(_d), '拒绝标签生成')
+        df=_sort_canonical(df, pd.DatetimeIndex(_d))
     elif isinstance(df.index, pd.DatetimeIndex):
-        if _sc0:
-            if df.assign(_sd=df.index).duplicated(subset=[_sc0,'_sd']).any(): raise ValueError('symbol-index重复,拒绝标签生成')
-        elif df.index.has_duplicates: raise ValueError('DatetimeIndex重复,拒绝标签生成')
-        df=df.sort_index(kind='mergesort')
+        _check_canonical_dup(df, df.index, '拒绝标签生成')
+        df=_sort_canonical(df, df.index)
     else:
         raise ValueError('无日期列/DatetimeIndex拒绝按行序算标签')
     _cl=pd.to_numeric(df['close'],errors='coerce')
+    _bad_close=int((_cl.notna() & ~(np.isfinite(_cl)&(_cl>0))).sum())
     df['close']=_cl.where(np.isfinite(_cl)&(_cl>0))
     _sc = _sym_col_of(df)
-    if _sc:
-        df['future_return'] = df.groupby(_sc,sort=False,dropna=True)['close'].shift(-future_period) / df['close'] - 1
+    _id_keys = _row_identity_keys(df)
+    _unknown_rows = sum(1 for k in _id_keys if k is None) if _id_keys else 0
+    _px, _basis = _return_price_series(df)
+    df['_return_px'] = _px
+    if _id_keys is not None:
+        _key_s = pd.Series(_id_keys, index=df.index)
+        df['future_return'] = df.groupby(_key_s,sort=False,dropna=True)['_return_px'].shift(-future_period) / df['_return_px'] - 1
+        if _unknown_rows:
+            df.loc[_key_s.isna(), 'future_return'] = np.nan  # 身份冲突行不生成标签
     else:
-        df['future_return'] = df['close'].shift(-future_period) / df['close'] - 1
+        df['future_return'] = df['_return_px'].shift(-future_period) / df['_return_px'] - 1
+    df = df.drop(columns=['_return_px'])
 
     # 定义标签生成函数
     def create_target(x):
@@ -380,7 +495,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # 创建一个副本保存未处理过的完整数据
     df_complete = df.copy()
 
-    latest_dates = df.index[-future_period:] if not _sc else df.groupby(_sc,sort=False,dropna=True).tail(future_period).index
+    latest_dates = df.index[-future_period:] if not _sc else df.groupby(pd.Series(_id_keys,index=df.index) if _id_keys is not None else _sc,sort=False,dropna=True).tail(future_period).index
 
     # Latest bars have no observable label yet: target stays NaN (marked
     # is_latest below for prediction). Fabricating 0=hold labels poisoned
@@ -393,8 +508,19 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
                                  'trade_date', 'timestamp', 'label', 'y', 'next_return', 'signal',
                                  'symbol', 'code', 'stock_code', 'ts_code','ticker')
                     and not _is_future_col(c)]
+    _filled_before = int(df[feature_fill].isna().sum().sum()) if feature_fill else 0
     if feature_fill:
-        df[feature_fill] = df.groupby(_sc,sort=False,dropna=True)[feature_fill].ffill(limit=20) if _sc else df[feature_fill].ffill(limit=20)
+        if _id_keys is not None:
+            _key_s = pd.Series(_id_keys, index=df.index)
+            _orig_ff = df[feature_fill].copy()
+            df[feature_fill] = df.groupby(_key_s,sort=False,dropna=True)[feature_fill].ffill(limit=20)
+            if _unknown_rows:
+                df.loc[_key_s.isna(), feature_fill] = _orig_ff.loc[_key_s.isna()]
+        elif _sc:
+            df[feature_fill] = df.groupby(_sc,sort=False,dropna=True)[feature_fill].ffill(limit=20)
+        else:
+            df[feature_fill] = df[feature_fill].ffill(limit=20)
+    _filled_cells = _filled_before - (int(df[feature_fill].isna().sum().sum()) if feature_fill else 0)
 
     # 选择特征列，排除标签和原始价格数据
     feature_columns = [col for col in df.columns if col not in [
@@ -409,11 +535,21 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     _mask_arr = _np.zeros(len(df), dtype=bool)
     if _sc:
         _tmp = df.reset_index(drop=True)
-        for _, _g in _tmp.groupby(_sc, sort=False, dropna=True):
+        _grp = pd.Series(_id_keys) if _id_keys is not None else _tmp[_sc]
+        for _, _g in _tmp.groupby(_grp, sort=False, dropna=True):
             _mask_arr[_g.index[-future_period:]] = True
     elif len(df):
         _mask_arr[max(0, len(df) - future_period):] = True
     df['is_latest'] = _mask_arr
+    df.attrs = dict(getattr(df, 'attrs', {}) or {})
+    df.attrs['bad_price_cells'] = _bad_close
+    df.attrs['unknown_identity_rows'] = int(_unknown_rows)
+    df.attrs['filled_cells'] = int(_filled_cells)
+    df.attrs['price_basis'] = _basis
+    if _basis != 'adj_close':
+        df.attrs['unadjusted_labels'] = True  # 除权日标签含假跳空,披露不冒充复权
+    if _bad_close or _unknown_rows or _filled_cells or _basis != 'adj_close':
+        df.attrs['degraded'] = True
 
     return df, feature_columns
 
@@ -437,6 +573,49 @@ def preprocess_data(df):
     result.columns = [str(col).lower() for col in result.columns]
     if result.columns.duplicated().any():
         raise ValueError(f"列名小写化后重复拒绝: {sorted(set(result.columns[result.columns.duplicated()]))}")
+    _validate_date_aliases(result)
+    # 身份别名全列逐行互核:冲突整批拒绝(面板多标的允许,同行别名须一致)
+    _id_cols = [c for c in ('symbol','code','stock_code','ts_code','ticker') if c in result.columns]
+    if _id_cols:
+        from core.symbol_identity import symbols_match as _sm
+        for _i in range(len(result)):
+            _vals = []
+            for _c in _id_cols:
+                _v = result[_c].iloc[_i]
+                if _v is None or (isinstance(_v, float) and _v != _v) or str(_v).strip() in ('', 'nan', 'None', '<NA>'):
+                    raise ValueError(f"preprocess_data身份列{_c}含空身份行,整批拒绝")
+                _vals.append(_v)
+            if any(not _sm(_vals[0], v) for v in _vals[1:]):
+                raise ValueError(f"preprocess_data身份别名冲突整批拒绝: {_vals!r}")
+    # 规范身份键:alias(600000/600000.SH/SH600000)同股同键,去重/分组不得按原始写法拆序列
+    _id_keys = _row_identity_keys(result)
+    _grp_col = None
+    if _id_keys is not None:
+        if any(k is None for k in _id_keys):
+            raise ValueError("preprocess_data身份不可解析/冲突行,整批拒绝")
+        _raw_variants = set()
+        for _c in _id_cols:
+            _raw_variants.update(str(v).strip().upper() for v in result[_c])
+        if len(set(_id_keys)) > 1 or len(_raw_variants) > 1:
+            _grp_col = '_canonical_id'
+            while _grp_col in result.columns:
+                _grp_col += '_'
+            result[_grp_col] = _id_keys
+    # 日期别名互核:多日期列/与DatetimeIndex须逐行一致
+    _date_cols = [c for c in ('date','datetime','trade_date','timestamp') if c in result.columns]
+    if _date_cols:
+        _parsed = {}
+        for _c in _date_cols:
+            _d = pd.to_datetime(result[_c], errors='coerce')
+            if _d.isna().any():
+                raise ValueError(f"preprocess_data日期列{_c}含无效日期,整批拒绝")
+            _parsed[_c] = pd.DatetimeIndex(_d).normalize()
+        _first = _parsed[_date_cols[0]]
+        for _c in _date_cols[1:]:
+            if (_parsed[_c] != _first).any():
+                raise ValueError(f"preprocess_data日期别名冲突整批拒绝: {_date_cols}")
+        if isinstance(result.index, pd.DatetimeIndex) and (result.index.normalize() != _first).any():
+            raise ValueError("preprocess_data日期列与索引冲突整批拒绝")
 
     # 基本检查
     required_cols = ['open', 'high', 'low', 'close', 'volume']
@@ -467,13 +646,15 @@ def preprocess_data(df):
     # Q1: panel dedup key is (symbol, date); date-only dedup deleted
     # every other stock on the same date. Single-name keeps date-only
     # (双数据源重复落盘曾造成 52 行=26 根).
-    _dup_n = int(result.index.duplicated(keep=False).sum()) if isinstance(result.index, pd.DatetimeIndex) else 0
+    if _grp_col is not None and isinstance(result.index, pd.DatetimeIndex):
+        _dup_n = int(pd.DataFrame({'k': result[_grp_col].values,
+                                   'd': result.index}).duplicated(keep=False).sum())
+    else:
+        _dup_n = int(result.index.duplicated(keep=False).sum()) if isinstance(result.index, pd.DatetimeIndex) else 0
     if _dup_n:
         result.attrs['duplicate_rows'] = _dup_n
-        result.attrs['degraded'] = True  # 同日冲突行keep=last静默丢弃须披露
-    _sym_col = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code','ticker')
-                     if c in result.columns
-                     and (result[c].nunique(dropna=True) > 1 or result[c].isna().any())), None)
+        result.attrs['degraded'] = True  # 同股同日冲突行keep=last丢弃须披露
+    _sym_col = _grp_col
     if _sym_col is not None and not isinstance(result.index, pd.DatetimeIndex):
         result = result.reset_index().rename(columns={'index':'_orig_index'})
         if '_orig_index' not in result.columns:
@@ -499,9 +680,7 @@ def preprocess_data(df):
         if result.index.max() > _now + pd.Timedelta(days=1):
             raise ValueError('preprocess_data未来日期拒绝(容差1天)')
     # bool价格列先拒:to_numeric(True)=1.0冒充价格且坏价loc赋值崩溃
-    for _bc in ('open','high','low','close','volume','adj_close'):
-        if _bc in result.columns and result[_bc].dtype == bool:
-            raise ValueError(f'preprocess_data {_bc} bool列拒绝冒充数值')
+    _reject_bool_price(result)
     # 确保数据类型 - 先清理重复字符串
     for col in ['open', 'high', 'low', 'close']:
         if col in result.columns:
@@ -510,13 +689,16 @@ def preprocess_data(df):
             # 再转换为数值类型
             result[col] = pd.to_numeric(result[col], errors='coerce')
 
+    _bad_volume = 0
     if 'volume' in result.columns:
         # 先清理重复字符串
         result['volume'] = _clean_repeat_strings_series(result['volume'], "data_preprocessing-volume")
         # 再转换为数值类型
         result['volume'] = pd.to_numeric(result['volume'], errors='coerce')
         # Negative volume is corrupt data, not a sign to flip: mark NaN.
-        result.loc[(result['volume'] < 0) | ~np.isfinite(result['volume']), 'volume'] = np.nan
+        _vm = (result['volume'] < 0) | (result['volume'].notna() & ~np.isfinite(result['volume']))
+        _bad_volume = int(_vm.sum())
+        result.loc[_vm, 'volume'] = np.nan
 
     # 零/负/非有限价格置NaN计数披露,adj_factor不产inf
     _bad_price = 0
@@ -525,8 +707,9 @@ def preprocess_data(df):
             result[_pc] = pd.to_numeric(result[_pc], errors='coerce')
             _m = result[_pc].notna() & (~np.isfinite(result[_pc]) | (result[_pc] <= 0))
             _bad_price += int(_m.sum()); result.loc[_m, _pc] = np.nan
-    if _bad_price:
+    if _bad_price or _bad_volume:
         result.attrs['bad_price_cells'] = _bad_price
+        result.attrs['bad_volume_cells'] = _bad_volume
         result.attrs['degraded'] = True
     # 检查数据一致性 - 向量化
     if all(col in result.columns for col in ['open', 'high', 'low', 'close']):
@@ -538,6 +721,7 @@ def preprocess_data(df):
             warnings.warn(f'坏OHLC {int(_bad.sum())}行置NaN不静默修复')
             result.loc[_bad, ohlc_cols] = np.nan
             result.attrs['bad_ohlc_rows']=int(_bad.sum())
+            result.attrs['degraded']=True
 
     # 添加基本计算列
     if 'high' in result.columns and 'low' in result.columns:
@@ -545,16 +729,21 @@ def preprocess_data(df):
         result['range'] = result['high'] - result['low']
 
     if 'close' in result.columns:
+        _px, _basis = _return_price_series(result)
+        result.attrs['price_basis'] = _basis
+        if _basis != 'adj_close':
+            result.attrs['unadjusted_returns'] = True
+            result.attrs['degraded'] = True
+        result['_return_px'] = _px
         if _sym_col is not None:
-            _g = result.groupby(_sym_col, sort=False)['close']
+            _g = result.groupby(_sym_col, sort=False)['_return_px']
             result['returns'] = _g.pct_change()
-            result['log_returns'] = np.log(result['close'] / _g.shift(1))
+            result['log_returns'] = np.log(result['_return_px'] / _g.shift(1))
         else:
-            # 计算每日收益率
-            result['returns'] = result['close'].pct_change()
-            # 计算对数收益率
+            result['returns'] = result['_return_px'].pct_change()
             result['log_returns'] = np.log(
-                result['close'] / result['close'].shift(1))
+                result['_return_px'] / result['_return_px'].shift(1))
+        result = result.drop(columns=['_return_px'])
 
     if 'volume' in result.columns and 'close' in result.columns:
         # 计算成交额
@@ -567,7 +756,7 @@ def preprocess_data(df):
     for col in ['returns', 'log_returns']:
         if col in result.columns:
             # 因果expanding median/MAD(全样本含未来泄漏),面板按symbol分组
-            _sc2 = _sym_col_of(result)
+            _sc2 = _grp_col
             def _causal_outliers(series):
                 med = series.expanding(min_periods=20).median()
                 mad = (series - med).abs().expanding(min_periods=20).median()
@@ -581,6 +770,8 @@ def preprocess_data(df):
             if outliers.any():
                 warnings.warn(f"检测到 {col} 列中有 {int(outliers.sum())} 个异常值，置NaN")
                 result.loc[outliers, col] = np.nan
+                result.attrs['outlier_cells'] = int(result.attrs.get('outlier_cells', 0)) + int(outliers.sum())
+                result.attrs['degraded'] = True
 
     # 如果有调整收盘价，计算调整后的开高低价
     if 'adj_close' in result.columns and 'close' in result.columns:
@@ -592,6 +783,8 @@ def preprocess_data(df):
             if col in result.columns:
                 result[f'adj_{col}'] = result[col] * result['adj_factor']
 
+    if _grp_col is not None and _grp_col in result.columns:
+        result = result.drop(columns=[_grp_col])
     return result
 
 def create_features_targets(df, target_type='regression', lookahead_periods=5, threshold=0.01):
@@ -608,9 +801,13 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         (DataFrame, Series): 特征DataFrame和目标Series
     """
     _validate_label_params(lookahead_periods, threshold)
+    _reject_bool_price(df)
     df=df.copy()
+    _validate_date_aliases(df)
+    _bad_close=0
     if 'close' in df.columns:
         _cl=pd.to_numeric(df['close'],errors='coerce')
+        _bad_close=int((_cl.notna() & ~(np.isfinite(_cl)&(_cl>0))).sum())
         df['close']=_cl.where(np.isfinite(_cl)&(_cl>0))
     if target_type not in ('regression','classification'):
         raise ValueError(f'未知target_type拒绝静默分类: {target_type}')
@@ -622,15 +819,11 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
         df[_dc] = pd.to_datetime(df[_dc], errors='coerce')
         if df[_dc].isna().any():
             raise ValueError('日期列含不可解析值拒绝算标签')
-        _keys = ([_sc0] if _sc0 else []) + [_dc]
-        if df.duplicated(subset=_keys).any():
-            raise ValueError('同标的同日期重复行拒绝算标签')
-        df = df.sort_values(_keys, kind='mergesort')
+        _check_canonical_dup(df, pd.DatetimeIndex(df[_dc]), '拒绝算标签')
+        df = _sort_canonical(df, pd.DatetimeIndex(df[_dc]))
     elif isinstance(df.index, pd.DatetimeIndex):
-        if _sc0:
-            if df.assign(_sd=df.index).duplicated(subset=[_sc0,'_sd']).any(): raise ValueError('symbol-index重复,拒绝算标签')
-        elif df.index.has_duplicates: raise ValueError('DatetimeIndex重复,拒绝算标签')
-        df = df.sort_index(kind='mergesort')
+        _check_canonical_dup(df, df.index, '拒绝算标签')
+        df = _sort_canonical(df, df.index)
     else:
         raise ValueError('无日期列/DatetimeIndex拒绝按行序算标签')
     features = df.copy()
@@ -654,11 +847,22 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     if 'close' in df.columns:
         # 未来收益率
         _sc = _sym_col_of(df)
-        if _sc:
-            _g = df.groupby(_sc,sort=False,dropna=True)['close']
+        _id_keys = _row_identity_keys(df)
+        _unknown_rows = sum(1 for k in _id_keys if k is None) if _id_keys else 0
+        _px, _basis = _return_price_series(df)
+        df['_return_px'] = _px
+        if _id_keys is not None:
+            _key_s = pd.Series(_id_keys, index=df.index)
+            _g = df.groupby(_key_s,sort=False,dropna=True)['_return_px']
+            future_returns = _g.pct_change(lookahead_periods).groupby(_key_s,sort=False).shift(-lookahead_periods)
+            if _unknown_rows:
+                future_returns = future_returns.where(_key_s.notna())
+        elif _sc:
+            _g = df.groupby(_sc,sort=False,dropna=True)['_return_px']
             future_returns = _g.pct_change(lookahead_periods).groupby(df[_sc],sort=False).shift(-lookahead_periods)
         else:
-            future_returns = df['close'].pct_change(lookahead_periods).shift(-lookahead_periods)
+            future_returns = df['_return_px'].pct_change(lookahead_periods).shift(-lookahead_periods)
+        df = df.drop(columns=['_return_px'])
 
         if target_type == 'regression':
             # 回归目标 - 直接使用未来收益率
@@ -678,8 +882,18 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     _num=features.select_dtypes(include=[np.number])
     _finite=np.isfinite(_num).all(axis=1) if len(_num.columns) else pd.Series(True,index=features.index)
     valid_indices = ~(features.isnull().any(axis=1) | target.isnull() | ~_finite | ~np.isfinite(pd.to_numeric(target,errors='coerce')))
+    _dropped_rows = int((~valid_indices).sum())
     features = features[valid_indices]
     target = target[valid_indices]
+    features.attrs = dict(getattr(features, 'attrs', {}) or {})
+    features.attrs['bad_price_cells'] = int(_bad_close)
+    features.attrs['unknown_identity_rows'] = int(_unknown_rows) if 'close' in df.columns else 0
+    features.attrs['dropped_rows'] = _dropped_rows
+    features.attrs['price_basis'] = _basis
+    if _basis != 'adj_close':
+        features.attrs['unadjusted_labels'] = True
+    if _bad_close or features.attrs['unknown_identity_rows'] or _dropped_rows or _basis != 'adj_close':
+        features.attrs['degraded'] = True
 
     return features, target
 

@@ -115,13 +115,15 @@ class CloudApiDialog(BaseDialog):
         server_layout = QFormLayout(server_group)
 
         self.api_url_edit = QLineEdit()
+        self.api_url_edit.setEnabled(False)
         self.api_url_edit.setPlaceholderText("未接入后端，无API地址")
         server_layout.addRow("API地址:", self.api_url_edit)
 
         self.api_key_edit = QLineEdit()
-        self.api_key_edit.setPlaceholderText("输入API密钥")
+        self.api_key_edit.setPlaceholderText("未接入后端，请勿输入API密钥")
         self.api_key_edit.setEchoMode(QLineEdit.Password)
-        server_layout.addRow("API密钥:", self.api_key_edit)
+        self.api_key_edit.setEnabled(False)  # 凭据死控件禁用:无后端不收集凭据
+        server_layout.addRow("API密钥（未接入）:", self.api_key_edit)
 
         self.api_version_combo = QComboBox()
         self.api_version_combo.addItems(["v1", "v2", "v3"])
@@ -145,11 +147,15 @@ class CloudApiDialog(BaseDialog):
         auth_layout.addRow("认证类型:", self.auth_type_combo)
 
         self.username_edit = QLineEdit()
-        auth_layout.addRow("用户名:", self.username_edit)
+        self.username_edit.setPlaceholderText("未接入后端，请勿输入用户名")
+        self.username_edit.setEnabled(False)
+        auth_layout.addRow("用户名（未接入）:", self.username_edit)
 
         self.password_edit = QLineEdit()
+        self.password_edit.setPlaceholderText("未接入后端，请勿输入密码")
         self.password_edit.setEchoMode(QLineEdit.Password)
-        auth_layout.addRow("密码:", self.password_edit)
+        self.password_edit.setEnabled(False)  # 凭据死控件禁用
+        auth_layout.addRow("密码（未接入）:", self.password_edit)
 
         layout.addWidget(auth_group)
 

@@ -16,6 +16,7 @@ import pandas as pd
 from core.cache_freshness import is_fresh_ts
 from typing import Dict, List, Optional, Any
 from loguru import logger
+import os
 import threading
 import time
 from pathlib import Path
@@ -42,9 +43,13 @@ class StockMetadataEnhancer:
     - TTL机制：缓存有效期24小时，过期后自动刷新
     """
 
-    def __init__(self):
+    def __init__(self, tushare_token: Optional[str] = None):
         self.akshare_available = False
         self.tushare_available = False
+        self._pro = None
+        self.last_error = None
+        # token 真传 pro_api;无 token 诚实未连接,不因 import 成功报可用
+        self._tushare_token = (tushare_token or os.environ.get('TUSHARE_TOKEN') or '').strip() or None
 
         # 缓存机制
         self._stock_info_cache: Optional[pd.DataFrame] = None  # 缓存全部股票基本信息
@@ -67,14 +72,28 @@ class StockMetadataEnhancer:
         except ImportError:
             logger.warning("AKShare不可用，无法使用AKShare补充元数据")
 
-        # 尝试导入Tushare
+        # 尝试导入Tushare:仅 import 成功不等于可用,须有 token 并真建 pro_api
         try:
             import tushare as ts
             self.ts = ts
-            self.tushare_available = True
-            logger.info("Tushare可用，将用于补充股票元数据")
-        except ImportError:
-            logger.warning("Tushare不可用，无法使用Tushare补充元数据")
+            if self._tushare_token:
+                self._pro = ts.pro_api(token=self._tushare_token)
+                self.tushare_available = self._pro is not None
+                if not self.tushare_available:
+                    self.last_error = 'tushare_pro_api_none'
+            else:
+                self.last_error = 'tushare_token_missing'
+                logger.warning("Tushare未配置token,未连接(不报可用)")
+        except Exception as e:
+            self._pro = None
+            self.tushare_available = False
+            self.last_error = f'tushare_init_failed:{e}'
+            logger.warning(f"Tushare不可用，无法使用Tushare补充元数据: {e}")
+
+    @property
+    def is_connected(self) -> bool:
+        """真实连接状态:pro_api 已建才 True,不恒 True 假健康。"""
+        return self._pro is not None and bool(self.tushare_available)
 
     def enhance_stock_metadata_batch(self, symbols: List[str],
                                      source: str = 'akshare') -> Dict[str, Dict[str, Any]]:
@@ -433,24 +452,36 @@ class StockMetadataEnhancer:
 
             return stats
 
-    def _enhance_with_tushare_batch(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
-        """
-        使用Tushare批量获取股票元数据
-        """
-        result = {}
-
+    def _enhance_with_tushare_batch(self, symbols: List[str]) -> Optional[Dict[str, Dict[str, Any]]]:
+        """使用Tushare批量获取股票元数据;异常/未连接返 None+last_error,
+        与真空结果 {} 区分,不冒充查无数据。"""
+        if not self.is_connected:
+            self.last_error = self.last_error or 'tushare_not_connected'
+            logger.warning(f"Tushare未连接,拒绝冒充空结果: {self.last_error}")
+            return None
         try:
-            # 需要Tushare token
-            # 这里提供接口但需要用户配置
-            logger.warning("Tushare补充功能需要配置token，暂未实现")
-            # 示例代码：
-            # pro = self.ts.pro_api(token='YOUR_TOKEN')
-            # df = pro.stock_basic(fields='ts_code,name,industry,area,list_date')
-
+            df = self._pro.stock_basic(
+                fields='ts_code,symbol,name,industry,area,list_date')
+            if df is None:
+                self.last_error = 'tushare_stock_basic_none'
+                return None
+            self.last_error = None
+            result = {}
+            want = {str(x).strip().upper() for x in symbols}
+            for _, row in df.iterrows():
+                ts_code = str(row.get('ts_code') or '').strip().upper()
+                bare = str(row.get('symbol') or ts_code.split('.')[0]).strip().upper()
+                if want and ts_code not in want and bare not in want:
+                    continue
+                result[ts_code or bare] = {
+                    'name': row.get('name'), 'industry': row.get('industry'),
+                    'area': row.get('area'), 'list_date': row.get('list_date'),
+                    'source': 'tushare'}
+            return result
         except Exception as e:
+            self.last_error = f'tushare_stock_basic_failed:{e}'
             logger.error(f"Tushare批量获取失败: {e}")
-
-        return result
+            return None
 
     def enhance_asset_metadata_table(self, db_manager, asset_type, market: str = 'all'):
         """

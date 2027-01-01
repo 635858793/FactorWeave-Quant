@@ -34,6 +34,7 @@ class SearchWorker(QThread):
     def __init__(self, search_params: Dict[str, Any]):
         super().__init__()
         self.search_params = search_params
+        self.partial_disclosure = None  # partial/degraded/字段缺失披露,不冒充完整搜索
 
     def run(self):
         """执行搜索"""
@@ -53,6 +54,12 @@ class SearchWorker(QThread):
                     if _attrs.get('error'):
                         self.search_error.emit(f"股票池获取失败: {_attrs['error']}")
                         return
+                    from core.bool_parsing import strict_bool as _sb_as
+                    _partial_flags = [k for k in ('degraded', 'partial', 'stale') if _sb_as(_attrs.get(k))]
+                    if str(_attrs.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale'):
+                        _partial_flags.append(str(_attrs['status']).lower())
+                    if _partial_flags:
+                        self.partial_disclosure = f"股票池{'/'.join(sorted(set(_partial_flags)))}，结果为部分数据非完整搜索"
                     stocks = stock_df.to_dict('records') if stock_df is not None and not stock_df.empty else []
                 else:
                     self.search_error.emit("数据管理器未注册,无法搜索")
@@ -87,7 +94,10 @@ class SearchWorker(QThread):
 
                 if self._matches_criteria(stock):
                     results.append(stock)
-
+            _uneval = getattr(self, '_unevaluated_count', 0)
+            if _uneval:
+                _msg = f"{_uneval}只股票因筛选字段缺失/非法未评估已排除"
+                self.partial_disclosure = f"{self.partial_disclosure}；{_msg}" if self.partial_disclosure else _msg
             self.search_completed.emit(results)
 
         except Exception as e:
@@ -95,9 +105,18 @@ class SearchWorker(QThread):
             self.search_error.emit(str(e))
 
     def _matches_criteria(self, stock: Dict[str, Any]) -> bool:
-        """检查股票是否符合搜索条件"""
+        """检查股票是否符合搜索条件;筛选字段缺失计未评估披露。"""
         try:
             params = self.search_params
+            for _pk, _sk in (('price_min','price'),('price_max','price'),
+                             ('market_cap_min','market_cap'),('market_cap_max','market_cap'),
+                             ('volume_min','volume'),('volume_max','volume'),
+                             ('turnover_min','turnover_rate'),('turnover_max','turnover_rate')):
+                if params.get(_pk):
+                    _v = stock.get(_sk)
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v != _v or abs(_v) == float('inf'):
+                        self._unevaluated_count = getattr(self, '_unevaluated_count', 0) + 1
+                        return False
 
             # 股票代码筛选
             if params.get('code') and params['code'] not in stock['code']:
@@ -545,8 +564,9 @@ class AdvancedSearchDialog(BaseDialog):
                 self.result_table.setItem(i, 6, QTableWidgetItem(_f(stock.get('volume'), ',')))
                 self.result_table.setItem(i, 7, QTableWidgetItem(_f(stock.get('turnover_rate'), '.2f')))
 
-            # 更新统计信息
-            self.result_label.setText(f"共找到 {len(results)} 只股票")
+            _partial = getattr(getattr(self, 'search_worker', None), 'partial_disclosure', None)
+            self.result_label.setText(
+                f"共找到 {len(results)} 只股票" + (f"（部分结果：{_partial}）" if _partial else ""))
 
             # 发出搜索完成信号
             self.search_completed.emit(results)

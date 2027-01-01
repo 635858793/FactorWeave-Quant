@@ -391,7 +391,8 @@ class OrderService:
             )
 
             # 4. 保存订单
-            if not self.repository.save_order(order):
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                    self.repository.save_order(order), none_ok=False):
                 logger.error(f"订单保存失败: {order.order_id}")
                 return None
 
@@ -476,8 +477,12 @@ class OrderService:
                     order.error_message = validation_result.message
                     order.error_code = getattr(validation_result, 'error_code', None)
                     order.update_time = datetime.now()
-                    if self.repository.update_order(order) is False:
+                    if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                            self.repository.update_order(order), none_ok=False):
                         # 迭代71: 终态未落盘不发终态事件,防重启复活可重报
+                        order.metadata = {**(order.metadata or {}),
+                                          'persist_pending': True,
+                                          'reconciliation_required': True}
                         return ExecutionResult(
                             order_id=order_id, status=ExecutionStatus.FAILED,
                             message=validation_result.message + "（终态落盘失败,待对账）",
@@ -526,7 +531,11 @@ class OrderService:
                         order.error_message = result.message
                         order.error_code = getattr(result, 'error_code', None)
                         order.update_time = datetime.now()
-                        if self.repository.update_order(order) is False:
+                        if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                                self.repository.update_order(order), none_ok=False):
+                            order.metadata = {**(order.metadata or {}),
+                                              'persist_pending': True,
+                                              'reconciliation_required': True}
                             result.details = {**(result.details or {}), 'degraded': True,
                                               'persist_pending': True,
                                               'reconciliation_required': True}
@@ -602,6 +611,8 @@ class OrderService:
         Returns:
             Dict[str, bool]: 取消结果字典，key为order_id，value为是否成功
         """
+        # 入口重置(iter190):空列表/早退不得留陈旧回执冒充本次结果
+        self.last_batch_cancel_detail = {'success':0,'pending':0,'failed':0}
         if getattr(self,'_disposed',False) or getattr(self,'_disposing',False):
             self.last_batch_cancel_detail = {'success':0,'pending':0,'failed':0,'error':'disposed'}
             return {}
@@ -612,6 +623,7 @@ class OrderService:
         try:
             logger.info(f"开始批量取消订单: {len(order_ids)} 个订单")
             if not order_ids:
+                self.last_batch_cancel_detail = {'success':0,'pending':0,'failed':0}
                 return {}
 
             results = {}
@@ -673,6 +685,9 @@ class OrderService:
             _state['partial'] = bool(_state['old_cancelled'] or _state['new_order_id'])
             self.last_modify_result = dict(_state)
             return dict(_state)
+        if new_price is None and new_quantity is None:
+            # 双None无改动(iter190):拒绝/no-op,不得撤单重报制造新单
+            return _fail('改单未指定新价格/新数量,拒绝撤单重报')
         lock = self._get_order_lock(order_id)
         try:
             with lock:
@@ -936,16 +951,20 @@ class OrderService:
                 logger.error(f"订单活跃中，不能删除: {order_id}")
                 return False
 
-            # 3. 删除订单
-            success = self.repository.delete_order(order_id, order.asset_type)
-
+            # 3. 删除订单:仓储回执 receipt_ok 确认后才发事件/报成功,
+            # "false"/error dict/生成器(未执行)不得走成功路径
+            from core.bool_parsing import receipt_ok as _rok_del
+            _receipt = self.repository.delete_order(order_id, order.asset_type)
+            success = _rok_del(_receipt)
             if success:
                 logger.info(f"订单删除成功: {order_id}")
-
+                self.last_query_error = None
                 # 4. 发布事件
                 self._publish_safe('order_deleted', order_id=order_id)
-
-            return success
+            else:
+                self.last_query_error = f'delete_order_receipt_invalid:{type(_receipt).__name__}'
+                logger.error(f"订单删除回执不合格拒绝报成功: {order_id} {_receipt!r}")
+            return bool(success)
 
         except Exception as e:
             logger.error(f"删除订单异常: {e}")
@@ -1018,23 +1037,32 @@ class OrderService:
                 'failed': None, 'unknown': True, 'error': str(e)}
             return -1  # 已撤笔数未知, 不报0成功
 
-    def start_monitoring(self):
-        """启动订单监控"""
+    def start_monitoring(self) -> bool:
+        """启动订单监控;子回执receipt_ok(none_ok)才报已启动并透传bool。"""
         try:
             if self.monitor:
-                self.monitor.start_monitoring()
+                _r = self.monitor.start_monitoring()
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_r, none_ok=True):
+                    self.last_monitor_error = f'start_monitoring_receipt_failed:{_r!r}'
+                    logger.error(f"订单监控启动未确认: {_r!r}")
+                    return False
+                self.last_monitor_error = None
                 logger.info("订单监控已启动")
-            else:
-                logger.warning("订单监控器未初始化")
+                return True
+            logger.warning("订单监控器未初始化")
+            self.last_monitor_error = 'monitor_not_initialized'
+            return False
         except Exception as e:
+            self.last_monitor_error = f'start_monitoring_failed:{e}'
             logger.error(f"启动订单监控失败: {e}")
+            return False
 
     def stop_monitoring(self) -> bool:
         """停止订单监控;子回执False不假报已停止"""
         try:
             if self.monitor:
                 _ok = self.monitor.stop_monitoring()
-                if _ok is False:
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_ok, none_ok=True):
                     logger.warning("订单监控停止未确认(退订失败/已恢复启用)")
                     return False
                 logger.info("订单监控已停止")
@@ -1067,7 +1095,8 @@ class OrderService:
         ]
         for name, step in steps:
             try:
-                step()
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(step(), none_ok=True):
+                    raise RuntimeError('unsubscribe回执失败')
             except Exception as e:
                 logger.warning(f"OrderService.dispose {name}失败: {e}", exc_info=True); _errors.append(name)
         try:
@@ -1077,7 +1106,7 @@ class OrderService:
                                ('analyzer', self.analyzer)):
                 if comp and hasattr(comp, 'dispose'):
                     try:
-                        if comp.dispose() is False: _errors.append(name)
+                        if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(comp.dispose(), none_ok=True): _errors.append(name)
                     except Exception as e:
                         _errors.append(name)
                         logger.warning(f"OrderService.dispose {name}失败: {e}", exc_info=True)
@@ -1293,7 +1322,10 @@ class OrderService:
                     "custom": AnalysisPeriod.CUSTOM
                 }
                 
-                analysis_period = period_map.get(period.lower(), AnalysisPeriod.DAY)
+                _p = str(period).strip().lower()
+                if _p not in period_map:
+                    raise ValueError(f"未知分析周期: {period!r}")
+                analysis_period = period_map[_p]
                 analysis = self.analyzer.analyze_order_timing(analysis_period)
                 logger.info(f"订单时间特征分析完成: {period}")
                 return analysis

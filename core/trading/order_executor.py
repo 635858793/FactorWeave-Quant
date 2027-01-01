@@ -33,6 +33,92 @@ _SIMNOW_FRONTS = {
     "tcp://180.168.146.187:10134", "tcp://180.168.146.187:10201",
 }
 
+# 资金模型分类:衍生品开仓按保证金,现金资产买入全额;
+# 资产未知时以 margin_ratio>0 判保证金开仓(兼容无 asset_type 的
+# 期货单),开空卖出款受限入冻结、平仓释放保证金只结算实际盈亏/成本。
+_DERIVATIVE_ASSETS = frozenset({'futures', 'option', 'commodity'})
+_CASH_ASSETS = frozenset({
+    'stock_a', 'stock_b', 'stock_h', 'stock_us', 'stock_hk',
+    'fund', 'bond', 'crypto', 'forex', 'warrant', 'index',
+    'sector', 'industry_sector', 'concept_sector'})
+_OPEN_LONG_SIDES = frozenset({'buy', 'open_long', 'long', 'open'})
+_OPEN_SHORT_SIDES = frozenset({'short', 'open_short'})
+_CLOSE_LONG_SIDES = frozenset({'sell', 'close_long', 'close', 'reduce'})
+_CLOSE_SHORT_SIDES = frozenset({'cover', 'close_short'})
+
+
+def _asset_str(obj) -> str:
+    _at = getattr(obj, 'asset_type', None)
+    return str(getattr(_at, 'value', _at) or '').strip().lower()
+
+
+def _side_str(obj) -> str:
+    _ot = getattr(obj, 'order_type', None)
+    return str(getattr(_ot, 'value', _ot) or '').strip().lower()
+
+
+def _valid_multiplier(value):
+    """合约乘数:有限正数才有效,非法返回 None(fail-closed不按1)。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(float(value)) or float(value) <= 0:
+        return None
+    return float(value)
+
+
+def _order_multiplier(order):
+    return _valid_multiplier(getattr(order, 'contract_multiplier', 1))
+
+
+def _position_multiplier(pos):
+    _mult = getattr(pos, 'contract_multiplier', None)
+    if _mult is None:
+        _md = getattr(pos, 'metadata', None) or {}
+        _mult = _md.get('contract_multiplier', 1) if isinstance(_md, dict) else 1
+    return _valid_multiplier(_mult)
+
+
+def _margin_ratio_of(order):
+    _mr = getattr(order, 'margin_ratio', 0)
+    if isinstance(_mr, bool) or not isinstance(_mr, (int, float)) \
+            or not math.isfinite(float(_mr)) or not (0 <= float(_mr) <= 1):
+        return None
+    return float(_mr)
+
+
+def _funds_model(order) -> str:
+    """按资产类型+开平语义选资金模型;非法保证金率返回 'invalid'。"""
+    side, asset = _side_str(order), _asset_str(order)
+    mr = _margin_ratio_of(order)
+    if mr is None:
+        return 'invalid'
+    derivative = asset in _DERIVATIVE_ASSETS
+    unknown = asset not in _DERIVATIVE_ASSETS and asset not in _CASH_ASSETS
+    if side in _OPEN_LONG_SIDES:
+        # 期货/期权开多按保证金;现金股票即使带 margin_ratio 仍全额
+        # (融资口径未建模不得少冻);期权权利金单 margin_ratio=0 全额
+        return 'margin_open' if mr > 0 and (derivative or unknown) else 'cash_buy'
+    if side in _OPEN_SHORT_SIDES:
+        if mr <= 0:
+            return 'invalid'
+        return 'margin_open_short' if derivative \
+            else 'margin_open_short_restricted'
+    if side in _CLOSE_LONG_SIDES:
+        return 'margin_close_long' if derivative and mr > 0 else 'cash_sell'
+    if side in _CLOSE_SHORT_SIDES:
+        return 'margin_close_short' if derivative \
+            else 'restricted_close_short'
+    return 'invalid'
+
+
+def _is_derivative_fee(order, model=None) -> bool:
+    asset = _asset_str(order)
+    if asset in _DERIVATIVE_ASSETS:
+        return True
+    # 资产未知但保证金模型+乘数!=1 按衍生品费用(不收印花/过户)
+    mult = _order_multiplier(order)
+    return asset not in _CASH_ASSETS and mult not in (None, 1.0) \
+        and (model or _funds_model(order)).startswith('margin')
+
 def _ctp_simulation_identity(account):
     """CTP模拟身份核实:显式字段优先(strict),否则broker=9999且front在SimNow清单=模拟,
     broker非9999=真实,其余未知None拒绝。防真实前置标模拟在paper模式真报单。"""
@@ -152,14 +238,23 @@ class MockTradingInterface(TradingInterface):
                     filled_price = order.order_price * (1.0 - slippage_pct)
                 else:
                     filled_price = order.order_price * (1.0 + slippage_pct)
+            # 限价单成交价不得突破限价:买/平空<=限价,卖/开空>=限价
+            # (滑点只能在限价内改善,不能模拟出不可能的成交)
+            if order_category_value.lower() in ('limit', 'stop_limit'):
+                filled_price = min(filled_price, float(order.order_price)) \
+                    if is_buy else max(filled_price, float(order.order_price))
 
-            # 计算手续费
+            # 计算手续费(含合约乘数;衍生品不收印花/过户,与成交结算同源)
+            _mult = _order_multiplier(order)
+            if _mult is None:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="合约乘数非法,拒绝模拟成交", error_code="INVALID_MULTIPLIER")
             if self._trading_engine and asset_type:
                 commission = self._trading_engine._calculate_cost(
-                    filled_price, order.order_quantity, is_buy=is_buy, asset_type=asset_type
+                    filled_price, order.order_quantity * _mult, is_buy=is_buy, asset_type=asset_type
                 )
             else:
-                commission = filled_price * order.order_quantity * commission_pct
+                commission = filled_price * order.order_quantity * _mult * commission_pct
 
             # 记录成交信息到 TradingEngine 内置交易日志
             fill_record = {
@@ -338,7 +433,7 @@ class MockTradingInterface(TradingInterface):
                     logger.info(f"MockTradingInterface: 使用真实AccountManager查询资金（从Account构建）: {account_id}")
                     return FundInfo(
                         account_id=account_id,
-                        total_balance=account.balance + account.frozen_balance,
+                        total_balance=account.balance,  # balance含冻结,不再加frozen双计
                         available_balance=account.available_balance,
                         frozen_balance=account.frozen_balance,
                         market_value=account.market_value,
@@ -348,7 +443,11 @@ class MockTradingInterface(TradingInterface):
                         margin_used=0.0,
                         margin_available=account.available_balance,
                         maintenance_margin=account.maintenance_margin,
-                        update_time=datetime.now()
+                        # 本地快照保留 account.update_time 并标 stale,
+                        # 不刷新 now 把陈旧资金洗成新鲜实时查询
+                        update_time=account.update_time,
+                        metadata={'source': 'local_snapshot', 'stale': True,
+                                  'simulated': True, 'margin_assessed': False}
                     )
 
             logger.warning("MockTradingInterface: AccountManager不可用,资金未知不编造")
@@ -685,20 +784,39 @@ class OrderExecutor:
             健康状态信息
         """
         if asset_type not in self._interface_health:
-            return {"connected": False, "error": "接口未初始化"}
-        
+            return {"connected": False, "connection_state": "unknown",
+                    "error": "接口未初始化"}
+
         health = self._interface_health[asset_type]
         interface = self._trading_interfaces.get(asset_type)
-        
+
         if not interface:
             health["connected"] = False
+            health["connection_state"] = "unknown"
             health["last_error"] = "接口对象不存在"
-            return dict(health)  # 副本防活引用改健康态
-        
+            return __import__('copy').deepcopy(health)
+
+        # 连接态字段存在性:is_real_broker 或身份未知且无连接态字段时,
+        # 不得保留旧 connected=True 冒充健康;明确 paper/mock 不误杀
+        _has_conn_field = (
+            any(callable(getattr(interface, _n, None))
+                for _n in ('is_connected', 'is_logged_in'))
+            or any(hasattr(interface, _n)
+                   for _n in ('_connected', '_logged_in', 'connected')))
+        _explicit_paper = (getattr(interface, 'is_simulated', None) is True
+                           or getattr(interface, 'is_real_broker', None) is False)
         if self._interface_disconnected(interface):
             health["connected"] = False
             health["logged_in"] = False
+            health["connection_state"] = "disconnected"
+            health["connected_unknown"] = False
             health["last_error"] = "接口已断开/未登录(复查)"
+        elif not _has_conn_field and not _explicit_paper:
+            health["connected"] = False
+            health["logged_in"] = False
+            health["connection_state"] = "unknown"
+            health["connected_unknown"] = True
+            health["last_error"] = "接口无连接态字段,连接状态未知(is_real_broker或身份未知)"
         elif health.get("connected") is False:
             # 外部重连成功双向回写:须连接态明确为True,未知不翻假健康
             def _explicit(n):
@@ -724,7 +842,16 @@ class OrderExecutor:
         health["bound_account_id"] = getattr(interface,'bound_account_id',None)
         _act=getattr(interface,'_last_activity_at',None)
         health["last_activity_at"]=_act.isoformat() if hasattr(_act,'isoformat') else _act
-        return dict(health)  # 副本防活引用改健康态
+        if health.get("connected") is True:
+            if not _has_conn_field and _explicit_paper:
+                health["connection_state"] = "paper_no_connection_field"
+            elif health.get("connection_state") in (None, "unknown", "disconnected"):
+                health["connection_state"] = "connected"
+            health["connected_unknown"] = False
+        elif not _has_conn_field and _explicit_paper:
+            health["connection_state"] = "paper_no_connection_field"
+            health["connected_unknown"] = False
+        return __import__('copy').deepcopy(health)
     
     def _try_reconnect_interface(self, asset_type: AssetType):
         """
@@ -926,7 +1053,10 @@ class OrderExecutor:
         """风控熔断: 暂停开仓受理; 平仓走豁免通道永不拦截 (批次7)。
 
         duration_minutes 给定时到期自动恢复; 不给时须人工 resume_trading。
+        account_id=None 才全局熔断;空字符串拒绝,不得落入全局分支。
         """
+        if account_id is not None and not str(account_id).strip():
+            raise ValueError("account_id为空字符串拒绝熔断:全局须显式传None")
         from datetime import timedelta
         import math as _m
         _dur = None
@@ -961,7 +1091,10 @@ class OrderExecutor:
                         + (f", {_dur}分钟后自动恢复" if _dur else ", 待人工恢复"))
 
     def resume_trading(self, account_id=None) -> None:
-        """人工解除风控熔断, 恢复开仓受理。"""
+        """人工解除风控熔断, 恢复开仓受理。
+        account_id=None 才解除全局;空字符串拒绝,不得误解全局熔断。"""
+        if account_id is not None and not str(account_id).strip():
+            raise ValueError("account_id为空字符串拒绝解除:全局须显式传None")
         if account_id is not None and str(account_id).strip():
             getattr(self,'_halted_accounts',{}).pop(str(account_id).strip(),None)
             logger.info(f"账户{account_id}风控熔断已人工解除")
@@ -1000,12 +1133,12 @@ class OrderExecutor:
         sell 须有多头可用量 (available_quantity 已剔除当日买入=T+1),
         cover 须有空头可用量; 卖量>可用量不是平仓 (超卖/开空),
         不得走豁免通道。持仓数据不可用返回 error, 调用方按模式处置。
+        标的用 symbol identity 匹配(SH600000=600000.SH,000001.SH!=SZ)。
         """
         from core.quant_rules import is_closing_order
         if not is_closing_order(getattr(order, 'order_type', None)):
             return False, 0, None
-        side = str(getattr(getattr(order, 'order_type', None), 'value',
-                           getattr(order, 'order_type', ''))).lower()
+        side = _side_str(order)
         try:
             from core.trading.account_manager import AccountManager
             account_manager = self.service_container.try_resolve(AccountManager)
@@ -1013,15 +1146,16 @@ class OrderExecutor:
                 account_manager = self.service_container.resolve(AccountManager)
             positions = account_manager.get_account_positions(order.account_id) or []
         except Exception as e:
-            return False, 0, f"持仓数据不可用: {e}"
-        want_short = side == 'cover'
+            return True, 0, f"持仓数据不可用: {e}"
+        want_short = side in _CLOSE_SHORT_SIDES
+        from core.symbol_identity import symbols_match as _sm
         _total = 0
         for pos in positions:
-            if getattr(pos, 'stock_code', None) != order.stock_code:
+            if not _sm(getattr(pos, 'stock_code', None),
+                       getattr(order, 'stock_code', None)):
                 continue
-            _pat = getattr(pos, 'asset_type', None)
-            _oat = getattr(order, 'asset_type', None)
-            if _pat is not None and _oat is not None and str(getattr(_pat,'value',_pat)).lower() != str(getattr(_oat,'value',_oat)).lower():
+            _pat, _oat = _asset_str(pos), _asset_str(order)
+            if _pat and _oat and _pat != _oat:
                 continue  # 同代码不同资产类型不串用可用量
             pos_side = str(getattr(getattr(pos, 'side', None), 'value',
                                    getattr(pos, 'side', 'long'))).lower()
@@ -1031,16 +1165,132 @@ class OrderExecutor:
             if avail is None:
                 avail = (0 if getattr(self, '_trading_mode', 'paper') == 'live'
                          else getattr(pos, 'quantity', 0))
-            if isinstance(avail, bool) or not isinstance(avail, (int, float)) or not math.isfinite(float(avail)):
-                return True, 0, f"可用量非有限: {avail!r}"
+            if isinstance(avail, bool) or not isinstance(avail, (int, float)) \
+                    or not math.isfinite(float(avail)) or float(avail) < 0 \
+                    or float(avail) != int(float(avail)):
+                return True, 0, f"可用量非法: {avail!r}"
             _total += int(avail)
         return True, _total, None
+
+    def _pending_closing_qty(self, order):
+        """同账户/同标的/同资产/同平仓方向的活跃在途平仓余量。
+
+        返回 (qty, error, warnings)。排除自身(order_id 相同);
+        内存预留桥接检查通过到落 SUBMITTED 的窗口,与仓库在途
+        按 order_id 去重不双扣。查询失败 error 非空,调用方
+        fail-closed,不得假设在途为 0 双倍豁免超卖。
+        """
+        import time as _time
+        warnings = []
+        side = _side_str(order)
+        want_short = side in _CLOSE_SHORT_SIDES
+        account_id = getattr(order, 'account_id', None)
+        self_id = str(getattr(order, 'order_id', '') or '')
+        from core.symbol_identity import symbols_match as _sm
+
+        def _same_closing(_o):
+            _sd = _side_str(_o)
+            if want_short != (_sd in _CLOSE_SHORT_SIDES):
+                return False
+            if _sd not in _CLOSE_LONG_SIDES and _sd not in _CLOSE_SHORT_SIDES:
+                return False
+            if not _sm(getattr(_o, 'stock_code', None),
+                       getattr(order, 'stock_code', None)):
+                return False
+            _pat, _oat = _asset_str(_o), _asset_str(order)
+            # 资产未知不能证明不同资产,保守同资产扣减防超卖
+            if _pat and _oat and _pat != _oat:
+                return False
+            _acct = getattr(_o, 'account_id', None)
+            if account_id and _acct and str(_acct) != str(account_id):
+                return False
+            return True
+
+        def _remain(_o):
+            _oq, _fq = getattr(_o, 'order_quantity', None), \
+                getattr(_o, 'filled_quantity', 0)
+            for _v in (_oq, _fq):
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not math.isfinite(float(_v)) or float(_v) < 0 \
+                        or float(_v) != int(float(_v)):
+                    raise ValueError(f"在途平仓量非法: {_oq!r}/{_fq!r}")
+            return max(0, int(_oq) - int(_fq))
+
+        total = 0
+        repo_ids = set()
+        repo = getattr(self, 'repository', None)
+        if repo is None or not account_id:
+            if getattr(self, '_trading_mode', 'paper') == 'live':
+                return 0, '实盘在途平仓查询不可用(仓库/账户缺失)', warnings
+            warnings.append('在途平仓仓库查询不可用,paper仅内存预留核验')
+        else:
+            try:
+                active = repo.get_active_orders(account_id) or []
+                for _o in active:
+                    _oid = str(getattr(_o, 'order_id', '') or '')
+                    if _oid:
+                        repo_ids.add(_oid)
+                    if self_id and _oid == self_id:
+                        continue
+                    _st = str(getattr(getattr(_o, 'order_status', None),
+                                      'value', getattr(_o, 'order_status', ''))).lower()
+                    if _st not in ('pending', 'submitted', 'partially_filled'):
+                        continue
+                    if _same_closing(_o):
+                        total += _remain(_o)
+            except Exception as e:
+                return 0, f'在途平仓查询失败: {e}', warnings
+        # 内存预留(检查通过未落库窗口);与仓库同单去重
+        _reg = self.__dict__.setdefault('_closing_reservations', {})
+        _now = _time.time()
+        for _key, _r in list(_reg.items()):
+            if _now - _r['ts'] > 60:
+                _reg.pop(_key, None)
+                continue
+            if _r.get('order_id') and _r['order_id'] in repo_ids:
+                continue
+            if self_id and _r.get('order_id') == self_id:
+                continue
+            if not self_id and _r.get('anon_key') == id(order):
+                continue
+            if str(_r.get('account_id') or '') != str(account_id or ''):
+                continue
+            if want_short != _r['want_short']:
+                continue
+            if not _sm(_r.get('stock_code'), getattr(order, 'stock_code', None)):
+                continue
+            if _r.get('asset_type') and _asset_str(order) \
+                    and _r['asset_type'] != _asset_str(order):
+                continue
+            total += int(_r['quantity'])
+        return total, None, warnings
+
+    def _register_closing_reservation(self, order):
+        import time as _time
+        _reg = self.__dict__.setdefault('_closing_reservations', {})
+        _now = _time.time()
+        for _k in [k for k, v in _reg.items() if _now - v['ts'] > 60]:
+            _reg.pop(_k, None)
+        if len(_reg) >= 10000:
+            _reg.pop(min(_reg, key=lambda k: _reg[k]['ts']), None)
+        _oid = str(getattr(order, 'order_id', '') or '')
+        _key = (str(getattr(order, 'account_id', '') or ''),
+                _oid or f'anon:{id(order)}')
+        _reg[_key] = {
+            'order_id': _oid, 'anon_key': id(order),
+            'account_id': getattr(order, 'account_id', None),
+            'stock_code': getattr(order, 'stock_code', None),
+            'asset_type': _asset_str(order),
+            'want_short': _side_str(order) in _CLOSE_SHORT_SIDES,
+            'quantity': int(order.order_quantity), 'ts': _now}
 
     def _closing_exempt_check(self, order, available_qty: int) -> Dict[str, Any]:
         """平仓豁免通道: 只查数量/T+1可用量/涨跌停 (批次7)。
 
         熔断、资金、集中度、止损/止盈触发均不得拦截平仓——
-        旧版四重拦截把亏损持仓锁死在仓内。
+        旧版四重拦截把亏损持仓锁死在仓内。可用量须先扣同账户/
+        同标的/同资产/同方向活跃在途平仓余量,两笔各卖满仓
+        不得双双豁免超卖;在途查询失败 fail-closed。
         """
         warnings = []
         if isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int) or order.order_quantity <= 0:
@@ -1049,30 +1299,42 @@ class OrderExecutor:
         if isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float)) or not math.isfinite(order.order_price) or order.order_price <= 0:
             return {'passed': False, 'reason': f"订单价格无效: {order.order_price}",
                     'warnings': warnings, 'error_code': 'INVALID_PRICE'}
-        if order.order_quantity > available_qty:
+        if isinstance(available_qty, bool) or not isinstance(available_qty, (int, float)) \
+                or not math.isfinite(float(available_qty)) or float(available_qty) < 0:
+            return {'passed': False, 'reason': f"可用持仓非法: {available_qty!r}",
+                    'warnings': warnings, 'error_code': 'POSITION_UNVERIFIED'}
+        _pending, _perr, _pwarn = self._pending_closing_qty(order)
+        warnings.extend(_pwarn)
+        if _perr:
             return {'passed': False,
-                    'reason': (f"平仓量{order.order_quantity}超过可用持仓{available_qty}"
-                               "(含T+1当日买入不可卖), 拒绝超卖"),
+                    'reason': f'{_perr},拒绝平仓豁免防超卖',
+                    'warnings': warnings, 'error_code': 'CLOSING_PENDING_UNKNOWN'}
+        _effective_avail = int(available_qty) - _pending
+        if order.order_quantity > _effective_avail:
+            return {'passed': False,
+                    'reason': (f"平仓量{order.order_quantity}超过可用持仓{_effective_avail}"
+                               f"(可用{int(available_qty)}-在途平仓{_pending},含T+1当日买入不可卖), 拒绝超卖"),
                     'warnings': warnings, 'error_code': 'CLOSING_QTY_EXCEEDS_AVAILABLE'}
         meta = getattr(order, 'metadata', None) or {}
-        prev_close = meta.get('prev_close')
+        prev_close = meta.get('prev_close') if isinstance(meta, dict) else None
         if prev_close:
             from core.quant_rules import tradeability
-            side = str(getattr(getattr(order, 'order_type', None), 'value', '')).lower()
+            side = _side_str(order)
             t = tradeability(order.stock_code, order.order_price,
                              prev_close=float(prev_close),
                              is_st=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(meta.get('is_st', False)))
             # 跌停卖不出/涨停买不回是市场状态, 如实拒绝并标注, 不冒充已平仓
-            if side == 'sell' and not t.can_sell and t.reason == 'limit_down':
+            if side in _CLOSE_LONG_SIDES and not t.can_sell and t.reason == 'limit_down':
                 return {'passed': False, 'reason': '跌停无法卖出平仓',
                         'warnings': warnings, 'error_code': 'LIMIT_DOWN'}
-            if side == 'cover' and not t.can_buy and t.reason == 'limit_up':
+            if side in _CLOSE_SHORT_SIDES and not t.can_buy and t.reason == 'limit_up':
                 return {'passed': False, 'reason': '涨停无法买入平空',
                         'warnings': warnings, 'error_code': 'LIMIT_UP'}
         else:
             warnings.append("prev_close缺失, 未查涨跌停")
+        self._register_closing_reservation(order)
         return {'passed': True, 'reason': '平仓豁免通道', 'warnings': warnings,
-                'closing_exempt': True}
+                'closing_exempt': True, 'pending_closing_qty': _pending}
 
     def emergency_liquidate(self, reason: str = "", account_id: str = None) -> Dict[str, Any]:
         """紧急平仓: 为全部可用持仓生成平仓单并提交 (批次7)。
@@ -1112,15 +1374,31 @@ class OrderExecutor:
                       try:
                           _side0 = str(getattr(getattr(pos, 'side', None), 'value',
                                                getattr(pos, 'side', 'long'))).lower()
-                          _want = 'cover' if _side0 == 'short' else 'sell'
-                          for _o in self.repository.get_active_orders(account.account_id) or []:
-                              if getattr(_o, 'stock_code', None) != pos.stock_code:
+                          _want_short = _side0 == 'short'
+                          from core.symbol_identity import symbols_match as _sm_e
+                          _repo_e = getattr(self, 'repository', None)
+                          if _repo_e is None and getattr(self, '_trading_mode', 'paper') == 'live':
+                              raise RuntimeError('订单仓库不可用(live不假设在途为0)')
+                          for _o in (_repo_e.get_active_orders(account.account_id)
+                                     if _repo_e is not None else []) or []:
+                              if not _sm_e(getattr(_o, 'stock_code', None), pos.stock_code):
                                   continue
-                              _os = str(getattr(getattr(_o, 'order_type', None), 'value',
-                                                getattr(_o, 'order_type', ''))).lower()
-                              if _os == _want:
-                                  avail -= max(0, int(_o.order_quantity or 0)
-                                               - int(_o.filled_quantity or 0))
+                              _pat, _oat = _asset_str(pos), _asset_str(_o)
+                              if _pat and _oat and _pat != _oat:
+                                  continue
+                              _st_e = str(getattr(getattr(_o, 'order_status', None),
+                                                  'value', getattr(_o, 'order_status', ''))).lower()
+                              if _st_e not in ('pending', 'submitted', 'partially_filled'):
+                                  continue
+                              _os = _side_str(_o)
+                              if _want_short == (_os in _CLOSE_SHORT_SIDES) and \
+                                      (_os in _CLOSE_LONG_SIDES or _os in _CLOSE_SHORT_SIDES):
+                                  _oq, _fq = _o.order_quantity, getattr(_o, 'filled_quantity', 0)
+                                  if any(isinstance(_v, bool) or not isinstance(_v, (int, float))
+                                         or not math.isfinite(float(_v)) or float(_v) < 0
+                                         for _v in (_oq, _fq)):
+                                      raise ValueError('在途平仓量非法')
+                                  avail -= max(0, int(_oq) - int(_fq))
                       except Exception as _ie:
                           result['skipped'].append(
                               {'stock_code': pos.stock_code,
@@ -1143,7 +1421,7 @@ class OrderExecutor:
                       order = Order(
                           order_id=f"EMERG-{uuid.uuid4().hex[:12]}",
                           strategy_id='emergency_liquidation',
-                          asset_type=getattr(pos, 'asset_type', AssetType.STOCK_A),
+                          asset_type=getattr(pos, 'asset_type', None) or AssetType.STOCK_A,
                           stock_code=pos.stock_code,
                           order_type=OrderType.COVER if side == 'short' else OrderType.SELL,
                           order_category=OrderCategory.LIMIT,
@@ -1151,6 +1429,13 @@ class OrderExecutor:
                           order_status=OrderStatus.PENDING,
                           create_time=datetime.now(), update_time=datetime.now(),
                           account_id=account.account_id,
+                          contract_multiplier=int(_position_multiplier(pos) or 1),
+                          margin_ratio=float((getattr(pos, 'metadata', None) or {}).get(
+                              'margin_ratio', getattr(pos, 'margin_ratio', 0)) or 0)
+                          if isinstance((getattr(pos, 'metadata', None) or {}).get(
+                              'margin_ratio', getattr(pos, 'margin_ratio', 0)), (int, float))
+                          and not isinstance((getattr(pos, 'metadata', None) or {}).get(
+                              'margin_ratio', getattr(pos, 'margin_ratio', 0)), bool) else 0.0,
                           metadata={'emergency_liquidation': True, 'reason': reason})
                       # 迭代101 P0: 紧急平仓单此前从未落盘, submit的报单前
                       # SUBMITTED落盘闸对不存在订单UPDATE零行必拒, 紧急平仓
@@ -1252,7 +1537,18 @@ class OrderExecutor:
                         _sync_ok = self._sync_positions_to_risk_monitor(risk_monitor, order.account_id)
                         _risk_result_holder = [None]
                         if _sync_ok or not _is_live:
-                            _risk_result_holder[0] = risk_monitor.check_order_risk(order)
+                            # 监控器按价*量算敞口:乘数单传量缩放副本,
+                            # 名义敞口含乘数且不改原单量(副本乘数置1防双乘)
+                            _mult_r = _order_multiplier(order)
+                            if _mult_r is None:
+                                raise ValueError('合约乘数非法,拒绝风控评估')
+                            _risk_order = order
+                            if _mult_r != 1.0:
+                                import copy as _copy_r
+                                _risk_order = _copy_r.copy(order)
+                                _risk_order.order_quantity = int(order.order_quantity * _mult_r)
+                                _risk_order.contract_multiplier = 1
+                            _risk_result_holder[0] = risk_monitor.check_order_risk(_risk_order)
                             # iter169: 检查通过即在同一把锁内登记在途敞口预留,
                             # 防并发单在落SUBMITTED前窗口双双通过集中度(TOCTOU)
                             _side_r = str(getattr(order.order_type, 'value', order.order_type)).lower()
@@ -1261,9 +1557,9 @@ class OrderExecutor:
                                     and __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(_risk_result_holder[0].get('passed'))):
                                 import time as _time_r
                                 _reg = self.__dict__.setdefault('_exposure_reservations', {})
-                                _v = float(order.order_price) * int(order.order_quantity)
+                                _v = float(order.order_price) * int(order.order_quantity) * _mult_r
                                 _reg[str(order.order_id)] = (str(order.account_id), order.stock_code,
-                                    -_v if _side_r == 'short' else _v, _time_r.time())
+                                    -_v if _side_r in ('short', 'open_short') else _v, _time_r.time())  # canon判负(iter190)
                                 if len(_reg) > 10000:
                                     _now_r = _time_r.time()
                                     for _k in [k for k, v in _reg.items() if _now_r - v[3] > 180]:
@@ -1273,7 +1569,7 @@ class OrderExecutor:
                     if not _sync_ok and _is_live:
                         return {'passed': False, 'reason': '实盘持仓同步风控失败, 拒绝报单',
                                 'warnings': [], 'error_code': 'POSITION_SYNC_FAILED'}
-                    risk_result = _risk_result_holder[0] if _risk_result_holder[0] is not None else risk_monitor.check_order_risk(order)
+                    risk_result = _risk_result_holder[0] if _risk_result_holder[0] is not None else risk_monitor.check_order_risk(_risk_order if '_risk_order' in locals() else order)
                     _warns = risk_result.get('warnings') if isinstance(risk_result.get('warnings'),list) else []
                     result['warnings'].extend(_warns)
                     if _is_live and any('stale_snapshot' in str(w) for w in _warns):
@@ -1321,7 +1617,14 @@ class OrderExecutor:
                             'reason': f'订单账户不存在: {order.account_id}',
                             'warnings': [], 'error_code': 'ACCOUNT_NOT_FOUND'}
                 if True:
-                        order_value = order.order_price * order.order_quantity
+                        _mult_f = _order_multiplier(order)
+                        if _mult_f is None or _funds_model(order) == 'invalid':
+                            return {'passed': False,
+                                    'reason': '合约乘数/保证金率非法,拒绝报单',
+                                    'warnings': [], 'error_code': 'INVALID_MULTIPLIER'}
+                        # 资金预检按资金模型:衍生品开仓只需保证金,
+                        # 现金买入全额名义额(含乘数);平仓已豁免
+                        order_value = self._required_cash_estimate(order)
                         
                         # R268-F4: 修复资金检查 fail-open —— 原 `and account.available_cash` 使
                         # 可用资金为 0/None 时跳过校验 (0 资金也可下单)。0 → 拒绝, None → 告警。
@@ -1370,7 +1673,7 @@ class OrderExecutor:
             try:
                 from core.risk_control import RiskControlStrategy
                 risk_ctrl = RiskControlStrategy()
-                entry_price = self._get_avg_entry_price(order.account_id, order.stock_code)
+                entry_price = self._get_avg_entry_price(order.account_id, order.stock_code, asset_type=getattr(order, 'asset_type', None))
                 if getattr(self._tls(), 'entry_lookup_failed', False):
                     # 取数失败 != 无持仓: 实盘止损门不得静默消失
                     if _is_live:
@@ -1378,7 +1681,7 @@ class OrderExecutor:
                                 'warnings': [], 'error_code': 'POSITION_UNKNOWN'}
                     result['warnings'].append('持仓入场价未知, 止损止盈检查未评估(paper)')
                 if entry_price is not None and entry_price > 0:
-                    position = self._get_position(order.account_id, order.stock_code)
+                    position = self._get_position(order.account_id, order.stock_code, asset_type=getattr(order, 'asset_type', None))
                     if getattr(self._tls(), 'position_lookup_failed', False) and _is_live:
                         return {'passed': False, 'reason': '实盘持仓数量未知, 拒绝开仓',
                                 'warnings': [], 'error_code': 'POSITION_UNKNOWN'}
@@ -1425,7 +1728,12 @@ class OrderExecutor:
                 logger.warning(f"风控止损/止盈检查异常(paper降级): {e}")
             from core.quant_rules import risk_limits as _rl
             max_order_value = _rl('live')['max_single_order_value']
-            order_value = order.order_price * order.order_quantity
+            _mult_cap = _order_multiplier(order)
+            if _mult_cap is None:
+                return {'passed': False, 'reason': '合约乘数非法,拒绝报单',
+                        'warnings': result['warnings'],
+                        'error_code': 'INVALID_MULTIPLIER'}
+            order_value = order.order_price * order.order_quantity * _mult_cap
             if order_value > max_order_value:
                 # 单笔上限硬拒(此前只警告,paper无硬上限);平仓已在函数头豁免
                 return {'passed': False,
@@ -1552,6 +1860,10 @@ class OrderExecutor:
                 if side in ('sell', 'cover', 'close', 'close_long',
                             'close_short', 'reduce'):
                     continue
+                if side not in ('buy', 'open', 'open_long', 'long',
+                                'short', 'open_short'):
+                    # 未知方向在途不得默认多头计入(iter190)
+                    raise ValueError(f"在途委托方向未知: {o.stock_code} {side!r}")
                 remain = int(o.order_quantity or 0) - int(o.filled_quantity or 0)
                 if remain <= 0:
                     continue
@@ -1562,9 +1874,12 @@ class OrderExecutor:
                         or float(o.order_price) <= 0):
                     # 在途余量价格未知/负价=敞口未知或负敞口抵扣集中度
                     raise ValueError(f"在途委托价格未知或非正: {o.stock_code}")
-                v = remain * float(o.order_price)
+                _mult_pe = _order_multiplier(o)
+                if _mult_pe is None:
+                    raise ValueError(f"在途委托合约乘数非法: {o.stock_code}")
+                v = remain * float(o.order_price) * _mult_pe
                 out.append({'stock_code': o.stock_code,
-                            'value': -v if side == 'short' else v})
+                            'value': -v if side in ('short', 'open_short') else v})  # canon判负(iter190)
             # iter169: 合并风控通过未落SUBMITTED的在途预留(180s过期, 与已落单去重)
             import time as _time_pe
             _reg = self.__dict__.get('_exposure_reservations') or {}
@@ -1608,6 +1923,8 @@ class OrderExecutor:
                 _f(getattr(_p, 'current_price', None))
                 if not _p.current_price:
                     return False  # 现价未知不以成本价冒充同步
+                if _position_multiplier(_p) is None:
+                    return False  # 乘数非法敞口未知,同步失败不按1缩小
             total_assets = _f(getattr(account, 'total_assets', None))
             cash = _f(getattr(account, 'available_balance', None))
             from datetime import datetime as _dt
@@ -1625,7 +1942,9 @@ class OrderExecutor:
             risk_monitor.update_portfolio_positions([
                 {
                     'stock_code': p.stock_code,
-                    'quantity': p.quantity,
+                    # 量缩放含乘数:监控器价*量=名义敞口
+                    'quantity': p.quantity * _position_multiplier(p),
+                    'contract_multiplier': _position_multiplier(p),
                     'price': p.current_price,
                     'price_stale': (_age(p) is None or _age(p) < -300 or _age(p) > 900),
                     'fallback_price': (p.open_price or getattr(p, 'cost_price', None)),
@@ -1662,8 +1981,9 @@ class OrderExecutor:
             if getattr(_iface_ref, '_session_generation', None) != _gen_ref:
                 # 重连后世代递增但接口仍是当前绑定且已连接:新会话回调合法,
                 # 更新世代;断开态迟到回调仍拒绝
-                if getattr(_iface_ref, '_connected', None) is False or \
-                        getattr(_iface_ref, '_logged_in', None) is False:
+                _sb = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool
+                if _sb(getattr(_iface_ref, '_connected', None)) is not True or \
+                        _sb(getattr(_iface_ref, '_logged_in', None)) is not True:
                     return False
                 _gen_ref = getattr(_iface_ref, '_session_generation', None)
             return True
@@ -2272,8 +2592,13 @@ class OrderExecutor:
             order.order_status = OrderStatus.SUBMITTED
             order.update_time = datetime.now()
             _claim = getattr(self.repository, 'claim_order_submitted', None)
-            _claimed = _claim(order) if callable(_claim) else self._persist_order(order)
+            _claimed_raw = _claim(order) if callable(_claim) else self._persist_order(order)
+            from core.bool_parsing import receipt_ok as _rok_claim
+            _claimed = _rok_claim(_claimed_raw, none_ok=False)
             if not _claimed:
+                order.metadata = {**(order.metadata or {}),
+                                  'reconciliation_required': True,
+                                  'persist_pending': True}
                 order.order_status = OrderStatus.PENDING
                 self._release_reserved_funds(order)
                 self._release_submit_keys(order)
@@ -2541,9 +2866,12 @@ class OrderExecutor:
                     error_code="RECEIPT_ORDER_ID_MISMATCH",
                     details={'operation': 'cancel', 'cancel_confirmed': False,
                              'reconciliation_required': True})
+            _sim_attr = getattr(result, 'simulated', False)
+            _sim_det = (result.details or {}).get('simulated', False) \
+                if isinstance(getattr(result, 'details', None), dict) else 'invalid'
             if (getattr(self, '_trading_mode', 'paper') == 'live'
-                    and (getattr(result, 'simulated', False) is True
-                         or (result.details or {}).get('simulated') is True)):
+                    and (getattr(result, 'status', None) == ExecutionStatus.SIMULATED
+                         or _sim_attr is not False or _sim_det is not False)):
                 order.metadata = {**(order.metadata or {}),
                                   'cancel_requested': True,
                                   'cancel_confirmed': False,
@@ -2935,23 +3263,31 @@ class OrderExecutor:
 
             # 加权均价 (此前直接覆盖 filled_price, 部分成交均价失真)
             prev_qty = order.filled_quantity
+            _orig_filled_price = order.filled_price
             if prev_qty > 0 and order.filled_price:
                 order.filled_price = (
                     (order.filled_price * prev_qty + fill_price * fill_quantity)
                     / (prev_qty + fill_quantity))
             else:
                 order.filled_price = fill_price
-            # L7 成交费用走 CostModel 单源(最低5/印花卖出/过户双边),
-            # 部分成交按累计成交额算目标费用减已收, 防逐笔最低佣金高估。
-            side = str(getattr(order.order_type, 'value', order.order_type)).lower()
-            is_sell = side in ('sell', 'close_long', 'short', 'open_short')
+            # L7 成交费用走 CostModel 单源(现金最低5/印花卖出/过户双边;
+            # 衍生品不收印花/过户/最低佣金),与冻结预估 _fee_estimate
+            # 同源。部分成交按累计成交额(含合约乘数)算目标费用减已收,
+            # 防逐笔最低佣金高估、期货费用按1缩小。
+            side = _side_str(order)
+            is_sell = side in _CLOSE_LONG_SIDES or side in _OPEN_SHORT_SIDES
+            _mult_fill = _order_multiplier(order)
+            if _mult_fill is None:
+                logger.error(f"成交合约乘数非法拒绝记账: {order_id}")
+                order.filled_price = _orig_filled_price
+                self.last_fill_result = {'status': 'invalid_multiplier',
+                                         'degraded': True,
+                                         'reconciliation_required': True}
+                return False
             cum_value = (order.filled_price * (prev_qty + fill_quantity)
-                         if prev_qty > 0 else fill_price * fill_quantity)
+                         if prev_qty > 0 else fill_price * fill_quantity) * _mult_fill
             try:
-                from core.cost_model import CostModel
-                target = CostModel(
-                    commission_pct=self._get_commission_rate()).fees(
-                    cum_value, is_sell=is_sell).total
+                target = self._fee_estimate(order, cum_value, is_sell=is_sell)
             except Exception:
                 target = cum_value * self._get_commission_rate()
             fill_commission = max(0.0, target - float(order.commission or 0))
@@ -2967,8 +3303,13 @@ class OrderExecutor:
             # 先落 fill 再更新订单: 此前先记账后落盘, 落盘失败订单已
             # 记账, 重试双计/超量误拒。fill 落盘成功后重试靠 fill_id 去重。
             saved = self.repository.save_order_fill(fill, order.asset_type)
-            if saved is False:
-                logger.error(f"成交落盘失败: {fill.fill_id}")
+            from core.bool_parsing import receipt_ok as _rok_fill
+            if not _rok_fill(saved, none_ok=False):
+                logger.error(f"成交落盘回执未确认: {fill.fill_id} {saved!r}")
+                order.filled_price = _orig_filled_price
+                self.last_fill_result = {'status': 'fill_persist_unconfirmed',
+                                         'fill_id': fill.fill_id, 'degraded': True,
+                                         'reconciliation_required': True}
                 return False
             self._remember_bounded(seen, [(order_id, fill.fill_id)])
             _booked_fill_id = fill.fill_id
@@ -3100,7 +3441,7 @@ class OrderExecutor:
             if not _others:
                 try:
                     _d=getattr(_old,'disconnect',None)
-                    if callable(_d) and _d() is False:
+                    if callable(_d) and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_d(), none_ok=True):
                         logger.error('旧接口断开未确认中止注入'); return False
                 except Exception as e:
                     logger.error(f"旧接口断开失败中止注入: {e}"); return False
@@ -3284,7 +3625,7 @@ class OrderExecutor:
         if _target is not None and not _shared_elsewhere:
             try:
                 _d = getattr(_target, 'disconnect', None)
-                if callable(_d) and _d() is False:
+                if callable(_d) and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_d(), none_ok=True):
                     logger.error(f"接口断开未确认,保留登记待重试: account={account_id}")
                     self.last_interface_disconnect_error = account_id
                     return False
@@ -3361,43 +3702,116 @@ class OrderExecutor:
     def last_fill_result(self, value):
         self._tls().last_fill_result = value
 
-    def _get_position(self, account_id: str, stock_code: str) -> int:
+    def _position_groups(self, account_id, stock_code, asset_type=None,
+                         side=None):
+        """按(资产,方向)分组持仓;返回 (groups, error)。
+
+        groups: {(asset_str, 'long'/'short'): [pos,...]}。
+        资产未知持仓单独成组(''),不与已知资产混合冒充同资产。
+        """
+        from core.trading.account_manager import AccountManager
+        account_manager = self.service_container.resolve(AccountManager)
+        positions = account_manager.get_account_positions(account_id)
+        if positions is None:
+            raise ValueError('持仓查询返回None,未知不冒充空仓')
+        from core.symbol_identity import symbols_match as _sm
+        _want_asset = str(getattr(asset_type, 'value', asset_type) or '').strip().lower()
+        _want_side = str(getattr(side, 'value', side) or '').strip().lower()
+        if _want_side in ('buy', 'open_long'):
+            _want_side = 'long'
+        elif _want_side in ('short', 'open_short'):
+            _want_side = 'short'
+        groups = {}
+        for pos in positions:
+            if not _sm(getattr(pos, 'stock_code', None), stock_code):
+                continue
+            _pat = _asset_str(pos)
+            if _want_asset and _pat and _pat != _want_asset:
+                continue
+            pos_side = str(getattr(getattr(pos, 'side', None), 'value',
+                                   getattr(pos, 'side', 'long'))).lower()
+            if pos_side not in ('long', 'short'):
+                raise ValueError(f'持仓方向未知: {pos_side!r}')
+            if _want_side and pos_side != _want_side:
+                continue
+            _q = getattr(pos, 'quantity', None)
+            if isinstance(_q, bool) or not isinstance(_q, (int, float)) \
+                    or not math.isfinite(float(_q)) or float(_q) < 0 \
+                    or float(_q) != int(float(_q)):
+                raise ValueError(f'持仓量非法: {_q!r}')
+            if int(_q) == 0:
+                continue
+            groups.setdefault((_pat, pos_side), []).append(pos)
+        # 指定资产时:未知资产组与已知组并存=无法证明同资产,歧义
+        if _want_asset and any(k[0] == '' for k in groups) \
+                and any(k[0] == _want_asset for k in groups):
+            raise ValueError('同标的未知资产持仓与指定资产并存,未评估')
+        return groups
+
+    def _get_position(self, account_id: str, stock_code: str,
+                      asset_type=None, side=None) -> int:
+        """带资产+方向维度的持仓量(多正空负)。
+
+        未指定方向且同资产多空并存(锁仓)、或未指定资产且跨资产
+        并存时显式未评估(position_lookup_failed=True,返0),
+        不净额放行止损/风控。
+        """
         self._tls().position_lookup_failed = False
+        self._tls().position_unassessed_reason = None
         try:
-            from core.trading.account_manager import AccountManager
-            account_manager = self.service_container.resolve(AccountManager)
-            positions = account_manager.get_account_positions(account_id)
+            groups = self._position_groups(account_id, stock_code,
+                                           asset_type, side)
+            if not groups:
+                return 0
+            _assets = {k[0] for k in groups}
+            _sides = {k[1] for k in groups}
+            if side is None and len(_sides) > 1:
+                raise ValueError('同标的多空锁仓,净额未评估')
+            if asset_type is None and len(_assets) > 1:
+                raise ValueError('同标的跨资产持仓,混合未评估')
             _net = 0
-            for pos in positions:
-                if pos.stock_code == stock_code:
-                    _q = pos.quantity
-                    if isinstance(_q,bool) or not isinstance(_q,(int,float)) or not math.isfinite(float(_q)):
-                        raise ValueError(f'持仓量非有限: {_q!r}')
-                    _net += -int(_q) if str(getattr(getattr(pos,'side',None),'value',getattr(pos,'side','long'))).lower()=='short' else int(_q)
+            for (_pat, pos_side), _poss in groups.items():
+                _qty = sum(int(p.quantity) for p in _poss)
+                _net += -_qty if pos_side == 'short' else _qty
             return _net
         except Exception as e:
             self._tls().position_lookup_failed = True
-            logger.warning(f"获取持仓数量失败: {e}")
+            self._tls().position_unassessed_reason = str(e)
+            logger.warning(f"获取持仓数量失败/未评估: {e}")
             return 0
 
-    def _get_avg_entry_price(self, account_id: str, stock_code: str) -> Optional[float]:
+    def _get_avg_entry_price(self, account_id: str, stock_code: str,
+                             asset_type=None, side=None) -> Optional[float]:
+        """带资产+方向维度的加权入场价;锁仓/跨资产/成本缺失
+        显式未评估(entry_lookup_failed=True,返None),不混合均价。"""
         self._tls().entry_lookup_failed = False
+        self._tls().entry_unassessed_reason = None
         try:
-            from core.trading.account_manager import AccountManager
-            account_manager = self.service_container.resolve(AccountManager)
-            positions = account_manager.get_account_positions(account_id)
+            groups = self._position_groups(account_id, stock_code,
+                                           asset_type, side)
+            if not groups:
+                return None
+            _assets = {k[0] for k in groups}
+            _sides = {k[1] for k in groups}
+            if side is None and len(_sides) > 1:
+                raise ValueError('同标的多空锁仓,入场价未评估')
+            if asset_type is None and len(_assets) > 1:
+                raise ValueError('同标的跨资产持仓,入场价混合未评估')
             _num = _den = 0.0
-            for pos in positions:
-                if pos.stock_code != stock_code:
-                    continue
-                _c = pos.cost_price if pos.cost_price else None  # 成本未知不回落open_price掩盖
-                _q = abs(float(pos.quantity)) if isinstance(pos.quantity,(int,float)) and math.isfinite(float(pos.quantity)) else 0.0
-                if _c is not None and isinstance(_c,(int,float)) and math.isfinite(float(_c)) and float(_c) > 0 and _q > 0:
-                    _num += float(_c) * _q; _den += _q
+            for _poss in groups.values():
+                for pos in _poss:
+                    _c = getattr(pos, 'cost_price', None)
+                    if isinstance(_c, bool) or not isinstance(_c, (int, float)) \
+                            or not math.isfinite(float(_c)) or float(_c) <= 0:
+                        raise ValueError('持仓成本价缺失/非法,入场价未评估')
+                    _q = float(pos.quantity)
+                    _num += float(_c) * _q
+                    _den += _q
             return (_num / _den) if _den > 0 else None
         except Exception as e:
             self._tls().entry_lookup_failed = True
-            logger.warning(f"获取平均入场价失败: {e}")
+            self._tls().entry_unassessed_reason = str(e)
+            logger.warning(f"获取平均入场价失败/未评估: {e}")
             return None
 
     def _get_commission_rate(self) -> float:
@@ -3417,57 +3831,273 @@ class OrderExecutor:
             logger.warning(f"读取佣金率配置失败，回退默认 0.0003，成本测算可能偏差: {e}")
             return 0.0003
 
-    def _reserve_order_funds(self, order, account) -> Optional[str]:
-        """买入开仓冻结预留; 返回错误信息或 None。卖出/平仓不冻结。"""
-        side = str(getattr(order.order_type, 'value', order.order_type)).lower()
-        if side not in ('buy', 'open_long', 'long', 'cover', 'close_short', 'short', 'open_short'):
-            return None
-        _meta = order.metadata or {}
-        _res = _meta.get('reserved_amount')
-        _rel = _meta.get('reserved_released') or 0
-        _set = _meta.get('reserved_settled') or 0
-        # 迭代122 P0: 已释放/已结算的旧冻结不得当仍冻结跳过重冻(重试无冻结报单)
-        if (_meta.get('funds_reserved_verified') is True
-                and isinstance(_res,(int,float)) and not isinstance(_res,bool)
-                and math.isfinite(_res) and _res>0
-                and isinstance(_rel,(int,float)) and not isinstance(_rel,bool) and math.isfinite(_rel)
-                and isinstance(_set,(int,float)) and not isinstance(_set,bool) and math.isfinite(_set)
-                and _rel + _set < _res - 1e-9):
-            return None  # 仍有未释放未结算冻结,防重复冻结
-        if _meta.get('funds_reserved_verified') is True:
-            # 旧冻结已全释放/结算: 清标记走重新冻结,台账归零防新旧混账
-            order.metadata = {**_meta, 'funds_reserved_verified': False,
-                              'reserved_amount': 0.0, 'reserved_released': 0.0,
-                              'reserved_settled': 0.0}
+    def _fee_estimate(self, order, value, is_sell: bool) -> float:
+        """费用单源:现金资产 CostModel(最低5/印花卖出/过户双边),
+        衍生品不收印花/过户/最低佣金。冻结预估与成交结算共用。"""
+        from core.cost_model import CostModel
+        _deriv = _is_derivative_fee(order)
+        return CostModel(
+            commission_pct=self._get_commission_rate(),
+            stamp_tax_pct=0.0 if _deriv else 0.0005,
+            transfer_fee_pct=0.0 if _deriv else 0.00001,
+            min_commission=0.0 if _deriv else 5.0).fees(
+            float(value), is_sell=bool(is_sell)).total
+
+    def _required_cash_estimate(self, order) -> float:
+        """资金预检所需可用现金(不含费用,与历史口径一致):
+        保证金开仓=名义额*保证金率,现金买入/超卖=全额名义额,
+        平仓短缺未知时 cover 全额保守、sell 0(平仓已豁免)。"""
+        _mult = _order_multiplier(order)
+        if _mult is None:
+            raise ValueError('合约乘数非法')
+        _value = float(order.order_price) * int(order.order_quantity) * _mult
+        _model = _funds_model(order)
+        if _model.startswith('margin_open'):
+            return _value * float(_margin_ratio_of(order) or 0)
+        if _model in ('margin_close_long', 'cash_sell'):
+            return 0.0
+        return _value
+
+    def _closing_entry_info(self, order, account_id):
+        """平仓入场信息:返回 dict 或 None(未知)。
+
+        entry_value=入场价*委托量*乘数,margin_amount=对应保证金
+        (订单保证金率优先,缺失用持仓 metadata),restricted=
+        受限卖出款(现金开空入场名义额)。持仓量不足/成本缺失/
+        乘数不一致/查询失败一律 None,调用方按模式处置。
+        """
         try:
-            from core.cost_model import CostModel
-            _mult = getattr(order, 'contract_multiplier', 1)
-            if isinstance(_mult, bool) or not isinstance(_mult,(int,float)) or not math.isfinite(_mult) or _mult <= 0:
+            from core.trading.account_manager import AccountManager
+            mgr = self.service_container.try_resolve(AccountManager) \
+                if hasattr(self.service_container, 'try_resolve') else None
+            if mgr is None or not hasattr(mgr, 'get_account_positions'):
+                return None
+            positions = mgr.get_account_positions(account_id)
+            if positions is None:
+                return None
+            side = _side_str(order)
+            want_short = side in _CLOSE_SHORT_SIDES
+            from core.symbol_identity import symbols_match as _sm
+            _mult = _order_multiplier(order)
+            if _mult is None:
+                return None
+            _qty_total = 0
+            _entry_num = 0.0
+            _margin_num = 0.0
+            _order_mr = _margin_ratio_of(order) or 0.0
+            for pos in positions:
+                if not _sm(getattr(pos, 'stock_code', None),
+                           getattr(order, 'stock_code', None)):
+                    continue
+                _pat, _oat = _asset_str(pos), _asset_str(order)
+                if _pat and _oat and _pat != _oat:
+                    continue
+                pos_side = str(getattr(getattr(pos, 'side', None), 'value',
+                                       getattr(pos, 'side', 'long'))).lower()
+                if want_short != (pos_side == 'short'):
+                    continue
+                _q = getattr(pos, 'quantity', None)
+                _c = getattr(pos, 'cost_price', None)
+                if isinstance(_q, bool) or not isinstance(_q, (int, float)) \
+                        or not math.isfinite(float(_q)) or float(_q) <= 0:
+                    continue
+                if isinstance(_c, bool) or not isinstance(_c, (int, float)) \
+                        or not math.isfinite(float(_c)) or float(_c) <= 0:
+                    return None  # 成本缺失入场未知,不猜
+                _pmult = _position_multiplier(pos)
+                if _pmult is None or abs(_pmult - _mult) > 1e-9:
+                    return None
+                _mr = _order_mr
+                if _mr <= 0:
+                    _md = getattr(pos, 'metadata', None) or {}
+                    _cand = _md.get('margin_ratio') if isinstance(_md, dict) else None
+                    if _cand is None:
+                        _cand = getattr(pos, 'margin_ratio', None)
+                    if isinstance(_cand, (int, float)) \
+                            and not isinstance(_cand, bool) \
+                            and math.isfinite(float(_cand)) \
+                            and 0 < float(_cand) <= 1:
+                        _mr = float(_cand)
+                _qty_total += int(_q)
+                _entry_num += float(_c) * int(_q) * _mult
+                _margin_num += float(_c) * int(_q) * _mult * _mr
+            if _qty_total < int(order.order_quantity) or _qty_total <= 0:
+                return None
+            _scale = int(order.order_quantity) / _qty_total
+            return {'entry_value': _entry_num * _scale,
+                    'margin_amount': _margin_num * _scale,
+                    'restricted_amount': _entry_num * _scale,
+                    'position_qty': _qty_total}
+        except Exception as e:
+            logger.warning(f"平仓入场信息查询失败: {e}")
+            return None
+
+    def _reserve_order_funds(self, order, account) -> Optional[str]:
+        """按资金模型冻结预留;返回错误信息或 None。
+
+        现金买入全额+费用;衍生品/开空保证金+费用;平仓只冻
+        预计短缺(保证金+预计盈亏-费用为负的部分),不全额冻结
+        名义额。旧冻结只剩小额不得跳过整单冻结:剩余不足补冻
+        差额;指纹不一致先释放旧剩余再整单重冻。
+        """
+        side = _side_str(order)
+        model = _funds_model(order)
+        if model == 'cash_sell':
+            return None
+        if model == 'invalid':
+            return "方向/保证金率非法,拒绝报单(开空须保证金率)"
+        try:
+            _mult = _order_multiplier(order)
+            if _mult is None:
                 return "合约乘数非法,拒绝按1冻结"
-            value = float(order.order_price) * int(order.order_quantity) * float(_mult)
-            fees = CostModel(commission_pct=self._get_commission_rate()).fees(value, is_sell=False)
-            amount = value + fees.total
-            if side in ('short', 'open_short'):
-                _mr = getattr(order, 'margin_ratio', 0) or 0
-                if isinstance(_mr, bool) or not isinstance(_mr,(int,float)) or not math.isfinite(_mr) or not (0 < _mr <= 1):
-                    return "开空保证金率缺失/非法,拒绝无保证金预留报单"
-                amount = value * float(_mr) + fees.total
+            _px, _qty = order.order_price, order.order_quantity
+            if (isinstance(_px, bool) or not isinstance(_px, (int, float))
+                    or not math.isfinite(_px) or _px <= 0
+                    or isinstance(_qty, bool) or not isinstance(_qty, (int, float))
+                    or not math.isfinite(_qty) or _qty <= 0
+                    or float(_qty) != int(_qty)):
+                return "订单价量非法,拒绝冻结报单"
+            _qty = int(_qty)
+            value = float(_px) * _qty * _mult
+            is_sell_fee = side in _OPEN_SHORT_SIDES or side in _CLOSE_LONG_SIDES
+            fees = self._fee_estimate(order, value, is_sell=is_sell_fee)
+            margin_amount = 0.0
+            close_info = None
+            if model == 'cash_buy':
+                amount = value + fees
+            elif model.startswith('margin_open'):
+                margin_amount = value * float(_margin_ratio_of(order) or 0)
+                amount = margin_amount + fees
+            else:  # 平仓:只冻预计短缺
+                close_info = self._closing_entry_info(
+                    order, getattr(account, 'account_id', None)
+                    or getattr(order, 'account_id', None))
+                if close_info is None:
+                    if getattr(self, '_trading_mode', 'paper') == 'live':
+                        return "实盘平仓入场成本未知,拒绝报单防保证金误结算"
+                    # paper 入场未知降级:cover 全额现金模型,
+                    # 衍生品 sell 按卖出款入账,均明示模型
+                    if side in _CLOSE_SHORT_SIDES:
+                        model = 'cash_close_fallback'
+                        amount = value + fees
+                    else:
+                        order.metadata = {
+                            **(order.metadata or {}),
+                            'reserved_funds_model':
+                                'cash_sell_fallback_entry_unknown',
+                            'funds_model_degraded': 'entry_unknown_paper'}
+                        return None
+                else:
+                    _est_pnl = (value - close_info['entry_value']) \
+                        if side in _CLOSE_LONG_SIDES \
+                        else (close_info['entry_value'] - value)
+                    _est_release = close_info['margin_amount'] + _est_pnl - fees
+                    amount = max(0.0, -_est_release)
+                    margin_amount = close_info['margin_amount']
+            _fp = {'reserved_account_id': str(getattr(account, 'account_id', '') or ''),
+                   'reserved_stock_code': str(getattr(order, 'stock_code', '') or ''),
+                   'reserved_side': side,
+                   'reserved_order_price': float(_px),
+                   'reserved_order_quantity': _qty,
+                   'reserved_contract_multiplier': float(_mult),
+                   'reserved_asset_type': _asset_str(order),
+                   'reserved_margin_ratio': float(_margin_ratio_of(order) or 0),
+                   'reserved_funds_model': model}
+            if close_info is not None:
+                _fp['close_entry_value'] = float(close_info['entry_value'])
+                _fp['close_margin_amount'] = float(close_info['margin_amount'])
+                _fp['close_restricted_amount'] = float(
+                    close_info['restricted_amount'])
+            _meta = dict(order.metadata or {})
+            _res = _meta.get('reserved_amount')
+            _rel = _meta.get('reserved_released') or 0
+            _set = _meta.get('reserved_settled') or 0
+            _ledger_ok = all(isinstance(_v, (int, float))
+                             and not isinstance(_v, bool)
+                             and math.isfinite(_v) and _v >= 0
+                             for _v in (_res if _res is not None else 0, _rel, _set))
+            _remaining = 0.0
+            _identity_changed = False
+            if _meta.get('funds_reserved_verified') is True and _ledger_ok \
+                    and _res is not None:
+                _remaining = max(0.0, float(_res) - float(_rel) - float(_set))
+                for _k, _v in _fp.items():
+                    if _k in _meta and _meta.get(_k) != _v:
+                        if _k == 'reserved_stock_code':
+                            from core.symbol_identity import symbols_match as _sm_r
+                            if _sm_r(str(_meta.get(_k)), str(_v)):
+                                continue
+                        if isinstance(_v, float) and isinstance(
+                                _meta.get(_k), (int, float)) \
+                                and abs(float(_meta[_k]) - _v) <= 1e-6:
+                            continue
+                        _identity_changed = True
+                        break
+                if not _identity_changed and _remaining >= amount - 1e-9:
+                    # 冻结足额(含平仓短缺为0)且身份一致,防重复冻结;
+                    # 同步模型台账字段
+                    order.metadata = {**_meta, **_fp,
+                                      'reserved_margin_amount': float(margin_amount),
+                                      'reserved_fee_estimate': float(fees)}
+                    return None
             from core.trading.account_manager import AccountManager
             mgr = self.service_container.try_resolve(AccountManager) \
                 if hasattr(self.service_container, 'try_resolve') else None
             if mgr is None or not hasattr(mgr, 'freeze_cash'):
                 if getattr(self, '_trading_mode', 'paper') == 'live':
                     return "实盘资金冻结不可用, 拒绝报单"
-                order.metadata = {**(order.metadata or {}), 'reserved_amount': 0.0,
-                                  'funds_reserved_verified': False,
+                if amount <= 1e-9 and close_info is not None:
+                    order.metadata = {**_meta, **_fp,
+                                      'reserved_amount': 0.0,
+                                      'reserved_margin_amount': float(margin_amount),
+                                      'reserved_fee_estimate': float(fees),
+                                      'funds_reserved_verified': True}
+                    return None
+                order.metadata = {**_meta, **_fp,
+                                  'reserved_amount': float(_res or 0) if _ledger_ok else 0.0,
+                                  'reserved_margin_amount': float(margin_amount),
+                                  'reserved_fee_estimate': float(fees),
+                                  'funds_reserved_verified': bool(_remaining > 0),
                                   'reserve_skipped': 'account_manager_unavailable_paper'}
                 return None
-            if not mgr.freeze_cash(account.account_id, amount):
-                return f"资金冻结失败: 需要{amount:.2f}(含预估费用{fees.total:.2f})"
-            order.metadata = {**(order.metadata or {}), 'reserved_amount': amount,
-                              'funds_reserved_verified': True,
-                              'reserved_released': 0.0, 'reserved_settled': 0.0,
-                              'sell_settled_qty': 0}
+            from core.bool_parsing import receipt_ok as _rok_r
+            if _identity_changed and _remaining > 0:
+                _old_acct = str(_meta.get('reserved_account_id')
+                                or _fp['reserved_account_id'])
+                if not hasattr(mgr, 'unfreeze_cash') or not _rok_r(
+                        mgr.unfreeze_cash(_old_acct, _remaining), none_ok=False):
+                    return "旧冻结释放失败,拒绝整单重冻待对账"
+                _remaining = 0.0
+                _meta = {**_meta, 'reserved_amount': 0.0,
+                         'reserved_released': 0.0, 'reserved_settled': 0.0,
+                         'margin_held_amount': 0.0,
+                         'restricted_proceeds_amount': 0.0,
+                         'close_settled_qty': 0, 'sell_settled_qty': 0,
+                         'funds_reserved_verified': False}
+                _res = _rel = _set = 0.0
+            _to_freeze = amount - _remaining
+            if _to_freeze > 1e-9:
+                if not _rok_r(mgr.freeze_cash(account.account_id, _to_freeze),
+                              none_ok=False):
+                    return (f"资金冻结失败: 需要{amount:.2f}(已有{_remaining:.2f},"
+                            f"补冻{_to_freeze:.2f},含预估费用{fees:.2f},模型{model})")
+            if _remaining > 0 and not _identity_changed:
+                order.metadata = {**_meta, **_fp,
+                                  'reserved_amount': float(_res) + max(0.0, _to_freeze),
+                                  'reserved_margin_amount': float(margin_amount),
+                                  'reserved_fee_estimate': float(fees),
+                                  'funds_reserved_verified': True}
+            else:
+                order.metadata = {**_meta, **_fp, 'reserved_amount': amount,
+                                  'reserved_margin_amount': float(margin_amount),
+                                  'reserved_fee_estimate': float(fees),
+                                  'funds_reserved_verified': True,
+                                  'reserved_released': 0.0,
+                                  'reserved_settled': 0.0,
+                                  'margin_held_amount': 0.0,
+                                  'restricted_proceeds_amount': 0.0,
+                                  'close_settled_qty': 0,
+                                  'sell_settled_qty': 0}
             return None
         except Exception as e:
             if getattr(self, '_trading_mode', 'paper') == 'live':
@@ -3480,85 +4110,295 @@ class OrderExecutor:
                           'funds_settlement_pending': True,
                           'reconciliation_required': True,
                           'funds_pending_reason': reason}
-        if not self._persist_order(order):
-            logger.error("资金待对账标记落盘失败,已登记待补写")
+        try:
+            if not self._persist_order(order):
+                logger.error("资金待对账标记落盘失败,已登记待补写")
+        except Exception as _e:
+            logger.error(f"资金待对账标记落盘异常: {_e}")
 
     def _settle_fill_funds(self, order, fill_price, fill_quantity,
                            fill_commission, prev_filled) -> bool:
+        """成交资金结算,按预留时记录的资金模型分流。
+
+        现金买入扣冻结片付全额;保证金开仓冻结片恰结算一次
+        (保证金转持仓继续冻结,费用实扣,开空卖出款入冻结受限
+        不入可用);现金平多卖出款入可用;保证金平仓释放对应
+        保证金只结算实际盈亏减费用;受限平空以受限款+保证金
+        扣实际买回成本。部分成交按量比例切片,台账先落盘后
+        动钱,重复结算幂等不双计。
+        """
         try:
             if not order.account_id or order.account_id == 'default':
                 self._mark_funds_pending(order, 'settle_no_account')
-                return False  # 无账户成交不得报已结算
+                return False
             from core.trading.account_manager import AccountManager
             mgr = self.service_container.try_resolve(AccountManager) \
                 if hasattr(self.service_container, 'try_resolve') else None
             if mgr is None:
                 self._mark_funds_pending(order, 'account_manager_unavailable')
                 return False
-            side = str(getattr(order.order_type, 'value', order.order_type)).lower()
-            _mult = getattr(order, 'contract_multiplier', 1)
-            if isinstance(_mult, bool) or not isinstance(_mult,(int,float)) or not math.isfinite(_mult) or _mult <= 0:
+            side = _side_str(order)
+            _mult = _order_multiplier(order)
+            if _mult is None:
                 self._mark_funds_pending(order, 'settle_bad_multiplier')
                 return False
-            value = float(fill_price) * int(fill_quantity) * float(_mult)
-            if side in ('buy', 'open_long', 'long', 'cover', 'close_short'):
-                meta = dict(order.metadata or {})
-                reserved = float(meta.get('reserved_amount') or 0)
-                released = float(meta.get('reserved_released') or 0)
-                settled = float(meta.get('reserved_settled') or 0)
-                remaining = max(0.0, reserved - released - settled)
+            if isinstance(fill_commission, bool) \
+                    or not isinstance(fill_commission, (int, float)) \
+                    or not math.isfinite(float(fill_commission)) \
+                    or float(fill_commission) < 0:
+                self._mark_funds_pending(order, 'settle_bad_commission')
+                return False
+            fill_commission = float(fill_commission)
+            value = float(fill_price) * int(fill_quantity) * _mult
+            meta = dict(order.metadata or {})
+            model = meta.get('reserved_funds_model') or _funds_model(order)
+            # 存量订单无模型记录:cover 已全额冻结按现金模型结算,
+            # 衍生品 buy 已全额冻结(远超保证金)按现金模型,
+            # 不把旧冻结片误转保证金留泄漏
+            if 'reserved_funds_model' not in meta:
+                _res0 = meta.get('reserved_amount') or 0
+                if side in _CLOSE_SHORT_SIDES and _res0:
+                    model = 'cash_close_fallback'
+                elif model == 'margin_open' and _res0:
+                    _mr0 = float(_margin_ratio_of(order) or 0)
+                    _est = float(order.order_price or 0) \
+                        * int(order.order_quantity or 0) * _mult * _mr0
+                    if float(_res0) > _est * 1.5 + 100:
+                        model = 'cash_buy'
+            if model == 'invalid':
+                # 存量开空单已冻结保证金但无 margin_ratio 记录:
+                # 按受限模型结算不 stranded 冻结片
+                if side in _OPEN_SHORT_SIDES and (meta.get('reserved_amount') or 0):
+                    model = 'margin_open_short' if _asset_str(order) in _DERIVATIVE_ASSETS \
+                        else 'margin_open_short_restricted'
+                else:
+                    self._mark_funds_pending(order, f'settle_invalid_model:{side}')
+                    return False
+
+            def _ledger_num(key):
+                _v = meta.get(key) or 0
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not math.isfinite(float(_v)) or float(_v) < 0:
+                    raise ValueError(f'台账{key}非法: {_v!r}')
+                return float(_v)
+
+            try:
+                reserved = _ledger_num('reserved_amount')
+                released = _ledger_num('reserved_released')
+                settled = _ledger_num('reserved_settled')
+            except ValueError as _ve:
+                self._mark_funds_pending(order, f'settle_ledger_bad:{_ve}')
+                return False
+            remaining = max(0.0, reserved - released - settled)
+            _oq = int(order.order_quantity)
+            _target_qty = int(prev_filled) + int(fill_quantity)
+            _is_final = _target_qty >= _oq
+
+            def _slice(total):
+                """本笔切片:按累计量比例,末笔取余防舍入泄漏。"""
+                if _is_final:
+                    return max(0.0, total - total * int(prev_filled) / max(1, _oq))
+                return total * int(fill_quantity) / max(1, _oq)
+
+            def _persist_or_rollback(new_meta, old_meta, reason):
+                order.metadata = new_meta
+                if self._persist_ledger(order):
+                    return True
+                order.metadata = old_meta
+                self._mark_funds_pending(order, reason)
+                return False
+
+            # ---- 现金卖出平多:卖出款入可用(幂等量台账) ----
+            if model in ('cash_sell', 'cash_sell_fallback_entry_unknown'):
+                _done_qty = int(_ledger_num('sell_settled_qty'))
+                if _target_qty <= _done_qty:
+                    return True
+                _new = {**meta, 'sell_settled_qty': _target_qty,
+                        'reserved_funds_model': model}
+                if not _persist_or_rollback(_new, meta,
+                                            'sell_ledger_persist_failed'):
+                    return False
+                if hasattr(mgr, 'update_available_balance') \
+                        and mgr.update_available_balance(
+                            order.account_id, value - fill_commission):
+                    return True
+                order.metadata = meta
+                self._persist_ledger(order)
+                self._mark_funds_pending(order, 'update_available_balance_failed')
+                return False
+
+            # ---- 保证金平仓 / 受限平空 ----
+            if model in ('margin_close_long', 'margin_close_short',
+                         'restricted_close_short'):
+                _done_qty = int(_ledger_num('close_settled_qty'))
+                if _target_qty <= _done_qty:
+                    return True
+                try:
+                    _entry_total = _ledger_num('close_entry_value')
+                    _margin_total = _ledger_num('close_margin_amount')
+                except ValueError as _ve:
+                    self._mark_funds_pending(order, f'settle_ledger_bad:{_ve}')
+                    return False
+                if _entry_total <= 0:
+                    self._mark_funds_pending(order, 'close_entry_unknown_settle')
+                    return False
+                _entry_slice = _slice(_entry_total)
+                _margin_slice = _slice(_margin_total)
+                _shortfall_slice = remaining if _is_final else min(
+                    remaining, _slice(reserved))
+                _new = {**meta, 'close_settled_qty': _target_qty,
+                        'reserved_settled': settled + _shortfall_slice,
+                        'reserved_funds_model': model}
+                if not _persist_or_rollback(_new, meta,
+                                            'close_ledger_persist_failed'):
+                    return False
+                _ok = False
+                if model == 'restricted_close_short':
+                    # 受限卖出款+保证金+短缺冻结扣实际买回成本
+                    _release = _entry_slice + _margin_slice + _shortfall_slice
+                    _ok = hasattr(mgr, 'settle_frozen_cash') and \
+                        mgr.settle_frozen_cash(
+                            order.account_id, _release,
+                            value + fill_commission)
+                else:
+                    _pnl = (value - _entry_slice) \
+                        if model == 'margin_close_long' \
+                        else (_entry_slice - value)
+                    _release = _margin_slice + _shortfall_slice
+                    _delta = _pnl - fill_commission
+                    if hasattr(mgr, 'settle_margin_close'):
+                        _ok = mgr.settle_margin_close(
+                            order.account_id, _release, _delta)
+                    else:
+                        _ok = True
+                        if _release > 0:
+                            _ok = hasattr(mgr, 'unfreeze_cash') and \
+                                mgr.unfreeze_cash(order.account_id, _release)
+                        if _ok and _delta != 0:
+                            _ok = hasattr(mgr, 'update_available_balance') and \
+                                mgr.update_available_balance(
+                                    order.account_id, _delta)
+                            if not _ok and _release > 0 \
+                                    and hasattr(mgr, 'freeze_cash'):
+                                mgr.freeze_cash(order.account_id, _release)
+                if _ok:
+                    return True
+                order.metadata = meta
+                self._persist_ledger(order)
+                self._mark_funds_pending(order, 'margin_close_settle_failed')
+                return False
+
+            # ---- 现金买入 / 现金平空回退:扣冻结片付实际成本 ----
+            if model in ('cash_buy', 'cash_close_fallback'):
                 if remaining <= 0:
                     if reserved > 0:
-                        return True  # 已全额结算/释放
+                        return True
                     self._mark_funds_pending(order, 'no_reserved_amount_to_settle')
                     return False
-                if prev_filled + fill_quantity >= order.order_quantity:
-                    slice_amt = remaining
-                else:
-                    slice_amt = min(remaining, reserved * fill_quantity
-                                    / max(1, order.order_quantity))
-                # 迭代101: 先落盘结算台账再动钱。此前先结算后落盘, 落盘
-                # 失败时下一笔成交从DB重载旧settled重复结算同一片冻结。
-                meta['reserved_settled'] = settled + slice_amt
-                order.metadata = meta
-                if not self._persist_ledger(order):
-                    # 台账未落盘: 不动钱, 回滚内存台账, 待对账重试
-                    meta['reserved_settled'] = settled
-                    order.metadata = meta
-                    self._mark_funds_pending(order, 'settle_ledger_persist_failed')
+                slice_amt = remaining if _is_final else min(
+                    remaining, _slice(reserved))
+                _new = {**meta, 'reserved_settled': settled + slice_amt,
+                        'reserved_funds_model': model}
+                if not _persist_or_rollback(_new, meta,
+                                            'settle_ledger_persist_failed'):
                     return False
                 if hasattr(mgr, 'settle_frozen_cash') and mgr.settle_frozen_cash(
                         order.account_id, slice_amt, value + fill_commission):
                     return True
-                # 动钱失败: 回滚台账并落盘, 防已结算假账
-                meta['reserved_settled'] = settled
                 order.metadata = meta
-                if not self._persist_ledger(order):
-                    self._mark_funds_pending(order, 'settle_rollback_persist_failed')
-                    return False
+                self._persist_ledger(order)
                 self._mark_funds_pending(order, 'settle_frozen_cash_failed')
                 return False
-            elif side in ('sell', 'close_long', 'short', 'open_short'):
-                # 卖出入账幂等台账:累计已入账量,重复settle不重复入账
-                meta = dict(order.metadata or {})
-                _done_qty = int(meta.get('sell_settled_qty') or 0)
-                _target_qty = int(prev_filled) + int(fill_quantity)
-                if _target_qty <= _done_qty:
-                    return True
-                meta['sell_settled_qty'] = _target_qty
-                order.metadata = meta
-                if not self._persist_ledger(order):
-                    meta['sell_settled_qty'] = _done_qty; order.metadata = meta
-                    self._mark_funds_pending(order, 'sell_ledger_persist_failed')
+
+            # ---- 保证金开仓(多/空):冻结片恰结算一次 ----
+            if model in ('margin_open', 'margin_open_short',
+                         'margin_open_short_restricted'):
+                if remaining <= 0:
+                    if reserved > 0:
+                        return True
+                    self._mark_funds_pending(order, 'no_reserved_amount_to_settle')
                     return False
-                if hasattr(mgr, 'update_available_balance') and mgr.update_available_balance(
-                        order.account_id, value - fill_commission):
+                slice_amt = remaining if _is_final else min(
+                    remaining, _slice(reserved))
+                try:
+                    _margin_total = _ledger_num('reserved_margin_amount')
+                    _held = _ledger_num('margin_held_amount')
+                    _restricted_held = _ledger_num('restricted_proceeds_amount')
+                except ValueError as _ve:
+                    self._mark_funds_pending(order, f'settle_ledger_bad:{_ve}')
+                    return False
+                if _margin_total > 0:
+                    _margin_slice = min(slice_amt, _slice(_margin_total)
+                                        if not _is_final else
+                                        max(0.0, _margin_total
+                                            - _margin_total * int(prev_filled)
+                                            / max(1, _oq)))
+                else:
+                    # 存量无保证金拆分:预留片扣实际费用余为保证金
+                    _margin_slice = max(0.0, slice_amt - fill_commission)
+                _fee_part = slice_amt - _margin_slice
+                # 实际费用超预估部分从保证金扣,保证金持有相应减少
+                _held_slice = max(0.0, _margin_slice
+                                  - max(0.0, fill_commission - _fee_part))
+                _restricted = value if model == 'margin_open_short_restricted' \
+                    else 0.0
+                _new = {**meta,
+                        'reserved_settled': settled + slice_amt,
+                        'margin_held_amount': _held + _held_slice,
+                        'restricted_proceeds_amount':
+                            _restricted_held + _restricted,
+                        'reserved_funds_model': model}
+                if not _persist_or_rollback(_new, meta,
+                                            'margin_open_ledger_persist_failed'):
+                    return False
+                _ok = False
+                _degraded = None
+                if hasattr(mgr, 'settle_margin_open'):
+                    _ok = mgr.settle_margin_open(
+                        order.account_id, slice_amt, fill_commission,
+                        _held_slice, _restricted)
+                else:
+                    # 旧管理器原语序列:受限款先入可用再冻结,
+                    # 费用预估片结算扣实际费用,保证金留冻结
+                    _ok = True
+                    if _restricted > 0:
+                        if hasattr(mgr, 'freeze_cash') and hasattr(
+                                mgr, 'update_available_balance'):
+                            _ok = mgr.update_available_balance(
+                                order.account_id, _restricted)
+                            if _ok:
+                                _ok = mgr.freeze_cash(
+                                    order.account_id, _restricted)
+                                if not _ok:
+                                    mgr.update_available_balance(
+                                        order.account_id, -_restricted)
+                        else:
+                            _degraded = 'restricted_proceeds_ledger_only'
+                    if _ok:
+                        _settle_part = slice_amt - _held_slice
+                        _ok = hasattr(mgr, 'settle_frozen_cash') and \
+                            mgr.settle_frozen_cash(
+                                order.account_id, _settle_part,
+                                fill_commission)
+                        if not _ok and _restricted > 0 \
+                                and hasattr(mgr, 'freeze_cash'):
+                            # 回滚受限款冻结/入账
+                            if hasattr(mgr, 'unfreeze_cash'):
+                                mgr.unfreeze_cash(order.account_id, _restricted)
+                            mgr.update_available_balance(
+                                order.account_id, -_restricted)
+                if _ok:
+                    if _degraded:
+                        order.metadata = {**(order.metadata or {}),
+                                          'funds_model_degraded': _degraded}
+                        self._persist_ledger(order)
                     return True
-                meta['sell_settled_qty'] = _done_qty; order.metadata = meta
+                order.metadata = meta
                 self._persist_ledger(order)
-                self._mark_funds_pending(order, 'update_available_balance_failed')
+                self._mark_funds_pending(order, 'margin_open_settle_failed')
                 return False
-            self._mark_funds_pending(order, f'unknown_side:{side}')
+
+            self._mark_funds_pending(order, f'unknown_model:{model}:{side}')
             return False
         except Exception as e:
             logger.warning(f"成交资金结算失败, 待对账: {e}")
@@ -3597,7 +4437,8 @@ class OrderExecutor:
             # 迭代101: 先落盘解冻台账再动钱。此前先解冻后落盘, 落盘失败
             # 重试撤单从DB重载旧released再解冻一遍, 挪用他单冻结。
             _reg = self.__dict__.setdefault('_released_ledger_registry', {})
-            _reg_key = (order.order_id, round(released + amount, 6))
+            _reg_key = (getattr(order, 'asset_type', None), order.account_id,
+                        order.order_id, round(released + amount, 6))
             if _reg_key in _reg:
                 order.metadata = {**meta, 'reserved_released': released + amount}
                 return True  # 本进程已解冻过同一片, 幂等不重复动钱
@@ -3609,7 +4450,6 @@ class OrderExecutor:
                 except Exception:
                     _exists = None
                 if _exists is not None:
-                    # DB有此单但台账落不下去: 不动钱, 回滚内存台账待对账
                     order.metadata = dict(meta)
                     self._mark_funds_pending(order, 'release_ledger_persist_failed')
                     return False
@@ -3619,7 +4459,6 @@ class OrderExecutor:
                 if len(_reg) > 10000:
                     _reg.pop(next(iter(_reg)), None)
                 return True
-            # 动钱失败: 回滚台账并落盘
             order.metadata = dict(meta)
             self._persist_ledger(order)
             self._mark_funds_pending(order, 'unfreeze_cash_failed')
@@ -3630,7 +4469,12 @@ class OrderExecutor:
             return False
 
     def _unfreeze_order_funds(self, order) -> bool:
-        """解冻订单对应的冻结资金"""
+        """撤单/终态释放未成交余量冻结。
+
+        remaining 已扣除已结算的成交片,故全额释放 remaining;
+        此前再乘未成交比例双重折扣,部分成交撤余量冻结泄漏。
+        已成交保证金/受限款不在 reserved remaining 内,不误放。
+        """
         try:
             account_id = getattr(order, 'account_id', None)
             if not account_id or account_id == 'default':
@@ -3639,10 +4483,8 @@ class OrderExecutor:
                     self._mark_funds_pending(order, 'unfreeze_no_account')
                     return False
                 return True
-            unfilled = max(0, order.order_quantity - order.filled_quantity)
-            fraction = unfilled / order.order_quantity if order.order_quantity else 0
-            ok = self._release_reserved_funds(order, fraction=fraction)
-            logger.info(f"订单取消，释放预留: account={account_id}, 未成交比例={fraction:.2%}")
+            ok = self._release_reserved_funds(order, fraction=1.0)
+            logger.info(f"订单取消，释放预留余量: account={account_id}")
             return ok
         except Exception as e:
             logger.warning(f"解冻订单资金失败: {e}")
@@ -3667,7 +4509,7 @@ class OrderExecutor:
         for asset_type, interface in list(self._trading_interfaces.items()):
             try:
                 if interface is not None and hasattr(interface, 'disconnect'):
-                    if interface.disconnect() is False:
+                    if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(interface.disconnect(), none_ok=True):
                         raise RuntimeError('disconnect返回失败')
                 del self._trading_interfaces[asset_type]
             except Exception as e:
@@ -3677,7 +4519,7 @@ class OrderExecutor:
 
         if self.trading_interface is not None and hasattr(self.trading_interface, 'disconnect'):
             try:
-                if self.trading_interface.disconnect() is False:
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.trading_interface.disconnect(), none_ok=True):
                     raise RuntimeError('disconnect返回失败')
                 self.trading_interface = None
             except Exception as e:
@@ -3688,7 +4530,7 @@ class OrderExecutor:
 
         for _acct, _iface in list(getattr(self,'_account_interface_cache',{}).items()):
             try:
-                if _iface is not None and hasattr(_iface,'disconnect') and _iface.disconnect() is False:
+                if _iface is not None and hasattr(_iface,'disconnect') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_iface.disconnect(), none_ok=True):
                     raise RuntimeError('disconnect返回失败')
                 del self._account_interface_cache[_acct]
             except Exception as e:

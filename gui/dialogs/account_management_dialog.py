@@ -33,6 +33,27 @@ from .base_dialog import BaseDialog
 from core.utils.user_error import show_user_error
 
 
+def _fmt_money(v, pct=False):
+    """金额/比率须非bool有限数值;None/NaN/Inf/bool显--不崩不假0。"""
+    import math as _math, numbers as _numbers
+    if isinstance(v, bool) or not isinstance(v, _numbers.Real):
+        return "--"
+    try:
+        _f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return "--"
+    if not _math.isfinite(_f):
+        return "--"
+    return f"{_f:.2%}" if pct else f"{_f:.2f}"
+
+
+def _receipt_ok_gui(v) -> bool:
+    if isinstance(v, dict) and v.get('error_message'):
+        return False
+    from core.bool_parsing import receipt_ok
+    return receipt_ok(v) is True
+
+
 class AccountManagementDialog(BaseDialog):
     """账户管理对话框"""
 
@@ -290,7 +311,8 @@ class AccountManagementDialog(BaseDialog):
             query = AccountQuery(limit=1000, sort_by="update_time", sort_order="desc")
             self.accounts = self.account_manager.query_accounts(query)
 
-            self.update_account_table()
+            if not self.update_account_table():
+                return  # 表格更新失败已清表并报状态,不冒充加载完成
 
             _err = getattr(self.account_manager, 'last_query_error', None)
             if _err:
@@ -300,10 +322,12 @@ class AccountManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载账户失败: {e}")
-            self.status_label.setText(f"加载失败: {str(e)}")
+            self.accounts = []
+            self.account_table.setRowCount(0)  # 清陈旧,不冒充当前
+            self.status_label.setText(f"加载失败(旧账户已清除): {str(e)}")
 
-    def update_account_table(self):
-        """更新账户表格"""
+    def update_account_table(self) -> bool:
+        """更新账户表格;失败清表回传False,外层不得报加载完成。"""
         try:
             self.account_table.setRowCount(0)
 
@@ -315,13 +339,13 @@ class AccountManagementDialog(BaseDialog):
                 self.account_table.setItem(row, 1, QTableWidgetItem(account.account_name))
                 self.account_table.setItem(row, 2, QTableWidgetItem(account.account_type))
                 self.account_table.setItem(row, 3, QTableWidgetItem(account.status.value))
-                self.account_table.setItem(row, 4, QTableWidgetItem(f"{account.balance:.2f}"))
-                self.account_table.setItem(row, 5, QTableWidgetItem(f"{account.available_balance:.2f}"))
-                self.account_table.setItem(row, 6, QTableWidgetItem(f"{account.frozen_balance:.2f}"))
-                self.account_table.setItem(row, 7, QTableWidgetItem(f"{account.market_value:.2f}"))
-                self.account_table.setItem(row, 8, QTableWidgetItem(f"{account.total_assets:.2f}"))
-                self.account_table.setItem(row, 9, QTableWidgetItem(f"{account.profit_loss:.2f}"))
-                self.account_table.setItem(row, 10, QTableWidgetItem(f"{account.profit_loss_ratio:.2%}"))
+                self.account_table.setItem(row, 4, QTableWidgetItem(_fmt_money(account.balance)))
+                self.account_table.setItem(row, 5, QTableWidgetItem(_fmt_money(account.available_balance)))
+                self.account_table.setItem(row, 6, QTableWidgetItem(_fmt_money(account.frozen_balance)))
+                self.account_table.setItem(row, 7, QTableWidgetItem(_fmt_money(account.market_value)))
+                self.account_table.setItem(row, 8, QTableWidgetItem(_fmt_money(account.total_assets)))
+                self.account_table.setItem(row, 9, QTableWidgetItem(_fmt_money(account.profit_loss)))
+                self.account_table.setItem(row, 10, QTableWidgetItem(_fmt_money(account.profit_loss_ratio, pct=True)))
 
                 operation_widget = QWidget()
                 operation_layout = QHBoxLayout(operation_widget)
@@ -344,9 +368,12 @@ class AccountManagementDialog(BaseDialog):
 
                 operation_layout.addStretch()
                 self.account_table.setCellWidget(row, 11, operation_widget)
-
+            return True
         except Exception as e:
             logger.error(f"更新账户表格失败: {e}")
+            self.account_table.setRowCount(0)
+            self.status_label.setText(f"账户数据异常,表格已清除: {e}")
+            return False
 
     def _create_account_edit_handler(self, account: Account):
         """创建账户编辑处理器"""
@@ -381,7 +408,7 @@ class AccountManagementDialog(BaseDialog):
             )
             
             if reply == QMessageBox.Yes:
-                if self.account_manager.delete_account(account.account_id):
+                if _receipt_ok_gui(self.account_manager.delete_account(account.account_id)):
                     QMessageBox.information(self, '成功', f'账户删除成功: {account.account_id}')
                     self.load_accounts()
                 else:
@@ -398,7 +425,8 @@ class AccountManagementDialog(BaseDialog):
             query = PositionQuery(limit=1000, sort_by="update_time", sort_order="desc")
             self.positions = self.account_manager.query_positions(query)
 
-            self.update_position_table()
+            if not self.update_position_table():
+                return
 
             _err = getattr(self.account_manager, 'last_query_error', None)
             if _err:
@@ -411,8 +439,8 @@ class AccountManagementDialog(BaseDialog):
             self.positions=[]; self.position_table.setRowCount(0)
             self.status_label.setText(f"加载失败(旧持仓已清除): {str(e)}")
 
-    def update_position_table(self):
-        """更新持仓表格"""
+    def update_position_table(self) -> bool:
+        """更新持仓表格;失败清表回传False。"""
         try:
             self.position_table.setRowCount(0)
 
@@ -428,16 +456,18 @@ class AccountManagementDialog(BaseDialog):
                 self.position_table.setItem(row, 5, QTableWidgetItem(position.side.value))
                 self.position_table.setItem(row, 6, QTableWidgetItem(str(position.quantity)))
                 self.position_table.setItem(row, 7, QTableWidgetItem(str(position.available_quantity)))
-                self.position_table.setItem(row, 8, QTableWidgetItem((f"{position.open_price:.2f}" if isinstance(position.open_price,(int,float)) and not isinstance(position.open_price,bool) and position.open_price==position.open_price else "--")))
-                self.position_table.setItem(row, 9, QTableWidgetItem((f"{position.current_price:.2f}" if isinstance(position.current_price,(int,float)) and not isinstance(position.current_price,bool) and position.current_price==position.current_price else "--")))
-                self.position_table.setItem(row, 10, QTableWidgetItem((f"{position.market_value:.2f}" if isinstance(position.market_value,(int,float)) and not isinstance(position.market_value,bool) and position.market_value==position.market_value else "--")))
-                self.position_table.setItem(row, 11, QTableWidgetItem((f"{position.profit_loss:.2f}" if isinstance(position.profit_loss,(int,float)) and not isinstance(position.profit_loss,bool) and position.profit_loss==position.profit_loss else "--")))
-                self.position_table.setItem(row, 12, QTableWidgetItem((f"{position.profit_loss_ratio:.2%}" if isinstance(position.profit_loss_ratio,(int,float)) and not isinstance(position.profit_loss_ratio,bool) and position.profit_loss_ratio==position.profit_loss_ratio else "--")))
+                self.position_table.setItem(row, 8, QTableWidgetItem(_fmt_money(position.open_price)))
+                self.position_table.setItem(row, 9, QTableWidgetItem(_fmt_money(position.current_price)))
+                self.position_table.setItem(row, 10, QTableWidgetItem(_fmt_money(position.market_value)))
+                self.position_table.setItem(row, 11, QTableWidgetItem(_fmt_money(position.profit_loss)))
+                self.position_table.setItem(row, 12, QTableWidgetItem(_fmt_money(position.profit_loss_ratio, pct=True)))
 
+            return True
         except Exception as e:
             logger.error(f"更新持仓表格失败: {e}")
             self.position_table.setRowCount(0)
             self.status_label.setText(f"持仓数据异常,表格已清除: {e}")
+            return False
 
     def load_funds(self):
         """加载资金信息"""
@@ -453,7 +483,8 @@ class AccountManagementDialog(BaseDialog):
                     self.fund_infos[account.account_id] = fund_info
                 else:
                     _failed.append(account.account_id)
-            self.update_fund_table()
+            if not self.update_fund_table():
+                return
             if _failed:
                 self.status_label.setText(f"部分加载失败/身份不符: {_failed},成功 {len(self.fund_infos)}/{len(self.accounts)}")
             else:
@@ -461,7 +492,9 @@ class AccountManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载资金信息失败: {e}")
-            self.status_label.setText(f"加载失败: {str(e)}")
+            self.fund_infos = {}
+            self.fund_table.setRowCount(0)
+            self.status_label.setText(f"加载失败(旧资金已清除): {str(e)}")
 
     def toggle_realtime_sync(self):
         """切换实时同步开关"""
@@ -504,8 +537,8 @@ class AccountManagementDialog(BaseDialog):
             logger.error(f"强制同步持仓失败: {e}")
             self.status_label.setText(f"同步失败: {str(e)}")
 
-    def update_fund_table(self):
-        """更新资金表格"""
+    def update_fund_table(self) -> bool:
+        """更新资金表格;失败清表回传False。"""
         try:
             self.fund_table.setRowCount(0)
 
@@ -514,19 +547,23 @@ class AccountManagementDialog(BaseDialog):
                 self.fund_table.insertRow(row)
 
                 self.fund_table.setItem(row, 0, QTableWidgetItem(fund_info.account_id))
-                self.fund_table.setItem(row, 1, QTableWidgetItem(f"{fund_info.total_balance:.2f}"))
-                self.fund_table.setItem(row, 2, QTableWidgetItem(f"{fund_info.available_balance:.2f}"))
-                self.fund_table.setItem(row, 3, QTableWidgetItem(f"{fund_info.frozen_balance:.2f}"))
-                self.fund_table.setItem(row, 4, QTableWidgetItem(f"{fund_info.market_value:.2f}"))
-                self.fund_table.setItem(row, 5, QTableWidgetItem(f"{fund_info.total_assets:.2f}"))
-                self.fund_table.setItem(row, 6, QTableWidgetItem(f"{fund_info.profit_loss:.2f}"))
-                self.fund_table.setItem(row, 7, QTableWidgetItem(f"{fund_info.profit_loss_ratio:.2%}"))
-                self.fund_table.setItem(row, 8, QTableWidgetItem(f"{fund_info.margin_used:.2f}"))
-                self.fund_table.setItem(row, 9, QTableWidgetItem(f"{fund_info.margin_available:.2f}"))
-                self.fund_table.setItem(row, 10, QTableWidgetItem(fund_info.update_time.strftime("%Y-%m-%d %H:%M:%S")))
+                self.fund_table.setItem(row, 1, QTableWidgetItem(_fmt_money(fund_info.total_balance)))
+                self.fund_table.setItem(row, 2, QTableWidgetItem(_fmt_money(fund_info.available_balance)))
+                self.fund_table.setItem(row, 3, QTableWidgetItem(_fmt_money(fund_info.frozen_balance)))
+                self.fund_table.setItem(row, 4, QTableWidgetItem(_fmt_money(fund_info.market_value)))
+                self.fund_table.setItem(row, 5, QTableWidgetItem(_fmt_money(fund_info.total_assets)))
+                self.fund_table.setItem(row, 6, QTableWidgetItem(_fmt_money(fund_info.profit_loss)))
+                self.fund_table.setItem(row, 7, QTableWidgetItem(_fmt_money(fund_info.profit_loss_ratio, pct=True)))
+                self.fund_table.setItem(row, 8, QTableWidgetItem(_fmt_money(fund_info.margin_used)))
+                self.fund_table.setItem(row, 9, QTableWidgetItem(_fmt_money(fund_info.margin_available)))
+                self.fund_table.setItem(row, 10, QTableWidgetItem(fund_info.update_time.strftime("%Y-%m-%d %H:%M:%S") if hasattr(fund_info.update_time, "strftime") else "--"))
 
+            return True
         except Exception as e:
             logger.error(f"更新资金表格失败: {e}")
+            self.fund_table.setRowCount(0)
+            self.status_label.setText(f"资金数据异常,表格已清除: {e}")
+            return False
 
     def show_create_account_dialog(self):
         """显示创建账户对话框"""
@@ -1420,10 +1457,10 @@ class AccountDetailDialog(QDialog):
             account_layout.addWidget(QLabel(account['status']), 3, 1)
 
             account_layout.addWidget(QLabel("总资产:"), 4, 0)
-            account_layout.addWidget(QLabel(f"{account['total_assets']:.2f}"), 4, 1)
+            account_layout.addWidget(QLabel(_fmt_money(account.get('total_assets') if isinstance(account, dict) else None)), 4, 1)
 
             account_layout.addWidget(QLabel("盈亏:"), 5, 0)
-            account_layout.addWidget(QLabel(f"{account['profit_loss']:.2f}"), 5, 1)
+            account_layout.addWidget(QLabel(_fmt_money(account.get('profit_loss') if isinstance(account, dict) else None)), 5, 1)
 
             account_group.setLayout(account_layout)
             layout.addWidget(account_group)
@@ -1448,9 +1485,9 @@ class AccountDetailDialog(QDialog):
                 position_table.setItem(row, 2, QTableWidgetItem(pos['stock_name']))
                 position_table.setItem(row, 3, QTableWidgetItem(pos['side']))
                 position_table.setItem(row, 4, QTableWidgetItem(str(pos['quantity'])))
-                position_table.setItem(row, 5, QTableWidgetItem(f"{pos['open_price']:.2f}"))
-                position_table.setItem(row, 6, QTableWidgetItem(f"{pos['current_price']:.2f}"))
-                position_table.setItem(row, 7, QTableWidgetItem(f"{pos['profit_loss']:.2f}"))
+                position_table.setItem(row, 5, QTableWidgetItem(_fmt_money(pos.get('open_price') if isinstance(pos, dict) else None)))
+                position_table.setItem(row, 6, QTableWidgetItem(_fmt_money(pos.get('current_price') if isinstance(pos, dict) else None)))
+                position_table.setItem(row, 7, QTableWidgetItem(_fmt_money(pos.get('profit_loss') if isinstance(pos, dict) else None)))
 
             position_layout.addWidget(position_table)
             position_group.setLayout(position_layout)
@@ -1462,19 +1499,19 @@ class AccountDetailDialog(QDialog):
                 fund_layout = QGridLayout()
 
                 fund_layout.addWidget(QLabel("总余额:"), 0, 0)
-                fund_layout.addWidget(QLabel(f"{fund_info['total_balance']:.2f}"), 0, 1)
+                fund_layout.addWidget(QLabel(_fmt_money(fund_info.get('total_balance') if isinstance(fund_info, dict) else None)), 0, 1)
 
                 fund_layout.addWidget(QLabel("可用余额:"), 1, 0)
-                fund_layout.addWidget(QLabel(f"{fund_info['available_balance']:.2f}"), 1, 1)
+                fund_layout.addWidget(QLabel(_fmt_money(fund_info.get('available_balance') if isinstance(fund_info, dict) else None)), 1, 1)
 
                 fund_layout.addWidget(QLabel("冻结余额:"), 2, 0)
-                fund_layout.addWidget(QLabel(f"{fund_info['frozen_balance']:.2f}"), 2, 1)
+                fund_layout.addWidget(QLabel(_fmt_money(fund_info.get('frozen_balance') if isinstance(fund_info, dict) else None)), 2, 1)
 
                 fund_layout.addWidget(QLabel("市值:"), 3, 0)
-                fund_layout.addWidget(QLabel(f"{fund_info['market_value']:.2f}"), 3, 1)
+                fund_layout.addWidget(QLabel(_fmt_money(fund_info.get('market_value') if isinstance(fund_info, dict) else None)), 3, 1)
 
                 fund_layout.addWidget(QLabel("总资产:"), 4, 0)
-                fund_layout.addWidget(QLabel(f"{fund_info['total_assets']:.2f}"), 4, 1)
+                fund_layout.addWidget(QLabel(_fmt_money(fund_info.get('total_assets') if isinstance(fund_info, dict) else None)), 4, 1)
 
                 fund_group.setLayout(fund_layout)
                 layout.addWidget(fund_group)
@@ -1886,7 +1923,7 @@ class EditAccountDialog(QDialog):
                 bybit_ws_url=self.account.bybit_ws_url
             )
 
-            if self.account_manager.update_account(updated_account):
+            if _receipt_ok_gui(self.account_manager.update_account(updated_account)):
                 QMessageBox.information(self, '成功', f'账户更新成功: {account_id}')
                 self.accept()
             else:
@@ -1920,8 +1957,8 @@ class EditAccountDialog(QDialog):
                     account_name=account_name
                 )
                 
-                success = self.account_manager.add_account(account)
-                
+                success = _receipt_ok_gui(self.account_manager.add_account(account))
+
                 if success:
                     QMessageBox.information(self, "成功", f"SimNow账户创建成功: {account.account_id}\n\n请前往SimNow官网激活账户后使用")
                     self.load_accounts()

@@ -14,7 +14,28 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from distributed_node.api.routes import app
-from distributed_node.node_config import get_node_config, set_node_config, NodeConfig
+from distributed_node.node_config import get_node_config, set_node_config, NodeConfig, master_base_url
+
+try:
+    from plugins.http_response_cap import response_json_capped as _json_capped
+    from plugins.http_response_cap import response_text_capped as _text_capped
+except Exception:  # 独立部署无 plugins 包时本地等价封顶
+    import json as _json
+    def _read_capped(response, cap=1024 * 1024):
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if chunk:
+                size += len(chunk)
+                if size > cap:
+                    response.close()
+                    raise ValueError('响应体超上限')
+                chunks.append(chunk)
+        response.close()
+        return b''.join(chunks)
+    def _json_capped(response, cap=1024 * 1024):
+        return _json.loads(_read_capped(response, cap).decode('utf-8', 'replace'))
+    def _text_capped(response, cap=1024 * 1024):
+        return _read_capped(response, cap).decode('utf-8', 'replace')
 
 
 def _advertise_host(config) -> str:
@@ -60,46 +81,160 @@ def _node_status(config) -> str:
         return 'starting'
 
 
+_NODE_OK_STATUSES = ('ok', 'active', 'registered', 'success', 'healthy', 'completed', 'complete', 'done')
+_NODE_ID_KEYS = ('node_id', 'id', 'nodeId')
+
+
+def _node_markers_ok(src) -> bool:
+    """单层回执标记互核:success/ok假或歧义、error/errors/error_message、
+    degraded/partial真或歧义、status非就绪白名单,任一否决。"""
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    if not isinstance(src, dict):
+        return False
+    if src.get('error') or src.get('errors') or src.get('error_message'):
+        return False
+    for _k in ('success', 'ok'):
+        if _k in src and (not _ivb(src.get(_k)) or not _sb(src.get(_k))):
+            return False
+    for _k in ('degraded', 'partial', 'stale'):
+        if _k in src and src.get(_k) is not None and \
+                (not _ivb(src.get(_k)) or _sb(src.get(_k))):
+            return False
+    for _k in ('complete', 'registered', 'saved_to_db'):
+        if _k in src and src.get(_k) is not None and \
+                (not _ivb(src.get(_k)) or not _sb(src.get(_k))):
+            return False
+    if 'is_mock' in src and src.get('is_mock') is not None and \
+            (not _ivb(src.get('is_mock')) or _sb(src.get('is_mock'))):
+        return False
+    for _k in ('failed_count', 'failed_nodes', 'error_count', 'errors_count',
+               'failure_count', 'partial_count', 'cancelled_count'):
+        if _k in src and src.get(_k) is not None:
+            _v = src.get(_k)
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v != 0:
+                return False
+    if 'status' in src and src.get('status') is not None:
+        _v = src.get('status')
+        if not isinstance(_v, str) or _v.strip().lower() not in _NODE_OK_STATUSES:
+            return False
+    return True
+
+
+def _node_identity_ok(src, node_id) -> bool:
+    """身份字段全列互核:node_id/id/nodeId 任一出现须与期望一致。"""
+    _seen = False
+    for _k in _NODE_ID_KEYS:
+        if _k in src and src.get(_k) is not None:
+            _seen = True
+            if str(src.get(_k)) != str(node_id):
+                return False
+    return _seen
+
+
+
+def _deep_receipt_veto(body, node_id) -> bool:
+    """深递归互核:任意嵌套 dict/list 中的失败标记/身份冲突一票否决。
+    超深/超量/环引用 fail-closed。"""
+    _stack = [(body, 0, False)]
+    _path = set()
+    _nodes = 0
+    while _stack:
+        _obj, _depth, _exit = _stack.pop()
+        if _exit:
+            _path.discard(id(_obj))
+            continue
+        _nodes += 1
+        if _nodes > 200000 or _depth > 32:
+            return True
+        if isinstance(_obj, (dict, list, tuple)):
+            if id(_obj) in _path:
+                return True
+            _path.add(id(_obj))
+            _stack.append((_obj, _depth, True))
+            if isinstance(_obj, dict):
+                if not _node_markers_ok(_obj):
+                    return True
+                for _k in _NODE_ID_KEYS:
+                    if _k in _obj and _obj.get(_k) is not None and \
+                            str(_obj.get(_k)) != str(node_id):
+                        return True
+                _stack.extend((v, _depth + 1, False) for v in _obj.values())
+            else:
+                _stack.extend((v, _depth + 1, False) for v in _obj)
+        elif isinstance(_obj, float):
+            import math as _m
+            if not _m.isfinite(_obj):
+                return True
+    return False
+
 def _receipt_ok(body, node_id) -> bool:
-    """回执须明确成功标记:success is True或status在白名单;缺失/inactive/pending不报成功"""
+    """回执须明确成功标记且内外身份全一致:外层ok不遮内层冲突/失败,
+    内层ok不遮外层冲突身份;缺失/inactive/pending不报成功。"""
     if not isinstance(body, dict) or not body:
         return False
-    node = body.get('node', body) if isinstance(body.get('node', body), dict) else {}
-    nid = node.get('node_id') or body.get('node_id')
-    if nid is None or str(nid) != str(node_id):
+    node = body.get('node') if isinstance(body.get('node'), dict) else None
+    _srcs = [body] + ([node] if node is not None else [])
+    # 身份:至少一层带身份,且所有出现身份字段(内外/别名)全与期望一致
+    if not any(_node_identity_ok(_src, node_id) for _src in _srcs):
         return False
-    _bad = ('failed','inactive','disabled','unavailable','error','rejected',
-            'starting','pending','stopping','degraded','unknown')
+    for _src in _srcs:
+        for _k in _NODE_ID_KEYS:
+            if _k in _src and _src.get(_k) is not None and \
+                    str(_src.get(_k)) != str(node_id):
+                return False
+        if not _node_markers_ok(_src):
+            return False
+    if _deep_receipt_veto(body, node_id):
+        return False
     from core.bool_parsing import strict_bool as _sb
-    for _src in (body, node):
-        _v = str(_src.get('status') or '').strip().lower()
-        if _v in _bad:
-            return False  # 内外层任一非就绪状态一票否决,外层ok不遮内层failed
-        if _src.get('error') or _src.get('errors'):
-            return False  # error 一票否决,status=active 不遮错误
-        if 'success' in _src and not _sb(_src.get('success')):
-            return False  # success=False/"false" 否决
-        if _sb(_src.get('degraded')) or _sb(_src.get('partial')):
-            return False  # degraded=True/"true"/1 均否决,不只认字面 True
-    st = str(body.get('status') or node.get('status') or '').lower()
-    if body.get('success') is True or node.get('success') is True:
-        return True
-    return st in ('ok', 'active', 'registered', 'success', 'healthy')
+    _pos_srcs = list(_srcs)
+    if isinstance(body.get('data'), dict):
+        _pos_srcs.append(body['data'])
+    for _src in _pos_srcs:
+        if _sb(_src.get('success')) or _sb(_src.get('ok')) or _sb(_src.get('registered')):
+            return True
+        _st = _src.get('status')
+        if isinstance(_st, str) and _st.strip().lower() in _NODE_OK_STATUSES:
+            return True
+    return False
 
 def _conflict_matches(node, config) -> bool:
-    """409旧注册须host/port/capabilities全一致才认,port严格整数"""
-    if not isinstance(node, dict) or node.get('node_id') != config.node_id:
+    """409旧注册须先过回执标记否决(success=False/error/degraded等),
+    再核host/port/capabilities全一致,port严格整数。
+    接受整包回执({node:{...},success:False})或裸node dict。"""
+    if not isinstance(node, dict) or not node:
+        return False
+    _outer = node
+    _inner = node.get('node') if isinstance(node.get('node'), dict) else None
+    _srcs = [_outer] + ([_inner] if _inner is not None else [])
+    if _deep_receipt_veto(node, config.node_id):
+        return False
+    # 先标记否决:任一层失败/降级/错误不认已注册
+    for _src in _srcs:
+        if not _node_markers_ok(_src):
+            return False
+        for _k in _NODE_ID_KEYS:
+            if _k in _src and _src.get(_k) is not None and \
+                    str(_src.get(_k)) != str(config.node_id):
+                return False
+    node = _inner if _inner is not None else _outer
+    if not _node_identity_ok(node, config.node_id):
+        return False
+    if node.get('node_name') is not None and \
+            str(node.get('node_name')) != str(getattr(config, 'node_name', '')):
         return False
     port = node.get('port')
     if isinstance(port, bool) or not isinstance(port, int) or port != int(config.port):
         return False
     if str(node.get('host') or '') != str(_advertise_host(config)):
         return False
+    if node.get('ip') is not None and str(node.get('ip')) != str(node.get('host')):
+        return False
     caps = node.get('capabilities')
     if not isinstance(caps, (list, tuple)) or set(map(str, caps)) != set(map(str, config.capabilities or [])):
         return False
-    st = str(node.get('status') or '').lower()
-    return st in ('ok', 'active', 'registered', 'success', 'healthy')  # status缺失不认已注册
+    st = node.get('status')
+    return isinstance(st, str) and st.strip().lower() in _NODE_OK_STATUSES
 
 def register_with_master(config: NodeConfig) -> bool:
     """
@@ -119,7 +254,7 @@ def register_with_master(config: NodeConfig) -> bool:
         import requests
         import socket
 
-        master_url = f"http://{config.master_host}:{config.master_port}/api/v1/nodes/register"
+        master_url = f"{master_base_url(config)}/api/v1/nodes/register"
 
         node_info = {
             "node_id": config.node_id,
@@ -138,15 +273,20 @@ def register_with_master(config: NodeConfig) -> bool:
         logger.info(f"正在向主控节点注册: {master_url}")
         logger.info(f"节点信息: {node_info}")
 
+        # 禁重定向:X-API-Key不得随3xx跨host泄漏,3xx判失败
         response = requests.post(
             master_url,
             json=node_info,
             headers=headers,
-            timeout=10
+            timeout=10,
+            allow_redirects=False, stream=True
         )
+        if 300 <= response.status_code < 400:
+            logger.warning(f"向主控节点注册被重定向拒绝: HTTP {response.status_code}")
+            return False
 
         if response.status_code in (200, 201):
-            try: _body = response.json()
+            try: _body = _json_capped(response, cap=1024*1024)
             except Exception: _body = {}
             if not _receipt_ok(_body, config.node_id):
                 logger.warning("注册回执无明确成功标记,拒绝报成功"); return False
@@ -154,15 +294,14 @@ def register_with_master(config: NodeConfig) -> bool:
             return True
         elif response.status_code == 409:
             # 409可能残留旧地址/能力,未核对不得报成功串绑
-            try: _body = response.json()
+            try: _body = _json_capped(response, cap=1024*1024)
             except Exception: _body = {}
-            _node = _body.get('node', _body) if isinstance(_body,dict) else {}
-            if _conflict_matches(_node, config):
+            if _conflict_matches(_body, config):
                 return True
             logger.warning(f"节点409冲突且身份未核对一致,拒绝报成功: {config.node_name}")
             return False
         else:
-            logger.warning(f"向主控节点注册失败: HTTP {response.status_code} - {response.text}")
+            logger.warning(f"向主控节点注册失败: HTTP {response.status_code} - {_text_capped(response, cap=65536)[:200]}")
             return False
 
     except requests.exceptions.ConnectionError:
@@ -181,7 +320,11 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
     重启/节点换址后心跳过期被降 inactive 且永不恢复。"""
     import requests
     import socket
-    base = f"http://{config.master_host}:{config.master_port}"
+    try:
+        base = master_base_url(config)
+    except Exception as e:
+        logger.error(f"主控地址非法,心跳拒绝启动: {e}")
+        return
     headers = {"X-API-Key": config.api_key} if config.api_key else {}
     registered = False
     backoff = 2.0
@@ -190,17 +333,32 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
         try:
             _status = _node_status(config)
             if _status == 'unavailable':
+                # 暂时 unavailable(调度器未起/刚死)退避重试不永久退出;
+                # 只有显式 shutdown(routes._node_stopping/stop_event)才终止。
+                try:
+                    from distributed_node.api import routes as _routes_hb
+                    _explicit = bool(getattr(_routes_hb, '_node_stopping', False))
+                except Exception:
+                    _explicit = False
                 if registered:
                     try:
-                        requests.post(f"{base}/api/v1/nodes/heartbeat",
+                        _hb_resp = requests.post(f"{base}/api/v1/nodes/heartbeat",
                             json={"node_id": config.node_id, "host": _advertise_host(config),
                                   "port": config.port, "status": "unavailable",
                                   "capabilities": config.capabilities or []},
-                            headers=headers, timeout=5)
+                            headers=headers, timeout=5, allow_redirects=False, stream=True)
+                        if 300 <= _hb_resp.status_code < 400:
+                            logger.warning(f"unavailable心跳被重定向拒绝: HTTP {_hb_resp.status_code}")
                     except Exception:
                         pass
-                logger.warning("节点不可用/停机,停止心跳")
-                return
+                if _explicit or stop_event.is_set():
+                    logger.warning("节点显式停机,停止心跳")
+                    return
+                logger.warning(f"节点暂时不可用,{backoff:.0f}s 后重试心跳")
+                registered = False
+                stop_event.wait(backoff)
+                backoff = min(backoff * 2, 60.0)
+                continue
             if not registered and _status != 'active':
                 stop_event.wait(1.0)
                 continue
@@ -216,14 +374,15 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                 }
                 resp = requests.post(
                     f"{base}/api/v1/nodes/register", json=payload,
-                    headers=headers, timeout=10)
+                    headers=headers, timeout=10, allow_redirects=False, stream=True)
+                if 300 <= resp.status_code < 400:
+                    logger.warning(f"向主控注册被重定向拒绝: HTTP {resp.status_code}")
                 if resp.status_code == 409:
-                    try: _b = resp.json()
+                    try: _b = _json_capped(resp, cap=1024*1024)
                     except Exception: _b = {}
-                    _n = _b.get('node', _b) if isinstance(_b,dict) else {}
-                    registered = _conflict_matches(_n, config)
+                    registered = _conflict_matches(_b, config)
                 elif resp.status_code in (200, 201):
-                    try: _b = resp.json()
+                    try: _b = _json_capped(resp, cap=1024*1024)
                     except Exception: _b = {}
                     registered = _receipt_ok(_b, config.node_id)
                 else:
@@ -245,7 +404,9 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                           "host": _advertise_host(config),
                           "port": config.port, "status": _status,
                           "capabilities": config.capabilities or []},
-                    headers=headers, timeout=10)
+                    headers=headers, timeout=10, allow_redirects=False, stream=True)
+                if 300 <= resp.status_code < 400:
+                    logger.warning(f"心跳被重定向拒绝: HTTP {resp.status_code}")
                 if resp.status_code == 404:
                     registered = False
                     stop_event.wait(backoff); backoff=min(backoff*2,60.0); continue
@@ -259,7 +420,7 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                     if _hb_failures >= 3:
                         registered = False; _hb_failures = 0
                 else:
-                    try: _hb=_b2=resp.json()
+                    try: _hb=_b2=_json_capped(resp, cap=1024*1024)
                     except Exception: _hb={}
                     if not _receipt_ok(_hb, config.node_id):
                         _hb_failures += 1

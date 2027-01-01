@@ -17,6 +17,7 @@ from core.events import EventBus
 from core.plugin_types import AssetType
 from core.asset_database_manager import AssetSeparatedDatabaseManager
 from core.trading.order_cache import OrderCache
+from core.bool_parsing import strict_bool
 
 
 # R255-P2: 模块级懒单例 (缓存一致性修复)
@@ -226,7 +227,7 @@ class OrderRepository:
             try:
                 _cm = json.loads(cur.get('metadata') or '{}') if isinstance(cur.get('metadata'), str) else (cur.get('metadata') or {})
                 _nm = d.get('metadata') or {}
-                for _k in ('reserved_released','reserved_settled','sell_settled_qty','reserved_amount'):
+                for _k in ('reserved_released','reserved_settled','sell_settled_qty','reserved_amount','margin_held_amount','restricted_proceeds_amount','close_settled_qty'):
                     _cv, _nv = _cm.get(_k), _nm.get(_k)
                     if isinstance(_cv,(int,float)) and not isinstance(_cv,bool):
                         if not isinstance(_nv,(int,float)) or isinstance(_nv,bool) or float(_nv) < float(_cv) - 1e-9:
@@ -672,7 +673,12 @@ class OrderRepository:
             return False
 
     _LEDGER_KEYS = ('reserved_amount', 'reserved_released', 'reserved_settled',
-                    'sell_settled_qty',
+                    'sell_settled_qty', 'reserved_margin_amount',
+                    'reserved_fee_estimate', 'margin_held_amount',
+                    'restricted_proceeds_amount', 'close_entry_value',
+                    'close_margin_amount', 'close_restricted_amount',
+                    'close_settled_qty', 'reserved_funds_model',
+                    'funds_model_degraded',
                     'funds_reserved_verified', 'persist_pending',
                     'reconciliation_required')
 
@@ -696,9 +702,13 @@ class OrderRepository:
             for _k in self._LEDGER_KEYS:
                 if _k not in _incoming: continue
                 _v=_incoming[_k]
-                if _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty'):
+                if _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty','reserved_margin_amount','reserved_fee_estimate','margin_held_amount','restricted_proceeds_amount','close_entry_value','close_margin_amount','close_restricted_amount','close_settled_qty'):
                     if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v<0:
                         logger.error(f'台账金额坏值拒绝: {_k}={_v!r}'); self.last_query_error='ledger_bad_value'; return False
+                elif _k in ('reserved_funds_model','funds_model_degraded'):
+                    from core.trading.order_models import FUNDS_MODELS as _FM
+                    if not isinstance(_v,str) or (_k=='reserved_funds_model' and _v not in _FM):
+                        logger.error(f'台账资金模型坏值拒绝: {_k}={_v!r}'); self.last_query_error='ledger_bad_value'; return False
                 elif not isinstance(_v,bool):
                     logger.error(f'台账布尔坏值拒绝: {_k}={_v!r}'); self.last_query_error='ledger_bad_value'; return False
             for _attempt in range(3):
@@ -727,7 +737,7 @@ class OrderRepository:
                 for _k in self._LEDGER_KEYS:
                     if _k in _incoming:
                         _v = _incoming[_k]
-                        if _attempt and _k in ('reserved_released', 'reserved_settled', 'sell_settled_qty'):
+                        if _attempt and _k in ('reserved_released', 'reserved_settled', 'sell_settled_qty', 'margin_held_amount', 'restricted_proceeds_amount', 'close_settled_qty'):
                             _ov=_old.get(_k) or 0
                             if isinstance(_ov,bool) or not isinstance(_ov,(int,float)):
                                 logger.error('台账存量金额坏值拒绝待对账'); return False
@@ -899,14 +909,48 @@ class OrderRepository:
             Optional[Order]: 订单对象
         """
         try:
-            # 先从缓存获取
-            if use_cache:
+            # 身份入参校验:空/非字符串不得被真值判断丢弃后扩大作用域
+            if not isinstance(order_id, str) or not order_id.strip():
+                raise ValueError(f'order_id须非空字符串: {order_id!r}')
+            if account_id is not None and (
+                    not isinstance(account_id, str) or not account_id.strip()):
+                raise ValueError(f'account_id须非空字符串或None: {account_id!r}')
+            if asset_type is not None and not isinstance(asset_type, AssetType):
+                if isinstance(asset_type, str) and asset_type.strip():
+                    asset_type = AssetType(asset_type.strip())
+                else:
+                    raise ValueError(f'asset_type须AssetType枚举或None: {asset_type!r}')
+            order_id = order_id.strip()
+            if account_id is not None:
+                account_id = account_id.strip()
+
+            def _identity_mismatch(_oid, _acct, _atype, _expected_atype):
+                # DB/缓存返回行身份与请求全互核:错单不得返回/入缓存毒化
+                if not isinstance(_oid, str) or _oid.strip() != order_id:
+                    return f'order_id_mismatch: requested={order_id!r} row={_oid!r}'
+                if account_id is not None and (
+                        not isinstance(_acct, str)
+                        or _acct.strip() != account_id):
+                    return f'account_id_mismatch: requested={account_id!r} row={_acct!r}'
+                if _expected_atype is not None:
+                    _row_at = str(getattr(_atype, 'value', _atype) or '').strip()
+                    if _row_at != _expected_atype.value:
+                        return (f'asset_type_mismatch: '
+                                f'requested={_expected_atype.value!r} row={_atype!r}')
+                return None
+
+            # 先从缓存获取(身份全互核,毒化缓存不返回、回源查)
+            if strict_bool(use_cache):
                 cached_order = self.cache.get(order_id, asset_type=asset_type, account_id=account_id)
-                if cached_order and asset_type is not None and str(
-                        getattr(getattr(cached_order, 'asset_type', None), 'value',
-                                getattr(cached_order, 'asset_type', ''))) != str(
-                        getattr(asset_type, 'value', asset_type)):
-                    cached_order = None  # 跨资产池同id串扰,回源查
+                if cached_order:
+                    _mm = _identity_mismatch(
+                        getattr(cached_order, 'order_id', None),
+                        getattr(cached_order, 'account_id', None),
+                        getattr(cached_order, 'asset_type', None),
+                        asset_type)
+                    if _mm:
+                        logger.error(f"缓存订单身份不一致拒绝串号: {_mm}")
+                        cached_order = None
                 if cached_order:
                     logger.debug(f"从缓存获取订单: {order_id}")
                     return cached_order
@@ -917,9 +961,10 @@ class OrderRepository:
 
             sql = "SELECT * FROM orders WHERE order_id = ?"
             parameters = [order_id]
-            if account_id:
+            if account_id is not None:
                 sql += " AND account_id = ?"; parameters.append(account_id)
 
+            _expected_atype = asset_type
             if asset_type:
                 pool_name = self._get_database_pool_name(asset_type)
                 logger.debug(f"从指定数据池查询订单: {order_id} -> {pool_name}")
@@ -931,27 +976,51 @@ class OrderRepository:
                     pool_name = self._get_database_pool_name(asset_type_enum)
                     _r = db_service.fetch_all(sql, parameters, pool_name=pool_name)
                     if _r:
-                        _found.extend(_r)
+                        _found.extend((_row, asset_type_enum) for _row in _r)
                 if len(_found) > 1:
                     logger.error(f"跨资产池同order_id歧义拒绝串号: {order_id} x{len(_found)}")
                     self.last_query_error = 'ambiguous_order_id_across_pools'
-                    if raise_on_error:
+                    if strict_bool(raise_on_error):
                         raise RuntimeError(self.last_query_error)
                     return None
-                result = _found
+                result = [_row for _row, _at in _found]
+                if _found:
+                    _expected_atype = _found[0][1]
 
             if result and len(result) > 1:
                 logger.error(f"同池同order_id歧义拒绝串号: {order_id} x{len(result)}")
                 self.last_query_error = 'ambiguous_order_id_same_pool'
-                if raise_on_error:
+                if strict_bool(raise_on_error):
                     raise RuntimeError(self.last_query_error)
                 return None
             if result and len(result) > 0:
                 order_data = result[0]
+                # 原始行先互核再解析:错行不解析、不入缓存
+                if isinstance(order_data, dict):
+                    _mm = _identity_mismatch(
+                        order_data.get('order_id'),
+                        order_data.get('account_id'),
+                        order_data.get('asset_type'),
+                        _expected_atype)
+                    if _mm:
+                        logger.error(f"DB返回错单拒绝串号: {_mm}")
+                        self.last_query_error = _mm
+                        if strict_bool(raise_on_error):
+                            raise RuntimeError(_mm)
+                        return None
                 order = Order.from_dict(order_data)
+                _mm = _identity_mismatch(
+                    order.order_id, order.account_id, order.asset_type,
+                    _expected_atype)
+                if _mm:
+                    logger.error(f"解析订单身份不一致拒绝串号: {_mm}")
+                    self.last_query_error = _mm
+                    if strict_bool(raise_on_error):
+                        raise RuntimeError(_mm)
+                    return None
 
-                # 存入缓存
-                if use_cache:
+                # 存入缓存(仅身份互核通过的订单)
+                if strict_bool(use_cache):
                     self.cache.set(order)
 
                 logger.debug(f"获取订单成功: {order_id}")
@@ -965,7 +1034,7 @@ class OrderRepository:
         except Exception as e:
             logger.error(f"获取订单失败: {order_id} - {e}")
             self.last_query_error = str(e)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise
             return None
 
@@ -973,13 +1042,16 @@ class OrderRepository:
         """查询订单（支持跨资产类型）"""
         self.last_query_error = None
         try:
+            if not isinstance(query, OrderQuery):
+                raise TypeError(f'query须OrderQuery: {type(query).__name__}')
+            query.validate()  # 变异后空身份/坏枚举不得扩大作用域
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
 
             conditions = []
             parameters = []
 
-            if query.strategy_id:
+            if query.strategy_id is not None:
                 conditions.append("strategy_id = ?")
                 parameters.append(query.strategy_id)
 
@@ -1097,7 +1169,7 @@ class OrderRepository:
         except Exception as e:
             logger.error(f"查询订单失败: {e}")
             self.last_query_error = str(e)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise  # 风控/幂等路径不得把DB故障冒充无订单(fail-open)
             return []
 
@@ -1114,6 +1186,13 @@ class OrderRepository:
         if _sb not in ('create_time',) or str(getattr(query,'sort_order','ASC')).upper()!='ASC' or getattr(query,'offset',0):
             raise ValueError('iter_orders仅支持create_time升序无offset,拒绝静默改序')
         self.last_query_truncated=False; self.last_query_error=None
+        if not isinstance(query, OrderQuery):
+            self.last_query_error='query须OrderQuery'
+            raise TypeError(self.last_query_error)
+        try:
+            query.validate()
+        except Exception as _ve:
+            self.last_query_error=str(_ve); raise
         from core.services.database_service import DatabaseService
         db_service = self.service_container.resolve(DatabaseService)
         conditions, parameters = [], []
@@ -1203,20 +1282,26 @@ class OrderRepository:
             account_id=account_id, sort_order='asc'), max_total=200000)
 
     def get_orders_by_strategy(self, strategy_id: str, limit: int = 100, raise_on_error: bool = False) -> List[Order]:
-        """获取策略订单"""
-        query = OrderQuery(
-            strategy_id=strategy_id,
-            limit=limit
-        )
-        return self.query_orders(query, raise_on_error=raise_on_error)
+        """获取策略订单;空身份拒绝扩大为全表,走query_orders错误契约"""
+        try:
+            query = OrderQuery(strategy_id=strategy_id, limit=limit)
+        except Exception as e:
+            self.last_query_error = str(e)
+            if strict_bool(raise_on_error):
+                raise
+            return []
+        return self.query_orders(query, raise_on_error=strict_bool(raise_on_error))
 
     def get_orders_by_stock(self, stock_code: str, limit: int = 100, raise_on_error: bool = False) -> List[Order]:
-        """获取股票订单"""
-        query = OrderQuery(
-            stock_code=stock_code,
-            limit=limit
-        )
-        return self.query_orders(query, raise_on_error=raise_on_error)
+        """获取股票订单;空身份拒绝扩大为全表,走query_orders错误契约"""
+        try:
+            query = OrderQuery(stock_code=stock_code, limit=limit)
+        except Exception as e:
+            self.last_query_error = str(e)
+            if strict_bool(raise_on_error):
+                raise
+            return []
+        return self.query_orders(query, raise_on_error=strict_bool(raise_on_error))
 
     def save_order_fill(self, fill: OrderFill, asset_type: AssetType) -> bool:
         """保存订单成交记录"""
@@ -1259,10 +1344,23 @@ class OrderRepository:
             logger.error(f"保存订单成交记录失败: {e}")
             return False
 
-    def get_order_fills(self, order_id: str, asset_type: AssetType, raise_on_error: bool = False) -> List[OrderFill]:
-        """获取订单成交记录"""
+    def get_order_fills(self, order_id: str, asset_type: AssetType, raise_on_error: bool = False,
+                        limit: int = 1000) -> List[OrderFill]:
+        """获取订单成交记录;limit默认/上限1000,多取1行探截断,逐行核order_id。
+
+        兼容旧调用:limit 为新增关键字参数,旧三参调用不变。
+        截断经 last_query_truncated 披露;错号整批拒绝(last_query_error)。
+        """
         self.last_query_error = None
+        self.last_query_truncated = False
+        self.last_query_partial = False
         try:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                self.last_query_error = f'limit无效:{limit!r}'
+                if strict_bool(raise_on_error):
+                    raise ValueError(self.last_query_error)
+                return []
+            _cap = min(limit, 1000)
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
 
@@ -1270,14 +1368,36 @@ class OrderRepository:
             SELECT * FROM order_fills
             WHERE order_id = ?
             ORDER BY fill_time ASC, fill_id ASC
+            LIMIT ?
             """
 
-            parameters = [order_id]
+            parameters = [order_id, _cap + 1]
             pool_name = self._get_database_pool_name(asset_type)
 
-            results = db_service.fetch_all(sql, parameters, pool_name=pool_name)
+            results = db_service.fetch_all(sql, parameters, pool_name=pool_name) or []
+            self.last_query_truncated = limit > 1000 or len(results) > _cap
+            results = results[:_cap]
 
-            fills = [OrderFill.from_dict(fill_data) for fill_data in results]
+            fills = []
+            for _row in results:
+                _row_oid = _row.get('order_id') if isinstance(_row, dict) else getattr(_row, 'order_id', None)
+                if str(_row_oid) != str(order_id):
+                    self.last_query_error = (
+                        f'order_id_mismatch: requested={order_id!r} row={_row_oid!r}')
+                    self.last_query_partial = True
+                    logger.error(f"订单成交记录错号整批拒绝: {self.last_query_error}")
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return []
+                _fill = OrderFill.from_dict(_row)
+                if str(_fill.order_id) != str(order_id):
+                    self.last_query_error = (
+                        f'order_id_mismatch: requested={order_id!r} parsed={_fill.order_id!r}')
+                    self.last_query_partial = True
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return []
+                fills.append(_fill)
 
             logger.debug(f"获取订单成交记录成功: {order_id}, 返回 {len(fills)} 条记录")
             return fills
@@ -1285,7 +1405,7 @@ class OrderRepository:
         except Exception as e:
             logger.error(f"获取订单成交记录失败: {e}")
             self.last_query_error = str(e)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise
             return []
 
@@ -1308,6 +1428,7 @@ class OrderRepository:
 
     def delete_order(self, order_id: str, asset_type: AssetType = None, account_id: str = None) -> bool:
         """删除订单"""
+        self.last_delete_error = None
         try:
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
@@ -1325,15 +1446,33 @@ class OrderRepository:
                 for asset_type_enum in self._order_asset_types():
                     pools_to_try.append(self._get_database_pool_name(asset_type_enum))
 
-            deleted = False
+            # 先探全部候选池:无 asset_type 时多池同号歧义拒绝,
+            # 不得只删第一池报成功;探池失败时命中数未知同样拒绝
+            _hits = []
+            _probe_errors = []
             for pool_name in pools_to_try:
                 try:
-                    # 先确认该池真有此单, 影响0行不得报删除成功
-                    _exists = db_service.fetch_one(
+                    _rows = db_service.fetch_all(
                         "SELECT order_id FROM orders WHERE order_id = ?" + (" AND account_id = ?" if account_id else ""),
                         parameters, pool_name=pool_name)
-                    if not _exists:
-                        continue
+                    _n = len(_rows) if _rows else 0
+                    if _n:
+                        _hits.append((pool_name, _n))
+                except Exception as e:
+                    _probe_errors.append(pool_name)
+                    logger.warning(f"订单删除探池失败 order_id={order_id} pool={pool_name}: {e}")
+            _total_hits = sum(_n for _, _n in _hits)
+            if _total_hits > 1 or (_hits and _probe_errors):
+                self.last_delete_error = (
+                    f'ambiguous_order_multi_pool:{_hits}'
+                    if _total_hits > 1 else
+                    f'order_pool_probe_failed:{_probe_errors}')
+                logger.error(f"订单删除歧义拒绝 order_id={order_id} hits={_hits} "
+                             f"probe_errors={_probe_errors},请指定 asset_type/account_id")
+                return False
+            deleted = False
+            for pool_name, _n in _hits:
+                try:
                     _res = db_service.execute_query(sql, parameters, pool_name=pool_name)
                     if self._affected_rows(_res) in (0, None):
                         logger.warning(f"订单删除零行/无法判定 order_id={order_id} pool={pool_name}")
@@ -1361,13 +1500,16 @@ class OrderRepository:
         """获取订单统计"""
         self.last_query_error = None
         try:
+            if not isinstance(query, OrderQuery):
+                raise TypeError(f'query须OrderQuery: {type(query).__name__}')
+            query.validate()
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
 
             conditions = []
             parameters = []
 
-            if query.strategy_id:
+            if query.strategy_id is not None:
                 conditions.append("strategy_id = ?")
                 parameters.append(query.strategy_id)
 
@@ -1458,7 +1600,7 @@ class OrderRepository:
         except Exception as e:
             logger.error(f"获取订单统计失败: {e}")
             self.last_query_error = str(e)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise
             return {}
 

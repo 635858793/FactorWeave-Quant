@@ -57,6 +57,15 @@ from core.utils.user_error import show_user_error
 logger = logger.bind(module=__name__)
 
 
+def _strict_count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _count_display(v):
+    _c = _strict_count(v)
+    return str(_c) if _c is not None else '--'
+
+
 def _parse_stock_codes(text: str) -> List[str]:
     """解析用户输入的股票代码（逗号/空格/分号分隔），去重保序。"""
     codes, seen = [], set()
@@ -133,15 +142,31 @@ class DataImportThread(QThread):
                 skip_existing=strict_bool(self.import_config.get('skip_existing', True)),
                 progress_callback=_progress,
             )
-            imported = int(results.get('imported_stocks', 0) or 0)
-            skipped = int(results.get('skipped_stocks', 0) or 0)
-            failed = int(results.get('failed_stocks', 0) or 0)
-            summary = f"导入完成: 成功 {imported}, 跳过 {skipped}, 失败 {failed}（共 {total} 只）"
-            if imported == 0:
-                self.import_failed.emit(summary + "；实际导入0只，不计为成功")
+            if not isinstance(results, dict):
+                self.import_failed.emit("导入回执非dict,不计完成")
                 return
-            self.progress_updated.emit(100, summary)
-            self.import_completed.emit(summary)
+            imported = _strict_count(results.get('imported_stocks'))
+            skipped = _strict_count(results.get('skipped_stocks'))
+            failed = _strict_count(results.get('failed_stocks'))
+            if imported is None or skipped is None or failed is None:
+                self.import_failed.emit("导入计数缺失/非法,不计完成")
+                return
+            if imported + skipped + failed != total:
+                self.import_failed.emit(
+                    f"导入计数互核失败: 成功{imported}+跳过{skipped}+失败{failed}!=共{total}")
+                return
+            from core.bool_parsing import strict_bool as _sb
+            _degraded = (_sb(results.get('degraded')) or _sb(results.get('partial'))
+                         or bool(results.get('error')) or bool(results.get('errors')))
+            summary = f"成功 {imported}, 跳过 {skipped}, 失败 {failed}（共 {total} 只）"
+            if imported == 0:
+                self.import_failed.emit("导入未完成: " + summary + "；实际导入0只")
+                return
+            if failed or _degraded:
+                self.import_failed.emit("导入部分完成(degraded): " + summary)
+                return
+            self.progress_updated.emit(100, "导入完成: " + summary)
+            self.import_completed.emit("导入完成: " + summary)
         except Exception as e:
             logger.error(f"数据导入失败: {e}")
             self.import_failed.emit(str(e))
@@ -164,12 +189,29 @@ class DataExportThread(QThread):
         try:
             import pandas as pd
 
+            _unknown = sorted(set(self.export_config) - {'format','file_path','data','include_index','include_header','row_limit'})
+            if _unknown:
+                self.export_failed.emit(f"不支持的导出选项: {_unknown}")
+                return
             export_format = self.export_config.get('format', '')
             file_path = self.export_config.get('file_path', '')
             data = self.export_config.get('data', pd.DataFrame())
+            from core.bool_parsing import is_valid_bool_value as _ivb
+            if not _ivb(self.export_config.get('include_index', False)) or not _ivb(self.export_config.get('include_header', True)):
+                self.export_failed.emit("include_index/include_header标记歧义")
+                return
             include_index = strict_bool(self.export_config.get('include_index', False))
-            include_header = strict_bool(self.export_config.get('include_header', True))
-            row_limit = int(self.export_config.get('row_limit', 0) or 0)
+            include_header = strict_bool(self.export_config.get('include_header', True), default=True)
+            row_limit = self.export_config.get('row_limit', 0)
+            if isinstance(row_limit, bool) or not isinstance(row_limit, int) or not (0 <= row_limit <= 1000000):
+                self.export_failed.emit(f"row_limit须0..1000000整数: {row_limit!r}")
+                return
+            if export_format in ('JSON', 'Parquet') and not include_header:
+                self.export_failed.emit(f"{export_format}不支持关闭列标题选项")
+                return
+            if export_format == 'JSON' and include_index:
+                self.export_failed.emit("JSON不支持包含索引选项")
+                return
 
             if export_format not in self.SUPPORTED_FORMATS:
                 self.export_failed.emit(f"不支持的导出格式: {export_format!r}")
@@ -180,6 +222,11 @@ class DataExportThread(QThread):
             if data is None or (hasattr(data, 'empty') and data.empty) or len(data) == 0:
                 self.export_failed.emit("没有可导出的数据（空数据不生成文件）")
                 return
+            _attrs = dict(getattr(data, 'attrs', {}) or {})
+            if _attrs.get('error'):
+                self.export_failed.emit(f"数据带错误标记拒绝导出: {_attrs['error']}")
+                return
+            _degraded = strict_bool(_attrs.get('degraded')) or strict_bool(_attrs.get('partial'))
             if row_limit > 0:
                 data = data.head(row_limit)
 
@@ -194,6 +241,9 @@ class DataExportThread(QThread):
             elif export_format == 'Parquet':
                 data.to_parquet(file_path, index=include_index)
 
+            if _degraded:
+                self.export_failed.emit(f"已导出但数据降级(degraded): {file_path}")
+                return
             self.progress_updated.emit(100, "导出完成")
             self.export_completed.emit(file_path)
         except Exception as e:
@@ -408,12 +458,12 @@ class UnifiedDataManagementDialog(BaseDialog):
         stats_grid.setSpacing(15)
         
         stat_cards = [
-            ("📥", "总导入次数", "0", "#4dabf7"),
-            ("✅", "成功导入", "0", "#28a745"),
-            ("❌", "失败次数", "0", "#dc3545"),
-            ("📤", "总导出次数", "0", "#ffc107"),
-            ("🗄️", "数据库数量", "0", "#17a2b8"),
-            ("📈", "数据质量评分", "0%", "#6f42c1"),
+            ("📥", "总导入次数", "--", "#4dabf7"),
+            ("✅", "成功导入", "--", "#28a745"),
+            ("❌", "失败次数", "--", "#dc3545"),
+            ("📤", "总导出次数", "--", "#ffc107"),
+            ("🗄️", "数据库数量", "--", "#17a2b8"),
+            ("📈", "数据质量评分", "--", "#6f42c1"),
         ]
         
         for i, (icon, label, value, color) in enumerate(stat_cards):
@@ -515,6 +565,7 @@ class UnifiedDataManagementDialog(BaseDialog):
         ])
         self.import_provider_combo.setToolTip(
             "当前导入走统一数据源路由，所选提供商未单独接入，不影响实际数据源")
+        self.import_provider_combo.setEnabled(False)
         source_layout.addWidget(self.import_provider_combo, 1, 1)
         
         source_layout.addWidget(QLabel("API密钥:"), 2, 0)
@@ -1128,7 +1179,6 @@ class UnifiedDataManagementDialog(BaseDialog):
 
         import_config = {
             'data_type': self.import_type_combo.currentText(),
-            'provider': self.import_provider_combo.currentText(),
             'start_date': self.import_start_date.date().toString("yyyy-MM-dd"),
             'end_date': self.import_end_date.date().toString("yyyy-MM-dd"),
             'stock_range': self.import_stock_range_combo.currentText(),
@@ -1172,7 +1222,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             self._filter_history()
         except Exception as e:
             logger.warning(f"加载导入历史失败: {e}")
-            self.history_stats_label.setText("📈 统计：加载失败 | 共 0 条记录")
+            self.history_stats_label.setText("📈 统计：加载失败 | 共 -- 条记录")
     
     def _filter_history(self):
         self.history_table.setRowCount(0)
@@ -1216,9 +1266,9 @@ class UnifiedDataManagementDialog(BaseDialog):
             self.history_table.setItem(row, 2, QTableWidgetItem(str(record.get('end_time', ''))[:19]))
             self.history_table.setItem(row, 3, QTableWidgetItem(str(record.get('elapsed', ''))))
             self.history_table.setItem(row, 4, QTableWidgetItem(str(record.get('status', ''))))
-            self.history_table.setItem(row, 5, QTableWidgetItem(str(record.get('imported_records', 0))))
-            self.history_table.setItem(row, 6, QTableWidgetItem(str(record.get('error_count', 0))))
-            self.history_table.setItem(row, 7, QTableWidgetItem(str(record.get('total_records', 0))))
+            self.history_table.setItem(row, 5, QTableWidgetItem(_count_display(record.get('imported_records'))))
+            self.history_table.setItem(row, 6, QTableWidgetItem(_count_display(record.get('error_count'))))
+            self.history_table.setItem(row, 7, QTableWidgetItem(_count_display(record.get('total_records'))))
     
     def _clear_import_history(self):
         """清除导入历史（真实删除 import_history 表记录）"""
@@ -1233,6 +1283,8 @@ class UnifiedDataManagementDialog(BaseDialog):
         try:
             from core.importdata.import_config_manager import ImportConfigManager
             deleted = ImportConfigManager().clear_history()
+            if _strict_count(deleted) is None:
+                raise ValueError(f'清除回执计数非法: {deleted!r}')
         except Exception as e:
             logger.error(f"清除导入历史失败: {e}")
             show_user_error(self, "清除失败", e, context='清除导入历史失败:', level='critical')
@@ -1290,6 +1342,16 @@ class UnifiedDataManagementDialog(BaseDialog):
                 df = provider.get_real_kdata(
                     code, start_date=start_date, end_date=end_date, count=count)
                 if df is not None and not df.empty:
+                    _at = dict(getattr(df, 'attrs', {}) or {})
+                    if _at.get('error') or strict_bool(_at.get('degraded')) or strict_bool(_at.get('partial')):
+                        errors.append(f"{code}: 数据降级/错误 {_at.get('error') or 'degraded'}")
+                        continue
+                    from core.symbol_identity import symbols_match as _sm
+                    _id_bad = any(_c in df.columns and any(not _sm(str(v), code) for v in df[_c])
+                                  for _c in ('code','symbol','stock_code','ts_code'))
+                    if _id_bad:
+                        errors.append(f"{code}: 身份列错票拒绝导出")
+                        continue
                     df = df.copy()
                     if 'code' not in df.columns:
                         df.insert(0, 'code', code)
@@ -1456,6 +1518,12 @@ class UnifiedDataManagementDialog(BaseDialog):
 
             db_service = container.resolve(DatabaseService)
             r = db_service.backup_now() or {}
+            def _cnt(_k):
+                _v = r.get(_k, 0)
+                return _v if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0 else None
+            if _cnt("ok") is None or _cnt("failed") is None or _cnt("missing") is None:
+                QMessageBox.warning(self, "备份数据库", f"备份回执计数非法/未知: {r!r}"); return
+            r = {**r, "ok": _cnt("ok"), "failed": _cnt("failed"), "missing": _cnt("missing")}
             if r.get("ok") and not r.get("failed") and not r.get("missing"):
                 QMessageBox.information(self, "备份数据库",
                     f"备份完成: 成功{r['ok']}池")
@@ -1482,9 +1550,18 @@ class UnifiedDataManagementDialog(BaseDialog):
 
             db_service = container.resolve(DatabaseService)
             r = db_service.optimize_now() or {}
-            if r.get("ok"):
+            def _cnt2(_k):
+                _v = r.get(_k, 0)
+                return _v if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0 else None
+            if _cnt2("ok") is None or _cnt2("failed") is None or _cnt2("skipped") is None:
+                QMessageBox.warning(self, "优化数据库", f"优化回执计数非法/未知: {r!r}"); return
+            r = {**r, "ok": _cnt2("ok"), "failed": _cnt2("failed"), "skipped": _cnt2("skipped")}
+            if r.get("ok") and not r.get("failed"):
                 QMessageBox.information(self, "优化数据库",
                     f"WAL检查点完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 非SQLite跳过{r.get('skipped',0)}池")
+            elif r.get("ok"):
+                QMessageBox.warning(self, "优化数据库",
+                    f"WAL检查点部分完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 非SQLite跳过{r.get('skipped',0)}池")
             else:
                 QMessageBox.warning(self, "优化数据库",
                     f"未执行检查点: 失败{r.get('failed',0)}池, 非SQLite跳过{r.get('skipped',0)}池")
@@ -1638,6 +1715,8 @@ class UnifiedDataManagementDialog(BaseDialog):
                 {'source': 'data_management_dialog', 'sample_rows': len(sample_df)}
             )
             score = report.get('quality_score')
+            if isinstance(score,bool) or not isinstance(score,(int,float)) or score!=score or abs(score)==float('inf') or not (0<=score<=100):
+                score=None  # 越界/NaN质量分未评估,不钳制冒充
             if score is None:
                 self.quality_progress.setValue(0); self.quality_progress.setFormat("数据质量: 未评估")
             else:
@@ -1648,15 +1727,21 @@ class UnifiedDataManagementDialog(BaseDialog):
             ))
 
             self.quality_table.setRowCount(0)
+            _dim_issues=report.get('dimension_issues') if isinstance(report.get('dimension_issues'),dict) else {}
+            def _iss(_k):
+                _v=_dim_issues.get(_k, report.get(f'{_k}_issues'))
+                return _v if isinstance(_v,int) and not isinstance(_v,bool) and _v>=0 else '未评估'
             checks = [
-                ("完整性", report.get('completeness'), report.get('issues', 0), "数据字段是否完整"),
-                ("准确性", report.get('accuracy'), report.get('issues', 0), "数据值是否在合理范围"),
-                ("时效性", report.get('timeliness'), report.get('issues', 0), "数据是否及时更新"),
-                ("一致性", report.get('consistency'), report.get('issues', 0), "多数据源数据是否一致"),
-                ("唯一性", report.get('uniqueness'), report.get('issues', 0), "是否存在重复数据"),
+                ("完整性", report.get('completeness'), _iss('completeness'), "数据字段是否完整"),
+                ("准确性", report.get('accuracy'), _iss('accuracy'), "数据值是否在合理范围"),
+                ("时效性", report.get('timeliness'), _iss('timeliness'), "数据是否及时更新"),
+                ("一致性", report.get('consistency'), _iss('consistency'), "多数据源数据是否一致"),
+                ("唯一性", report.get('uniqueness'), _iss('uniqueness'), "是否存在重复数据"),
             ]
 
             for check_name, check_score, issues, detail in checks:
+                if isinstance(check_score,bool) or not isinstance(check_score,(int,float)) or check_score!=check_score or abs(check_score)==float('inf') or not (0<=check_score<=100):
+                    check_score=None
                 row = self.quality_table.rowCount()
                 self.quality_table.insertRow(row)
                 self.quality_table.setItem(row, 0, QTableWidgetItem(check_name))
@@ -1744,11 +1829,14 @@ class UnifiedDataManagementDialog(BaseDialog):
             history = stats.get('history_30_days', {})
             sources = stats.get('data_sources', {})
 
-            total_runs = history.get('total_runs', 0)
-            successful = history.get('successful_runs', 0)
-            failed = history.get('failed_runs', 0)
-            total_imported = history.get('total_imported', 0)
-            db_count = sources.get('total', 0)
+            total_runs = _strict_count(history.get('total_runs'))
+            successful = _strict_count(history.get('successful_runs'))
+            failed = _strict_count(history.get('failed_runs'))
+            total_imported = _strict_count(history.get('total_imported'))
+            db_count = _strict_count(sources.get('total'))
+            _stats_degraded = (None in (total_runs, successful, failed)
+                               or (total_runs is not None and successful is not None
+                                   and failed is not None and successful + failed > total_runs))
 
             if hasattr(self, 'overview_widget'):
                 layout = self.overview_widget.layout()
@@ -1768,29 +1856,33 @@ class UnifiedDataManagementDialog(BaseDialog):
                                             continue
                                         text = value_label.text()
                                         if j == 0:
-                                            value_label.setText(str(total_runs))
+                                            value_label.setText(_count_display(total_runs))
                                         elif j == 1:
-                                            value_label.setText(str(successful))
+                                            value_label.setText(_count_display(successful))
                                         elif j == 2:
-                                            value_label.setText(str(failed))
+                                            value_label.setText(_count_display(failed))
                                         elif j == 3:
                                             value_label.setText("--")
                                         elif j == 4:
-                                            value_label.setText(str(db_count))
+                                            value_label.setText(_count_display(db_count))
                                         elif j == 5:
                                             value_label.setText("--")  # 质量未评估不以进度条0冒充评分
 
             self.recent_list.clear()
-            if total_runs > 0:
+            if _stats_degraded:
+                self.recent_list.addItem("⚠️ 统计数据缺失/互核失败(degraded)，缺失项显示 --")
+            if total_runs:
                 self.recent_list.addItem(f"📊 近30天总执行次数: {total_runs}")
-                self.recent_list.addItem(f"✅ 成功导入: {successful} 次")
-                if failed > 0:
+                self.recent_list.addItem(f"✅ 成功导入: {_count_display(successful)} 次")
+                if failed:
                     self.recent_list.addItem(f"❌ 失败: {failed} 次")
-                success_rate = (successful / total_runs * 100) if total_runs > 0 else 0
-                self.recent_list.addItem(f"📈 成功率: {success_rate:.1f}%")
-                self.recent_list.addItem(f"📥 总导入记录: {total_imported}")
-            else:
+                if successful is not None:
+                    self.recent_list.addItem(f"📈 成功率: {successful / total_runs * 100:.1f}%")
+                self.recent_list.addItem(f"📥 总导入记录: {_count_display(total_imported)}")
+            elif total_runs == 0:
                 self.recent_list.addItem("暂无历史活动记录")
+            else:
+                self.recent_list.addItem("统计数据不可用")
         except Exception as e:
             logger.warning(f"加载统计数据失败: {e}")
             self.recent_list.clear()

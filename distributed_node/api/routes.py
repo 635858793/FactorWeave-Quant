@@ -26,8 +26,43 @@ from distributed_node.task_executor import (
 from distributed_node.node_config import get_node_config, is_strong_api_key
 
 
+from contextlib import asynccontextmanager as _asynccontextmanager
+
+
+@_asynccontextmanager
+async def _lifespan(_app):
+    """lifespan 内(事件循环中)创建并启动调度器;health 只读不造半成品。
+
+    此前 get_task_executor 是同步依赖,FastAPI 在线程池执行,无运行
+    loop,start_scheduler 静默返回,探活造出无调度器的半成品执行器。
+    """
+    global _node_stopping, _task_executor
+    # 新一轮服务启动(同进程重启/TestClient 再入):旧执行器已停则清掉重建
+    _ex = globals().get('_task_executor')
+    if _node_stopping:
+        _sched = getattr(_ex, '_scheduler_task', None) if _ex is not None else None
+        if _ex is None or getattr(_ex, '_stopping', False) or (_sched is not None and _sched.done()):
+            _task_executor = None  # 旧执行器已停/调度器已死,重建
+        # 注入的新执行器(未启动)保留,由 get_task_executor 在 loop 内启动
+        _node_stopping = False
+    try:
+        await get_task_executor()
+    except Exception as _e:  # 启动失败不假装健康,health 报 unavailable
+        logger.error(f"节点调度器启动失败: {_e}")
+    try:
+        yield
+    finally:
+        globals()['_node_stopping'] = True
+        _ex = globals().get('_task_executor')
+        if _ex is not None:
+            try:
+                _ex.stop_scheduler()
+            except Exception:
+                pass
+
+
 # 创建FastAPI应用
-app = FastAPI(title="Distributed Node API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Distributed Node API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
 
 # 请求体上限: task_data cap + 信封余量。
 MAX_REQUEST_BYTES = MAX_TASK_DATA_BYTES + 65_536
@@ -39,7 +74,7 @@ _rate_lock = threading.Lock()
 
 
 def _rate_limit_ok(client_ip: str) -> bool:
-    now = time.time()
+    now = time.monotonic()  # 单调时钟:墙钟回拨不清空窗,未来戳不锁死
     with _rate_lock:
         if len(_rate_store) > 10000:
             for ip in [k for k, v in _rate_store.items()
@@ -165,19 +200,37 @@ _node_stopping = False  # shutdown 后心跳不得继续报 active
 
 
 _executor_lock = threading.Lock()
-def get_task_executor() -> TaskExecutor:
+_executor_generation = 0  # shutdown 递增,防关停中被并发创建复活
+
+
+async def get_task_executor() -> TaskExecutor:
+    """async 依赖:在事件循环中创建并启动调度器(同步依赖在线程池无 loop)。
+
+    创建后核验调度任务真存在;起不来回滚不留半成品。
+    """
     global _task_executor
-    if _node_stopping and _task_executor is None:
+    if _node_stopping:
         raise HTTPException(status_code=503, detail="node shutting down")
-    if _task_executor is None:
-        with _executor_lock:
-            if _node_stopping and _task_executor is None:
-                raise HTTPException(status_code=503, detail="node shutting down")
-            if _task_executor is None:
-                config = get_node_config()
-                _ex = TaskExecutor(config)
-                _ex.start_scheduler()
-                _task_executor = _ex
+    _gen = _executor_generation
+    with _executor_lock:
+        if _node_stopping or _gen != _executor_generation:
+            raise HTTPException(status_code=503, detail="node shutting down")
+        if _task_executor is None:
+            config = get_node_config()
+            _ex = TaskExecutor(config)
+            _ex.start_scheduler()
+            _sched = getattr(_ex, '_scheduler_task', None)
+            if _sched is None or _sched.done():
+                try:
+                    _ex.stop_scheduler()
+                except Exception:
+                    pass
+                raise HTTPException(status_code=503, detail="scheduler failed to start")
+            _task_executor = _ex
+        else:
+            _sched = getattr(_task_executor, '_scheduler_task', None)
+            if (_sched is None or _sched.done()) and not getattr(_task_executor, '_stopping', False):
+                _task_executor.start_scheduler()  # 调度器死了尝试真重启
     return _task_executor
 
 
@@ -199,8 +252,9 @@ async def root():
 
 
 @app.get("/api/v1/health", response_model=NodeHealth)
-async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
-    """健康检查"""
+async def health_check(api_key: str = Depends(verify_api_key)):
+    """健康检查(只读:不副作用创建执行器;未启动如实 unavailable)。"""
+    executor = globals().get('_task_executor')
     config = get_node_config()
 
     # 获取系统资源使用情况
@@ -211,15 +265,21 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
     # 计算运行时间
     uptime = (datetime.now() - _node_start_time).total_seconds()
 
-    # 获取任务统计
-    stats = executor.get_statistics()
+    # 获取任务统计(执行器未建时计数未知,不编造 0)
+    stats = executor.get_statistics() if executor is not None else {
+        "active_tasks": None, "total_executed": None, "total_failed": None}
 
     _sched = getattr(executor, '_scheduler_task', None)
-    _stopping = bool(globals().get('_node_stopping')) or getattr(executor, '_stopping', False)
+    _stopping = bool(globals().get('_node_stopping')) or getattr(executor, '_stopping', False) or executor is None
     _hb = getattr(executor, 'last_heartbeat', None)
-    _hb_stale = _hb is None or not isinstance(_hb, datetime) or \
-        (datetime.now() - _hb.replace(tzinfo=None)).total_seconds() > 30 \
-        or (datetime.now() - _hb.replace(tzinfo=None)).total_seconds() < -300
+    if isinstance(_hb, datetime):
+        from datetime import timezone as _tz
+        _hb_utc = _hb.astimezone(_tz.utc) if _hb.tzinfo else \
+            _hb.replace(tzinfo=datetime.now().astimezone().tzinfo).astimezone(_tz.utc)
+        _hb_age = (datetime.now(_tz.utc) - _hb_utc).total_seconds()
+    else:
+        _hb_age = None
+    _hb_stale = _hb_age is None or _hb_age > 30 or _hb_age < -60  # 未来心跳容忍收紧至60s
     if _stopping or _sched is None or _sched.done():
         status = "unavailable"
     elif _hb_stale:
@@ -227,7 +287,7 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
     elif cpu_percent > config.max_cpu_percent or memory_percent > 90 or \
             memory.used / (1024 * 1024) > config.max_memory_mb:
         status = "overloaded"
-    elif stats["active_tasks"] >= config.max_workers:
+    elif stats["active_tasks"] is not None and stats["active_tasks"] >= config.max_workers:
         status = "busy"
     else:
         status = "active"
@@ -369,6 +429,7 @@ async def shutdown_node(api_key: str = Depends(verify_api_key)):
     """关闭节点（需要API密钥）"""
     logger.warning("接收到关闭节点请求")
     globals()['_node_stopping'] = True
+    globals()['_executor_generation'] = globals().get('_executor_generation', 0) + 1
 
     # 这里可以添加优雅关闭的逻辑
     import asyncio

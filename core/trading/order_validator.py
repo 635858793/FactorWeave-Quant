@@ -135,6 +135,8 @@ class OrderValidator:
                     order_type=order.order_type, order_category=order.order_category,
                     order_price=order.order_price, order_quantity=order.order_quantity,
                     account_id=getattr(order, 'account_id', 'default'),
+                    contract_multiplier=getattr(order, 'contract_multiplier', 1),
+                    margin_ratio=getattr(order, 'margin_ratio', 0.0),
                     metadata={**dict(getattr(order, 'metadata', None) or {}),
                               '_self_order_id': getattr(order, 'order_id', None)})
                 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_order_value', True), default=True):
@@ -334,7 +336,12 @@ class OrderValidator:
             return None
 
     def _effective_closing(self, request, account_manager=None) -> bool:
-        """sell/cover 且量<=可用持仓才算平仓; 超卖是开空不豁免。"""
+        """sell/cover 且量<=可用持仓-在途平仓余量才算平仓。
+
+        超卖是开空不豁免;两笔各卖满仓不得双双豁免。在途查询
+        失败不豁免(fail-closed),排除自身。内存预留桥接验证到
+        落库窗口,与仓库在途按 order_id 去重。
+        """
         from core.quant_rules import is_closing_order
         if not is_closing_order(getattr(request, 'order_type', None)):
             return False
@@ -345,18 +352,24 @@ class OrderValidator:
             # live 不豁免 (fail-closed)
             return not self._is_live(request)
         try:
-            positions = mgr.get_account_positions(request.account_id) or []
+            positions = mgr.get_account_positions(request.account_id)
+            if positions is None:
+                return False
         except Exception:
             return not self._is_live(request)
         side = str(getattr(request.order_type, 'value', request.order_type)).lower()
-        want_short = side == 'cover'
-        import math as _m
+        want_short = side in ('cover', 'close_short')
+        from core.symbol_identity import symbols_match as _sm
         _total = 0
-        for pos in positions:
-            if getattr(pos, 'stock_code', None) != request.stock_code:
+        for pos in positions or []:
+            if not _sm(getattr(pos, 'stock_code', None),
+                       getattr(request, 'stock_code', None)):
                 continue
-            _pat, _rat = getattr(pos,'asset_type',None), getattr(request,'asset_type',None)
-            if _pat is not None and _rat is not None and str(getattr(_pat,'value',_pat)).lower() != str(getattr(_rat,'value',_rat)).lower():
+            _pat = str(getattr(getattr(pos, 'asset_type', None), 'value',
+                               getattr(pos, 'asset_type', None)) or '').lower()
+            _rat = str(getattr(getattr(request, 'asset_type', None), 'value',
+                               getattr(request, 'asset_type', None)) or '').lower()
+            if _pat and _rat and _pat != _rat:
                 continue
             pos_side = str(getattr(getattr(pos, 'side', None), 'value',
                                    getattr(pos, 'side', 'long'))).lower()
@@ -365,10 +378,102 @@ class OrderValidator:
             avail = getattr(pos, 'available_quantity', None)
             if avail is None:
                 avail = 0 if self._is_live(request) else getattr(pos, 'quantity', 0)
-            if isinstance(avail,bool) or not isinstance(avail,(int,float)) or not _m.isfinite(float(avail)):
-                return False  # 可用量非有限不豁免
+            if isinstance(avail, bool) or not isinstance(avail, (int, float)) \
+                    or not math.isfinite(float(avail)) or float(avail) < 0:
+                return False  # 可用量非法不豁免
             _total += int(avail)
-        return request.order_quantity <= _total if _total > 0 else False
+        if _total <= 0:
+            return False
+        # 扣活跃在途平仓余量(同账户/同标的/同资产/同方向,排除自身)
+        _self_id = str((getattr(request, 'metadata', None) or {}).get(
+            '_self_order_id') or getattr(request, 'order_id', '') or '')
+        _pending = 0
+        _repo_ids = set()
+        _repo = None
+        try:
+            if self.service_container is not None:
+                from core.trading.order_repository import OrderRepository
+                _repo = self.service_container.try_resolve(OrderRepository)
+                if _repo is None:
+                    from core.trading.order_repository import get_order_repository
+                    _repo = get_order_repository(self.service_container,
+                                                 self.event_bus)
+        except Exception:
+            return False  # 在途查询不可用不豁免
+        if _repo is not None:
+            try:
+                for _o in _repo.get_active_orders(request.account_id) or []:
+                    _oid = str(getattr(_o, 'order_id', '') or '')
+                    if _oid:
+                        _repo_ids.add(_oid)
+                    if _self_id and _oid == _self_id:
+                        continue
+                    _st = str(getattr(getattr(_o, 'order_status', None),
+                                      'value', getattr(_o, 'order_status', ''))).lower()
+                    if _st not in ('pending', 'submitted', 'partially_filled'):
+                        continue
+                    _sd = str(getattr(getattr(_o, 'order_type', None), 'value',
+                                      getattr(_o, 'order_type', ''))).lower()
+                    if want_short != (_sd in ('cover', 'close_short')):
+                        continue
+                    if _sd not in ('sell', 'close_long', 'close', 'reduce',
+                                   'cover', 'close_short'):
+                        continue
+                    if not _sm(getattr(_o, 'stock_code', None),
+                               getattr(request, 'stock_code', None)):
+                        continue
+                    _oat = str(getattr(getattr(_o, 'asset_type', None), 'value',
+                                       getattr(_o, 'asset_type', None)) or '').lower()
+                    _rat2 = str(getattr(getattr(request, 'asset_type', None),
+                                        'value', getattr(request, 'asset_type', None)) or '').lower()
+                    if _oat and _rat2 and _oat != _rat2:
+                        continue
+                    _acct = getattr(_o, 'account_id', None)
+                    if _acct and str(_acct) != str(request.account_id):
+                        continue
+                    _oq, _fq = getattr(_o, 'order_quantity', None), \
+                        getattr(_o, 'filled_quantity', 0)
+                    if any(isinstance(_v, bool)
+                           or not isinstance(_v, (int, float))
+                           or not math.isfinite(float(_v)) or float(_v) < 0
+                           for _v in (_oq, _fq)):
+                        return False
+                    _pending += max(0, int(_oq) - int(_fq))
+            except Exception:
+                return False  # 查询失败 fail-closed 不豁免
+        # 内存预留(仅带 order_id 的单登记,防创建/提交双计)
+        import time as _time_v
+        _reg = self.__dict__.setdefault('_closing_reservations', {})
+        _now = _time_v.time()
+        for _key, _r in list(_reg.items()):
+            if _now - _r['ts'] > 60:
+                _reg.pop(_key, None)
+                continue
+            if _r['order_id'] in _repo_ids or _r['order_id'] == _self_id:
+                continue
+            if str(_r['account_id']) != str(request.account_id):
+                continue
+            if want_short != _r['want_short']:
+                continue
+            if not _sm(_r['stock_code'], getattr(request, 'stock_code', None)):
+                continue
+            _rat3 = str(getattr(getattr(request, 'asset_type', None), 'value',
+                                getattr(request, 'asset_type', None)) or '').lower()
+            if _r['asset_type'] and _rat3 and _r['asset_type'] != _rat3:
+                continue
+            _pending += int(_r['quantity'])
+        _ok = request.order_quantity <= _total - _pending
+        if _ok and _self_id:
+            if len(_reg) >= 10000:
+                _reg.pop(min(_reg, key=lambda k: _reg[k]['ts']), None)
+            _reg[(str(request.account_id), _self_id)] = {
+                'order_id': _self_id, 'account_id': request.account_id,
+                'stock_code': getattr(request, 'stock_code', None),
+                'asset_type': str(getattr(getattr(request, 'asset_type', None),
+                                          'value', getattr(request, 'asset_type', None)) or '').lower(),
+                'want_short': want_short,
+                'quantity': int(request.order_quantity), 'ts': _now}
+        return _ok
 
     def _validate_order_value_limit(self, request: OrderRequest) -> ValidationResult:
         """投后权重检查: 分母总资产(含现金), 单股+总仓单源限额 (批次7)。
@@ -419,14 +524,23 @@ class OrderValidator:
                 if not math.isfinite(v):
                     return float('nan')  # 非有限市值不得隐形,下行比率有限门拦截
                 if not v:
-                    v = float(getattr(pos, 'quantity', 0) or 0) * float(
+                    _pmult = getattr(pos, 'contract_multiplier', None)
+                    if _pmult is None:
+                        _pmd = getattr(pos, 'metadata', None) or {}
+                        _pmult = _pmd.get('contract_multiplier', 1) \
+                            if isinstance(_pmd, dict) else 1
+                    if isinstance(_pmult, bool) or not isinstance(_pmult, (int, float)) \
+                            or not math.isfinite(float(_pmult)) or float(_pmult) <= 0:
+                        return float('nan')
+                    v = float(getattr(pos, 'quantity', 0) or 0) * float(_pmult) * float(
                         getattr(pos, 'current_price', 0) or getattr(pos, 'open_price', 0) or 0)
                 pos_side = str(getattr(getattr(pos, 'side', None), 'value',
                                        getattr(pos, 'side', 'long'))).lower()
                 return -abs(v) if pos_side == 'short' else abs(v)
 
             # L10 同股持仓量非零但市值/价全0: 未知不得隐形放行
-            if any(getattr(pos, 'stock_code', None) == request.stock_code
+            from core.symbol_identity import symbols_match as _sm_u
+            if any(_sm_u(getattr(pos, 'stock_code', None), request.stock_code)
                    and float(getattr(pos, 'quantity', 0) or 0) != 0
                    and _signed(pos) == 0 for pos in positions):
                 return _unavail("同股持仓价格未知(价0), 无法核验仓位限额",
@@ -463,18 +577,38 @@ class OrderValidator:
                         if not math.isfinite(float(_o.order_price)):
                             return _unavail("在途委托价格非有限, 无法核验仓位限额",
                                             "PENDING_ORDERS_UNKNOWN")
-                        _v = _rem * float(_o.order_price)
+                        _omult = getattr(_o, 'contract_multiplier', 1)
+                        if isinstance(_omult, bool) or not isinstance(_omult, (int, float)) \
+                                or not math.isfinite(float(_omult)) or float(_omult) <= 0:
+                            return _unavail("在途委托合约乘数非法, 无法核验仓位限额",
+                                            "PENDING_ORDERS_UNKNOWN")
+                        _v = _rem * float(_o.order_price) * float(_omult)
                         if _sd == 'short':
                             _v = -_v
                         _pend_total += abs(_v)
-                        if _o.stock_code == request.stock_code:
+                        _oat_p = str(getattr(getattr(_o, 'asset_type', None), 'value',
+                                             getattr(_o, 'asset_type', None)) or '').lower()
+                        _rat_p = str(getattr(getattr(request, 'asset_type', None), 'value',
+                                             getattr(request, 'asset_type', None)) or '').lower()
+                        from core.symbol_identity import symbols_match as _sm_p
+                        if _sm_p(_o.stock_code, request.stock_code) \
+                                and not (_oat_p and _rat_p and _oat_p != _rat_p):
                             _pend_single += _v
             except Exception as _e:
                 logger.warning(f"在途敞口核验失败: {_e}")
                 return _unavail("在途委托核验失败, 无法核验仓位限额",
                                 "PENDING_ORDERS_UNKNOWN")
+            from core.symbol_identity import symbols_match as _sm_s
+            def _same_single(pos):
+                if not _sm_s(getattr(pos, 'stock_code', None), request.stock_code):
+                    return False
+                _pat_s = str(getattr(getattr(pos, 'asset_type', None), 'value',
+                                     getattr(pos, 'asset_type', None)) or '').lower()
+                _rat_s = str(getattr(getattr(request, 'asset_type', None), 'value',
+                                     getattr(request, 'asset_type', None)) or '').lower()
+                return not (_pat_s and _rat_s and _pat_s != _rat_s)
             existing_single = sum(_signed(pos) for pos in positions
-                                  if getattr(pos, 'stock_code', None) == request.stock_code) + _pend_single
+                                  if _same_single(pos)) + _pend_single
             post_single_ratio = abs(existing_single + delta) / total_assets
             max_single = self._config.get('max_position_ratio')
             if max_single is None:
@@ -530,13 +664,12 @@ class OrderValidator:
     def _realized_pnl_today(orders, start_of_day):
         """已实现盈亏(成本结转): 全历史成交建平均成本账, 只计今日平仓。
 
-        旧版 Σ卖出全额-Σ买入全额: 当日买入记 -全额亏损、卖出记
-        +全额盈利, 熔断口径完全反了。现: 买入只结转成本不计盈亏,
-        卖出 realized=收入-结转成本-费; 开空同理, 平空 realized=
-        (开仓价-平仓价)*量-费。卖量超过账面持仓(历史缺失)标 unknown。
-        返回 (realized_today, unknown_cost: bool)。
+        买入只结转成本不计盈亏,卖出 realized=收入-结转成本-费;
+        开空同理。名义额含合约乘数(期货盈亏不得按1缩小),成本账
+        按(资产,标的,乘数)分开。卖量超过账面持仓/乘数非法标
+        unknown。返回 (realized_today, unknown_cost: bool)。
         """
-        long_book = {}   # code -> [qty, avg_cost]
+        long_book = {}   # (asset,code,mult) -> [qty, avg_cost_per_unit]
         short_book = {}
         realized = 0.0
         unknown = False
@@ -548,25 +681,40 @@ class OrderValidator:
             side = getattr(order, 'order_type', None)
             side = str(getattr(side, 'value', side)).lower()
             _at = getattr(order, 'asset_type', None)
-            code = (str(getattr(_at, 'value', _at)), getattr(order, 'stock_code', ''))
-            qty = float(getattr(order, 'filled_quantity', 0) or 0)
-            price = float(getattr(order, 'filled_price', 0) or 0)
-            commission = float(getattr(order, 'commission', 0) or 0)
+            _mult = getattr(order, 'contract_multiplier', 1)
+            _qty_raw = getattr(order, 'filled_quantity', 0)
+            _price_raw = getattr(order, 'filled_price', 0)
+            _comm_raw = getattr(order, 'commission', 0)
+            if any(isinstance(_v, bool) or not isinstance(_v, (int, float))
+                   or not math.isfinite(float(_v))
+                   for _v in (_qty_raw, _price_raw, _comm_raw)):
+                if float(_qty_raw or 0) > 0 if isinstance(_qty_raw, (int, float)) else True:
+                    unknown = True
+                continue
+            qty, price, commission = float(_qty_raw), float(_price_raw), float(_comm_raw)
             if qty <= 0 or price <= 0:
                 continue
+            if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) \
+                    or not math.isfinite(float(_mult)) or float(_mult) <= 0:
+                unknown = True  # 乘数非法盈亏不可核,不按1算
+                continue
+            _mult = float(_mult)
+            code = (str(getattr(_at, 'value', _at)),
+                    getattr(order, 'stock_code', ''), _mult)
             when = (getattr(order, 'fill_time', None) or getattr(order, 'filled_time', None)
                     or getattr(order, 'update_time', None) or getattr(order, 'create_time', None))
             is_today = when is not None and when >= start_of_day
-            if side in ('buy', 'open_long', 'long') :
+            _units = qty * _mult
+            if side in ('buy', 'open_long', 'long'):
                 book = long_book.setdefault(code, [0.0, 0.0])
-                total_cost = book[0] * book[1] + qty * price + commission
+                total_cost = book[0] * _mult * book[1] + _units * price + commission
                 book[0] += qty
-                book[1] = total_cost / book[0] if book[0] else 0.0
+                book[1] = total_cost / (book[0] * _mult) if book[0] else 0.0
             elif side in ('short', 'open_short'):
                 book = short_book.setdefault(code, [0.0, 0.0])
-                total_entry = book[0] * book[1] + qty * price - commission
+                total_entry = book[0] * _mult * book[1] + _units * price - commission
                 book[0] += qty
-                book[1] = total_entry / book[0] if book[0] else 0.0
+                book[1] = total_entry / (book[0] * _mult) if book[0] else 0.0
             elif side in ('sell', 'close_long', 'close', 'reduce'):
                 book = long_book.get(code, [0.0, 0.0])
                 if qty > book[0] + 1e-9:
@@ -575,7 +723,8 @@ class OrderValidator:
                 else:
                     matched = qty
                 if is_today and matched > 0:
-                    realized += matched * price - matched * book[1] - commission
+                    realized += matched * _mult * price \
+                        - matched * _mult * book[1] - commission
                 book[0] = max(0.0, book[0] - qty)
                 if book[0] == 0:
                     book[1] = 0.0
@@ -588,7 +737,8 @@ class OrderValidator:
                 else:
                     matched = qty
                 if is_today and matched > 0:
-                    realized += matched * book[1] - matched * price - commission
+                    realized += matched * _mult * book[1] \
+                        - matched * _mult * price - commission
                 book[0] = max(0.0, book[0] - qty)
                 if book[0] == 0:
                     book[1] = 0.0
@@ -862,35 +1012,47 @@ class OrderValidator:
             )
 
     def _validate_stock_order(self, order: Order) -> ValidationResult:
-        """验证股票订单"""
+        """验证股票订单:手数按板块,代码先经 symbol identity 归一化
+        (SH688001/688001.SH 科创板,BJ920001/920001.BJ 北交所,
+        前后缀与代码段市场冲突拒绝)。"""
         try:
-            # 股票订单的额外验证
-            # 验证订单数量是否为100的整数倍（A股最小交易单位）
             from core.quant_rules import is_closing_order as _is_closing
             if (order.asset_type == AssetType.STOCK_A
                     and not _is_closing(getattr(order, 'order_type', None))):
-                _code = str(getattr(order, 'stock_code', '') or '')
+                from core.symbol_identity import parse_symbol, a_share_market_code
+                from core.cost_model import lot_for_code
+                _market, _code = parse_symbol(
+                    getattr(order, 'stock_code', '') or '')
+                if _market == 'CONFLICT' or len(_code) != 6 or not _code.isdigit():
+                    return ValidationResult(
+                        passed=False,
+                        message=f"A股代码非法/身份冲突: {order.stock_code!r}",
+                        error_code="INVALID_STOCK_CODE",
+                        details={'stock_code': str(order.stock_code)})
+                if _market in ('SH', 'SZ', 'BJ'):
+                    _am, _ac = a_share_market_code(f"{_code}.{_market}")
+                    if _am != _market or _ac != _code:
+                        return ValidationResult(
+                            passed=False,
+                            message=f"A股代码市场与代码段冲突: {order.stock_code!r}",
+                            error_code="INVALID_STOCK_CODE",
+                            details={'stock_code': str(order.stock_code)})
+                _lot_size, _lot_step = lot_for_code(_code)
                 _qty = order.order_quantity
-                # 科创板单笔>=200股、超过后以1股递增; 北交所>=100股1股递增;
-                # 其余A股100整数倍 (此前一刀切: 688买100放行、201误拒)
-                if _code.startswith(('688', '689')):
-                    _bad = _qty < 200
-                    _msg = f"科创板订单数量 {_qty} 不得低于200股"
-                elif _code.startswith(('4', '8', '920')):
-                    _bad = _qty < 100
-                    _msg = f"北交所订单数量 {_qty} 不得低于100股"
-                else:
-                    _bad = _qty % 100 != 0
-                    _msg = f"A股订单数量 {_qty} 必须是100的整数倍"
-                if _bad:
+                if _qty < _lot_size or (_qty - _lot_size) % _lot_step != 0:
+                    if _lot_size == 200:
+                        _msg = f"科创板订单数量 {_qty} 不得低于200股"
+                    elif _lot_step == 1:
+                        _msg = f"北交所订单数量 {_qty} 不得低于100股"
+                    else:
+                        _msg = f"A股订单数量 {_qty} 必须是100的整数倍"
                     return ValidationResult(
                         passed=False, message=_msg,
                         error_code="INVALID_QUANTITY",
-                        details={'order_quantity': _qty})
-
+                        details={'order_quantity': _qty,
+                                 'lot_size': _lot_size, 'lot_step': _lot_step})
             logger.debug(f"股票订单验证通过: {order.order_id}")
             return ValidationResult(passed=True)
-
         except Exception as e:
             logger.error(f"股票订单验证失败: {e}")
             return ValidationResult(

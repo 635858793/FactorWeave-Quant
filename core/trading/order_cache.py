@@ -58,12 +58,30 @@ class OrderCache:
         _rank = {'pending':0,'submitted':1,'partially_filled':2,'cancel_pending':2}
         def _st(o): return str(getattr(getattr(o,'order_status',None),'value',getattr(o,'order_status',''))).lower()
         es, ns = _st(existing), _st(new)
-        for _f in ('stock_code','account_id','order_quantity','order_price','order_type','strategy_id','user_id','exchange_order_id'):
+        # 身份/合约字段全清单(终态与非终态同理):后到快照不得改写,
+        # 非None→None抹除拒绝;None→有值视为回填放行(如exchange_order_id)
+        _identity = ('order_id','stock_code','account_id','order_quantity',
+                     'order_price','order_type','order_category','strategy_id',
+                     'user_id','exchange_order_id','client_order_id',
+                     'contract_multiplier','margin_ratio','strike_price',
+                     'expiry_date','option_type','stop_price','create_time',
+                     'asset_type')
+        for _f in _identity:
             _ev,_nv=getattr(existing,_f,None),getattr(new,_f,None)
             _ev=getattr(_ev,'value',_ev); _nv=getattr(_nv,'value',_nv)
-            if _ev is not None and _nv is None and _f in ('stock_code','account_id','order_type','strategy_id','user_id','exchange_order_id'):
-                return False  # 身份/交易所单号非None→None抹除拒绝(终态后到快照同理)
+            if _ev is not None and _nv is None:
+                return False  # 身份字段非None→None抹除拒绝(终态后到快照同理)
+            if es in _term and ns == es and _f != 'exchange_order_id' \
+                    and _ev is None and _nv is not None:
+                return False  # 终态身份不得后补改写(交易所单号回填除外)
             if _ev is not None and _nv is not None and str(_ev)!=str(_nv):
+                if _f == 'create_time':
+                    # 重构/DB秒级截断的微小差异不误杀,大改创建时间仍拒绝
+                    try:
+                        if abs((_nv - _ev).total_seconds()) <= 1.0:
+                            continue
+                    except Exception:
+                        pass
                 # pending合法改价:仅当新快照时间严格更新才放行,否则旧价/毒化拒绝
                 if _f == 'order_price' and es == 'pending' and ns == 'pending':
                     _eu0, _nu0 = getattr(existing,'update_time',None), getattr(new,'update_time',None)
@@ -87,7 +105,7 @@ class OrderCache:
                 return False  # metadata交易所单号抹除拒绝
             if _em.get('exchange_order_id') is not None and _nm.get('exchange_order_id') is not None and str(_em['exchange_order_id']) != str(_nm['exchange_order_id']):
                 return False
-            for _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty'):
+            for _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty','reserved_margin_amount','reserved_fee_estimate','margin_held_amount','restricted_proceeds_amount','close_entry_value','close_margin_amount','close_restricted_amount','close_settled_qty'):
                 _ev, _nv = _em.get(_k), _nm.get(_k)
                 import math as _mm
                 if _nv is not None and (isinstance(_nv,bool) or not isinstance(_nv,(int,float)) or not _mm.isfinite(float(_nv)) or float(_nv) < 0):
@@ -106,6 +124,23 @@ class OrderCache:
                         or not isinstance(_v, (int, float))
                         or not _m.isfinite(float(_v)) or float(_v) < 0):
                     return False  # NaN/负价负量毒化订单不进缓存掩盖DB真值
+            # 自检:零量单/限价零价单是毒化账本不入缓存;市价/止损单价可为0不误杀
+            _oq = getattr(_o, 'order_quantity', None)
+            if isinstance(_oq, bool) or not isinstance(_oq, (int, float)) \
+                    or not _m.isfinite(float(_oq)) or float(_oq) <= 0:
+                return False
+            _cat = str(getattr(getattr(_o, 'order_category', None), 'value',
+                               getattr(_o, 'order_category', '')) or '').strip().lower()
+            _op = getattr(_o, 'order_price', None)
+            if _cat in ('limit', 'stop_limit'):
+                if isinstance(_op, bool) or not isinstance(_op, (int, float)) \
+                        or not _m.isfinite(float(_op)) or float(_op) <= 0:
+                    return False
+            elif _cat not in ('market', 'stop'):
+                # 类别未知且无正价:无法证明是市价单,fail-closed
+                if not (isinstance(_op, (int, float)) and not isinstance(_op, bool)
+                        and _m.isfinite(float(_op)) and float(_op) > 0):
+                    return False
         if float(getattr(new,'filled_quantity',0) or 0) < float(getattr(existing,'filled_quantity',0) or 0):
             return False
         for _o in (existing, new):
@@ -115,7 +150,7 @@ class OrderCache:
             _md=getattr(_o,'metadata',None) or {}
             if not isinstance(_md,dict):
                 return False
-            for _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty'):
+            for _k in ('reserved_amount','reserved_released','reserved_settled','sell_settled_qty','reserved_margin_amount','reserved_fee_estimate','margin_held_amount','restricted_proceeds_amount','close_entry_value','close_margin_amount','close_restricted_amount','close_settled_qty'):
                 _v=_md.get(_k)
                 if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)) or float(_v)<0):
                     return False  # 账本字段无条件有限非负,不只终态
@@ -133,6 +168,27 @@ class OrderCache:
             except Exception:
                 return False
         return True
+
+    @staticmethod
+    def _merge_monotonic(existing, stored):
+        """保护键/累计佣金单调合并:后到快照不得抹除对账/落盘待办标记,
+        累计佣金不得随快照回退(同成交量佣金变小是旧快照/毒化,
+        取大保留;终态佣金改写仍由 _accepts 整单拒绝)。"""
+        _em = getattr(existing, 'metadata', None)
+        _sm = getattr(stored, 'metadata', None)
+        if isinstance(_em, dict) and isinstance(_sm, dict):
+            for _k in ('reconciliation_required', 'persist_pending'):
+                if _em.get(_k):
+                    _sm[_k] = True
+        _ef = getattr(existing, 'filled_quantity', None)
+        _sf = getattr(stored, 'filled_quantity', None)
+        _ec = getattr(existing, 'commission', None)
+        _sc = getattr(stored, 'commission', None)
+        if all(isinstance(_v, (int, float)) and not isinstance(_v, bool)
+               for _v in (_ef, _sf, _ec, _sc)) \
+                and float(_sf) >= float(_ef) and float(_sc) < float(_ec):
+            stored.commission = _ec
+        return stored
 
     @staticmethod
     def _st_of(order):
@@ -218,6 +274,8 @@ class OrderCache:
             if _ex is not None and not self._accepts(_ex, _stored):
                 logger.warning(f"订单缓存终态/倒退覆盖拒绝: {order.order_id}")
                 return False
+            if _ex is not None:
+                self._merge_monotonic(_ex, _stored)
             self._cache[_k] = _stored
             self._timestamps.pop(_k, None)  # 移到插入序尾部
             self._timestamps[_k] = datetime.now()
@@ -378,6 +436,7 @@ class OrderCache:
                 if not self._accepts(self._cache[_k], _stored):
                     logger.warning(f"订单缓存更新终态/倒退拒绝: {order.order_id}")
                     return False
+                self._merge_monotonic(self._cache[_k], _stored)
                 self._cache[_k] = _stored
                 self._timestamps.pop(_k, None)
                 self._timestamps[_k] = datetime.now()

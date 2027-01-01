@@ -1990,6 +1990,11 @@ class DataSourcePluginConfigDialog(BaseDialog):
                     start_time = time.time()
 
                     try:
+                        # 共用前置校验:TDX路径同样过SSRF拦截(回环/元数据/敏感端口)
+                        _blocked = _remote_server_blocked_reason(server["host"], server["port"])
+                        if _blocked:
+                            return {**server, "status": "blocked", "response_time": 0,
+                                    "error_msg": f"地址被安全校验拦截: {_blocked}"}
                         if self.plugin_type == "tdx":
                             # TDX服务器使用pytdx进行真实测试
                             result = self._test_tdx_server(server)

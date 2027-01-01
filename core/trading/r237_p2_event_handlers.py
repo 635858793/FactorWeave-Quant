@@ -83,7 +83,10 @@ class R237P2EventHandlers:
     def _handle_account_saved(self, event) -> None:
         """P2-01: account_saved - 账户持久化"""
         try:
-            account_id = self._extract_field(event, "account_id", "")
+            _p = self._payload(event)
+            account_id = (_p or {}).get("account_id", "")
+            if self._event_failed(_p) or not self._valid_id(account_id):
+                self._fail_status("账户保存", _p); return
             logger.info(f"[R237P2] 账户持久化: account_id={account_id}")
             self._push_status("info", f"账户已保存: {account_id}")
         except Exception as e:
@@ -92,16 +95,36 @@ class R237P2EventHandlers:
     def _handle_accounts_saved(self, event) -> None:
         """P2-02: accounts_saved - 账户批量保存"""
         try:
-            total = self._extract_field(event, "total", 0)
-            logger.info(f"[R237P2] 账户批量保存: total={total}")
-            self._push_status("info", f"已保存 {total} 个账户")
+            _p = self._payload(event)
+            _state, _c, _why = self._reconcile_counts(
+                _p, 'total', ('success', 'failed', 'pending', 'unknown'),
+                required=('success',))
+            if _state == 'empty':
+                self._push_status("warning", "账户批量保存为空集:无账户保存")
+                logger.warning(f"[R237P2] 账户批量保存空集: {_p!r}"); return
+            if _state != 'ok':
+                self._push_status("error",
+                    f"账户批量保存未完成/未知({_why}): 成功{_c.get('success')} "
+                    f"失败{_c.get('failed')} 待确认{_c.get('pending')} "
+                    f"未知{_c.get('unknown')}/总{_c.get('total')},请核查")
+                logger.error(f"[R237P2] 账户批量保存未对账: {_why} {_p!r}"); return
+            logger.info(f"[R237P2] 账户批量保存: total={_c['total']}")
+            self._push_status("info", f"已保存 {_c['total']} 个账户")
         except Exception as e:
             logger.error(f"[R237P2] _handle_accounts_saved 失败: {e}", exc_info=True)
 
     def _handle_accounts_refreshed(self, event) -> None:
         """P2-03: accounts_refreshed - 账户列表重载"""
         try:
-            count = self._extract_field(event, "count", 0)
+            _p = self._payload(event)
+            count = (_p or {}).get("count")
+            if not isinstance(_p, dict) or not _p or self._event_failed(_p) \
+                    or not self._valid_count(count):
+                self._push_status("error", "账户列表重载未完成/未知:计数无效,请核查")
+                logger.error(f"[R237P2] 账户列表重载未确认: {_p!r}"); return
+            if count == 0:
+                self._push_status("warning", "账户列表重载为空集:0个账户,请核查")
+                logger.warning("[R237P2] 账户列表重载空集"); return
             logger.info(f"[R237P2] 账户列表重载: count={count}")
             self._push_status("info", f"已重载 {count} 个账户")
         except Exception as e:
@@ -110,9 +133,13 @@ class R237P2EventHandlers:
     def _handle_account_status_changed(self, event) -> None:
         """P2-04: account_status_changed - 账户状态变化"""
         try:
-            account_id = self._extract_field(event, "account_id", "")
-            old_status = self._extract_field(event, "old_status", "")
-            new_status = self._extract_field(event, "new_status", "")
+            _p = self._payload(event)
+            account_id = (_p or {}).get("account_id", "")
+            old_status = (_p or {}).get("old_status", "")
+            new_status = (_p or {}).get("new_status", "")
+            if self._event_failed(_p) or not self._valid_id(account_id) \
+                    or not str(new_status).strip():
+                self._fail_status("账户状态变化", _p); return
             logger.warning(f"[R237P2] 账户状态变化: {account_id} {old_status} → {new_status}")
             self._push_status("warning", f"账户 {account_id} 状态: {old_status} → {new_status}")
         except Exception as e:
@@ -125,7 +152,10 @@ class R237P2EventHandlers:
     def _handle_position_deleted(self, event) -> None:
         """P2-05: position_deleted - 持仓删除"""
         try:
-            position_id = self._extract_field(event, "position_id", "")
+            _p = self._payload(event)
+            position_id = (_p or {}).get("position_id", "")
+            if self._event_failed(_p) or not self._valid_id(position_id):
+                self._fail_status("持仓删除", _p); return
             logger.info(f"[R237P2] 持仓删除: position_id={position_id}")
             self._push_status("warning", f"持仓已删除: {position_id}")
         except Exception as e:
@@ -134,7 +164,10 @@ class R237P2EventHandlers:
     def _handle_position_saved(self, event) -> None:
         """P2-06: position_saved - 持仓持久化"""
         try:
-            position_id = self._extract_field(event, "position_id", "")
+            _p = self._payload(event)
+            position_id = (_p or {}).get("position_id", "")
+            if self._event_failed(_p) or not self._valid_id(position_id):
+                logger.error(f"[R237P2] 持仓保存事件失败/身份无效: {_p!r}"); return
             logger.info(f"[R237P2] 持仓持久化: position_id={position_id}")
             # 不推 UI (持久化是后台操作, 不打扰用户)
         except Exception as e:
@@ -143,7 +176,10 @@ class R237P2EventHandlers:
     def _handle_fund_info_saved(self, event) -> None:
         """P2-07: fund_info_saved - 资金信息保存"""
         try:
-            account_id = self._extract_field(event, "account_id", "")
+            _p = self._payload(event)
+            account_id = (_p or {}).get("account_id", "")
+            if self._event_failed(_p) or not self._valid_id(account_id):
+                logger.error(f"[R237P2] 资金保存事件失败/身份无效: {_p!r}"); return
             logger.info(f"[R237P2] 资金信息保存: account_id={account_id}")
             # 不推 UI (后台操作)
         except Exception as e:
@@ -152,8 +188,12 @@ class R237P2EventHandlers:
     def _handle_cash_frozen(self, event) -> None:
         """P2-08: cash_frozen - 资金冻结"""
         try:
-            account_id = self._extract_field(event, "account_id", "")
-            amount = self._extract_field(event, "amount", 0.0)
+            _p = self._payload(event)
+            account_id = (_p or {}).get("account_id", "")
+            amount = (_p or {}).get("amount")
+            if self._event_failed(_p) or not self._valid_id(account_id) \
+                    or not self._valid_amount(amount):
+                self._fail_status("资金冻结", _p); return
             logger.warning(f"[R237P2] 资金冻结: account_id={account_id} amount={amount}")
             self._push_status("warning", f"资金已冻结: {account_id} 金额 {amount}")
         except Exception as e:
@@ -162,8 +202,12 @@ class R237P2EventHandlers:
     def _handle_cash_unfrozen(self, event) -> None:
         """P2-09: cash_unfrozen - 资金解冻"""
         try:
-            account_id = self._extract_field(event, "account_id", "")
-            amount = self._extract_field(event, "amount", 0.0)
+            _p = self._payload(event)
+            account_id = (_p or {}).get("account_id", "")
+            amount = (_p or {}).get("amount")
+            if self._event_failed(_p) or not self._valid_id(account_id) \
+                    or not self._valid_amount(amount):
+                self._fail_status("资金解冻", _p); return
             logger.info(f"[R237P2] 资金解冻: account_id={account_id} amount={amount}")
             self._push_status("info", f"资金已解冻: {account_id} 金额 {amount}")
         except Exception as e:
@@ -176,39 +220,96 @@ class R237P2EventHandlers:
     def _handle_batch_orders_created(self, event) -> None:
         """P2-10: batch_orders_created - 批量下单"""
         try:
-            logger.info(f"[R237P2] 批量下单事件")
-            self._push_status("info", "批量下单已提交")
+            _p = self._payload(event)
+            _state, _c, _why = self._reconcile_counts(
+                _p, 'total', ('success', 'failed', 'pending', 'unknown'),
+                required=('success', 'failed'))
+            if _state == 'empty':
+                self._push_status("warning", "批量下单为空集:无订单提交")
+                logger.warning(f"[R237P2] 批量下单空集: {_p!r}"); return
+            if _state != 'ok':
+                self._push_status("error",
+                    f"批量下单未完成/未知({_why}): 成功{_c.get('success')} "
+                    f"失败{_c.get('failed')} 待确认{_c.get('pending')} "
+                    f"未知{_c.get('unknown')}/总{_c.get('total')},请核查")
+                logger.error(f"[R237P2] 批量下单未对账: {_why} {_p!r}"); return
+            logger.info(f"[R237P2] 批量下单完成: {_c['success']}/{_c['total']}")
+            self._push_status("info", f"批量下单已完成: 成功{_c['success']}/{_c['total']}")
         except Exception as e:
             logger.error(f"[R237P2] _handle_batch_orders_created 失败: {e}", exc_info=True)
 
     def _handle_batch_orders_cancelled(self, event) -> None:
         """P2-11: batch_orders_cancelled - 批量撤单"""
         try:
-            logger.info(f"[R237P2] 批量撤单事件")
-            self._push_status("warning", "批量撤单已提交")
+            _p = self._payload(event)
+            _count = (_p or {}).get('count')
+            _ids = (_p or {}).get('order_ids')
+            _ids_ok = (isinstance(_ids, (list, tuple))
+                       and all(self._valid_id(_i) for _i in _ids)
+                       and len(set(_ids)) == len(_ids))
+            if not isinstance(_p, dict) or not _p \
+                    or not self._valid_count(_count) or not _ids_ok \
+                    or len(_ids) != _count:
+                self._push_status("error",
+                    "批量撤单未完成/未知:count与order_ids不对账,请核查")
+                logger.error(f"[R237P2] 批量撤单未对账: {_p!r}"); return
+            # 附带 total/failed/pending/unknown 时一并对账
+            if any(_k in _p for _k in ('total', 'failed', 'pending', 'unknown')):
+                _p2 = dict(_p); _p2.setdefault('success', _count)
+                _state, _c, _why = self._reconcile_counts(
+                    _p2, 'total', ('success', 'failed', 'pending', 'unknown'),
+                    required=('success',))
+                if _state != 'ok':
+                    self._push_status("error",
+                        f"批量撤单未完成/未知({_why}): 已撤{_count} "
+                        f"失败{_c.get('failed')} 待确认{_c.get('pending')} "
+                        f"未知{_c.get('unknown')}/总{_c.get('total')},请核查")
+                    logger.error(f"[R237P2] 批量撤单未对账: {_why} {_p!r}"); return
+            elif self._event_failed(_p):
+                self._push_status("error", "批量撤单未完成/未知:失败标记,请核查")
+                logger.error(f"[R237P2] 批量撤单失败标记: {_p!r}"); return
+            if _count == 0:
+                self._push_status("warning", "批量撤单为空集:无订单撤销")
+                logger.warning("[R237P2] 批量撤单空集"); return
+            logger.info(f"[R237P2] 批量撤单完成: {_count}")
+            self._push_status("warning", f"批量撤单已完成: {_count}单")
         except Exception as e:
             logger.error(f"[R237P2] _handle_batch_orders_cancelled 失败: {e}", exc_info=True)
 
     def _handle_all_active_orders_cancelled(self, event) -> None:
         """P2-12: all_active_orders_cancelled - 紧急平仓"""
         try:
-            logger.error(f"[R237P2] 紧急平仓: 所有活跃订单已撤单")
-            self._push_status("error", "紧急平仓: 所有活跃订单已撤单")
+            _p = self._payload(event)
+            _state, _c, _why = self._reconcile_counts(
+                _p, 'total', ('cancelled', 'failed', 'pending', 'unknown'),
+                required=('cancelled',))
+            if _state == 'empty':
+                self._push_status("warning",
+                    "紧急撤单:无活跃订单(空集,未撤任何订单)")
+                logger.warning("[R237P2] 紧急撤单空集:无活跃订单"); return
+            if _state != 'ok':
+                self._push_status("error",
+                    f"紧急撤单未全部确认/未知({_why}): 已撤{_c.get('cancelled')} "
+                    f"失败{_c.get('failed')} 待确认{_c.get('pending')} "
+                    f"未知{_c.get('unknown')}/总{_c.get('total')},请立即核查")
+                logger.error(f"[R237P2] 紧急撤单未全确认: {_why} {_p!r}"); return
+            logger.error(f"[R237P2] 紧急平仓: 所有活跃订单已撤单 {_c['cancelled']}/{_c['total']}")
+            self._push_status("error",
+                f"紧急平仓: 所有活跃订单已撤单({_c['cancelled']}/{_c['total']})")
         except Exception as e:
             logger.error(f"[R237P2] _handle_all_active_orders_cancelled 失败: {e}", exc_info=True)
 
     def _handle_order_alert(self, event) -> None:
         """P2-13: order_alert - 订单告警"""
         try:
-            # 告警事件可能是 dict 或 dataclass (alert.to_dict() 的结果)
-            if isinstance(event, dict):
-                alert_type = event.get("alert_type", "")
-                message = event.get("message", "")
-                level = event.get("level", "warning")
-            else:
-                alert_type = getattr(event, "alert_type", "")
-                message = getattr(event, "message", "")
-                level = getattr(event, "level", "warning")
+            _p = self._payload(event) or {}
+            alert_type = _p.get("alert_type", "")
+            message = _p.get("message", "")
+            level = str(_p.get("level", "warning")).strip().lower()
+            if level not in ('info', 'warning', 'error', 'critical'):
+                level = 'warning'
+            if _p.get('_identity_conflict') or not str(message).strip():
+                self._fail_status("订单告警", _p); return
             logger.warning(f"[R237P2] 订单告警: type={alert_type} message={message}")
             self._push_status(level, f"订单告警: {message}")
         except Exception as e:
@@ -221,7 +322,10 @@ class R237P2EventHandlers:
     def _handle_order_saved(self, event) -> None:
         """P2-14: order_saved - 订单持久化"""
         try:
-            order_id = self._extract_field(event, "order_id", "")
+            _p = self._payload(event)
+            order_id = (_p or {}).get("order_id", "")
+            if self._event_failed(_p) or not self._valid_id(order_id):
+                logger.error(f"[R237P2] 订单保存事件失败/身份无效: {_p!r}"); return
             logger.info(f"[R237P2] 订单持久化: order_id={order_id}")
             # 不推 UI (后台操作)
         except Exception as e:
@@ -230,6 +334,149 @@ class R237P2EventHandlers:
     # ==========================================================================
     # 辅助方法
     # ==========================================================================
+
+    # ---- 校验辅助:失败事件不得推成功措辞 ----
+    def _payload(self, event):
+        """合并 dict/.data/属性三源;同字段多源冲突标 _identity_conflict,
+        不静默取 data。返回 dict 或 None(事件形态无效)。"""
+        if event is None:
+            return None
+        sources = []
+        if isinstance(event, dict):
+            sources.append(event)
+        else:
+            _data = getattr(event, 'data', None)
+            if isinstance(_data, dict):
+                sources.append(_data)
+            _attrs = {k: getattr(event, k) for k in
+                      ('account_id', 'position_id', 'order_id', 'total',
+                       'count', 'success', 'failed', 'cancelled', 'amount',
+                       'error', 'errors', 'status', 'ok', 'degraded',
+                       'partial', 'old_status', 'new_status', 'level',
+                       'message', 'alert_type', 'available_balance',
+                       'frozen_balance', 'order_ids', 'pending', 'unknown')
+                      if hasattr(event, k)}
+            if _attrs:
+                sources.append(_attrs)
+            if not sources:
+                return None
+        merged = {}
+        for src in sources:
+            for k, v in src.items():
+                if k in merged and merged[k] != v:
+                    merged['_identity_conflict'] = k
+                elif k not in merged:
+                    merged[k] = v
+        return merged
+
+    def _reconcile_counts(self, payload, total_key, part_keys, required=()):
+        """批量计数对账:空载荷/非整数计数/缺必填计数=未知;
+        success+failed+pending+unknown!=total、pending/unknown>0、
+        failed>0、失败标记=未完成;total=0=空集。返回(state,counts,why),
+        state∈ok/empty/incomplete/unknown,仅 ok 可推成功措辞。"""
+        _counts = {total_key: None}
+        for _k in part_keys:
+            _counts[_k] = None
+        if not isinstance(payload, dict) or not payload:
+            return 'unknown', _counts, '空载荷'
+        if payload.get('_identity_conflict'):
+            return 'unknown', _counts, '身份冲突'
+        _aliases = {'total': ('total', 'total_count'),
+                    'success': ('success', 'success_count'),
+                    'failed': ('failed', 'failed_count'),
+                    'pending': ('pending', 'pending_count'),
+                    'unknown': ('unknown', 'unknown_count'),
+                    'cancelled': ('cancelled', 'cancelled_count')}
+        for _k in (total_key,) + tuple(part_keys):
+            _vals = [payload[_a] for _a in _aliases.get(_k, (_k,))
+                     if _a in payload and payload[_a] is not None]
+            if not _vals:
+                if _k == total_key or _k in required:
+                    return 'unknown', _counts, f'缺计数{_k}'
+                _counts[_k] = 0
+                continue
+            if any(not self._valid_count(_v) for _v in _vals):
+                return 'unknown', _counts, f'非整数计数{_k}={_vals!r}'
+            if len(set(_vals)) > 1:
+                return 'unknown', _counts, f'计数别名冲突{_k}={_vals!r}'
+            _counts[_k] = _vals[0]
+        _total = _counts[total_key]
+        _parts_sum = sum(_counts[_k] for _k in part_keys)
+        if _parts_sum != _total:
+            return 'incomplete', _counts, '计数不对账'
+        if _counts.get('pending', 0) > 0 or _counts.get('unknown', 0) > 0:
+            return 'incomplete', _counts, '待确认'
+        if _counts.get('failed', 0) > 0:
+            return 'incomplete', _counts, '部分失败'
+        if self._event_failed(payload):
+            return 'incomplete', _counts, '失败标记'
+        if _total == 0:
+            return 'empty', _counts, '空集'
+        return 'ok', _counts, ''
+
+    @staticmethod
+    def _event_failed(payload) -> bool:
+        """成功标记互核:身份冲突/error/degraded/partial/status失败/
+        success|ok 为假或计数语境 success<total、failed>0 均失败。"""
+        if not isinstance(payload, dict) or payload.get('_identity_conflict'):
+            return True
+        from core.bool_parsing import _negative_marker_bad as _nmb, strict_bool as _sb
+        for _k in ('error', 'errors', 'error_code', 'failed_reason'):
+            if _k in payload and _nmb(payload.get(_k)):
+                return True
+        for _k in ('degraded', 'partial', 'stale'):
+            if _k in payload and payload.get(_k) is not None \
+                    and _nmb(payload.get(_k)):
+                return True
+        _status = payload.get('status')
+        if _status is not None:
+            _sv = str(getattr(_status, 'value', _status)).strip().lower()
+            if _sv not in ('ok', 'success', 'succeeded', 'done', 'completed',
+                           'active', 'saved', 'deleted', 'cancelled',
+                           'created', 'updated', 'refreshed', 'frozen',
+                           'unfrozen', 'submitted'):
+                return True
+        for _k in ('success', 'ok'):
+            if _k in payload:
+                _v = payload[_k]
+                if isinstance(_v, bool):
+                    if not _v:
+                        return True
+                elif isinstance(_v, int):
+                    # 计数语境:success 计数须与 total 勾稽
+                    _total = payload.get('total')
+                    if _v < 0 or (isinstance(_total, int)
+                                  and not isinstance(_total, bool)
+                                  and _v < _total):
+                        return True
+                elif not _sb(_v):
+                    return True
+        _failed = payload.get('failed')
+        if isinstance(_failed, int) and not isinstance(_failed, bool) \
+                and _failed > 0:
+            return True
+        if _failed is True:
+            return True
+        return False
+
+    @staticmethod
+    def _valid_id(v) -> bool:
+        return isinstance(v, str) and bool(v.strip()) \
+            and not any(c.isspace() for c in v.strip())
+
+    @staticmethod
+    def _valid_count(v) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    @staticmethod
+    def _valid_amount(v) -> bool:
+        import math as _m
+        return not isinstance(v, bool) and isinstance(v, (int, float)) \
+            and _m.isfinite(v) and v >= 0
+
+    def _fail_status(self, what, payload):
+        logger.error(f"[R237P2] {what}事件失败/身份冲突,不推成功措辞: {payload!r}")
+        self._push_status("error", f"{what}失败或未确认,请核查")
 
     def _extract_field(self, event, field_name: str, default=None):
         """
@@ -284,8 +531,8 @@ class R237P2EventHandlers:
                 logger.warning(f"[R237P2] handler 不存在: {handler_name}")
                 continue
             try:
-                if event_bus.subscribe(event_name, handler) is False:
-                    raise RuntimeError('subscribe返False')
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(event_bus.subscribe(event_name, handler), none_ok=True):
+                    raise RuntimeError('subscribe回执失败')
                 self._subscribed.append((event_name,handler)); success_count += 1
             except Exception as e:
                 logger.error(f"[R237P2] 订阅 {event_name} 失败: {e}", exc_info=True)
@@ -301,7 +548,7 @@ class R237P2EventHandlers:
         for _name,_h in list(getattr(self,'_subscribed',[])):
             try:
                 if _bus is None: raise RuntimeError('event_bus缺失')
-                if _bus.unsubscribe(_name,_h) is False: raise RuntimeError('unsubscribe返False')
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_bus.unsubscribe(_name,_h), none_ok=True): raise RuntimeError('unsubscribe回执失败')
                 self._subscribed.remove((_name,_h))
             except Exception as e: _errors.append(f"{_name}:{e}")
         if _errors:
@@ -322,5 +569,10 @@ def register_r237_p2_handlers(event_bus: EventBus, main_window_coordinator: Any 
         R237P2EventHandlers 实例
     """
     handler = R237P2EventHandlers(main_window_coordinator=main_window_coordinator)
-    handler.subscribe_all(event_bus)
+    _count = handler.subscribe_all(event_bus)
+    if _count < len(_SUBSCRIPTION_REGISTRY):
+        # 订阅不全显式失败:回滚已订阅,不返半覆盖 handler 冒充全覆盖
+        handler.dispose()
+        raise RuntimeError(
+            f'R237P2订阅不全 {_count}/{len(_SUBSCRIPTION_REGISTRY)},拒绝交付handler')
     return handler

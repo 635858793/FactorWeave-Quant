@@ -29,6 +29,24 @@ from .base_dialog import BaseDialog
 from core.utils.user_error import show_user_error
 
 
+def _valid_metric(v, lo=None, hi=None):
+    """loss/metrics须非bool有限数值(可选范围);无效显--不显满分/不崩。"""
+    import math as _math, numbers as _numbers
+    if isinstance(v, bool) or not isinstance(v, _numbers.Real):
+        return None
+    try:
+        _f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not _math.isfinite(_f):
+        return None
+    if lo is not None and _f < lo:
+        return None
+    if hi is not None and _f > hi:
+        return None
+    return _f
+
+
 class ModelTrainingDialog(BaseDialog):
     """模型训练管理对话框"""
 
@@ -316,8 +334,10 @@ class ModelTrainingDialog(BaseDialog):
                         pass
                 self.tasks_table.setItem(row, 6, QTableWidgetItem(started_at))
                 # 验证Loss
-                metadata = task.get('training_metadata', {})
-                latest_val_loss = metadata.get('latest_val_loss')
+                metadata = task.get('training_metadata') or {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                latest_val_loss = _valid_metric(metadata.get('latest_val_loss'), lo=0.0)
                 val_text = f"{latest_val_loss:.4f}" if latest_val_loss is not None else "--"
                 self.tasks_table.setItem(row, 7, QTableWidgetItem(val_text))
 
@@ -372,19 +392,25 @@ class ModelTrainingDialog(BaseDialog):
                 # 训练任务
                 self.versions_table.setItem(row, 2, QTableWidgetItem(version.get('training_task_id', '')))
                 # 性能指标
-                metrics = version.get('performance_metrics', {})
-                metrics_str = "N/A"
+                metrics = version.get('performance_metrics') or {}
+                if not isinstance(metrics, dict):
+                    metrics = {}
+                metrics_str = "--"
                 if metrics:
                     metrics_parts = []
+                    _acc = _valid_metric(metrics.get('accuracy'), lo=0.0, hi=1.0)
                     if 'accuracy' in metrics:
-                        metrics_parts.append(f"准确率: {metrics['accuracy']:.2%}")
+                        metrics_parts.append(
+                            f"准确率: {_acc:.2%}" if _acc is not None else "准确率: --")
+                    _mse = _valid_metric(metrics.get('mse'), lo=0.0)
                     if 'mse' in metrics:
-                        metrics_parts.append(f"MSE: {metrics['mse']:.4f}")
-                    metrics_str = " | ".join(metrics_parts) if metrics_parts else "N/A"
+                        metrics_parts.append(
+                            f"MSE: {_mse:.4f}" if _mse is not None else "MSE: --")
+                    metrics_str = " | ".join(metrics_parts) if metrics_parts else "--"
                 self.versions_table.setItem(row, 3, QTableWidgetItem(metrics_str))
-                cost_text = "N/A"
+                cost_text = "--"
                 if metrics:
-                    net_return = metrics.get('net_return')
+                    net_return = _valid_metric(metrics.get('net_return'))
                     if net_return is not None:
                         cost_text = f"{net_return:.4%}"
                 self.versions_table.setItem(row, 4, QTableWidgetItem(cost_text))
@@ -441,10 +467,11 @@ class ModelTrainingDialog(BaseDialog):
             self.governance_table.setRowCount(len(grouped))
             for row, (model_type, version_list) in enumerate(grouped.items()):
                 current_version = next((v for v in version_list if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(v.get('is_current'), default=False)), None)
-                best_version = max(
-                    version_list,
-                    key=lambda v: v.get('performance_metrics', {}).get('net_return', float('-inf'))
-                )
+                def _nr_key(v):
+                    _m = v.get('performance_metrics') or {}
+                    _nr = _valid_metric(_m.get('net_return')) if isinstance(_m, dict) else None
+                    return _nr if _nr is not None else float('-inf')
+                best_version = max(version_list, key=_nr_key)
 
                 self.governance_table.setItem(row, 0, QTableWidgetItem(model_type))
                 current_text = current_version.get('version_number') if current_version else "--"
@@ -453,8 +480,12 @@ class ModelTrainingDialog(BaseDialog):
                 best_text = best_version.get('version_number') if best_version else "--"
                 self.governance_table.setItem(row, 2, QTableWidgetItem(best_text))
 
-                net_return = best_version.get('performance_metrics', {}).get('net_return')
-                sharpe = best_version.get('performance_metrics', {}).get('walk_forward', {}).get('sharpe')
+                _bm = best_version.get('performance_metrics') or {}
+                if not isinstance(_bm, dict):
+                    _bm = {}
+                net_return = _valid_metric(_bm.get('net_return'))
+                _wf = _bm.get('walk_forward') or {}
+                sharpe = _valid_metric(_wf.get('sharpe')) if isinstance(_wf, dict) else None
                 self.governance_table.setItem(row, 3, QTableWidgetItem(
                     f"{net_return:.4%}" if net_return is not None else "--"))
                 self.governance_table.setItem(row, 4, QTableWidgetItem(
@@ -1278,13 +1309,19 @@ class ValidationCurveDialog(QDialog):
     def _setup_ui(self):
         layout = QVBoxLayout(self)
         history = self.metadata.get('val_history', [])
+        if not isinstance(history, list):
+            history = []
+        history = [e for e in history if isinstance(e, dict)]
 
         if history:
             figure = Figure(figsize=(5, 3))
             canvas = FigureCanvas(figure)
             ax = figure.add_subplot(111)
-            epochs = [entry.get('epoch') for entry in history]
-            losses = [entry.get('loss') for entry in history]
+            _pts = [(_valid_metric(e.get('epoch')), _valid_metric(e.get('loss'), lo=0.0))
+                    for e in history]
+            _pts = [(_e, _l) for _e, _l in _pts if _e is not None and _l is not None]
+            epochs = [_e for _e, _ in _pts]
+            losses = [_l for _, _l in _pts]
             ax.plot(epochs, losses, marker='o', color='#1e88e5', linewidth=0.8, markersize=3)
             ax.set_title("验证集Loss")
             ax.set_xlabel("Epoch", fontsize=8)
@@ -1296,8 +1333,9 @@ class ValidationCurveDialog(QDialog):
             history_text = QTextEdit()
             history_text.setReadOnly(True)
             lines = [
-                f"Epoch {entry.get('epoch')}: Loss={entry['loss']:.5f}" if isinstance(entry.get('loss'), (int, float))
-                else f"Epoch {entry.get('epoch')}: Loss=未评估"
+                (f"Epoch {entry.get('epoch')}: Loss={_valid_metric(entry.get('loss'), lo=0.0):.5f}"
+                 if _valid_metric(entry.get('loss'), lo=0.0) is not None
+                 else f"Epoch {entry.get('epoch')}: Loss=--")
                 for entry in history
             ]
             history_text.setPlainText("\n".join(lines))

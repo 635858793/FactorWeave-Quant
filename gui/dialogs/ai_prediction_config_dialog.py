@@ -38,6 +38,7 @@ class AIPredictionConfigDialog(BaseDialog):
     """AI预测配置对话框"""
     
     config_saved = pyqtSignal(object)  # 配置保存信号
+    config_changed = pyqtSignal(str, object)  # 配置段变更信号
 
     def __init__(self, parent=None, config: AIPredictionConfig = None):
         """
@@ -58,10 +59,11 @@ class AIPredictionConfigDialog(BaseDialog):
         self.config = config or AIPredictionConfig()
         self.ai_service = AIPredictionService()
         self.selected_models = []
-        
-        self._setup_ui()
-        self._load_config()
-        self._connect_signals()
+        self.current_configs = {}
+        self.config_manager = None
+        self.init_config_manager()
+        self.setup_ui()
+        self.load_current_configs()
 
     def init_config_manager(self):
         """初始化配置管理器"""
@@ -616,8 +618,11 @@ class AIPredictionConfigDialog(BaseDialog):
             # 保存每个配置段
             _applied = []
             try:
+                from core.bool_parsing import receipt_ok as _rok
                 for key, value in configs.items():
-                    if self.config_manager.update_config(key, value, "UI用户") is False:
+                    # void管理器成功返None;False/'false'/error dict/生成器均不算成功
+                    if not _rok(self.config_manager.update_config(key, value, "UI用户"),
+                                none_ok=True):
                         raise RuntimeError(f"配置段保存被拒: {key}")
                     _applied.append(key)
             except Exception:
@@ -650,7 +655,10 @@ class AIPredictionConfigDialog(BaseDialog):
 
         if reply == QMessageBox.Yes:
             try:
-                self.config_manager.reset_to_defaults("UI重置")
+                from core.bool_parsing import receipt_ok as _rok
+                if not _rok(self.config_manager.reset_to_defaults("UI重置"),
+                            none_ok=True):
+                    raise RuntimeError("重置回执非成功")
                 self.load_current_configs()
                 self.status_label.setText("已重置为默认配置")
                 QMessageBox.information(self, "成功", "配置已重置为默认值，原配置已备份！")
@@ -673,7 +681,13 @@ class AIPredictionConfigDialog(BaseDialog):
 
         if file_path:
             try:
-                self.config_manager.export_config(file_path)
+                from core.bool_parsing import receipt_ok as _rok
+                import os as _os
+                if not _rok(self.config_manager.export_config(file_path),
+                            none_ok=True):
+                    raise RuntimeError("导出回执非成功")
+                if not _os.path.isfile(file_path) or _os.path.getsize(file_path) <= 0:
+                    raise RuntimeError("导出文件不存在或为空")
                 self.status_label.setText(f" 配置已导出到: {file_path}")
                 QMessageBox.information(self, "成功", f"配置已成功导出到:\n{file_path}")
 
@@ -702,7 +716,10 @@ class AIPredictionConfigDialog(BaseDialog):
 
             if reply == QMessageBox.Yes:
                 try:
-                    self.config_manager.import_config(file_path, "UI导入")
+                    from core.bool_parsing import receipt_ok as _rok
+                    if not _rok(self.config_manager.import_config(file_path, "UI导入"),
+                                none_ok=True):
+                        raise RuntimeError("导入回执非成功")
                     self.load_current_configs()
                     self.status_label.setText(f" 配置已从 {file_path} 导入")
                     QMessageBox.information(self, "成功", "配置导入成功！")
