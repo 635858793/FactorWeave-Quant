@@ -184,7 +184,7 @@ class VectorizedBacktestEngine:
             warnings.warn("回测数据无is_st列: 按非ST涨跌停假设, "
                           "ST标的涨跌停判定不可用",
                           UserWarning, stacklevel=2)
-        codes = data[_code_col].values if _code_col else [code or '600000']*n
+        codes = data[_code_col].values if _code_col else [code]*n
         sts = data['is_st'].values if 'is_st' in data.columns else [False]*n
         prevs = (data['prev_close'].values if 'prev_close' in data.columns
                  else data['pre_close'].values if 'pre_close' in data.columns else None)
@@ -204,13 +204,18 @@ class VectorizedBacktestEngine:
             if isinstance(_code, float) and _code == _code:
                 _code = str(int(_code)).zfill(6)
             if _code is None or str(_code).strip() in ('', 'nan', 'None'):
-                _code = code or '600000'
+                _code = code
+            if not _code:
+                continue  # 身份缺失bar fail-closed不交易,不编造600000
             _is_st = parse_is_st(sts[i])
             _code6 = str(_code).split('.')[0]
             t = tradeability(_code6, float(prices[i]), prev,
                              None if vols[i] is None else float(vols[i]), stats[i], _is_st)
             can_buy[i], can_sell[i] = t.can_buy, t.can_sell
-            _up, _down = limit_prices(prev, _code6, _is_st) if prev is not None else (None, None)
+            try:
+                _up, _down = limit_prices(prev, _code6, _is_st) if prev is not None else (None, None)
+            except ValueError:
+                _up, _down = None, None  # 未知代码/坏prev:涨跌停未知,不冒充无限制成交
             if _up is not None:
                 limit_up[i] = _up
             if _down is not None:
@@ -218,28 +223,30 @@ class VectorizedBacktestEngine:
         return can_buy, can_sell, limit_up, limit_down
 
     @staticmethod
-    def _validate_single_symbol(data):
-        """单标的状态机入口门:多标的panel/日期倒序拒绝,防跨股串号拼序列。"""
-        for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
-            if _c in data.columns and data[_c].nunique(dropna=True) > 1:
-                raise ValueError('向量化单标的引擎不接受多标的panel,请用panel_engine')
-        _dates = None
+    def _validate_single_symbol(data, code=None):
+        """单标的状态机入口门:全身份列互核(保留市场后缀)/全日期列单调,防串号拼序列。"""
+        from core.symbol_identity import validate_identity_columns
+        validate_identity_columns(data, expected=code)
+        _any_date = False
         for _c in ('date', 'trade_date', 'datetime'):
             if _c in data.columns:
+                _any_date = True
                 _s = data[_c]
                 if pd.api.types.is_numeric_dtype(_s):
                     if len(_s.dropna()) and _s.dropna().between(19000101, 21001231).all():
                         _dates = pd.to_datetime(_s.astype('Int64').astype(str), format='%Y%m%d', errors='coerce')
+                    else:
+                        raise ValueError(f'日期列{_c}数值口径非法')
                 else:
                     _dates = pd.to_datetime(_s, errors='coerce')
-                break
-        if _dates is None and isinstance(data.index, pd.DatetimeIndex):
-            _dates = pd.Series(data.index)
-        if _dates is not None and len(_dates):
-            if _dates.isna().any():
-                raise ValueError('日期列含不可解析值')
-            if not _dates.is_monotonic_increasing:
-                raise ValueError('日期倒序,拒绝回测(防跨段拼接)')
+                if len(_dates):
+                    if _dates.isna().any():
+                        raise ValueError(f'日期列{_c}含不可解析值')
+                    if not _dates.is_monotonic_increasing or _dates.duplicated().any():
+                        raise ValueError(f'日期列{_c}倒序/重复,拒绝回测(防跨段拼接)')
+        if not _any_date and isinstance(data.index, pd.DatetimeIndex) and len(data.index):
+            if not data.index.is_monotonic_increasing or data.index.duplicated().any():
+                raise ValueError('日期索引倒序/重复,拒绝回测')
 
     @staticmethod
     def _bar_dates(data):
@@ -524,7 +531,7 @@ class VectorizedBacktestEngine:
         max_holding_periods: Optional[int] = None,
         min_commission: float = None, stamp_tax_pct: float = None,
         transfer_fee_pct: float = None, allow_short: bool = None,
-        lot_size: int = None, cost_model=None
+        lot_size: int = None, cost_model=None, code=None
     ) -> pd.DataFrame:
         """
         运行支持止损/止盈/持有期的向量化回测
@@ -545,7 +552,9 @@ class VectorizedBacktestEngine:
             pd.DataFrame: 回测结果
         """
         try:
-            self._validate_single_symbol(data)
+            self._validate_single_symbol(data, code)
+            if str(data[price_col].dtype)=='bool' or str(data[signal_col].dtype)=='bool':
+                raise ValueError("价格/信号列bool拒绝")
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
             if len(prices) == 0:
@@ -655,7 +664,15 @@ class VectorizedBacktestEngine:
         """
         try:
             # 提取数据为NumPy数组，确保数据类型正确
-            self._validate_single_symbol(data)
+            self._validate_single_symbol(data, code if 'code' in locals() else None)
+            def _has_bool(_col):
+                if _col.dtype == bool:
+                    return True
+                if _col.dtype == object:
+                    return bool(_col.map(lambda v: isinstance(v, bool)).any())
+                return False
+            if _has_bool(data[price_col]) or _has_bool(data[signal_col]):
+                raise ValueError('bool价格/信号拒绝')
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
             if len(prices) == 0:
@@ -726,6 +743,36 @@ class VectorizedBacktestEngine:
         except Exception as e:
             self.logger.error(f"向量化回测失败: {e}")
             raise
+
+def _validate_strategy_output(orig, out, stock_code=None):
+    """策略输出不得改写价格/身份列或贴错标的标签"""
+    if out is None or len(out) != len(orig):
+        raise ValueError('strategy output row count changed')
+    if not orig.index.equals(out.index):
+        raise ValueError('strategy output index changed (时间错位拒绝)')
+    for _c in ('open','high','low','close','volume','date','datetime','symbol','code','stock_code','ts_code'):
+        if _c in orig.columns:
+            if _c not in out.columns:
+                raise ValueError(f'strategy dropped column {_c}')
+            _a = orig[_c].reset_index(drop=True); _b = out[_c].reset_index(drop=True)
+            if _c in ('open','high','low','close','volume'):
+                import numpy as _np
+                _an = pd.to_numeric(_a, errors='coerce'); _bn = pd.to_numeric(_b, errors='coerce')
+                if not ((_an.isna() & _bn.isna()) | (_an == _bn)).all():
+                    raise ValueError(f'strategy rewrote price column {_c}')
+            elif not (_a.astype(str).values == _b.astype(str).values).all():
+                raise ValueError(f'strategy rewrote identity column {_c}')
+    if stock_code:
+        for _c in ('symbol','code','stock_code','ts_code'):
+            if _c in orig.columns:
+                _vals = {str(v).strip().upper() for v in orig[_c].dropna().unique() if str(v).strip()}
+                _key = str(stock_code).strip().upper()
+                if _vals and _key.split('.')[0] not in {v.split('.')[0] for v in _vals}:
+                    raise ValueError(f'data identity {_vals} != task key {stock_code}')
+                if _vals and '.' in _key and {v.split('.',1)[1] for v in _vals if '.' in v} and _key.split('.',1)[1] not in {v.split('.',1)[1] for v in _vals if '.' in v}:
+                    raise ValueError(f'data exchange identity {_vals} != task key {stock_code}')
+                break
+    return out
 
 class ParallelBacktestEngine:
     """
@@ -844,7 +891,8 @@ class ParallelBacktestEngine:
 
         try:
             # 应用策略生成信号
-            data_with_signals = strategy_func(data.copy(), **params)
+            data_with_signals = _validate_strategy_output(
+                data, strategy_func(data.copy(), **params), stock_code)
 
             # 运行向量化回测
             result = self.vectorized_engine.run_vectorized_backtest(
@@ -1147,7 +1195,8 @@ class MemoryOptimizedBacktestEngine:
                     warm_start = max(0, i - warmup)
                     warm_data = global_data_manager.get_data_copy(
                         data.iloc[warm_start:chunk_end], copy_strategy='smart')
-                    warm_signals = strategy_func(warm_data, **kwargs)
+                    warm_signals = _validate_strategy_output(
+                        warm_data, strategy_func(warm_data, **kwargs))
                     # align by index, not position: strategy may drop warmup rows
                     if warm_signals.index.has_duplicates or data.index.has_duplicates:
                         # 重复索引 loc[intersection] 扩张行数静默重复计入(迭代109)
@@ -1410,8 +1459,12 @@ class ProfessionalBacktestOptimizer:
 
             # 提取性能指标
             performance_metrics = []
-            _skipped_empty = _skipped_nonfinite = 0
+            _skipped_empty = _skipped_nonfinite = _skipped_failed = 0
             for key, result_data in results.items():
+                _st = result_data.get('status') if isinstance(result_data, dict) else None
+                if _st is not None and str(_st).lower() not in ('completed','success','succeeded'):
+                    _skipped_failed += 1
+                    continue
                 result = result_data.get('result')
                 if result is None or 'returns' not in getattr(result, 'columns', []):
                     _skipped_empty += 1
@@ -1444,8 +1497,9 @@ class ProfessionalBacktestOptimizer:
             return {
                 # 任一跳过即partial/degraded,幸存者偏差不冒充完整
                 'degraded': (not performance_metrics or _skipped_empty > 0
-                             or _skipped_nonfinite > 0),
-                'partial': _skipped_empty > 0 or _skipped_nonfinite > 0,
+                             or _skipped_nonfinite > 0 or _skipped_failed > 0),
+                'partial': _skipped_empty > 0 or _skipped_nonfinite > 0 or _skipped_failed > 0,
+                'skipped_failed': _skipped_failed,
                 'best_performance': performance_metrics[0] if performance_metrics else None,
                 'worst_performance': performance_metrics[-1] if performance_metrics else None,
                 'avg_sharpe': float(np.mean([m['sharpe_ratio'] for m in performance_metrics])) if performance_metrics else None,

@@ -86,6 +86,7 @@ class AutoJIT:
                     _n += 1
                 logger.warning(f"AutoJIT名称冲突,已消歧注册为: {name}")
             self._jit_functions[name] = {
+                '_token': object(),
                 'original': original_func,
                 'jit': jit_func,
                 'description': description,
@@ -151,6 +152,15 @@ class AutoJIT:
             is_jit: 是否使用JIT版本
             execution_time: 执行时间
         """
+        import math as _m
+        if isinstance(execution_time, bool) or not isinstance(execution_time, (int, float)) \
+                or not _m.isfinite(execution_time) or execution_time < 0:
+            return
+        from core.bool_parsing import strict_bool as _sb
+        try:
+            is_jit = _sb(is_jit)
+        except Exception:
+            return
         with self._lock:
             if name not in self._performance_stats:
                 return
@@ -220,7 +230,13 @@ def auto_jit(
     Returns:
         装饰后的函数
     """
+    from core.bool_parsing import strict_bool as _sbj, is_valid_bool_value as _ivj
+    for _bn,_bv in (('cache',cache),('fastmath',fastmath),('parallel',parallel)):
+        if not _ivj(_bv): raise ValueError(f'auto_jit {_bn}须bool拒绝字符串真值: {_bv!r}')
+    cache, fastmath, parallel = _sbj(cache), _sbj(fastmath), _sbj(parallel)
     def decorator(func: Callable) -> Callable:
+        import inspect as _ins
+        if _ins.iscoroutinefunction(func): raise TypeError('auto_jit不支持async函数')
         # 获取函数名称
         func_name = name if name is not None else f"{func.__module__}.{func.__qualname__}"
         
@@ -242,14 +258,22 @@ def auto_jit(
             category=category
         )
         
+        _reg_token = None
+        with auto_jit_instance._lock:
+            _entry = auto_jit_instance._jit_functions.get(func_name)
+            _reg_token = _entry.get('_token') if _entry else None
+
         # 创建包装函数
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            # 获取函数（自动选择JIT或原始版本）
+            # 注销后同名重注册不得劫持旧wrapper执行新函数体
+            with auto_jit_instance._lock:
+                _cur = auto_jit_instance._jit_functions.get(func_name)
+                if _cur is None or _cur.get('_token') is not _reg_token:
+                    raise RuntimeError(f'JIT函数已注销/被替换,拒绝执行: {func_name}')
             selected_func = auto_jit_instance.get_function(func_name)
-            
             if selected_func is None:
-                selected_func = func
+                raise RuntimeError(f'JIT函数已注销,拒绝执行: {func_name}')
             
             # 执行函数并记录性能
             start_time = time.time()
@@ -367,7 +391,7 @@ def discover_and_register(module_name: str, pattern: str = "calculate_") -> List
         for name, obj in inspect.getmembers(module, inspect.isfunction):
             if getattr(obj,'__module__',None)!=module_name: continue
             # 检查函数名是否匹配模式
-            if pattern in name.lower():
+            if str(pattern).lower() in name.lower():
                 # 检查函数是否已经有auto_jit装饰器
                 if hasattr(obj, '_auto_jit_info'):
                     logger.info(f"函数 {name} 已有auto_jit装饰器，跳过")

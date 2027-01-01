@@ -61,6 +61,10 @@ class TechnicalAnalyzer:
             ma_long = data['close'].rolling(200).mean()
 
             current_price = data['close'].iloc[-1]
+            _mas=[ma_short.iloc[-1],ma_medium.iloc[-1],ma_long.iloc[-1]]
+            if not np.isfinite([current_price]+_mas).all():
+                return {'trend_direction':'UNKNOWN','trend_strength':None,
+                        'ma_alignment':{'ma20':None,'ma50':None,'ma200':None}}
 
             # 趋势方向判断
             if current_price > ma_short.iloc[-1] > ma_medium.iloc[-1] > ma_long.iloc[-1]:
@@ -82,8 +86,10 @@ class TechnicalAnalyzer:
             # ADX趋势强度
             if 'adx' in data.columns:
                 adx_value = data['adx'].iloc[-1]
+                if not np.isfinite(adx_value):
+                    return {'trend_direction':'UNKNOWN','trend_strength':None}
                 if adx_value > 25:
-                    trend_strength *= (adx_value / 50)
+                    trend_strength *= min(float(adx_value),100.0) / 50
 
             return {
                 'trend_direction': trend_direction,
@@ -151,18 +157,20 @@ class TechnicalAnalyzer:
                 rsi = ta.RSI(closes, timeperiod=14)
                 macd, macd_signal, macd_hist = ta.MACD(closes, fastperiod=12, slowperiod=26, signalperiod=9)
             
-            roc = np.diff(closes) / closes[:-1] * 100
-            roc_value = float(roc[-1]) if len(roc) > 0 else 0.0
+            with np.errstate(divide='ignore',invalid='ignore'):
+                roc = np.where(closes[:-1]>0, np.diff(closes)/np.where(closes[:-1]>0,closes[:-1],1)*100, np.nan)
+            def _last(a):
+                v=float(a[-1]) if len(a)>0 else float('nan')
+                return v if np.isfinite(v) else None
             return {
-                'rsi': rsi[-1] if len(rsi) > 0 else 0,
-                'macd': macd[-1] if len(macd) > 0 else 0,
-                'macd_signal': macd_signal[-1] if len(macd_signal) > 0 else 0,
-                'macd_histogram': macd_hist[-1] if len(macd_hist) > 0 else 0,
-                'roc': roc_value,
+                'rsi': _last(rsi), 'macd': _last(macd),
+                'macd_signal': _last(macd_signal), 'macd_histogram': _last(macd_hist),
+                'roc': _last(roc),
                 'momentum_score': self._calculate_momentum_score(rsi, macd, roc, closes)
             }
         except Exception as e:
-            raise Exception(f"Momentum analysis failed: {str(e)}")
+            return {'rsi':None,'macd':None,'macd_signal':None,'macd_histogram':None,
+                    'roc':None,'momentum_score':None,'error':str(e),'assessed':False}
 
     def _calculate_momentum_score(self, rsi, macd, roc, closes) -> float:
         """Calculate overall momentum score
@@ -178,37 +186,35 @@ class TechnicalAnalyzer:
         """
         try:
             # Handle NaN values and get last valid values
-            rsi_val = rsi[-1] if len(rsi) > 0 and not np.isnan(rsi[-1]) else np.nan
-            macd_val = macd[-1] if len(macd) > 0 and not np.isnan(macd[-1]) else 0
+            rsi_val = rsi[-1] if len(rsi) > 0 and np.isfinite(rsi[-1]) else np.nan
+            macd_val = macd[-1] if len(macd) > 0 and np.isfinite(macd[-1]) else np.nan
             
-            # Normalize indicators
-            rsi_norm = (rsi_val - 50) / 50 if not np.isnan(rsi_val) else 0.0  # NaN不冒充中性50
+            if np.isnan(rsi_val) or np.isnan(macd_val):
+                return None  # 分量缺失未评估,不填0冒充中性
+            rsi_norm = (rsi_val - 50) / 50
             
             # Calculate MACD normalization using recent values
             macd_recent = macd[-10:] if len(macd) >= 10 else macd
-            macd_recent = macd_recent[~np.isnan(macd_recent)]  # Remove NaN values
-            if len(macd_recent) > 0:
-                macd_norm = (macd_val - np.mean(macd_recent)) / (np.std(macd_recent) + 1e-8)
-            else:
-                macd_norm = 0
+            macd_recent = macd_recent[np.isfinite(macd_recent)]
+            if len(macd_recent) == 0:
+                return None
+            macd_norm = (macd_val - np.mean(macd_recent)) / (np.std(macd_recent) + 1e-8)
             
             # Normalize ROC
             if len(roc) > 0:
                 roc_recent = roc[-10:] if len(roc) >= 10 else roc
-                roc_recent = roc_recent[~np.isnan(roc_recent)]  # Remove NaN values
-                if len(roc_recent) > 0:
-                    roc_norm = (roc[-1] - np.mean(roc_recent)) / (np.std(roc_recent) + 1e-8)
-                else:
-                    roc_norm = 0
+                roc_recent = roc_recent[np.isfinite(roc_recent)]
+                if len(roc_recent) == 0 or not np.isfinite(roc[-1]):
+                    return None
+                roc_norm = (roc[-1] - np.mean(roc_recent)) / (np.std(roc_recent) + 1e-8)
             else:
-                roc_norm = 0
+                return None
 
             # Calculate weighted score
             score = (0.4 * rsi_norm +
                      0.4 * macd_norm +
                      0.2 * roc_norm)
 
-            return np.clip(score, -1, 1)  # Limit to [-1, 1] range
-
-        except Exception as e:
-            raise Exception(f"Momentum score calculation failed: {str(e)}")
+            return float(np.clip(score, -1, 1)) if np.isfinite(score) else None
+        except Exception:
+            return None

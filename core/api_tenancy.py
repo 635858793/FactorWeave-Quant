@@ -47,7 +47,7 @@ def _snapshot(t: "Tenant") -> "Tenant":
 class TenantStore:
     def __init__(self, db_path: Optional[str] = None):
         self._by_hash: Dict[str, Tenant] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._db_path = db_path
         if db_path:
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -71,7 +71,7 @@ class TenantStore:
                 for tid, plan, kh, adm in c.execute(
                         "SELECT tenant_id, plan, key_hash, is_admin FROM tenants"):
                     if plan in PLANS and kh:
-                        t = Tenant(tid, plan, kh, is_admin=bool(adm))
+                        t = Tenant(tid, plan, kh, is_admin=adm in (1, True, '1', 'true', 'True'))
                         t.usage = dict(usage_by_tenant.get(tid, {}))
                         self._by_hash[kh] = t
             self._chmod_db_files()
@@ -126,7 +126,7 @@ class TenantStore:
             raise ValueError("key_hash must be a SHA-256 hex digest")
         return key_hash.lower()
 
-    def _persist_tenant_locked(self, t: Tenant):
+    def _persist_tenant_locked(self, t: Tenant, insert_only: bool = False):
         """Persist tenant; caller must hold _lock. DB is source of truth
         across workers, so refuse a key hash owned by another tenant."""
         if not self._db_path:
@@ -139,6 +139,10 @@ class TenantStore:
                 ).fetchone()
                 if row and row[0] != t.tenant_id:
                     raise ValueError("key_hash already belongs to another tenant")
+                if insert_only and c.execute(
+                        "SELECT 1 FROM tenants WHERE tenant_id=?",
+                        (t.tenant_id,)).fetchone():
+                    raise ValueError(f"tenant already exists: {t.tenant_id}")
                 c.execute("INSERT OR REPLACE INTO tenants"
                           "(tenant_id, plan, key_hash, is_admin) VALUES (?,?,?,?)",
                           (t.tenant_id, t.plan, t.key_hash, 1 if t.is_admin else 0))
@@ -174,7 +178,7 @@ class TenantStore:
                 del self._by_hash[h]
             return bool(gone or db_gone)
 
-    def create(self, tenant_id: str, plan: str = "free") -> Tuple[Tenant, str]:
+    def create(self, tenant_id: str, plan: str = "free", _insert_only: bool = False) -> Tuple[Tenant, str]:
         """Returns (tenant, raw_key). Raw key shown once, never stored/logged."""
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
@@ -186,12 +190,17 @@ class TenantStore:
             # (else restart/rotation refills quota). Prefer DB usage so a
             # second worker cannot resurrect a stale in-memory count.
             t.usage = self._load_usage_locked(tenant_id)
-            for h, x in list(self._by_hash.items()):
-                if x.tenant_id == tenant_id:
-                    if not t.usage:
-                        t.usage = dict(x.usage)
-                    del self._by_hash[h]
-            self._persist_tenant_locked(t)
+            _old = [(h, x) for h, x in list(self._by_hash.items())
+                    if x.tenant_id == tenant_id]
+            if _insert_only and _old:
+                raise ValueError(f"tenant already exists: {tenant_id}")
+            for h, x in _old:
+                if not t.usage:
+                    t.usage = dict(x.usage)
+            self._persist_tenant_locked(t, insert_only=_insert_only)
+            # DB 提交成功后才切换内存,失败旧 key 不复活/不丢失
+            for h, x in _old:
+                self._by_hash.pop(h, None)
             self._by_hash[t.key_hash] = t
         return _snapshot(t), raw
 
@@ -214,7 +223,7 @@ class TenantStore:
         with self._lock:
             if self._exists_locked(tid):
                 raise ValueError(f"tenant already exists: {tid}")
-        return self.create(tid, plan)
+            return self.create(tid, plan, _insert_only=True)
 
     def rotate(self, tenant_id: str):
         """P9:显式轮换,保留 plan 与用量;不存在抛 ValueError。"""
@@ -249,7 +258,7 @@ class TenantStore:
                 for tid, plan, adm in c.execute(
                         "SELECT tenant_id, plan, is_admin FROM tenants"):
                     out.setdefault(tid, {"tenant_id": tid, "plan": plan,
-                                         "is_admin": bool(adm),
+                                         "is_admin": adm in (1, True, '1', 'true', 'True'),
                                          "usage": {}})
         return [out[k] for k in sorted(out)]
 
@@ -260,10 +269,12 @@ class TenantStore:
             raise ValueError(f"unknown plan {plan}")
         tenant_id = self._validate_tenant_id(
             tenant_id, allow_reserved=allow_reserved)
+        if not isinstance(is_admin, bool):
+            raise ValueError('is_admin must be bool')
         if is_admin and not allow_reserved:
             raise ValueError('is_admin requires allow_reserved')
         key_hash = self._validate_key_hash(key_hash)
-        t = Tenant(tenant_id, plan, key_hash, is_admin=bool(is_admin))
+        t = Tenant(tenant_id, plan, key_hash, is_admin=is_admin)
         with self._lock:
             owner = self._by_hash.get(key_hash)
             if owner is not None and owner.tenant_id != tenant_id:
@@ -296,11 +307,11 @@ class TenantStore:
             with self._lock:
                 t = self._by_hash.get(kh)
                 if t is None or t.tenant_id != row[0]:
-                    t = Tenant(row[0], row[1], kh, is_admin=bool(row[2]))
+                    t = Tenant(row[0], row[1], kh, is_admin=row[2] in (1, True, '1', 'true', 'True'))
                     self._by_hash[kh] = t
                 else:
                     t.plan = row[1]
-                    t.is_admin = bool(row[2])
+                    t.is_admin = row[2] in (1, True, '1', 'true', 'True')
                 return _snapshot(t)
         with self._lock:
             _t = self._by_hash.get(kh)

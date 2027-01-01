@@ -210,11 +210,59 @@ class PersonalizedStockSelectionEngine:
         except Exception as e:
             logger.error(f"初始化数据库失败: {e}")
             
+    @staticmethod
+    def _validate_profile(profile) -> Optional[str]:
+        """画像全字段校验(save/load 共用):存得进必须读得出。返错误串或 None。"""
+        import math as _m
+        def _fin(v):
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and _m.isfinite(float(v))
+        if not isinstance(getattr(profile, 'user_id', None), str) or not profile.user_id.strip():
+            return 'user_id须非空字符串'
+        if not isinstance(profile.investment_experience, InvestmentExperience):
+            return 'investment_experience须枚举'
+        if not _fin(profile.risk_tolerance_score) or not (0 <= profile.risk_tolerance_score <= 1):
+            return 'risk_tolerance_score须[0,1]有限数'
+        if not _fin(profile.max_position_size) or not (0 < profile.max_position_size <= 1):
+            return 'max_position_size须(0,1]有限数'
+        for _f in ('investment_horizon', 'preferred_stock_count'):
+            _v = getattr(profile, _f)
+            if isinstance(_v, bool) or not isinstance(_v, int) or not (0 < _v <= 36500):
+                return f'{_f}须正整数'
+        for _f in ('preferred_industries', 'excluded_industries'):
+            _v = getattr(profile, _f)
+            if not isinstance(_v, list) or len(_v) > 100 or not all(
+                    isinstance(x, str) and x.strip() for x in _v):
+                return f'{_f}须<=100项非空字符串列表'
+        for _f in ('investment_style', 'rebalance_frequency'):
+            _v = getattr(profile, _f)
+            if not isinstance(_v, str) or not _v.strip():
+                return f'{_f}须非空字符串'
+        if not isinstance(profile.performance_history, dict):
+            return 'performance_history须dict'
+        if not isinstance(profile.feedback_history, list) or len(profile.feedback_history) > 1000 \
+                or not all(isinstance(x, dict) for x in profile.feedback_history):
+            return 'feedback_history须<=1000项dict列表'
+        if not isinstance(profile.learning_progress, dict):
+            return 'learning_progress须dict'
+        for _f in ('created_at', 'updated_at'):
+            if not isinstance(getattr(profile, _f), datetime):
+                return f'{_f}须datetime'
+        if getattr(profile, 'profile_source', 'unknown') not in (
+                'unknown', 'default_prior', 'user_set', 'default_prior_unpersisted'):
+            return 'profile_source未知'
+        try:
+            json.dumps([profile.performance_history, profile.feedback_history,
+                        profile.learning_progress], allow_nan=False)
+        except (TypeError, ValueError):
+            return '历史字段须JSON可序列化且有限'
+        return None
+
     def get_investment_profile(self, user_id: str) -> Optional[InvestmentProfile]:
         """获取用户投资画像"""
         try:
-            # 先检查缓存
-            if user_id in self._investment_profiles:
+            # 先检查缓存(TTL 300s,外部更新不长期陈旧)
+            _cached_at = getattr(self, '_profile_cached_at', {}).get(user_id, 0)
+            if user_id in self._investment_profiles and __import__('time').time() - _cached_at < 300:
                 return __import__('copy').deepcopy(self._investment_profiles[user_id])
                 
             # 从数据库加载
@@ -243,8 +291,17 @@ class PersonalizedStockSelectionEngine:
                         profile_source=(row[15] if len(row) > 15 and row[15] else 'unknown')
                     )
                     
-                    # 缓存到内存
+                    _verr = self._validate_profile(profile)
+                    if _verr:
+                        logger.error(f"投资画像DB行非法拒绝: {user_id} {_verr}")
+                        return None
                     self._investment_profiles[user_id] = profile
+                    if not hasattr(self,'_profile_cached_at'): self._profile_cached_at={}
+                    self._profile_cached_at[user_id]=__import__('time').time()
+                    while len(self._investment_profiles)>512:
+                        _old=next(iter(self._investment_profiles))
+                        self._investment_profiles.pop(_old,None)
+                        self._profile_cached_at.pop(_old,None)
                     return __import__('copy').deepcopy(profile)
                     
             # 如果不存在，创建默认画像
@@ -297,12 +354,19 @@ class PersonalizedStockSelectionEngine:
             profile_source='default_prior'  # 默认先验落库须带来源,不冒充真实画像
         )
         
-        # 保存到数据库和缓存
-        self.save_investment_profile(default_profile)
+        # 保存到数据库和缓存;未落盘明示 persisted=False
+        _persisted = self.save_investment_profile(default_profile)
+        default_profile.persisted = bool(_persisted)
+        if not _persisted:
+            default_profile.profile_source = 'default_prior_unpersisted'
         return default_profile
         
     def save_investment_profile(self, profile: InvestmentProfile) -> bool:
-        """保存投资画像"""
+        """保存投资画像(与 load 一致全字段校验,存得进读不出拒绝落盘)"""
+        _verr = self._validate_profile(profile)
+        if _verr:
+            logger.error(f"投资画像保存校验拒绝: {_verr}")
+            return False
         try:
             with self._db_instance.get_connection() as conn:
                 cursor = conn.cursor()
@@ -335,6 +399,8 @@ class PersonalizedStockSelectionEngine:
                 # 更新缓存
                 import copy as _c
                 self._investment_profiles[profile.user_id] = _c.deepcopy(profile)
+                if not hasattr(self,'_profile_cached_at'): self._profile_cached_at={}
+                self._profile_cached_at[profile.user_id]=__import__('time').time()
                 while len(self._investment_profiles)>512:
                     self._investment_profiles.pop(next(iter(self._investment_profiles)),None)
                 logger.info(f"投资画像已保存: {profile.user_id}")
@@ -364,15 +430,18 @@ class PersonalizedStockSelectionEngine:
                 return False
             import math as _m
             for key, value in updates.items():
-                if key in ('risk_tolerance_score', 'max_position_size'):
+                if key == 'risk_tolerance_score':
                     if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m.isfinite(value) or not (0 <= value <= 1):
                         logger.error(f"画像字段{key}须0..1有限数"); return False
+                elif key == 'max_position_size':
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m.isfinite(value) or not (0 < value <= 1):
+                        logger.error(f"画像字段{key}须(0,1]有限数"); return False
                 elif key in ('investment_horizon', 'preferred_stock_count'):
                     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                         logger.error(f"画像字段{key}须正整数"); return False
                 elif key in ('preferred_industries', 'excluded_industries'):
-                    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-                        logger.error(f"画像字段{key}须字符串列表"); return False
+                    if not isinstance(value, list) or len(value) > 100 or not all(isinstance(x, str) and x.strip() for x in value):
+                        logger.error(f"画像字段{key}须<=100项非空字符串列表"); return False
                     value = list(value)
                 elif key in ('investment_style', 'rebalance_frequency'):
                     if not isinstance(value, str) or not value.strip():
@@ -1078,6 +1147,8 @@ class PersonalizedStockSelectionEngine:
             
     def cleanup_old_data(self, days_to_keep: int = 365):
         """清理旧数据"""
+        if isinstance(days_to_keep,bool) or not isinstance(days_to_keep,int) or not (1<=days_to_keep<=3650):
+            raise ValueError('days_to_keep须1..3650整数')
         try:
             cutoff_date = datetime.now() - timedelta(days=days_to_keep)
             cutoff_str = cutoff_date.isoformat()

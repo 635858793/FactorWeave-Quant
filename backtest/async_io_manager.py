@@ -95,8 +95,8 @@ class AsyncIOManager:
     def __init__(self, max_workers: int = 4, cache_size: int = 1000):
         if isinstance(cache_size,bool) or not isinstance(cache_size,int) or cache_size <= 0:
             raise ValueError(f"cache_size须正整数: {cache_size!r}")
-        if isinstance(max_workers,bool) or not isinstance(max_workers,int) or max_workers <= 0:
-            raise ValueError(f"max_workers须正整数: {max_workers!r}")
+        if isinstance(max_workers,bool) or not isinstance(max_workers,int) or not (1 <= max_workers <= 64):
+            raise ValueError(f"max_workers须1-64整数: {max_workers!r}")
         self._disposed = False
         self.max_workers = max_workers
         self.cache_size = cache_size
@@ -138,7 +138,12 @@ class AsyncIOManager:
         if getattr(self,'_disposed',False):
             raise RuntimeError("AsyncIOManager已cleanup拒绝复活")
         # 显式键也绑文件身份,防跨文件串号
-        cache_key = self._generate_cache_key(f"{cache_key or ''}:{self._file_identity(file_path)}")
+        _explicit_key = cache_key
+        _st0=file_path.stat()
+        if _st0.st_size > self._cache_max_bytes:
+            raise ValueError(f"文件过大拒绝整读: {_st0.st_size} > {self._cache_max_bytes}")
+        _identity_before = self._file_identity(file_path)
+        cache_key = self._generate_cache_key(f"{cache_key or ''}:{_identity_before}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -150,16 +155,20 @@ class AsyncIOManager:
         self.stats['async_operations'] += 1
 
         try:
+            _st = file_path.stat()
+            if _st.st_size > self._cache_max_bytes:
+                raise ValueError(f"文件过大拒绝整读: {_st.st_size} > {self._cache_max_bytes}")
             if AIOFILES_AVAILABLE:
                 async with aiofiles.open(file_path, 'rb') as f:
-                    data = await f.read()
+                    data = await f.read(self._cache_max_bytes + 1)
             else:
-                # 降级到同步I/O
                 with open(file_path, 'rb') as f:
-                    data = f.read()
-
-            # 存入缓存
-            self._put_to_cache(cache_key, data)
+                    data = f.read(self._cache_max_bytes + 1)
+            if len(data) > self._cache_max_bytes:
+                raise ValueError("文件读取超上限拒绝")
+            # 读后复核身份:期间变化则不入旧键缓存(防TOCTOU毒化)
+            if self._file_identity(file_path) == _identity_before:
+                self._put_to_cache(cache_key, data)
             return data
 
         except Exception as e:
@@ -169,13 +178,15 @@ class AsyncIOManager:
     async def write_file_async(self, file_path: Union[str, Path],
                                data: bytes, cache_key: Optional[str] = None):
         """异步写入文件"""
-        file_path = Path(file_path)
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        self.stats['async_operations'] += 1
-
         if getattr(self,'_disposed',False):
             raise RuntimeError("AsyncIOManager已cleanup拒绝复活")
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("write_file_async data须bytes")
+        if len(data) > self._cache_max_bytes:
+            raise ValueError(f"写入数据过大拒绝: {len(data)} > {self._cache_max_bytes}")
+        file_path = Path(file_path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        self.stats['async_operations'] += 1
         import uuid as _uuid
         _tmp = file_path.with_name(f"{file_path.name}.{_uuid.uuid4().hex}.tmp")
         try:
@@ -209,7 +220,20 @@ class AsyncIOManager:
                         dataset_name: str) -> np.ndarray:
         """异步读取HDF5文件"""
         if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
-        cache_key = self._generate_cache_key(f"{self._file_identity(file_path)}:{dataset_name}")
+        # 先读dataset元数据查预算,超预算在全量哈希前拒绝(哈希不先于大小检查)
+        with h5py.File(file_path, 'r') as _f:
+            _ds0 = _f[dataset_name]
+            _nb0 = int(_ds0.size) * int(_ds0.dtype.itemsize)
+            try:
+                _vlen0 = h5py.check_vlen_dtype(_ds0.dtype) is not None
+            except Exception:
+                _vlen0 = _ds0.dtype.kind == 'O'
+            if _vlen0 or _ds0.dtype.kind == 'O':
+                _nb0 = max(_nb0, Path(file_path).stat().st_size)
+            if _nb0 > self._cache_max_bytes:
+                raise ValueError(f'HDF5数据集{_nb0}字节超预算{self._cache_max_bytes}拒绝物化')
+        _identity_before = self._file_identity(file_path)
+        cache_key = self._generate_cache_key(f"{_identity_before}:{dataset_name}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -222,7 +246,19 @@ class AsyncIOManager:
         def _read_hdf5():
             try:
                 with h5py.File(file_path, 'r') as f:
-                    data = f[dataset_name][:]
+                    _ds = f[dataset_name]
+                    _nbytes = int(_ds.size) * int(_ds.dtype.itemsize)
+                    # 变长/object dtype的itemsize是指针大小,内容可大数量级:
+                    # 按文件大小保守估算,超预算拒绝物化
+                    try:
+                        _is_vlen = h5py.check_vlen_dtype(_ds.dtype) is not None
+                    except Exception:
+                        _is_vlen = _ds.dtype.kind == 'O'
+                    if _is_vlen or _ds.dtype.kind == 'O':
+                        _nbytes = max(_nbytes, Path(file_path).stat().st_size)
+                    if _nbytes > self._cache_max_bytes:
+                        raise ValueError(f'HDF5数据集{_nbytes}字节超预算{self._cache_max_bytes}拒绝物化')
+                    data = _ds[:]
                 return data
             except Exception as e:
                 logger.error(f"读取HDF5文件失败 {file_path}:{dataset_name}: {e}")
@@ -230,9 +266,8 @@ class AsyncIOManager:
 
         future = self.executor.submit(_read_hdf5)
         data = future.result()
-
-        # 存入缓存
-        self._put_to_cache(cache_key, data)
+        if self._file_identity(file_path) == _identity_before:
+            self._put_to_cache(cache_key, data)
         return data
 
     def write_hdf5_async(self, file_path: Union[str, Path],
@@ -242,6 +277,9 @@ class AsyncIOManager:
         file_path = Path(file_path)
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
+        # 写前预算门:先算字节再deepcopy,大数组不先物化(OOM面)
+        if self._entry_bytes(data) > self._cache_max_bytes:
+            raise ValueError(f'HDF5写入数据超预算{self._cache_max_bytes}拒绝')
         import copy as _copy
         _data_snapshot = _copy.deepcopy(data)  # 调用方后续改data不写新值
         _lk=str(file_path.resolve())
@@ -278,7 +316,13 @@ class AsyncIOManager:
         if not ZARR_AVAILABLE:
             raise ImportError("zarr 库未安装，无法使用 Zarr 功能")
 
-        cache_key = self._generate_cache_key(f"zarr:{self._file_identity(file_path)}")
+        # 先查store总大小预算,超限在全量哈希前拒绝;惰性数组物化面以store大小封顶
+        _zp = Path(file_path)
+        _ztotal = sum(_f.stat().st_size for _f in _zp.rglob('*') if _f.is_file()) if _zp.is_dir() else _zp.stat().st_size
+        if _ztotal > self._cache_max_bytes:
+            raise ValueError(f'Zarr store {_ztotal}字节超预算{self._cache_max_bytes}拒绝')
+        _identity_before = self._file_identity(file_path)
+        cache_key = self._generate_cache_key(f"zarr:{_identity_before}")
 
         # 检查缓存
         cached_data = self._get_from_cache(cache_key)
@@ -299,19 +343,31 @@ class AsyncIOManager:
         future = self.executor.submit(_read_zarr)
         data = future.result()
 
-        # 存入缓存
-        self._put_to_cache(cache_key, data)
+        if self._file_identity(file_path) == _identity_before:
+            self._put_to_cache(cache_key, data)
         return data
 
     def batch_read_files(self, file_paths: List[Union[str, Path]]) -> Dict[str, bytes]:
         """批量读取文件"""
         if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝终态复活')
+        if isinstance(file_paths, (str, bytes)) or not isinstance(file_paths, (list, tuple)):
+            raise TypeError('batch_read_files须路径列表,字符串不逐字拆')
+        _paths = list(dict.fromkeys(str(x) for x in file_paths))
+        if len(_paths) > 100:
+            raise ValueError(f"批量读取文件数超上限100: {len(_paths)}")
+        _total = 0
+        for _pp in _paths:
+            try: _total += Path(_pp).stat().st_size
+            except OSError: pass
+        if _total > self._cache_max_bytes:
+            raise ValueError(f"批量读取总字节超上限: {_total}")
         results = {}
         futures = {}
 
-        for file_path in dict.fromkeys(str(x) for x in file_paths):
+        for file_path in _paths:
             file_path = Path(file_path)
-            cache_key = self._generate_cache_key(self._file_identity(file_path))
+            _identity = self._file_identity(file_path)
+            cache_key = self._generate_cache_key(f":{_identity}")
 
             # 检查缓存
             cached_data = self._get_from_cache(cache_key)
@@ -321,15 +377,20 @@ class AsyncIOManager:
             else:
                 # 提交异步任务
                 future = self.executor.submit(self._read_file_sync, file_path)
-                futures[str(file_path)] = (future, cache_key)
+                futures[str(file_path)] = (future, cache_key, _identity)
                 self.stats['cache_misses'] += 1
 
         # 等待所有异步任务完成
-        for file_path, (future, cache_key) in futures.items():
+        _actual_total = sum(len(v) for v in results.values() if isinstance(v,(bytes,bytearray)))
+        for file_path, (future, cache_key, _identity) in futures.items():
             try:
                 data = future.result()
+                _actual_total += len(data) if isinstance(data,(bytes,bytearray)) else 0
+                if _actual_total > self._cache_max_bytes:
+                    raise ValueError(f"批量读取实际总字节超上限: {_actual_total}")
                 results[file_path] = data
-                self._put_to_cache(cache_key, data)
+                if self._file_identity(file_path) == _identity:
+                    self._put_to_cache(cache_key, data)
             except Exception as e:
                 logger.error(f"批量读取文件失败 {file_path}: {e}")
                 raise RuntimeError(f"批量读取失败 {file_path}: {e}") from e
@@ -338,8 +399,13 @@ class AsyncIOManager:
     def _read_file_sync(self, file_path: Path) -> bytes:
         """同步读取文件（用于线程池）"""
         try:
+            if Path(file_path).stat().st_size > self._cache_max_bytes:
+                raise ValueError("文件过大拒绝整读")
             with open(file_path, 'rb') as f:
-                return f.read()
+                _d = f.read(self._cache_max_bytes + 1)
+            if len(_d) > self._cache_max_bytes:
+                raise ValueError("文件读取超上限拒绝")
+            return _d
         except Exception as e:
             logger.error(f"同步读取文件失败 {file_path}: {e}")
             raise
@@ -350,17 +416,20 @@ class AsyncIOManager:
             _p=Path(file_path); st=_p.stat()
             _h=hashlib.sha256()
             if _p.is_dir():
-                # Zarr store是目录:清单相对路径+size+mtime汇总,内容变化键必变
-                _entries = sorted(
-                    (str(_f.relative_to(_p)), _f.stat().st_size, _f.stat().st_mtime_ns)
-                    for _f in _p.rglob('*') if _f.is_file())
-                for _e in _entries[:10000]:
-                    _h.update(repr(_e).encode())
-                return f"{file_path}:dir:{len(_entries)}:{_h.hexdigest()}"
-            with open(_p,'rb') as _f:
-                for _chunk in iter(lambda:_f.read(1024*1024),b''):
+                # Zarr store是目录:清单相对路径+size+mtime+全量内容哈希汇总
+                _n=0
+                for _f in sorted(_p.rglob('*')):
+                    if _f.is_file():
+                        _st=_f.stat(); _n+=1
+                        _h.update(repr((str(_f.relative_to(_p)),_st.st_size,_st.st_mtime_ns)).encode())
+                        with open(_f,'rb') as _fh:  # 全量流式哈希,中段变更键必变
+                            for _chunk in iter(lambda: _fh.read(1048576), b''):
+                                _h.update(_chunk)
+                return f"{file_path}:dir:{_n}:{_h.hexdigest()}"
+            with open(_p,'rb') as _f:  # 全量流式哈希,中段变更键必变
+                for _chunk in iter(lambda: _f.read(1048576), b''):
                     _h.update(_chunk)
-            return f"{file_path}:{st.st_mtime_ns}:{st.st_size}:{_h.hexdigest()}"
+            return f"{file_path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{_h.hexdigest()}"
         except OSError:
             return f"{file_path}:missing"
 
@@ -398,8 +467,10 @@ class AsyncIOManager:
         if isinstance(data, (bytes, bytearray)):
             return len(data)
         _nb = getattr(data, 'nbytes', None)
-        if isinstance(_nb, int):
+        _dt = getattr(data, 'dtype', None)
+        if isinstance(_nb, int) and getattr(_dt, 'kind', None) != 'O':
             return _nb
+        # object dtype nbytes只算指针,走pickle真实记账
         try:
             import pickle as _pk
             return len(_pk.dumps(data, protocol=4))
@@ -413,6 +484,11 @@ class AsyncIOManager:
         _size = self._entry_bytes(data)
         if _size > self._cache_max_bytes:
             return
+        import copy as _copy
+        try:
+            _copied = _copy.deepcopy(data)  # 深拷贝成功才入缓存,失败不动旧条目
+        except Exception:
+            return
         with self.cache_lock:
             if key in self.cache:
                 self._cache_bytes -= self._cache_entry_bytes.pop(key, 0)
@@ -425,8 +501,7 @@ class AsyncIOManager:
                 del self.cache[oldest_key]
                 del self.cache_access_times[oldest_key]
                 self._cache_stored_at.pop(oldest_key, None)
-            import copy as _copy
-            self.cache[key] = _copy.deepcopy(data)
+            self.cache[key] = _copied
             self._cache_entry_bytes[key] = _size
             self._cache_bytes += _size
             self.cache_access_times[key] = time.time()
@@ -471,14 +546,19 @@ class AsyncIOManager:
             }
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源,返回是否真清理"""
         self._disposed = True
         try:
             self.executor.shutdown(wait=True)
             self.clear_cache()
             logger.info("异步I/O管理器资源清理完成")
+            self.last_cleanup_error=None; return True
         except Exception as e:
+            self.last_cleanup_error=str(e)
+            try: self.clear_cache()
+            except Exception: pass
             logger.error(f"异步I/O管理器清理失败: {e}")
+            return False
 
     def __enter__(self):
         if getattr(self,'_disposed',False): raise RuntimeError('AsyncIOManager已cleanup拒绝复用')
@@ -495,6 +575,8 @@ class SmartDataCache:
         import math
         if isinstance(max_memory_mb,bool) or not isinstance(max_memory_mb,(int,float)) or not math.isfinite(max_memory_mb) or max_memory_mb<=0:
             raise ValueError('max_memory_mb须有限正数')
+        if max_memory_mb > 1024*1024:
+            raise ValueError('max_memory_mb超1TiB上限拒绝溢出Inf预算')
         self.max_memory_bytes = max_memory_mb * 1024 * 1024
         self.cache = {}
         self.cache_info = {}  # 存储大小、访问时间等信息
@@ -503,17 +585,25 @@ class SmartDataCache:
 
     def put(self, key: str, data: Any, ttl: Optional[int] = None):
         """存入缓存"""
+        key = (type(key).__name__, key)  # 1/True/'1'不碰撞串号
         with self.lock:
-            if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl != ttl or ttl in (float('inf'), float('-inf')) or ttl < 0):
+            if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl != ttl or ttl in (float('inf'), float('-inf')) or ttl < 0 or ttl > 7*86400):
                 return False
             data_size = self._calculate_size(data)
             if data_size < 0 or data_size > self.max_memory_bytes:
+                return False
+            import copy as _copy
+            try:
+                _copied = _copy.deepcopy(data)  # 先拷贝成功才动旧条目,失败不丢旧值
+            except Exception:
                 return False
             if key in self.cache_info:  # 校验全过后才扣旧账
                 self.current_memory_usage -= self.cache_info[key]['size']
                 del self.cache[key]; del self.cache_info[key]
             while (self.current_memory_usage + data_size > self.max_memory_bytes
                    and len(self.cache) > 0):
+                self._evict_lru()
+            while len(self.cache) >= 10000:  # 条数上限防小条目绕字节预算
                 self._evict_lru()
             expire_time = None
             if ttl is not None:
@@ -532,6 +622,7 @@ class SmartDataCache:
 
     def get(self, key: str) -> Optional[Any]:
         """从缓存获取数据"""
+        key = (type(key).__name__, key)
         with self.lock:
             if key not in self.cache:
                 return None
@@ -553,9 +644,14 @@ class SmartDataCache:
         """计算数据大小"""
         try:
             if isinstance(data, np.ndarray):
+                if data.dtype == object:
+                    return len(pickle.dumps(data))
                 return data.nbytes
             elif isinstance(data, pd.DataFrame):
-                return data.memory_usage(deep=True).sum()
+                _sz = int(data.memory_usage(deep=True).sum())
+                if getattr(data, 'attrs', None):
+                    _sz += len(pickle.dumps(data.attrs))  # attrs不绕字节预算
+                return _sz
             else:
                 return len(pickle.dumps(data))
         except Exception:
@@ -701,8 +797,14 @@ def get_all_cache_stats() -> Dict[str, Dict]:
         Dict: 包含两个缓存系统的统计信息
     """
     result = {}
+    _existing = {'async_io_manager': _async_io_manager_instance,
+                 'smart_cache': _smart_cache_instance}
     for key, system in _CACHE_SYSTEMS.items():
-        instance = system['getter']()
+        instance = _existing.get(key)  # 统计入口不无中生有创建实例
+        if instance is None or getattr(instance, '_disposed', False):
+            result[key] = {'name': system['name'], 'type': system['type'],
+                           'stats': None, 'unavailable': True}
+            continue
         stats_method = getattr(instance, system['stats_method'])
         result[key] = {
             'name': system['name'],
@@ -713,8 +815,12 @@ def get_all_cache_stats() -> Dict[str, Dict]:
 
 def clear_all_caches():
     """清空所有缓存"""
+    _existing = {'async_io_manager': _async_io_manager_instance,
+                 'smart_cache': _smart_cache_instance}
     for key, system in _CACHE_SYSTEMS.items():
-        instance = system['getter']()
+        instance = _existing.get(key)  # 清理入口不创建实例
+        if instance is None or getattr(instance, '_disposed', False):
+            continue
         if hasattr(instance, 'clear_cache'):
             instance.clear_cache()
         elif hasattr(instance, 'clear'):

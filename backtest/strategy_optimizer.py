@@ -55,6 +55,8 @@ class OptimizationConfig:
                 raise ValueError(f'{_f}须1..100000整数')
         if self.n_jobs!=1 or self.cv_folds!=1:
             raise ValueError('n_jobs/cv_folds未实现,拒绝假配置')
+        if isinstance(self.random_seed,bool) or not isinstance(self.random_seed,int) or not (0<=self.random_seed<=2**31-1):
+            raise ValueError('random_seed须0..2^31-1整数')
         if not isinstance(self.method,OptimizationMethod): raise ValueError('method无效')
         if not isinstance(self.objective,OptimizationObjective): raise ValueError('objective无效')
 
@@ -102,7 +104,55 @@ class ParameterGrid:
     """参数网格生成器"""
     
     def __init__(self, param_grid: Dict[str, Any]):
-        self.param_grid = param_grid
+        if not isinstance(param_grid, dict):
+            raise ValueError(f'param_grid须dict: {type(param_grid).__name__}')
+        for _k, _v in param_grid.items():
+            if not isinstance(_k, str) or not _k.strip():
+                raise ValueError(f'参数名须非空字符串: {_k!r}')
+            # 规格只接受 list/tuple/range/dict:set 无序不可复现、
+            # 协程/生成器未执行、标量/字符串不得冒充候选集。
+            if not isinstance(_v, (list, tuple, range, dict)):
+                raise ValueError(
+                    f'参数{_k}规格须list/tuple/range/dict: '
+                    f'{type(_v).__name__}')
+            _cands = None
+            if isinstance(_v, (list, tuple)):
+                _cands = _v
+            elif isinstance(_v, dict) and isinstance(
+                    _v.get('values'), (list, tuple)):
+                _cands = _v['values']
+            if _cands is not None:
+                import inspect as _ins
+                for _c in _cands:
+                    if isinstance(_c, (set, frozenset)) or _ins.iscoroutine(_c) \
+                            or _ins.isgenerator(_c) or _ins.isasyncgen(_c):
+                        _close = getattr(_c, 'close', None)
+                        if callable(_close):
+                            try:
+                                _close()
+                            except Exception:
+                                pass
+                        raise ValueError(
+                            f'参数{_k}候选值类型非法: {type(_c).__name__}')
+            if isinstance(_v, dict):
+                _unknown = set(_v) - {'start', 'end', 'step', 'values'}
+                if _unknown:
+                    raise ValueError(f'参数{_k}未知键拒绝静默忽略: {sorted(_unknown)}')
+                if 'values' in _v and ('start' in _v or 'end' in _v):
+                    raise ValueError(f'参数{_k} values与start/end并存拒绝吞值')
+                if ('start' in _v) != ('end' in _v):
+                    raise ValueError(f'参数{_k} start/end须成对')
+                if 'start' in _v:
+                    for _f in ('start', 'end', 'step'):
+                        _fv = _v.get(_f, 1)
+                        if isinstance(_fv, bool) or not isinstance(_fv, int):
+                            raise ValueError(f'参数{_k}.{_f}须整数: {_fv!r}')
+                    if _v.get('step', 1) == 0:
+                        raise ValueError(f'参数{_k}.step不能为0')
+                if 'values' in _v and not isinstance(
+                        _v['values'], (list, tuple, range)):
+                    raise ValueError(f'参数{_k}.values须list/tuple/range')
+        import copy as _cp; self.param_grid = _cp.deepcopy(param_grid)
     
     def total_count(self, cap=100000):
         total=1
@@ -114,45 +164,68 @@ class ParameterGrid:
                 if not step: raise ValueError('step不能为0')
                 n=len(range(v['start'],v['end'],step))
             elif isinstance(v,dict) and 'values' in v: n=len(v['values'])
-            elif isinstance(v,list): n=len(v)
+            elif isinstance(v,(list,tuple)): n=len(v)
             else: n=1
             if n==0: return 0
             total*=n
             if total>cap: return total
         return total
     def generate(self, max_combinations=100000) -> List[Dict[str, Any]]:
+        if isinstance(max_combinations,bool) or not isinstance(max_combinations,int) or max_combinations<=0:
+            raise ValueError('max_combinations须正整数')
+        for _v in self.param_grid.values():
+            _vals=_v.get('values') if isinstance(_v,dict) else _v
+            if isinstance(_vals,(str,bytes)):
+                raise ValueError('参数values不得为字符串')
         total=self.total_count(max_combinations)
         if total>max_combinations:
             raise ValueError(f'参数组合{total}超上限{max_combinations},拒绝全物化')
+        import math as _m
+        for _v in self.param_grid.values():
+            _vals=_v.get('values') if isinstance(_v,dict) and 'values' in _v else (_v if isinstance(_v,(list,tuple)) else [_v])
+            if isinstance(_vals,(list,tuple)) and any(isinstance(x,float) and not _m.isfinite(x) for x in _vals):
+                raise ValueError('参数含NaN/Inf拒绝')
+            if isinstance(_vals,(list,tuple)) and any(isinstance(x,bool) for x in _vals):
+                raise ValueError('参数含bool拒绝(三搜索同门)')
+            if isinstance(_vals,(list,tuple)):
+                _seen=set()
+                for x in _vals:
+                    try:
+                        if x in _seen:
+                            raise ValueError(f'参数值重复/等值碰撞拒绝: {x!r}')
+                        _seen.add(x)
+                    except TypeError:
+                        pass
         keys = list(self.param_grid.keys())
         values = [self._expand(v) for v in self.param_grid.values()]
         combinations = list(product(*values))
         
         param_list = []
+        import copy as _cp2
         for combo in combinations:
             param_dict = {}
             for i, key in enumerate(keys):
-                param_dict[key] = combo[i]
+                param_dict[key] = _cp2.deepcopy(combo[i])  # 组合间不共享嵌套可变对象
             param_list.append(param_dict)
         
         return param_list
     
     def _expand(self, value):
         """展开参数值"""
-        if isinstance(value, list):
-            return value
+        import copy as _cp
+        if isinstance(value, (list,tuple)):
+            return _cp.deepcopy(list(value))
         elif isinstance(value, range):
             return list(value)
         elif isinstance(value, dict):
             if 'start' in value and 'end' in value:
-                return list(range(
-                    value['start'],
-                    value['end'],
-                    value.get('step', 1)
-                ))
+                _r = range(value['start'], value['end'], value.get('step', 1))
+                if len(_r) > 1000000:
+                    raise ValueError('单维候选超上限,拒绝全物化')
+                return list(_r)
             elif 'values' in value:
-                return value['values']
-        return [value]
+                import copy as _cp; return _cp.deepcopy(list(value['values']))
+        import copy as _cp; return [_cp.deepcopy(value)]
 
 
 class StrategyParameterOptimizer:
@@ -237,7 +310,20 @@ class StrategyParameterOptimizer:
                 raise ValueError(f"不支持的优化方法: {config.method}")
             
             import math as _math
-            _finite = [r for r in results if r.score is not None and _math.isfinite(r.score)]
+            def _ok(r):
+                if isinstance(r.score,bool) or not isinstance(r.score,(int,float)) or not _math.isfinite(r.score): return False
+                m=r.metrics
+                if m is None: return False
+                for _f in ('total_return','sharpe_ratio','max_drawdown','win_rate'):
+                    _v=getattr(m,_f,None)
+                    if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _math.isfinite(_v): return False
+                if not (0<=m.win_rate<=1): return False
+                if not (0<=abs(m.max_drawdown)<=1): return False
+                if m.total_return < -1: return False
+                return True
+            _finite = [r for r in results if _ok(r)]
+            for _rank,_r in enumerate(sorted(_finite,key=lambda x:x.score,reverse=True),1):
+                _r.rank=_rank  # rank为实际排名非迭代序号
             _nonfinite = len(results) - len(_finite)
             results = _finite
             run.results = results
@@ -316,7 +402,7 @@ class StrategyParameterOptimizer:
                 run.progress = (i + 1) / len(param_combinations)
                 
                 if run.config.verbose:
-                    self.logger.info(f"网格搜索 [{i+1}/{len(param_combinations)}]: score={score:.4f}")
+                    self.logger.info(f"网格搜索 [{i+1}/{len(param_combinations)}]: score={score}")
                     
             except Exception as e:
                 self.logger.warning(f"参数组合 {params} 执行失败: {e}")
@@ -352,7 +438,7 @@ class StrategyParameterOptimizer:
                 run.progress = (i + 1) / len(param_combinations)
                 
                 if run.config.verbose:
-                    self.logger.info(f"随机搜索 [{i+1}/{len(param_combinations)}]: score={score:.4f}")
+                    self.logger.info(f"随机搜索 [{i+1}/{len(param_combinations)}]: score={score}")
                     
             except Exception as e:
                 self.logger.warning(f"参数组合 {params} 执行失败: {e}")
@@ -368,6 +454,13 @@ class StrategyParameterOptimizer:
         if isinstance(n_samples,bool) or not isinstance(n_samples,int) or n_samples<1 or n_samples>100000:
             raise ValueError('n_samples无效')
         grid=ParameterGrid(param_grid)
+        import math as _m
+        for _v in param_grid.values():
+            _vals=_v.get('values') if isinstance(_v,dict) and 'values' in _v else _v
+            if isinstance(_vals,(str,bytes)):
+                raise ValueError('参数values不得为字符串')
+            if isinstance(_vals,(list,tuple)) and any(isinstance(x,bool) or (isinstance(x,float) and not _m.isfinite(x)) for x in _vals):
+                raise ValueError('参数含bool/NaN/Inf拒绝')
         if grid.total_count(n_samples)<=n_samples:
             return grid.generate(n_samples)
         keys=list(param_grid.keys())
@@ -376,10 +469,17 @@ class StrategyParameterOptimizer:
             if isinstance(v, range):
                 if len(v)==0: raise ValueError('参数维度为空')
                 return (len(v), lambda i, v=v: v[i])
-            if isinstance(v, dict) and {'start','end','step'} <= set(v):
-                _r=range(v['start'], v['end'], v['step'])
+            if isinstance(v, dict) and {'start','end'} <= set(v):
+                _r=range(v['start'], v['end'], v.get('step', 1))
                 if len(_r)==0: raise ValueError('参数维度为空')
                 return (len(_r), lambda i, _r=_r: _r[i])
+            if isinstance(v, dict) and 'values' in v and isinstance(v['values'], range):
+                _r=v['values']
+                if len(_r)==0: raise ValueError('参数维度为空')
+                if len(_r)>1000000: raise ValueError('单维候选超上限')
+                return (len(_r), lambda i, _r=_r: _r[i])
+            if isinstance(v, dict) and 'values' in v and isinstance(v['values'], (list,tuple)) and len(v['values'])>1000000:
+                raise ValueError('单维候选超上限')
             _e=grid._expand(v)
             if not _e: raise ValueError('参数维度为空')
             if len(_e)>1000000: raise ValueError('单维候选超上限')
@@ -393,7 +493,8 @@ class StrategyParameterOptimizer:
                 if combo in seen: continue
                 seen.add(combo)
             except TypeError: pass
-            out.append(dict(zip(keys,combo)))
+            import copy as _cp170
+            out.append(_cp170.deepcopy(dict(zip(keys,combo))))
         return out
     
     @staticmethod
@@ -411,8 +512,10 @@ class StrategyParameterOptimizer:
                 if len(_r)==0: return []
                 return list(_r) if len(_r)<=1000000 else [_r[0], _r[-1]]
             elif 'values' in value:
+                if isinstance(value['values'],(str,bytes)) or not isinstance(value['values'],(list,tuple,range)):
+                    raise ValueError('参数values须为列表')
                 if len(value['values'])>1000000: raise ValueError('单维候选超上限')
-                return value['values']
+                return list(value['values'])
         return [value]
 
     def _param_grid_to_specs(self, param_grid: Dict[str, Any]):
@@ -424,6 +527,9 @@ class StrategyParameterOptimizer:
             expanded = self._expand_param_values(values)
             if not expanded:
                 raise ValueError(f"参数维度 {name} 展开为空,拒绝静默丢维度报completed")
+            import math as _m
+            if any(isinstance(v, bool) or (isinstance(v, float) and not _m.isfinite(v)) for v in expanded):
+                raise ValueError(f"参数维度 {name} 含bool/NaN/Inf拒绝")
             all_numeric = all(isinstance(v, (int, float)) for v in expanded)
             if all_numeric and all(isinstance(v, int) for v in expanded):
                 specs.append(ParameterSpec(
@@ -465,7 +571,7 @@ class StrategyParameterOptimizer:
         def wrapped_objective(**kwargs):
             params_dict = kwargs
             metrics, score = objective_function(params_dict)
-            key = tuple(sorted(params_dict.items()))
+            key = tuple(sorted((k,type(v).__name__,v) for k,v in params_dict.items()))
             metrics_map[key] = metrics
             return score
 
@@ -484,7 +590,7 @@ class StrategyParameterOptimizer:
 
         results = []
         for i, trial in enumerate(result.trials):
-            key = tuple(sorted(trial.params.items()))
+            key = tuple(sorted((k,type(v).__name__,v) for k,v in trial.params.items()))
             metrics = metrics_map.get(key)
             results.append(OptimizationResult(
                 parameters=trial.params.copy(),
@@ -508,7 +614,8 @@ class StrategyParameterOptimizer:
             return []  # failed终态不得交付best参数
         import math as _math
         _res = [r for r in list(run.results)
-                if r.score is not None and _math.isfinite(r.score)]
+                if isinstance(r.score, (int, float)) and not isinstance(r.score, bool)
+                and _math.isfinite(r.score)]
         if not _res:
             return []
 
@@ -535,7 +642,7 @@ class StrategyParameterOptimizer:
             'duration_seconds': (datetime.now() - run.start_time).total_seconds(),
         }
         
-        if run.best_result:
+        if run.best_result and run.best_result.metrics is not None:
             report['best_score'] = run.best_result.score
             import copy as _copy
             report['best_parameters'] = _copy.deepcopy(run.best_result.parameters)
@@ -606,12 +713,14 @@ class StrategyParameterOptimizer:
             for date, ret in items:
                 if date not in test_dates:
                     return None  # dates outside scored tail: untrusted
+                if isinstance(ret, bool) or isinstance(ret, str):
+                    return None
                 ret = float(ret)
-                if not math.isfinite(ret):
+                if not math.isfinite(ret) or ret < -1.0:
                     return None
                 out.append((date, ret))
-            if len(out) != test_size:
-                return None
+            if len(out) != test_size or len({d for d, _ in out}) != test_size:
+                return None  # 重复日漏日:日期集合须与test tail完全相等
             pos = {d: i for i, d in enumerate(test_index)}
             out.sort(key=lambda kv: pos[kv[0]])
             return out
@@ -653,8 +762,14 @@ class StrategyParameterOptimizer:
         """
         if config is None:
             config = OptimizationConfig()
+        for _n,_v in (('train_size',train_size),('test_size',test_size),('step_size',step_size),('purge_bars',purge_bars),('warmup_bars',warmup_bars)):
+            if isinstance(_v,bool) or not isinstance(_v,int):
+                raise ValueError(f"{_n} must be int")
         if train_size <= 0 or test_size <= 0 or step_size <= 0:
             raise ValueError("train/test/step sizes must be positive")
+        if hasattr(data, 'columns'):
+            from core.symbol_identity import validate_identity_columns as _vic
+            _vic(data)  # 身份列冲突拒绝产出OOS结论
         if purge_bars < 0 or purge_bars >= train_size:
             raise ValueError("purge_bars must be in [0, train_size)")
         if warmup_bars < 0:
@@ -673,13 +788,57 @@ class StrategyParameterOptimizer:
                 "pass warmup_bars=0 for cold-start scoring.")
 
         # 单序列校验:面板(code-major)行切分会用未来截面选参评过去
-        if hasattr(data, 'columns') and 'code' in data.columns \
-                and data['code'].nunique() > 1:
-            raise ValueError('walk_forward 只接受单标的序列,面板须按日期切分')
+        if hasattr(data, 'columns'):
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if _idc in data.columns and data[_idc].nunique(dropna=False) > 1:
+                    raise ValueError('walk_forward 只接受单标的序列,面板须按日期切分')
+            import pandas as _pd
+            def _parse_wf_axis(_col):
+                _s = data[_col]
+                if _pd.api.types.is_numeric_dtype(_s) and not _pd.api.types.is_bool_dtype(_s):
+                    # 数值YYYYMMDD须按%Y%m%d解析,裸to_datetime会变1970绕未来门
+                    _txt = _s.map(lambda _v: str(int(_v)) if _pd.notna(_v) and float(_v) == int(float(_v)) else str(_v))
+                    return _pd.to_datetime(_txt, format='%Y%m%d', errors='coerce')
+                return _pd.to_datetime(_s, errors='coerce')
+            _wf_axes = {}
+            for _dc in ('date','datetime','trade_date','timestamp','time'):
+                if _dc in data.columns:
+                    _d = _parse_wf_axis(_dc)
+                    _wf_axes[_dc] = _d
+                    if _d.isna().any() or not _d.is_monotonic_increasing or _d.duplicated().any():
+                        raise ValueError('walk_forward 日期列须严格递增且唯一')
+                    _mx=_d.max(); _now=_pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd.Timestamp.now()
+                    if _mx > _now + _pd.Timedelta(hours=1):
+                        raise ValueError('walk_forward 含未来日期,拒绝冒充样本外')
+            # DatetimeIndex与日期列/日期列之间逐行互核,陈旧或冲突列不被掩盖
+            _wf_refs = []
+            if isinstance(data.index, _pd.DatetimeIndex):
+                _wf_refs.append(('index', _pd.Series(data.index)))
+            _wf_refs.extend(_wf_axes.items())
+            if len(_wf_refs) > 1:
+                def _wf_norm(_s):
+                    _di = _pd.DatetimeIndex(_s)
+                    return _di.tz_convert('UTC').tz_localize(None) if _di.tz is not None else _di
+                _ref_name, _ref = _wf_refs[0]
+                for _oth_name, _oth in _wf_refs[1:]:
+                    if (_pd.DatetimeIndex(_ref).tz is None) != (_pd.DatetimeIndex(_oth).tz is None) \
+                            or len(_ref) != len(_oth) \
+                            or not (_wf_norm(_ref).values == _wf_norm(_oth).values).all():
+                        raise ValueError(f'walk_forward 时间轴冲突: {_ref_name} vs {_oth_name}')
         _idx = getattr(data, 'index', None)
         if _idx is not None and len(_idx) > 1:
             if not _idx.is_monotonic_increasing or _idx.has_duplicates:
                 raise ValueError('walk_forward 数据索引须严格递增且唯一')
+            try:
+                import pandas as _pd2
+                if isinstance(_idx, _pd2.DatetimeIndex) and len(_idx):
+                    _mx=_idx.max(); _now=_pd2.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd2.Timestamp.now()
+                    if _mx > _now + _pd2.Timedelta(hours=1):
+                        raise ValueError('walk_forward 含未来日期,拒绝冒充样本外')
+            except ValueError:
+                raise
+            except Exception:
+                pass
         results: Dict[str, Any] = {
             "windows": [],
             "skipped_windows": 0,
@@ -814,6 +973,13 @@ class StrategyParameterOptimizer:
             results["aggregate_metrics"]["oos_days"] = len(_oos_positions)
             results["aggregate_metrics"]["oos_window_bars"] = \
                 test_size * len(results["windows"])
+            import math as _m
+            _valid=[w for w in results["oos_performance"] if all(isinstance(w.get(k),(int,float)) and not isinstance(w.get(k),bool) and _m.isfinite(w.get(k)) for k in ('sharpe','total_return','max_drawdown','win_rate','score'))]
+            if len(_valid)<len(results["oos_performance"]):
+                results["warnings"].append(f"{len(results['oos_performance'])-len(_valid)} OOS windows have non-finite metrics (unevaluated)")
+                results["degraded"]=True
+            if not _valid:
+                results["status"]="unevaluated"; results["degraded"]=True
         else:
             results["warnings"].append(
                 "no walk-forward windows produced; aggregate_metrics empty "
@@ -849,7 +1015,8 @@ class StrategyParameterOptimizer:
                     and _m.isfinite(float(w.test_metrics[key]))]
         sharpe_values = _valid("sharpe")
         return_values = _valid("total_return")
-        max_dd_values = _valid("max_drawdown")
+        # 回撤生产口径为正幅度;负号约定归一为幅度,混合符号不抵消
+        max_dd_values = [abs(v) for v in _valid("max_drawdown")]
         win_rate_values = _valid("win_rate")
         profitable_windows = sum(1 for v in return_values if v > 0)
         def _avg(vals):

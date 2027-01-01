@@ -321,12 +321,10 @@ class JITOptimizer:
         Returns:
             预编译的函数，如果JIT被禁用或函数不存在则返回None
         """
-        if not self.is_enabled():
-            return None
-
-        func = self._compiled_functions.get(name)
-
         with self._lock:
+            if not self._enabled:
+                return None
+            func = self._compiled_functions.get(name)
             if func is not None:
                 self._cache_hits += 1
                 
@@ -426,8 +424,12 @@ class JITOptimizer:
         if total_requests == 0 and self._performance_boost is None:
             return None  # 未测不得编造基础效率
         cache_efficiency = hit_rate * 0.8
-        performance_efficiency = (min(self._performance_boost, 100.0) * 0.1
-                                  if self._performance_boost is not None else 0.0)
+        import math as _m
+        _boost = self._performance_boost
+        if _boost is not None and (isinstance(_boost, bool) or not isinstance(_boost, (int, float)) or not _m.isfinite(_boost)):
+            return None
+        performance_efficiency = (max(0.0, min(_boost, 100.0)) * 0.1
+                                  if _boost is not None else 0.0)
         return min(cache_efficiency + performance_efficiency, 100.0)
 
     def clear_cache(self):
@@ -610,6 +612,23 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
     suspension, volume, T+1); results are not comparable to the gated
     unified engine and must not drive capital decisions."""
     n = len(prices)
+    if (not np.isfinite(initial_capital) or initial_capital <= 0
+            or not np.isfinite(position_size) or position_size <= 0 or position_size > 1.0
+            or not np.isfinite(commission_pct) or commission_pct < 0
+            or not np.isfinite(slippage_pct) or slippage_pct < 0 or slippage_pct >= 1.0
+            or not np.isfinite(min_commission) or min_commission < 0
+            or not np.isfinite(stamp_tax_pct) or stamp_tax_pct < 0
+            or not np.isfinite(transfer_fee_pct) or transfer_fee_pct < 0):
+        return (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64))
+    if (not np.isfinite(lot_size) or lot_size <= 0 or not np.isfinite(lot_step) or lot_step <= 0):
+        return (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64))
+    for _i in range(n):
+        if not np.isfinite(prices[_i]) or prices[_i] <= 0 or not np.isfinite(signals[_i]) \
+                or (signals[_i] != -1.0 and signals[_i] != 0.0 and signals[_i] != 1.0):
+            return (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64),
+                    np.zeros(0, dtype=np.float64))
     if n == 0 or len(signals) != n:
         return (np.zeros(0, dtype=np.float64),
                 np.zeros(0, dtype=np.float64),

@@ -487,7 +487,7 @@ class ConfigImpactAnalyzer:
                 else:
                     change_percentage = 0.0
                 
-                confidence = (0.0 if baseline_performance.get('is_default')
+                confidence = (0.0 if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(baseline_performance.get('is_default'))
                               else self._calculate_prediction_confidence(metric, changes, context))
                 
                 # 确定影响严重程度
@@ -664,15 +664,15 @@ class ConfigImpactAnalyzer:
             if metric == 'success_rate':
                 return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
             elif metric == 'error_rate':
-                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
+                return max(0.0, min(1.0, value)) if math.isfinite(value) else 1.0
             elif metric == 'execution_time':
                 return max(1.0, value) if math.isfinite(value) else float('inf')
             elif metric == 'throughput':
                 return max(0.0, value) if math.isfinite(value) else 0.0
             elif metric in ['cpu_utilization', 'memory_utilization']:
-                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
+                return max(0.0, min(1.0, value)) if math.isfinite(value) else 1.0
             else:
-                return max(0.0, value)
+                return max(0.0, value) if math.isfinite(value) else float('inf')
                 
         except Exception as e:
             logger.error(f"应用指标约束失败: {e}")
@@ -715,6 +715,7 @@ class ConfigImpactAnalyzer:
     def _determine_impact_severity(self, metric: str, change_percentage: float) -> ImpactSeverity:
         """确定影响严重程度"""
         try:
+            if not math.isfinite(change_percentage): return ImpactSeverity.CRITICAL
             abs_change = abs(change_percentage)
             
             # 根据指标类型和变化幅度确定严重程度

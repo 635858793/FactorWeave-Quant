@@ -359,7 +359,7 @@ class ProfessionalUISystem:
                 risk_metrics = latest_result.get('risk_metrics', {})
                 sharpe = getattr(risk_metrics, 'sharpe_ratio', None) if hasattr(
                     risk_metrics, 'sharpe_ratio') else risk_metrics.get('sharpe_ratio')
-                _sh = f"{sharpe:.3f}" if isinstance(sharpe,(int,float)) and sharpe==sharpe else "--"
+                _sh = f"{sharpe:.3f}" if isinstance(sharpe,(int,float)) and not isinstance(sharpe,bool) and sharpe==sharpe else "--"
                 st.markdown(
                     f'<div class="real-time-data"> Sharpe比率: {_sh}</div>', unsafe_allow_html=True)
 
@@ -876,10 +876,15 @@ class ProfessionalUISystem:
                 st.markdown(f"**Sharpe比率:** {sharpe:.3f}" if isinstance(sharpe,(int,float)) and sharpe==sharpe else "**Sharpe比率:** --")
 
             with col2:
+                import math as _m
+                _missing=[k for k in ('current_drawdown','sharpe_ratio','volatility')
+                  if not (isinstance(latest_data.get(k),(int,float)) and not isinstance(latest_data.get(k),bool) and _m.isfinite(latest_data.get(k)))]
+                if _missing:
+                    st.warning(f"监控指标未评估(缺失/非有限:{','.join(_missing)}),不得当无预警")
                 drawdown = latest_data.get('current_drawdown')
                 st.markdown(f"**当前回撤:** :red[{drawdown:.2%}]" if isinstance(drawdown,(int,float)) and drawdown==drawdown else "**当前回撤:** --")
                 volatility = latest_data.get('volatility')
-                st.markdown(f"**波动率:** {volatility:.2%}" if isinstance(volatility,(int,float)) and volatility==volatility else "**波动率:** --")
+                st.markdown(f"**波动率:** {volatility:.2%}" if isinstance(volatility,(int,float)) and not isinstance(volatility,bool) and volatility==volatility else "**波动率:** --")
 
         # 监控历史
         if len(st.session_state.monitoring_data) > 1:
@@ -965,22 +970,27 @@ class ProfessionalUISystem:
         if _age is None or _age < 0 or _age > 120:
             return [{'level': 'warning', 'message': f'监控数据陈旧/时间异常(age={_age}),预警未评估', 'timestamp': _ts}]
 
+        # iter178: 指标缺失/坏值=未评估,不得返空洗成暂无预警
+        _missing=[_k for _k in ('current_drawdown','sharpe_ratio','volatility')
+                  if isinstance(latest_data.get(_k),bool) or not isinstance(latest_data.get(_k),(int,float)) or not _m.isfinite(latest_data.get(_k))]
+        if _missing:
+            alerts.append({'level':'warning','message':f'监控指标未评估: {",".join(_missing)}','timestamp':_ts})
         drawdown = latest_data.get('current_drawdown')
-        if isinstance(drawdown,(int,float)) and _m.isfinite(drawdown) and drawdown > 0.1:
+        if isinstance(drawdown,(int,float)) and not isinstance(drawdown,bool) and _m.isfinite(drawdown) and abs(drawdown) > 0.1:
             alerts.append({
-                'level': 'critical' if drawdown > 0.2 else 'warning',
-                'message': f'回撤过大: {drawdown:.2%}',
+                'level': 'critical' if abs(drawdown) > 0.2 else 'warning',
+                'message': f'回撤过大: {abs(drawdown):.2%}',
                 'timestamp': _ts
             })
         sharpe = latest_data.get('sharpe_ratio')
-        if isinstance(sharpe,(int,float)) and _m.isfinite(sharpe) and sharpe < 0:
+        if isinstance(sharpe,(int,float)) and not isinstance(sharpe,bool) and _m.isfinite(sharpe) and sharpe < 0:
             alerts.append({
                 'level': 'warning',
                 'message': f'Sharpe比率为负: {sharpe:.3f}',
                 'timestamp': _ts
             })
         volatility = latest_data.get('volatility')
-        if isinstance(volatility,(int,float)) and _m.isfinite(volatility) and volatility > 0.3:
+        if isinstance(volatility,(int,float)) and not isinstance(volatility,bool) and _m.isfinite(volatility) and volatility > 0.3:
             alerts.append({
                 'level': 'warning',
                 'message': f'波动率过高: {volatility:.2%}',

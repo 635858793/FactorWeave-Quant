@@ -116,7 +116,7 @@ def initialize_jit_system():
                             if registered:
                                 logger.info(f"自动发现模块 {description} ({module_name}): 注册了 {len(registered)} 个函数")
                         except Exception as e:
-                            logger.warning(f"自动发现模块 {module_name} 失败: {e}")
+                            _failures.append(f"自动发现模块{module_name}失败"); logger.warning(f"自动发现模块 {module_name} 失败: {e}")
             else:
                 logger.info("自动发现功能已禁用")
             
@@ -126,7 +126,9 @@ def initialize_jit_system():
         # 5. 导入AutoJIT函数到JIT优化器
         try:
             imported_count = jit_optimizer.import_from_auto_jit() if jit_config_manager.is_jit_enabled() else 0
-            if imported_count > 0:
+            if isinstance(imported_count,bool) or not isinstance(imported_count,int) or imported_count < 0:
+                _failures.append("导入AutoJIT函数返回非法计数")
+            elif imported_count > 0:
                 logger.info(f"从AutoJIT系统导入了 {imported_count} 个函数到JIT优化器")
         except Exception as e:
             _failures.append("导入AutoJIT函数到JIT优化器失败"); logger.warning(f"导入AutoJIT函数到JIT优化器失败: {e}")

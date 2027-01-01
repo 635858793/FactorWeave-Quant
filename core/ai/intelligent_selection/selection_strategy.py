@@ -111,41 +111,31 @@ class ConstraintHandler:
             logger.error(f"约束条件处理失败: {e}")
             return []  # 约束异常 fail-closed,不放行全部未过滤选项
     
-    def _check_constraints(self, option: Dict[str, Any], 
+    def _check_constraints(self, option: Dict[str, Any],
                           criteria: SelectionCriteria) -> bool:
-        """检查单个选项是否满足约束条件"""
-        
-        # 准确性约束
-        if 'max_accuracy' in self.constraints:
-            if option.get('accuracy_score', 0) > self.constraints['max_accuracy']:
-                return False
-        
-        if 'min_accuracy' in self.constraints:
-            if option.get('accuracy_score', 0) < self.constraints['min_accuracy']:
-                return False
-        
-        # 延迟约束
-        if 'max_latency' in self.constraints:
-            latency = option.get('latency')
-            if latency is None or latency > self.constraints['max_latency']:
-                return False
-        
-        # 吞吐量约束
-        if 'min_throughput' in self.constraints:
-            throughput = option.get('throughput', 0)
-            if throughput < self.constraints['min_throughput']:
-                return False
-        
-        # 内存约束
-        if 'max_memory' in self.constraints:
-            memory = option.get('memory_usage')
-            if memory is None or memory > self.constraints['max_memory']:
-                return False
-        
-        # 最大模型数量约束
-        if len(option.get('model_types', [])) > self.constraints.get('max_models', 5):
-            return False
-        
+        """检查单个选项是否满足约束条件:字段须有限数值,未知约束键fail-closed,
+        criteria的latency/accuracy要求真参与。"""
+        _known={'max_accuracy','min_accuracy','max_latency','min_throughput','max_memory','max_models'}
+        if set(self.constraints)-_known:
+            logger.error(f"未知约束键拒绝静默忽略: {sorted(set(self.constraints)-_known)}"); return False
+        def _num(v):
+            return v if (not isinstance(v,bool) and isinstance(v,(int,float)) and math.isfinite(v)) else None
+        for _k,_v in self.constraints.items():
+            if _num(_v) is None: return False
+        _acc=_num(option.get('accuracy_score')); _lat=_num(option.get('latency'))
+        _thr=_num(option.get('throughput')); _mem=_num(option.get('memory_usage'))
+        if 'max_accuracy' in self.constraints and (_acc is None or _acc>self.constraints['max_accuracy']): return False
+        if 'min_accuracy' in self.constraints and (_acc is None or _acc<self.constraints['min_accuracy']): return False
+        if 'max_latency' in self.constraints and (_lat is None or _lat>self.constraints['max_latency']): return False
+        if 'min_throughput' in self.constraints and (_thr is None or _thr<self.constraints['min_throughput']): return False
+        if 'max_memory' in self.constraints and (_mem is None or _mem>self.constraints['max_memory']): return False
+        _lr=_num(getattr(criteria,'latency_requirement',None)); _ar=_num(getattr(criteria,'accuracy_requirement',None))
+        if _lr is None or _lr<=0 or _ar is None or not (0<=_ar<=1): return False
+        if _lat is None or _lat>_lr: return False
+        if _acc is None or _acc<_ar: return False
+        _mt=option.get('model_types',[])
+        if not isinstance(_mt,(list,tuple)): return False
+        if len(_mt) > self.constraints.get('max_models', 5): return False
         return True
 
 
@@ -292,6 +282,8 @@ class EnsembleBuilder:
                 return []
             
             # 限制模型数量
+            if isinstance(criteria.ensemble_size,bool) or not isinstance(criteria.ensemble_size,int) or not (1<=criteria.ensemble_size<=100):
+                logger.error(f"ensemble_size非法拒绝反选: {criteria.ensemble_size!r}"); return []
             max_models = min(criteria.ensemble_size, len(ranked_options))
             selected_options = ranked_options[:max_models]
             
@@ -622,6 +614,8 @@ class ModelSelectionStrategy:
         if not fallback_models:
             return []
         
+        if isinstance(criteria.ensemble_size,bool) or not isinstance(criteria.ensemble_size,int) or not (1<=criteria.ensemble_size<=100):
+            return []
         selections = []
         for i, model_type in enumerate(fallback_models[:criteria.ensemble_size]):
             weight = 1.0 / min(len(fallback_models), criteria.ensemble_size)

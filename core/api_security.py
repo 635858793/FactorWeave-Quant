@@ -32,8 +32,11 @@ class SecurityMiddleware:
     CONCURRENCY = {"free": 2, "starter": 4, "pro": 8}
     # 全局贵计算上限: 多租户各占满per-tenant可占满anyio线程池(默认40);
     # admin计全局不计per-tenant。env可调, 默认24给廉价端点留线程。
-    GLOBAL_EXPENSIVE = max(1, int(os.environ.get(
-        "FACTOR_GLOBAL_EXPENSIVE_CONCURRENCY", "24")))
+    try:
+        GLOBAL_EXPENSIVE = min(64, max(1, int(os.environ.get(
+            "FACTOR_GLOBAL_EXPENSIVE_CONCURRENCY", "24"))))
+    except (TypeError, ValueError):
+        GLOBAL_EXPENSIVE = 24
     EXPENSIVE = {"/api/backtest", "/api/analyze", "/api/ai/select_stocks",
                  "/api/ai/recommend_strategy", "/api/ai/optimize_params",
                  "/api/hybrid/recommendation"}
@@ -49,7 +52,7 @@ class SecurityMiddleware:
     def _acquire(self, tenant, path):
         if path not in self.EXPENSIVE:
             return True
-        is_admin = getattr(tenant, 'is_admin', False)
+        is_admin = getattr(tenant, 'is_admin', False) is True
         cap = self.CONCURRENCY.get(getattr(tenant, 'plan', 'free'), 2)
         with self._inflight_lock:
             if self._global_inflight >= self.GLOBAL_EXPENSIVE:
@@ -113,13 +116,19 @@ class SecurityMiddleware:
 
     @classmethod
     def _data_rows(cls, data) -> int:
-        # 列式 dict {close:[...],open:[...]} 递归取最长列; 此前只认
-        # 直接 list 值, portfolio 列式 100 万行只扣 1 单位可绕计量
-        if isinstance(data, dict):
-            return max((cls._data_rows(v) for v in data.values()), default=0)
-        if isinstance(data, (list, tuple)):
-            return len(data)
-        return 0
+        # 列式 dict 取最长列;迭代+深度上限,深嵌套不爆递归
+        _best = 0
+        _stack = [(data, 0)]
+        while _stack:
+            _v, _d = _stack.pop()
+            if isinstance(_v, dict):
+                if _d < 32:
+                    _stack.extend((x, _d + 1) for x in _v.values())
+                else:
+                    _best = max(_best, 1000000)  # 超深按上限计量fail-closed
+            elif isinstance(_v, (list, tuple)):
+                _best = max(_best, len(_v))
+        return _best
 
     @classmethod
     def _meter_units(cls, path: str, body: bytes) -> int:
@@ -143,8 +152,8 @@ class SecurityMiddleware:
                         rows = max(rows, sum(cls._data_rows(
                             v.get("data", v) if isinstance(v, dict) else v)
                             for v in pd_.values()))
-                    if rows > 1000000:  # 组合上限1M,此前>200k回1致越大越便宜
-                        return 1
+                    if rows > 1000000:  # 超限按上限计量,不回1便宜
+                        rows = 1000000
                     # select_stocks含逐股解释计算,行数因子更密(迭代102)
                     _div = 1000 if path == "/api/ai/select_stocks" else 5000
                     return max(1, -(-rows // _div))
@@ -194,7 +203,7 @@ class SecurityMiddleware:
                     return 1
             rows = cls._data_rows(data.get("data"))
             if rows > cls.MAX_OPTIMIZE_ROWS:
-                return 1
+                rows = cls.MAX_OPTIMIZE_ROWS
             row_factor = max(1, -(-rows // 5000))  # 与 backtest 行数定价同口径
             return max(1, combos * row_factor)
         except Exception:

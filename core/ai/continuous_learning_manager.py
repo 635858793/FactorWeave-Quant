@@ -112,8 +112,13 @@ class DataDriftDetector:
     """数据漂移检测器"""
 
     def __init__(self, window_size: int = 1000, threshold: float = 0.1):
+        if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 100:
+            raise ValueError(f"window_size须>=100整数(否则永不评估): {window_size!r}")
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
+                or not np.isfinite(threshold) or not (0 <= threshold <= 1):
+            raise ValueError(f"threshold须有限且∈[0,1]: {threshold!r}")
         self.window_size = window_size
-        self.threshold = threshold
+        self.threshold = float(threshold)
         self.reference_data = deque(maxlen=window_size)
         self.current_data = deque(maxlen=window_size)
         self._lock = threading.Lock()
@@ -133,8 +138,9 @@ class DataDriftDetector:
         try:
             if len(self.reference_data) < 100 or len(self.current_data) < 100:
                 return {
-                    'drift_detected': False,
-                    'drift_score': 0.0,
+                    'drift_detected': None,
+                    'drift_score': None,
+                    'assessed': False,
                     'reason': 'insufficient_data'
                 }
 
@@ -142,18 +148,18 @@ class DataDriftDetector:
             ref_df = pd.DataFrame(list(self.reference_data))
             cur_df = pd.DataFrame(list(self.current_data))
 
-            # 确保列一致
+            # 特征消失/新增本身即漂移,不得只取共同列掩盖
             common_columns = set(ref_df.columns) & set(cur_df.columns)
-            if not common_columns:
+            _missing = sorted(set(ref_df.columns) ^ set(cur_df.columns))
+            if not common_columns and not _missing:
                 return {
                     'drift_detected': None,
                     'drift_score': None,
                     'assessed': False,
                     'reason': 'no_common_features'
                 }
-
-            ref_df = ref_df[list(common_columns)]
-            cur_df = cur_df[list(common_columns)]
+            ref_df = ref_df[list(common_columns)] if common_columns else ref_df.iloc[:, :0]
+            cur_df = cur_df[list(common_columns)] if common_columns else cur_df.iloc[:, :0]
 
             # 计算统计差异
             drift_scores = {}
@@ -168,6 +174,9 @@ class DataDriftDetector:
 
                 drift_scores[column] = drift_score
 
+            for _mc in _missing:
+                drift_scores[_mc] = 1.0
+            _unassessed=[k for k,v in drift_scores.items() if v is None or not np.isfinite(float(v))]
             _assessed = [v for v in drift_scores.values()
                          if v is not None and np.isfinite(float(v))]
             if not _assessed:
@@ -176,11 +185,19 @@ class DataDriftDetector:
                         'feature_drift_scores': drift_scores,
                         'threshold': self.threshold}
             overall_drift_score = float(np.mean(_assessed))
-            drift_detected = overall_drift_score > self.threshold
+            _max_score = float(max(_assessed))
+            # 单特征极端漂移不被均值稀释
+            drift_detected = _max_score > self.threshold
 
             return {
-                'drift_detected': drift_detected,
+                # iter178: NaN特征被排除后不得只对剩余特征报无漂移
+                'drift_detected': drift_detected if not _unassessed else (True if drift_detected else None),
                 'drift_score': overall_drift_score,
+                'max_drift_score': _max_score,
+                'assessed': not _unassessed,
+                'partial': bool(_unassessed),
+                'unassessed_features': _unassessed,
+                'missing_features': _missing,
                 'feature_drift_scores': drift_scores,
                 'threshold': self.threshold,
                 'sample_sizes': {
@@ -249,20 +266,36 @@ class PerformanceMonitor:
         self._lock = threading.Lock()
 
     def record_metrics(self, model_id: str, metrics: ModelMetrics):
-        """记录模型性能指标"""
+        """记录模型性能指标(身份/有限性校验,坏样本拒绝)"""
+        import math as _m
+        if getattr(metrics,'model_id',None)!=model_id:
+            raise ValueError('metrics.model_id与键不一致拒绝串号')
+        for _v in (metrics.accuracy,metrics.precision,metrics.recall,metrics.f1_score):
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0<=_v<=1):
+                raise ValueError('metrics数值须有限[0,1]')
         with self._lock:
             self.metrics_history[model_id].append(metrics)
 
     def set_baseline(self, model_id: str, metrics: ModelMetrics):
-        """设置基线性能"""
+        """设置基线性能(数值校验同record_metrics,NaN基线不报无退化)"""
+        import math as _m
+        if getattr(metrics,'model_id',None)!=model_id:
+            raise ValueError('baseline model_id不一致')
+        for _v in (metrics.accuracy,metrics.precision,metrics.recall,metrics.f1_score):
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0<=_v<=1):
+                raise ValueError('baseline数值须有限[0,1]')
         self.baseline_metrics[model_id] = metrics
 
     def check_performance_degradation(self, model_id: str, threshold: float = 0.05) -> Dict[str, Any]:
         """检查性能退化"""
         try:
+            import math as _m
+            if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not _m.isfinite(threshold) or threshold<0:
+                return {'degradation_detected': None, 'assessed': False, 'error': 'threshold须有限非负'}
             if model_id not in self.metrics_history or len(self.metrics_history[model_id]) < 10:
                 return {
-                    'degradation_detected': False,
+                    'degradation_detected': None,
+                    'assessed': False,
                     'reason': 'insufficient_data'
                 }
 
@@ -280,6 +313,8 @@ class PerformanceMonitor:
             baseline_accuracy = baseline.accuracy
 
             accuracy_drop = baseline_accuracy - recent_accuracy
+            if not _m.isfinite(float(accuracy_drop)):
+                return {'degradation_detected': None, 'assessed': False, 'error': 'accuracy_drop非有限未评估'}
             degradation_detected = accuracy_drop > threshold
 
             # 计算其他指标的变化
@@ -329,6 +364,9 @@ class PerformanceMonitor:
 
             # 计算趋势
             accuracies = [m.accuracy for m in metrics_list]
+            import math as _m
+            if any(isinstance(a,bool) or not isinstance(a,(int,float)) or not _m.isfinite(a) for a in accuracies):
+                return {'trend': 'unknown', 'assessed': False, 'sample_count': len(accuracies)}
 
             # 简单线性趋势
             x = np.arange(len(accuracies))
@@ -417,6 +455,18 @@ class ModelVersionManager:
                             is_baseline=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(v_data.get('is_baseline', False))
                         )
 
+                        if version.model_id != model_id:
+                            self._load_degraded = True
+                            logger.error(f"版本键与model_id不一致隔离: {model_id} vs {version.model_id}")
+                            continue
+                        if any(v.version == version.version for v in self.versions[model_id]):
+                            self._load_degraded = True
+                            logger.error(f"重复版本隔离: {model_id} v{version.version}")
+                            continue
+                        if version.is_active and any(v.is_active for v in self.versions[model_id]):
+                            version.is_active = False
+                            self._load_degraded = True
+                            logger.error(f"多活跃版本降级为非活跃: {model_id} v{version.version}")
                         if not self._metrics_valid(version):
                             # 毒化条目隔离:NaN/超界/负样本不入册冒充可用
                             self._load_degraded = True
@@ -479,7 +529,7 @@ class ModelVersionManager:
                 return False
             _tmp = versions_file.with_suffix(f'.json.{__import__("os").getpid()}.tmp')
             with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+                json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)  # iter178
             _tmp.replace(versions_file)
             return True
         except Exception as e:
@@ -500,7 +550,18 @@ class ModelVersionManager:
                     or not math.isfinite(v) or not (0.0 <= v <= 1.0):
                 return False
         for v in (m.auc_score,):
-            if v is not None and (not math.isfinite(v) or not (0.0 <= v <= 1.0)):
+            if v is not None and (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not (0.0 <= v <= 1.0)):
+                return False
+        # iter178: assessed字符串'false'真值当已评估;mse/mae/custom NaN放行
+        if not isinstance(m.assessed, bool):
+            return False
+        for v in (m.mse, m.mae, m.training_time, m.inference_time):
+            if v is not None and (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0):
+                return False
+        if not isinstance(m.custom_metrics, dict) or len(m.custom_metrics)>256:
+            return False
+        for _k,_v in m.custom_metrics.items():
+            if not isinstance(_k,str) or isinstance(_v,bool) or not isinstance(_v,(int,float)) or not math.isfinite(_v):
                 return False
         if not isinstance(m.sample_count, int) or isinstance(m.sample_count, bool) \
                 or m.sample_count < 0:
@@ -520,7 +581,9 @@ class ModelVersionManager:
             with self._lock:
                 if version.model_id not in self.versions:
                     self.versions[version.model_id] = []
-
+                if any(v.version == version.version for v in self.versions[version.model_id]):
+                    logger.error(f"拒绝重复版本身份: {version.model_id} v{version.version}")
+                    return False
                 self.versions[version.model_id].append(version)
 
                 if not self._save_versions():
@@ -553,7 +616,7 @@ class ModelVersionManager:
             return None
 
         # 只在已评估版本里选最佳:自报未评估metrics不得冒充最佳
-        versions = [v for v in self.versions[model_id] if v.metrics.assessed]
+        versions = [v for v in self.versions[model_id] if v.metrics.assessed is True and self._metrics_valid(v)]  # iter178
         if not versions:
             return None
 
@@ -588,9 +651,14 @@ class ModelVersionManager:
                 if not target_version:
                     return False
 
+                if not isinstance(target_version.metadata, dict):
+                    logger.error("激活拒绝:目标版本metadata非dict")
+                    return False
                 prev_id = self.active_versions.get(model_id)
                 prev_version = next((v for v in self.versions[model_id]
                                      if v.version == prev_id), None)
+                _prev_flags = {id(v): v.is_active for v in self.versions[model_id]}
+                _prev_meta = dict(target_version.metadata)
                 for version in self.versions[model_id]:
                     version.is_active = False
                 target_version.is_active = True
@@ -606,10 +674,11 @@ class ModelVersionManager:
                     'activated_at': datetime.now().isoformat(),
                 }
                 if not self._save_versions():
-                    # 落盘失败回滚内存状态,不报激活成功
-                    target_version.is_active = False
-                    if prev_version is not None:
-                        prev_version.is_active = True
+                    # 落盘失败完整回滚内存状态,不报激活成功
+                    for v in self.versions[model_id]:
+                        v.is_active = _prev_flags.get(id(v), False)
+                    target_version.metadata = _prev_meta
+                    if prev_id is not None:
                         self.active_versions[model_id] = prev_id
                     else:
                         self.active_versions.pop(model_id, None)
@@ -626,6 +695,8 @@ class ModelVersionManager:
 
     def cleanup_old_versions(self, model_id: str, keep_count: int = 5) -> int:
         """清理旧版本;落盘失败返回-1并保留登记待对账,不报成功。"""
+        if isinstance(keep_count,bool) or not isinstance(keep_count,int) or keep_count < 1:
+            return -1
         with self._lock:
             try:
                 if model_id not in self.versions:
@@ -645,10 +716,17 @@ class ModelVersionManager:
                     else:
                         to_remove.append(version)
                 removed, failed = [], []
+                _root = Path(self.storage_path).resolve()
                 for version in to_remove:
                     try:
-                        if os.path.exists(version.file_path):
-                            os.remove(version.file_path)
+                        _fp = Path(str(version.file_path)).resolve()
+                        if _root not in _fp.parents and _fp != _root:
+                            # 存储目录外文件只摘登记不删,防登记污染删任意文件
+                            logger.error(f"版本文件在存储目录外,拒绝删除仅摘登记: {version.file_path}")
+                            removed.append(version)
+                            continue
+                        if _fp.exists():
+                            os.remove(_fp)
                         removed.append(version)
                     except Exception as e:
                         logger.error(f"删除模型文件失败 {version.file_path}: {e}")
@@ -708,11 +786,14 @@ class ContinuousLearningManager:
         return str(app_data_dir)
 
     def start(self):
-        """启动持续学习服务"""
+        """启动持续学习服务;旧调度线程未真停拒绝双调度"""
         try:
             if self.is_running:
                 logger.warning("持续学习服务已在运行")
-                return
+                return False
+            if self.scheduler_thread and self.scheduler_thread.is_alive():
+                logger.error("旧调度线程未真停,拒绝双调度"); return False
+            self._sched_gen=getattr(self,'_sched_gen',0)+1
 
             # stop 后 executor 已关停,start 须真重建防假运行丢任务
             if getattr(self.task_executor, '_shutdown', False):
@@ -720,13 +801,15 @@ class ContinuousLearningManager:
             self.is_running = True
 
             # 启动调度器线程
-            self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
+            _gen=self._sched_gen
+            self.scheduler_thread = threading.Thread(target=lambda: self._scheduler_loop(_gen), daemon=True)
             self.scheduler_thread.start()
 
-            logger.info("持续学习服务已启动")
+            logger.info("持续学习服务已启动"); return True
 
         except Exception as e:
-            logger.error(f"启动持续学习服务失败: {e}")
+            self.is_running=False
+            logger.error(f"启动持续学习服务失败: {e}"); return False
 
     def stop(self) -> bool:
         """停止持续学习服务;调度线程未真停不关执行器返False。"""
@@ -744,6 +827,8 @@ class ContinuousLearningManager:
     def add_training_sample(self, model_id: str, sample: Dict[str, Any], is_reference: bool = False):
         """添加训练样本"""
         try:
+            if model_id not in self._drift_detectors and len(self._drift_detectors)>=1000:
+                logger.error("漂移检测器注册表已达上限1000,拒绝新model"); return
             _det=self._drift_detectors.setdefault(model_id, DataDriftDetector())
             from core.bool_parsing import strict_bool as _sb
             if _sb(is_reference, default=False): _det.add_reference_sample(__import__('copy').deepcopy(sample))
@@ -788,8 +873,14 @@ class ContinuousLearningManager:
             if self.learning_tasks.full():
                 logger.warning("持续学习队列已满,拒绝触发")
                 return ""
+            if isinstance(priority,bool) or not isinstance(priority,int) or not (1<=priority<=5):
+                logger.warning("priority须1..5整数,拒绝触发"); return ""
+            if config is not None and not isinstance(config,dict):
+                logger.warning("config须dict,拒绝触发"); return ""
+            config=__import__('copy').deepcopy(config or {})
             # 同model已有活跃/排队任务去重
-            if any(t.model_id == model_id for t in list(getattr(self,'active_tasks',{}).values())):
+            _queued=[t for _,_,t in list(getattr(self.learning_tasks,'queue',[]))] if hasattr(self.learning_tasks,'queue') else []
+            if any(t.model_id == model_id for t in list(getattr(self,'active_tasks',{}).values())+_queued):
                 logger.warning(f"模型已有活跃学习任务,去重拒绝: {model_id}")
                 return "" 
             task_id = self._generate_task_id(model_id)
@@ -849,9 +940,9 @@ class ContinuousLearningManager:
             logger.error(f"获取模型状态失败: {e}")
             return {'error': str(e)}
 
-    def _scheduler_loop(self):
-        """调度器循环"""
-        while self.is_running:
+    def _scheduler_loop(self, _gen=None):
+        """调度器循环(世代守卫,旧线程不复活)"""
+        while self.is_running and (_gen is None or _gen==getattr(self,'_sched_gen',None)):
             try:
                 # 处理学习任务
                 self._process_learning_tasks()
@@ -878,12 +969,23 @@ class ContinuousLearningManager:
                 try:
                     priority, _seq, task = self.learning_tasks.get_nowait()
 
-                    # 提交任务执行
-                    future = self.task_executor.submit(self._execute_learning_task, task)
+                    # 终态任务不复活重跑
+                    if str(getattr(task, 'status', '')).lower() in (
+                            'completed', 'failed', 'cancelled', 'canceled', 'error'):
+                        logger.warning(f"终态学习任务跳过不重跑: {task.task_id} status={task.status}")
+                        return
+                    if task.task_id in self.active_tasks:
+                        logger.warning(f"学习任务已活跃拒绝重复提交: {task.task_id}")
+                        return
+                    # 先登记 active 再提交:submit/回调注册异常时清理,不泄漏配额
                     self.active_tasks[task.task_id] = task
-
-                    # 设置完成回调
-                    future.add_done_callback(lambda f: self._on_task_completed(task.task_id, f))
+                    try:
+                        future = self.task_executor.submit(self._execute_learning_task, task)
+                        future.add_done_callback(lambda f: self._on_task_completed(task.task_id, f))
+                    except Exception:
+                        self.active_tasks.pop(task.task_id, None)
+                        task.status = 'failed'
+                        raise
 
                     logger.info(f"开始执行学习任务: {task.task_id}")
 
@@ -894,7 +996,12 @@ class ContinuousLearningManager:
             logger.error(f"处理学习任务失败: {e}")
 
     def _execute_learning_task(self, task: LearningTask) -> Dict[str, Any]:
-        """执行学习任务"""
+        """执行学习任务(终态不复活:completed/failed/cancelled 拒绝重跑)"""
+        if str(getattr(task, 'status', '')).lower() in (
+                'completed', 'failed', 'cancelled', 'canceled', 'error'):
+            logger.warning(f"终态学习任务拒绝重跑: {task.task_id} status={task.status}")
+            return {'success': False, 'error': f'terminal_task_not_rerunnable:{task.status}',
+                    'terminal': True}
         try:
             task.started_at = datetime.now()
             task.status = "running"
@@ -957,6 +1064,11 @@ class ContinuousLearningManager:
             metrics = result['metrics']
 
             # 生成模型文件路径
+            import re as _re
+            if not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', str(task.model_id)) or '..' in str(task.model_id):
+                raise ValueError('model_id路径身份非法')
+            if not _re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', str(metrics.version)) or '..' in str(metrics.version):
+                raise ValueError('version路径身份非法')
             model_dir = Path(self.storage_path) / "models" / task.model_id
             model_dir.mkdir(parents=True, exist_ok=True)
             model_file = model_dir / f"model_{metrics.version}.pkl"
@@ -1006,17 +1118,20 @@ class ContinuousLearningManager:
                 min_samples = int(self.config.get('auto_activation_min_samples', 30))
                 import math as _math
                 _acc_ok = (
-                    isinstance(metrics.accuracy, (int, float))
+                    not isinstance(metrics.accuracy, bool)
+                    and isinstance(metrics.accuracy, (int, float))
                     and _math.isfinite(metrics.accuracy)
                     and 0.0 < metrics.accuracy <= 1.0
                 )
                 _f1_ok = (
-                    isinstance(metrics.f1_score, (int, float))
+                    not isinstance(metrics.f1_score, bool)
+                    and isinstance(metrics.f1_score, (int, float))
                     and _math.isfinite(metrics.f1_score)
                     and 0.0 <= metrics.f1_score <= 1.0
                 )
-                if not _acc_ok or not _f1_ok or metrics.sample_count < min_samples \
-                        or not metrics.assessed or not metrics.evaluation_source:
+                if not _acc_ok or not _f1_ok or isinstance(metrics.sample_count, bool) \
+                        or metrics.sample_count < min_samples \
+                        or metrics.assessed is not True or not metrics.evaluation_source:
                     logger.warning(
                         f"自动激活被证据门拒绝: {task.model_id} v{metrics.version} "
                         f"accuracy={metrics.accuracy} f1={metrics.f1_score} "
@@ -1052,22 +1167,29 @@ class ContinuousLearningManager:
             logger.error(f"创建新模型版本失败: {e}")
 
     def _on_task_completed(self, task_id: str, future: Future):
-        """任务完成回调"""
+        """任务完成回调(future 异常/取消也必须清理 active,不占配额泄漏)"""
+        task = self.active_tasks.pop(task_id, None)
         try:
             result = future.result()
-
-            # 从活跃任务中移除
-            if task_id in self.active_tasks:
-                task = self.active_tasks[task_id]
-                del self.active_tasks[task_id]
-
-                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result.get('success')):
+            if task is not None:
+                _success = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                    result.get('success') if isinstance(result, dict) else None)
+                if str(getattr(task, 'status', '')).lower() not in (
+                        'completed', 'failed', 'cancelled', 'canceled', 'error'):
+                    task.status = 'completed' if _success else 'failed'
+                    task.completed_at = task.completed_at or datetime.now()
+                if _success:
                     logger.info(f"学习任务完成: {task_id} (模型: {task.model_id})")
                 else:
-                    logger.error(f"学习任务失败: {task_id} - {result.get('error', 'Unknown error')}")
-
+                    logger.error(f"学习任务失败: {task_id} - {result.get('error', 'Unknown error') if isinstance(result, dict) else result!r}")
         except Exception as e:
-            logger.error(f"任务完成回调失败: {e}")
+            # future 异常/取消:任务置失败终态,active 已在上方清理
+            if task is not None and str(getattr(task, 'status', '')).lower() not in (
+                    'completed', 'failed', 'cancelled', 'canceled', 'error'):
+                task.status = 'failed'
+                task.error_message = str(e)
+                task.completed_at = task.completed_at or datetime.now()
+            logger.error(f"任务完成回调失败(active已清理): {e}")
 
     def _periodic_checks(self):
         """定期检查"""
@@ -1139,14 +1261,12 @@ class ContinuousLearningManager:
             return ModelStatus.ERROR.value
 
     def _generate_task_id(self, model_id: str) -> str:
-        """生成任务ID"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return f"{model_id}_task_{timestamp}"
+        import uuid as _u
+        return f"{model_id}_task_{_u.uuid4().hex[:16]}"
 
     def _generate_version_id(self) -> str:
-        """生成版本ID"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return f"v_{timestamp}"
+        import uuid as _u
+        return f"v_{_u.uuid4().hex[:16]}"
 
     def get_learning_statistics(self) -> Dict[str, Any]:
         """获取学习统计信息"""
@@ -1191,9 +1311,11 @@ def get_continuous_learning_manager(storage_path: Optional[str] = None) -> Conti
     """获取持续学习管理器实例"""
     global continuous_learning_manager
 
-    if continuous_learning_manager is None:
-        continuous_learning_manager = ContinuousLearningManager(storage_path)
-
+    if continuous_learning_manager is not None:
+        if storage_path is not None and str(storage_path) != str(continuous_learning_manager.storage_path):
+            raise RuntimeError('ContinuousLearningManager单例已绑其他storage_path,拒绝静默串绑')
+        return continuous_learning_manager
+    continuous_learning_manager = ContinuousLearningManager(storage_path)
     return continuous_learning_manager
 
 

@@ -137,6 +137,14 @@ class UltraPerformanceOptimizer:
             compute_backend: 计算后端
             # log_manager: 已迁移到Loguru日志系统
         """
+        if isinstance(performance_level,str):
+            try: performance_level=PerformanceLevel(performance_level.lower())
+            except Exception: raise ValueError(f'未知performance_level: {performance_level!r}')
+        if isinstance(compute_backend,str):
+            try: compute_backend=ComputeBackend(compute_backend.lower())
+            except Exception: raise ValueError(f'未知compute_backend: {compute_backend!r}')
+        if not isinstance(performance_level,PerformanceLevel): raise ValueError('performance_level须枚举')
+        if not isinstance(compute_backend,ComputeBackend): raise ValueError('compute_backend须枚举')
         self.performance_level = performance_level
         self.compute_backend = compute_backend
         # 纯Loguru架构，移除log_manager依赖
@@ -155,6 +163,7 @@ class UltraPerformanceOptimizer:
         self._cache_bytes = 0
         self.cache_stats = {"hits": 0, "misses": 0}
         self._cache_lock = threading.Lock()
+        self._backend_lock = threading.RLock()  # benchmark改后端与并发optimize串行化
 
         # 分布式客户端
         self.dask_client = None
@@ -618,6 +627,12 @@ class UltraPerformanceOptimizer:
         """
         if getattr(self, '_disposed', False):
             raise RuntimeError('ultra optimizer已cleanup终态,拒绝复用复活')
+        _known = {'initial_capital','position_size','cost_model','commission_pct',
+                  'slippage_pct','min_commission','stamp_tax_pct','transfer_fee_pct',
+                  'allow_short','lot_size','lot_step'}
+        _unknown = sorted(set(kwargs) - _known)
+        if _unknown:
+            raise ValueError(f'ultra回测未知参数拒绝假应用: {_unknown}')
         from core.quant_rules import validate_backtest_params
         validate_backtest_params(kwargs.get('initial_capital', 100000.0),
                                  kwargs.get('position_size', 1.0), len(data))
@@ -634,13 +649,29 @@ class UltraPerformanceOptimizer:
             # 数据预处理
             processed_data = self._preprocess_data(data)
 
-            # 选择最优计算方法
-            if self.compute_backend == ComputeBackend.GPU and self.gpu_available:
+            # 选择最优计算方法(锁内快照后端,benchmark并发改后端不串扰)
+            with self._backend_lock:
+                _backend = self.compute_backend
+                _actual = 'cpu'
+                if _backend == ComputeBackend.GPU and self.gpu_available:
+                    _actual = 'gpu'
+                elif _backend == ComputeBackend.DISTRIBUTED and self.dask_client:
+                    _actual = 'distributed'
+                elif _backend == ComputeBackend.HYBRID:
+                    if len(data) > 1000000 and self.gpu_available:
+                        _actual = 'gpu'
+                    elif len(data) > 500000 and self.dask_client:
+                        _actual = 'distributed'
+                    elif len(data) > 100000:
+                        _actual = 'memory_mapped'
+            self._last_actual_backend = _actual
+            self._last_requested_backend = _backend.value
+            if _backend == ComputeBackend.GPU and self.gpu_available:
                 result = self._gpu_accelerated_backtest(
                     processed_data, **kwargs)
-            elif self.compute_backend == ComputeBackend.DISTRIBUTED and self.dask_client:
+            elif _backend == ComputeBackend.DISTRIBUTED and self.dask_client:
                 result = self._distributed_backtest(processed_data, **kwargs)
-            elif self.compute_backend == ComputeBackend.HYBRID:
+            elif _backend == ComputeBackend.HYBRID:
                 # 根据数据大小选择最优方法
                 if len(data) > 1000000 and self.gpu_available:
                     result = self._gpu_accelerated_backtest(
@@ -686,6 +717,10 @@ class UltraPerformanceOptimizer:
                 result.attrs['gates_applied'] = False
                 result.attrs['comparable_to_gated'] = False
                 result.attrs['disclosure'] = 'NO market-rule gates (price limits/suspension/volume/T+1); benchmark only'
+                result.attrs['requested_backend'] = getattr(self, '_last_requested_backend', None)
+                result.attrs['actual_backend'] = getattr(self, '_last_actual_backend', 'cpu')
+                if result.attrs['requested_backend'] not in (None, result.attrs['actual_backend'], 'hybrid'):
+                    result.attrs['degraded'] = 'backend_unavailable_fallback_cpu'
             except Exception:
                 pass
             return result, performance_metrics
@@ -726,8 +761,11 @@ class UltraPerformanceOptimizer:
             # 确保数据类型优化
             for col in ['close', 'signal']:
                 if col in processed.columns:
+                    if processed[col].dtype == bool or (processed[col].dtype == object
+                            and processed[col].map(lambda v: isinstance(v,bool)).any()):
+                        raise ValueError(f'ultra backtest: bool {col}拒绝')
                     processed[col] = pd.to_numeric(
-                        processed[col], errors='coerce', downcast='float')
+                        processed[col], errors='coerce')  # 禁float32降精度
 
             # Q28: drop only bars missing the columns the engine
             # actually reads; dropna() over all columns deleted bars
@@ -735,9 +773,18 @@ class UltraPerformanceOptimizer:
             # Ultra core has NO limit/suspension/T+1 gating: results are
             # NOT comparable with unified engine. Reject panels/NaN instead
             # of dropna time-compression.
+            _id_bases=set(); _id_suffixes=set()
             for _c in ('symbol','code','stock_code','ts_code'):
                 if _c in processed.columns and processed[_c].nunique(dropna=True)>1:
                     raise ValueError('ultra backtest: multi-symbol panel not supported')
+                if _c in processed.columns:
+                    for _v in processed[_c].dropna().unique():
+                        _sv=str(_v).strip().upper()
+                        if _sv:
+                            _id_bases.add(_sv.split('.')[0])
+                            if '.' in _sv: _id_suffixes.add(_sv.split('.',1)[1])
+            if len(_id_bases)>1 or len(_id_suffixes)>1:
+                raise ValueError('ultra backtest: identity columns conflict')
             if 'signal' in processed.columns:
                 if processed['signal'].isna().any():
                     raise ValueError('ultra backtest: NaN signal (fault/warmup) must not fill 0 as hold')
@@ -749,18 +796,27 @@ class UltraPerformanceOptimizer:
                 _cl = processed['close'].astype(float)
                 if _cl.isna().any() or not _np.isfinite(_cl).all() or (_cl <= 0).any():
                     raise ValueError('ultra backtest: close须有限正数(NaN/Inf/零/负拒绝进无门控内核)')
-            for _tc in ('datetime','date','timestamp','time'):
+            _any_tcol = False
+            for _tc in ('datetime','date','timestamp','time','trade_date'):
                 if _tc in processed.columns:
+                    _any_tcol = True
                     _times = pd.to_datetime(processed[_tc], errors='coerce')
                     if _times.isna().any() or _times.duplicated().any() or not _times.is_monotonic_increasing:
                         raise ValueError('ultra backtest: 时间须可解析/唯一/单调递增')
-                    break
-            else:
-                if isinstance(processed.index, pd.DatetimeIndex) and (processed.index.duplicated().any() or not processed.index.is_monotonic_increasing):
-                    raise ValueError('ultra backtest: 时间索引须唯一单调')
+                    import pandas as _pd
+                    _mx = _times.max()
+                    _now = _pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd.Timestamp.now()
+                    if (_times > _now+_pd.Timedelta(hours=1)).any():
+                        raise ValueError('ultra backtest: 未来bar拒绝')
+            if not _any_tcol:
+                if isinstance(processed.index, pd.DatetimeIndex):
+                    if processed.index.duplicated().any() or not processed.index.is_monotonic_increasing:
+                        raise ValueError('ultra backtest: 时间索引须唯一单调')
+                    if (processed.index > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
+                        raise ValueError('ultra backtest: 未来bar拒绝')
             for _c in ('symbol','code','stock_code','ts_code'):
-                if _c in processed.columns and processed[_c].isna().all():
-                    raise ValueError('ultra backtest: symbol全NaN不得证明单标的')
+                if _c in processed.columns and (processed[_c].isna().any() or (processed[_c].astype(str).str.strip()=='').any()):
+                    raise ValueError('ultra backtest: 身份列含空行拒绝进无门控内核')
 
             # 缓存结果:条数上限之外加字节预算(单帧可达GB级,条数上限
             # 挡不住OOM),超限LRU驱逐,单条超预算不缓存
@@ -809,6 +865,10 @@ class UltraPerformanceOptimizer:
                 return {'error':'optimizer_disposed','assessed':False}
             if data_sizes is None:
                 data_sizes = [1000, 10000, 100000, 1000000]
+            try: data_sizes=list(data_sizes)
+            except Exception: return {'error':'invalid_data_sizes','assessed':False}
+            if not data_sizes or len(data_sizes)>16:
+                return {'error':'empty_or_too_many_data_sizes','assessed':False}
             if any(isinstance(s,bool) or not isinstance(s,int) or s<=0 or s>2000000 for s in data_sizes):
                 return {'error':'invalid_data_sizes_cap_2000000','assessed':False}
 
@@ -828,26 +888,27 @@ class UltraPerformanceOptimizer:
                     if backend == ComputeBackend.DISTRIBUTED and not self.dask_client:
                         continue
 
-                    original_backend = self.compute_backend
-                    self.compute_backend = backend
-
-                    try:
-                        start_time = time.time()
-                        result, metrics = self.optimize_backtest(test_data)
-
-                        benchmark_results[f"{backend.value}_{size}"] = {
-                            "execution_time": metrics.execution_time,
-                            "throughput": metrics.throughput,
-                            "memory_usage": metrics.memory_usage,
-                            "parallel_efficiency": metrics.parallel_efficiency
-                        }
-
-                    except Exception as e:
-                        benchmark_results[f"{backend.value}_{size}"] = {
-                            "error": str(e)}
-
-                    finally:
-                        self.compute_backend = original_backend
+                    # 锁内改后端+预热+计时:并发optimize不跑错后端,首跑预热不冒充后端差距
+                    with self._backend_lock:
+                        original_backend = self.compute_backend
+                        self.compute_backend = backend
+                        try:
+                            self.optimize_backtest(test_data.iloc[:min(size, 200)].copy())
+                            start_time = time.time()
+                            result, metrics = self.optimize_backtest(test_data)
+                            benchmark_results[f"{backend.value}_{size}"] = {
+                                "execution_time": metrics.execution_time,
+                                "throughput": metrics.throughput,
+                                "memory_usage": metrics.memory_usage,
+                                "parallel_efficiency": metrics.parallel_efficiency,
+                                "actual_backend": result.attrs.get('actual_backend'),
+                                "degraded": result.attrs.get('degraded'),
+                            }
+                        except Exception as e:
+                            benchmark_results[f"{backend.value}_{size}"] = {
+                                "error": str(e)}
+                        finally:
+                            self.compute_backend = original_backend
 
             logger.info("性能基准测试完成")
             return benchmark_results
@@ -857,37 +918,45 @@ class UltraPerformanceOptimizer:
             return {'error': str(e), 'assessed': False}
 
     def cleanup(self):
-        """清理资源(终态:cleanup后拒绝复用)"""
-        if getattr(self, '_disposed', False):
-            return
+        """清理资源(终态:cleanup后拒绝复用);逐项隔离,失败项可重试,返回bool回执"""
+        if getattr(self, '_disposed', False) and not getattr(self, '_cleanup_pending', None):
+            return True
         self._disposed = True
-        try:
-            # 清理Dask客户端（防御式访问：__init__ 中途失败时属性可能未赋值）
-            dask_client = getattr(self, 'dask_client', None)
-            if dask_client:
-                dask_client.close()
+        _pending = set(getattr(self, '_cleanup_pending', None) or
+                       {'dask', 'ray', 'cache'})
+        _failed = set()
+        if 'dask' in _pending:
+            try:
+                dask_client = getattr(self, 'dask_client', None)
+                if dask_client:
+                    dask_client.close()
                 self.dask_client = None
-
-            # 清理Ray
-            if getattr(self, 'ray_initialized', False):
-                ray.shutdown()
-                self.ray_initialized = False
-
-            # 清理缓存
-            cache_lock = getattr(self, '_cache_lock', None)
-            cache = getattr(self, 'cache', None)
-            if cache_lock is not None and cache is not None:
-                with cache_lock:
-                    cache.clear()
-                    self._cache_bytes = 0
-
-            # 强制垃圾回收
-            gc.collect()
-
-            logger.info("资源清理完成")
-
-        except Exception as e:
-            logger.error(f"资源清理失败: {e}")
+            except Exception as e:
+                logger.error(f"Dask清理失败可重试: {e}"); _failed.add('dask')
+        if 'ray' in _pending:
+            try:
+                if getattr(self, 'ray_initialized', False):
+                    ray.shutdown()
+                    self.ray_initialized = False
+            except Exception as e:
+                logger.error(f"Ray清理失败可重试: {e}"); _failed.add('ray')
+        if 'cache' in _pending:
+            try:
+                cache_lock = getattr(self, '_cache_lock', None)
+                cache = getattr(self, 'cache', None)
+                if cache_lock is not None and cache is not None:
+                    with cache_lock:
+                        cache.clear()
+                        self._cache_bytes = 0
+            except Exception as e:
+                logger.error(f"缓存清理失败可重试: {e}"); _failed.add('cache')
+        self._cleanup_pending = _failed
+        gc.collect()
+        if _failed:
+            logger.error(f"资源清理部分失败待重试: {sorted(_failed)}")
+            return False
+        logger.info("资源清理完成")
+        return True
 
     def __del__(self):
         """析构函数"""

@@ -46,6 +46,7 @@ class EnhancedModelMetrics:
     pr_auc: Optional[float] = None
     best_threshold: Optional[float] = None
     timestamp: datetime = field(default_factory=datetime.now)
+    degraded: Optional[str] = None  # iter169: 增强指标失败如实标记
 
 
 @dataclass
@@ -155,7 +156,24 @@ class EnhancedModelEvaluator:
         """评估分类模型"""
         try:
             classification_metrics = {}
-            
+            # iter169: 标签集校验, -1/1 映射, 其它静默丢样本拒绝; proba二维取正类列
+            _yt = np.asarray(y_true); _yp = np.asarray(y_pred)
+            _labels = set(np.unique(_yt).tolist()) | set(np.unique(_yp).tolist())
+            if _labels <= {-1, 1}:
+                _yt = np.where(_yt == -1, 0, _yt); _yp = np.where(_yp == -1, 0, _yp)
+                y_true, y_pred = _yt, _yp
+            elif not _labels <= {0, 1}:
+                raise ValueError(f'分类标签非二分类{{0,1}}/{{-1,1}}: {_labels}')
+            if y_pred_proba is not None:
+                _pp = np.asarray(y_pred_proba, dtype=float)
+                if _pp.ndim == 2 and _pp.shape[1] == 2:
+                    y_pred_proba = _pp[:, 1]
+                elif _pp.ndim != 1:
+                    raise ValueError(f'y_pred_proba 形态非法: {_pp.shape}')
+                else:
+                    y_pred_proba = _pp
+                if not np.isfinite(y_pred_proba).all() or (y_pred_proba < 0).any() or (y_pred_proba > 1).any():
+                    raise ValueError('y_pred_proba须有限且∈[0,1]')
             # 混淆矩阵
             cm = confusion_matrix(y_true, y_pred, labels=[0,1])
             if cm.shape!=(2,2): raise ValueError(f'分类标签非二分类: {cm.shape}')
@@ -176,19 +194,22 @@ class EnhancedModelEvaluator:
             
             # 平衡准确率
             balanced_acc = balanced_accuracy_score(y_true, y_pred)
-            classification_metrics['balanced_accuracy'] = float(balanced_acc)
+            classification_metrics['balanced_accuracy'] = float(balanced_acc) if np.isfinite(balanced_acc) else None
             
             # 马修斯相关系数
             mcc = matthews_corrcoef(y_true, y_pred)
-            classification_metrics['mcc'] = float(mcc)
+            classification_metrics['mcc'] = float(mcc) if np.isfinite(mcc) else None
             
-            # Cohen's Kappa
+            # Cohen's Kappa(单类别NaN不得进结果冒充实测)
             kappa = cohen_kappa_score(y_true, y_pred)
-            classification_metrics['cohen_kappa'] = float(kappa)
+            classification_metrics['cohen_kappa'] = float(kappa) if np.isfinite(kappa) else None
+            _single_class = len(np.unique(_yt)) < 2
+            if _single_class:
+                classification_metrics['degraded'] = 'single_class_roc_pr_threshold_unassessed'
             
             # ROC曲线和AUC
             roc_auc = None
-            if y_pred_proba is not None:
+            if y_pred_proba is not None and not _single_class:
                 fpr, tpr, _ = roc_curve(y_true, y_pred_proba)
                 roc_auc = auc(fpr, tpr)
                 classification_metrics['roc_auc'] = float(roc_auc)
@@ -205,7 +226,7 @@ class EnhancedModelEvaluator:
                 classification_metrics['best_threshold_youden'] = float(best_threshold)
             
             # 基于F1分数的最佳阈值
-            if y_pred_proba is not None:
+            if y_pred_proba is not None and not _single_class:
                 best_threshold_f1 = self._find_best_threshold_f1(y_true, y_pred_proba)
                 classification_metrics['best_threshold_f1'] = (
                     float(best_threshold_f1) if best_threshold_f1 is not None else None)
@@ -228,7 +249,8 @@ class EnhancedModelEvaluator:
                 basic_metrics=None,
                 classification_metrics={},
                 regression_metrics=None,
-                timestamp=datetime.now()
+                timestamp=datetime.now(),
+                degraded=f'classification_evaluation_failed: {e}'
             )
     
     def _evaluate_regression(
@@ -276,7 +298,8 @@ class EnhancedModelEvaluator:
                 basic_metrics=None,
                 classification_metrics=None,
                 regression_metrics={},
-                timestamp=datetime.now()
+                timestamp=datetime.now(),
+                degraded=f'regression_evaluation_failed: {e}'
             )
     
     def _find_best_threshold_f1(
@@ -491,7 +514,8 @@ class EnhancedModelEvaluator:
                 return None
             
             # 按重要性排序
-            indices = np.argsort(importance_scores)[::-1][:top_n]
+            _tn=top_n if isinstance(top_n,int) and not isinstance(top_n,bool) and top_n>0 else 0
+            indices = np.argsort(importance_scores)[::-1][:_tn]
             sorted_features = [feature_names[i] for i in indices]
             sorted_scores = importance_scores[indices]
             
@@ -633,6 +657,8 @@ class EnhancedModelEvaluator:
         """
         try:
             report_lines = []
+            def _fmt(v):
+                return '--/未评估' if v is None else f'{v:.4f}'
             report_lines.append("=" * 80)
             report_lines.append("模型性能评估报告（增强版）")
             report_lines.append("=" * 80)
@@ -669,23 +695,23 @@ class EnhancedModelEvaluator:
                     report_lines.append(f"  假阴性 (FN): {cls_metrics.get('false_negative', 0)}")
                 
                 if 'specificity' in cls_metrics:
-                    report_lines.append(f"特异性: {cls_metrics['specificity']:.4f}")
+                    report_lines.append(f"特异性: {_fmt(cls_metrics['specificity'])}")
                 if 'sensitivity' in cls_metrics:
-                    report_lines.append(f"敏感度: {cls_metrics['sensitivity']:.4f}")
+                    report_lines.append(f"敏感度: {_fmt(cls_metrics['sensitivity'])}")
                 if 'balanced_accuracy' in cls_metrics:
-                    report_lines.append(f"平衡准确率: {cls_metrics['balanced_accuracy']:.4f}")
+                    report_lines.append(f"平衡准确率: {_fmt(cls_metrics['balanced_accuracy'])}")
                 if 'mcc' in cls_metrics:
-                    report_lines.append(f"马修斯相关系数 (MCC): {cls_metrics['mcc']:.4f}")
+                    report_lines.append(f"马修斯相关系数 (MCC): {_fmt(cls_metrics['mcc'])}")
                 if 'cohen_kappa' in cls_metrics:
-                    report_lines.append(f"Cohen's Kappa: {cls_metrics['cohen_kappa']:.4f}")
+                    report_lines.append(f"Cohen's Kappa: {_fmt(cls_metrics['cohen_kappa'])}")
                 if 'roc_auc' in cls_metrics:
-                    report_lines.append(f"ROC AUC: {cls_metrics['roc_auc']:.4f}")
+                    report_lines.append(f"ROC AUC: {_fmt(cls_metrics['roc_auc'])}")
                 if 'pr_auc' in cls_metrics:
-                    report_lines.append(f"PR AUC: {cls_metrics['pr_auc']:.4f}")
+                    report_lines.append(f"PR AUC: {_fmt(cls_metrics['pr_auc'])}")
                 if 'best_threshold_youden' in cls_metrics:
-                    report_lines.append(f"最佳阈值 (Youden's J): {cls_metrics['best_threshold_youden']:.4f}")
+                    report_lines.append(f"最佳阈值 (Youden's J): {_fmt(cls_metrics['best_threshold_youden'])}")
                 if 'best_threshold_f1' in cls_metrics:
-                    report_lines.append(f"最佳阈值 (F1): {cls_metrics['best_threshold_f1']:.4f}")
+                    report_lines.append(f"最佳阈值 (F1): {_fmt(cls_metrics['best_threshold_f1'])}")
                 
                 report_lines.append("")
             
@@ -695,15 +721,15 @@ class EnhancedModelEvaluator:
                 reg_metrics = enhanced_metrics.regression_metrics
                 
                 if 'r2_score' in reg_metrics:
-                    report_lines.append(f"R²分数: {reg_metrics['r2_score']:.4f}")
+                    report_lines.append(f"R²分数: {_fmt(reg_metrics['r2_score'])}")
                 if 'adjusted_r2_score' in reg_metrics:
-                    report_lines.append(f"调整R²分数: {reg_metrics['adjusted_r2_score']:.4f}")
+                    report_lines.append(f"调整R²分数: {_fmt(reg_metrics['adjusted_r2_score'])}")
                 if 'rmse' in reg_metrics:
-                    report_lines.append(f"均方根误差 (RMSE): {reg_metrics['rmse']:.4f}")
+                    report_lines.append(f"均方根误差 (RMSE): {_fmt(reg_metrics['rmse'])}")
                 if 'mape' in reg_metrics:
-                    report_lines.append(f"均方百分比误差 (MAPE): {reg_metrics['mape']:.4f}%")
+                    report_lines.append(f"均方百分比误差 (MAPE): {_fmt(reg_metrics['mape'])}%")
                 if 'medae' in reg_metrics:
-                    report_lines.append(f"中位数绝对误差 (MedAE): {reg_metrics['medae']:.4f}")
+                    report_lines.append(f"中位数绝对误差 (MedAE): {_fmt(reg_metrics['medae'])}")
                 
                 report_lines.append("")
             

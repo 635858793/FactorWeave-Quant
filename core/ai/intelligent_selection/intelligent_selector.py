@@ -777,7 +777,7 @@ class IntelligentModelSelector:
             
             # 6. 预测结果融合（如果需要）
             fusion_result = None
-            if self.config.enable_fusion and len(selected_models) > 1:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self.config,'enable_fusion',False)) and len(selected_models) > 1:
                 logger.info("执行预测结果融合")
                 fusion_result = self._perform_fusion(selected_models, request)
             
@@ -1043,6 +1043,8 @@ class IntelligentModelSelector:
         # 根据用户约束调整
         if request.constraints and 'max_models' in request.constraints:
             max_allowed = request.constraints['max_models']
+            if isinstance(max_allowed,bool) or not isinstance(max_allowed,int) or max_allowed < 1:
+                return min(base_max, available_count)  # 负数不选近全量
             return min(base_max, max_allowed, available_count)
         
         return min(base_max, available_count)
@@ -1106,10 +1108,10 @@ class IntelligentModelSelector:
                     continue
 
                 pred_values = np.atleast_1d(np.asarray(pred_values, dtype=np.float64))
-                if len(pred_values) == 0:
-                    pred_value = 0.0
-                else:
-                    pred_value = float(np.mean(pred_values[-1:]))
+                if len(pred_values) == 0 or not np.isfinite(pred_values[-1:]).all():
+                    logger.warning(f"[融合] {model_type} 空/非有限预测,剔除不生成零值成员")
+                    continue
+                pred_value = float(np.mean(pred_values[-1:]))
 
                 predictions.append(ModelPrediction(
                     model_type=model_type,
@@ -1234,22 +1236,34 @@ class IntelligentModelSelector:
     def _generate_cache_key(self, data: Dict[str, Any], prediction_type: str) -> str:
         """生成缓存键:DataFrame全量指纹(repr截断中间行会串键)"""
         import hashlib
+        _budget=[20000]
         def _fp(v):
+            _budget[0]-=1
+            if _budget[0]<0:
+                import uuid as _u2; return ('over_budget',_u2.uuid4().hex)
             try:
                 import pandas as _pd
                 if isinstance(v, _pd.DataFrame):
                     _h = _pd.util.hash_pandas_object(v, index=True).values.tobytes()
-                    return ('df', list(map(str, v.columns)), [str(d) for d in v.dtypes], hashlib.sha256(_h).hexdigest())
+                    return ('df', list(map(str, v.columns)), [str(d) for d in v.dtypes], hashlib.sha256(_h).hexdigest(), repr(sorted((str(k),repr(x)[:200]) for k,x in (v.attrs or {}).items())))
                 if isinstance(v, _pd.Series):
                     _h = _pd.util.hash_pandas_object(v, index=True).values.tobytes()
                     return ('series', str(v.name), str(v.dtype), hashlib.sha256(_h).hexdigest())
             except Exception:
                 pass
             if isinstance(v, dict):
-                return {str(k): _fp(x) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))}
+                return ('dict', [(type(k).__name__, repr(k), _fp(x)) for k, x in sorted(v.items(), key=lambda kv: (type(kv[0]).__name__, repr(kv[0])))])
             if isinstance(v, (list, tuple)):
-                return [_fp(x) for x in v]
-            return repr(v)
+                return (type(v).__name__, [_fp(x) for x in v])
+            try:
+                import numpy as _np
+                if isinstance(v, _np.ndarray):
+                    return ('ndarray', str(v.dtype), list(v.shape), hashlib.sha256(v.tobytes()).hexdigest())
+            except Exception:
+                pass
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                return (type(v).__name__, repr(v))
+            import uuid as _u; return ('uncacheable', _u.uuid4().hex)  # 未知类型不共键
         key_str = prediction_type + '|' + repr(_fp(data))
         return hashlib.sha256(key_str.encode()).hexdigest()
     
@@ -1418,7 +1432,7 @@ class IntelligentModelSelector:
             cache_key = self._generate_cache_key(processed_data, prediction_type) + f"_{_cfp}_{_mfp}"
             
             # 3. 检查缓存
-            if self.config.enable_cache and self._is_cache_valid(cache_key):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self.config,'enable_cache',False)) and self._is_cache_valid(cache_key):
                 cached_result = self._get_cached_result(cache_key)
                 if cached_result:
                     self.statistics['cache_hits'] += 1
@@ -1457,7 +1471,7 @@ class IntelligentModelSelector:
                 return self._fallback_prediction(prediction_type, data)
             
             # 7. 融合预测结果
-            if self.config.enable_fusion and len(predictions) > 1:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self.config,'enable_fusion',False)) and len(predictions) > 1:
                 t_fusion = time.perf_counter()
                 from .fusion_engine import FusionMethod
                 final_prediction = self.fusion_engine.fuse_predictions(
@@ -1530,7 +1544,7 @@ class IntelligentModelSelector:
                              or any((p or {}).get('using_fallback') for p in _indiv)
                              or getattr(selection_result, 'degraded', False))
             final_prediction['degraded'] = _degraded
-            if self.config.enable_cache and not _degraded:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(self.config,'enable_cache',False)) and not _degraded:
                 self._cache_result(cache_key, final_prediction)
             
             # 10. 更新统计
@@ -1825,6 +1839,9 @@ class IntelligentModelSelector:
             评分说明字典
         """
         try:
+            import math as _m
+            if isinstance(confidence,bool) or not isinstance(confidence,(int,float)) or not _m.isfinite(float(confidence)) or not (0<=float(confidence)<=1):
+                return {'level':'unknown','level_text':'未评估','score':None,'confidence':None,'calibrated':False,'reason':'评分非有限或越界,未评估'}
             trend_dir = self._safe_get_market_attr(market_state, 'trend_direction', '未知')
             if confidence >= 0.85:
                 level = 'very_high'
