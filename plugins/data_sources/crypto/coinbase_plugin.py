@@ -44,6 +44,10 @@ logger = logger.bind(module=__name__)
 
 
 
+def _valid_limit(limit) -> bool:
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 def _empty_error_df(obj=None, msg=None):
     """空表带错误标记:故障/无数据不冒充正常空结果。"""
     df = pd.DataFrame()
@@ -261,39 +265,85 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             return []
 
     def get_symbol_list(self) -> pd.DataFrame:
-        """
-        获取交易对列表
-
-        Returns:
-            pd.DataFrame: 交易对列表
-        """
+        """获取交易对列表(身份唯一/规格校验:冲突拒绝,缺失规格None披露不填0)"""
         try:
             products_info = self.get_products_info()
-
             if not products_info:
                 return _empty_error_df(self)
 
-            symbols_data = [
-                {
-                    'symbol': product.get('id', ''),
-                    'base_asset': product.get('base_currency', ''),
-                    'quote_asset': product.get('quote_currency', ''),
-                    'status': product.get('status', ''),
-                    'base_min_size': float(product.get('base_min_size', 0)),
-                    'base_max_size': float(product.get('base_max_size', 0)),
-                    'quote_increment': float(product.get('quote_increment', 0)),
-                    'base_increment': float(product.get('base_increment', 0)),
-                }
-                for product in products_info
-                if product.get('status') == 'online' and not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(product.get('trading_disabled', False))
-            ]
+            import math as _m
+            def _spec(v, positive=True):
+                """规格:缺失->(None,'missing');bool/非有限/非正->(None,'invalid')"""
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    return None, 'missing'
+                if isinstance(v, bool):
+                    return None, 'invalid'
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return None, 'invalid'
+                if not _m.isfinite(fv) or (fv <= 0 if positive else fv < 0):
+                    return None, 'invalid'
+                return fv, None
+            def _prec(v):
+                if v is None:
+                    return None, 'missing'
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    return None, 'invalid'
+                return v, None
+            def _finish(rows, bad, conflicts, missing_spec, invalid_spec, empty_msg):
+                if conflicts:
+                    _drop = set(conflicts)
+                    rows = [r for r in rows if r['symbol'] not in _drop]
+                if not rows:
+                    self.last_error = empty_msg
+                    return _empty_error_df(self)
+                df = pd.DataFrame(rows)
+                # 缺失规格保留None(object列),不被pandas转NaN/填0
+                for _col in df.columns:
+                    if any(r.get(_col) is None for r in rows):
+                        df[_col] = pd.Series([r.get(_col) for r in rows],
+                                             dtype=object, index=df.index)
+                if bad or conflicts or missing_spec or invalid_spec:
+                    df.attrs['degraded'] = True
+                    df.attrs['partial'] = bool(bad or conflicts)
+                    df.attrs['skipped_count'] = bad
+                    df.attrs['conflict_symbols'] = sorted(conflicts)
+                    df.attrs['missing_spec_count'] = missing_spec
+                    df.attrs['invalid_spec_count'] = invalid_spec
+                return df
 
-            if not symbols_data:
-                return _empty_error_df(self)
-            df = pd.DataFrame(symbols_data)
-            self.logger.info(f"获取Coinbase交易对列表成功，共 {len(df)} 个交易对")
+            rows, seen, conflicts = [], {}, set()
+            bad = missing_spec = invalid_spec = 0
+            for product in products_info:
+                if not isinstance(product, dict):
+                    bad += 1; continue
+                if product.get('status') != 'online' or __import__(
+                        'core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                        product.get('trading_disabled', False)):
+                    continue
+                symbol = product.get('id'); base = product.get('base_currency')
+                quote = product.get('quote_currency')
+                if not all(isinstance(x, str) and x.strip() for x in (symbol, base, quote)):
+                    bad += 1; continue
+                row = {'symbol': symbol.strip(), 'base_asset': base.strip(),
+                       'quote_asset': quote.strip(), 'status': product.get('status', '')}
+                for _f in ('base_min_size', 'base_max_size', 'quote_increment', 'base_increment'):
+                    _v, _e = _spec(product.get(_f))
+                    row[_f] = _v
+                    missing_spec += _e == 'missing'; invalid_spec += _e == 'invalid'
+                _prev = seen.get(row['symbol'])
+                if _prev is not None:
+                    if _prev != row:
+                        conflicts.add(row['symbol'])
+                    else:
+                        bad += 1  # 完全重复行去重披露
+                    continue
+                seen[row['symbol']] = row; rows.append(row)
+            df = _finish(rows, bad, conflicts, missing_spec, invalid_spec, 'symbols_empty')
+            if not df.empty:
+                self.logger.info(f"获取Coinbase交易对列表成功，共 {len(df)} 个交易对")
             return df
-
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
             return _empty_error_df(self)
@@ -319,6 +369,10 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: K线数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
+        _effective_limit = min(limit, 300)
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
@@ -367,14 +421,18 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             # Coinbase返回的数据可能是倒序的，需要排序
             df = df.sort_index()
 
-            # 限制条数
-            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
-                df = df.iloc[0:0]
-            elif len(df) > limit:
-                df = df.tail(limit)
+            # 限制条数(非法limit已请求前拒绝;返回核行数<=有效limit)
+            if len(df) > _effective_limit:
+                df = df.tail(_effective_limit)
 
             from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
-            df = _vk(df, start_date, end_date, limit)
+            df = _vk(df, start_date, end_date, _effective_limit)
+            if not df.empty:
+                df.attrs['requested_limit'] = limit
+                df.attrs['effective_limit'] = _effective_limit
+                if limit > _effective_limit:
+                    df.attrs['partial'] = True; df.attrs['degraded'] = True
+                    df.attrs['truncated'] = True
             if df.empty:
                 self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
@@ -398,10 +456,35 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['stats'].format(product_id=symbol.upper())
             response = self._request('GET', endpoint)
 
-            if response:
-                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
+            # 裸真值修复:error dict/无统计字段不得冒充24h统计
+            if isinstance(response, dict) and response and not response.get('error'):
+                from core.bool_parsing import strict_bool as _sb
+                _bad = _sb(response.get('degraded')) or (
+                    'success' in response and not _sb(response.get('success')))
+                for _k in ('product_id', 'symbol'):
+                    _sym = response.get(_k)
+                    if _sym is not None and str(_sym).upper() != str(symbol).upper():
+                        _bad = True
+                import math as _m
+                _has_stat = False
+                for _k in ('last', 'open', 'high', 'low', 'volume', 'price'):
+                    _v = response.get(_k)
+                    if isinstance(_v, bool) or _v is None:
+                        continue
+                    try:
+                        if _m.isfinite(float(_v)):
+                            _has_stat = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                if not _bad and _has_stat:
+                    return __import__('copy').deepcopy(response)
+                self.last_error = str(response.get('error') or 'invalid_24hr_stats')
+                return {'error': self.last_error, 'degraded': True}
 
-            return {'error': 'empty_response', 'degraded': True}
+            self.last_error = str((response or {}).get('error') if isinstance(response, dict)
+                                  else 'empty_response')
+            return {'error': self.last_error, 'degraded': True}
 
         except Exception as e:
             self.logger.error(f"获取24小时统计数据失败 {symbol}: {e}")
@@ -428,21 +511,33 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                 if not isinstance(symbol,str) or not symbol.strip(): _failed.append(repr(symbol)); continue
                 endpoint = self.config['api_endpoints']['ticker'].format(product_id=symbol.upper())
                 response = self._request('GET', endpoint)
-                if response and 'price' in response:
+                if isinstance(response, dict) and 'price' in response:
+                    if any(response.get(_k) is not None and str(response.get(_k)).upper() != symbol.upper()
+                           for _k in ('product_id', 'symbol')):
+                        _failed.append(symbol); continue
                     def _f(k):
                         v=response.get(k)
-                        if v is None: return None
+                        if v is None or isinstance(v, bool): return None
                         fv=float(v)
                         import math as _m
                         return fv if _m.isfinite(fv) and fv>=0 else None
                     _price=_f('price')
                     if _price is None or _price<=0: _failed.append(symbol); continue
-                    prices_data.append({'symbol':symbol,'price':_price,'volume_24h':_f('volume'),'bid':_f('bid'),'ask':_f('ask'),'size':_f('size')})
+                    _bid,_ask=_f('bid'),_f('ask')
+                    if (_bid is not None and _bid<=0) or (_ask is not None and _ask<=0) or (_bid and _ask and _bid>=_ask):
+                        _failed.append(symbol); continue
+                    _ts_cb=next((response.get(_k) for _k in ('time','timestamp') if response.get(_k) not in (None,'')), None)
+                    from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf_cb
+                    _fl=_dtf_cb(_ts_cb)
+                    prices_data.append({'symbol':symbol,'price':_price,'volume_24h':_f('volume'),'bid':_bid,'ask':_ask,'size':_f('size'),'timestamp':_ts_cb,'stale':_fl['stale'],'stale_unknown':_fl['stale_unknown'],'timestamp_status':_fl['timestamp_status'],'degraded':_fl['degraded']})
                 else: _failed.append(symbol)
               except Exception as _e:
                 _failed.append(symbol); self.logger.warning(f"Coinbase单标的失败隔离 {symbol}: {_e}")
             df = pd.DataFrame(prices_data)
             if _failed: df.attrs['degraded']=True; df.attrs['failed_symbols']=_failed; df.attrs['partial']=bool(prices_data)
+            if prices_data and any(r.get('degraded') for r in prices_data):
+                df.attrs['degraded']=True
+                df.attrs['stale_symbols']=[r['symbol'] for r in prices_data if r.get('stale') or r.get('stale_unknown')]
 
             if not df.empty:
                 self.logger.info(f"获取实时价格成功，共 {len(df)} 个交易对")
@@ -464,6 +559,9 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 市场深度数据
         """
+        if isinstance(level, bool) or not isinstance(level, int) or level not in (1, 2, 3):
+            self.last_error = 'invalid_level'
+            return {'error': 'invalid_level', 'degraded': True}
         try:
             endpoint = self.config['api_endpoints']['book'].format(product_id=symbol.upper())
             params = {'level': level}
@@ -474,11 +572,42 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                 self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
                 return {'error': self.last_error, 'degraded': True}
 
+            if any(response.get(_k) is not None and str(response.get(_k)).upper() != str(symbol).upper()
+                   for _k in ('product_id', 'symbol')):
+                self.last_error = 'depth_identity_mismatch'
+                return {'error': self.last_error, 'degraded': True}
+            def _side_c(_rows):
+                if not isinstance(_rows, list) or not _rows:
+                    raise ValueError('empty_side')
+                _out = []
+                for _row in _rows:
+                    if not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad_level')
+                    if isinstance(_row[0], bool) or isinstance(_row[1], bool):
+                        raise ValueError('bool_level')
+                    _out.append([float(_row[0]), float(_row[1])])
+                return _out
+            try:
+                _bids_c = _side_c(response.get('bids')); _asks_c = _side_c(response.get('asks'))
+            except (ValueError, TypeError) as e:
+                self.last_error = f'depth_invalid:{e}'
+                return {'error': self.last_error, 'degraded': True}
+            _bp = [x[0] for x in _bids_c]; _ap = [x[0] for x in _asks_c]
+            if _bp != sorted(_bp, reverse=True) or _ap != sorted(_ap) or len(set(_bp)) != len(_bp) or len(set(_ap)) != len(_ap):
+                self.last_error = 'depth_unordered'
+                return {'error': self.last_error, 'degraded': True}
+            _ts_c = next((response.get(_k) for _k in ('time', 'timestamp')
+                          if response.get(_k) not in (None, '')), None)
+            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
+            _flags = _dtf(_ts_c)
             depth_data = {
-                'symbol': symbol,
-                'bids': [[float(price), float(size)] for price, size, *_ in response.get('bids', [])],
-                'asks': [[float(price), float(size)] for price, size, *_ in response.get('asks', [])],
-                'sequence': response.get('sequence', 0)
+                'symbol': symbol, 'bids': _bids_c, 'asks': _asks_c,
+                'sequence': response.get('sequence'),
+                'timestamp': _ts_c, 'stale': _flags['stale'],
+                'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+                'degraded': _flags['degraded'],
             }
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
@@ -507,6 +636,9 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: 成交数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
         try:
             endpoint = self.config['api_endpoints']['trades'].format(product_id=symbol.upper())
             response = self._request('GET', endpoint)
@@ -514,12 +646,13 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if not response or not isinstance(response, list):
                 return _empty_error_df(self)
 
-            _rows=[r for r in response if isinstance(r,dict) and r.get('product_id') and str(r.get('product_id')).upper()==str(symbol).upper()]
+            _rows=[r for r in response if isinstance(r,dict)
+                   and (r.get('product_id') is not None or r.get('symbol') is not None)
+                   and all(r.get(_k) is None or str(r.get(_k)).upper()==str(symbol).upper()
+                           for _k in ('product_id','symbol'))]
             if len(_rows)!=len(response):
                 self.last_error='product_id_mismatch'; return _empty_error_df(self)
-            if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0:
-                self.last_error='invalid_limit'; return _empty_error_df(self)
-            df = pd.DataFrame(_rows[:limit])
+            df = pd.DataFrame(_rows[:limit])  # 返回核行数<=limit
             if df.empty:
                 return _empty_error_df(self)
 

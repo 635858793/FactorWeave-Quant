@@ -17,6 +17,7 @@ from core.data_source_data_models import StockInfo, KlineData, MarketData, Query
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult, ConnectionInfo
 from core.plugin_types import AssetType, DataType, PluginType
 from plugins.plugin_interface import PluginLifecycle  # 添加PluginLifecycle导入
+from plugins.http_response_cap import response_json_capped
 from core.cache_freshness import is_fresh_dt
 
 
@@ -134,16 +135,37 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
 
     @staticmethod
     def _payload_ok(response) -> bool:
-        """HTTP200不等于可用:同意页HTML/空result/error payload均判不可用。"""
+        """HTTP200不等于可用:同意页HTML/空result/error payload均判不可用。
+        响应体流式封顶10MiB,超限判不可用。"""
         try:
-            body = response.json()
+            body = response_json_capped(response)
         except Exception:
             return False
+        return YahooFinanceDataSourcePlugin._payload_body_ok(body)
+
+    @staticmethod
+    def _payload_body_ok(body) -> bool:
         fin = body.get('finance') if isinstance(body, dict) else None
         if not isinstance(fin, dict) or fin.get('error'):
             return False
         result = fin.get('result')
-        return bool(result)
+        if not isinstance(result,(list,tuple)) or not result:
+            return False
+        # trending payload须含真实quote身份+有限正价,空dict/同意页不算健康
+        import math as _m
+        for _item in result:
+            _quotes=_item.get('quotes') if isinstance(_item,dict) else None
+            if isinstance(_quotes,(list,tuple)):
+                for _q in _quotes:
+                    if isinstance(_q,dict) and _q.get('symbol'):
+                        _p=_q.get('regularMarketPrice')
+                        if isinstance(_p,(int,float)) and not isinstance(_p,bool) and _m.isfinite(float(_p)) and _p>0:
+                            return True
+            if isinstance(_item,dict) and _item.get('symbol'):
+                _p=_item.get('regularMarketPrice')
+                if isinstance(_p,(int,float)) and not isinstance(_p,bool) and _m.isfinite(float(_p)) and _p>0:
+                    return True
+        return False
 
     def health_check(self) -> HealthCheckResult:
         """健康检查"""
@@ -154,7 +176,9 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             url = f"{self.base_url}/v1/finance/trending/US"
             import time as _time
             _t0 = _time.perf_counter()
-            response = requests.get(url, timeout=self.config.get('api_timeout', 30))
+            response = requests.get(url, timeout=self.config.get('api_timeout', 30), stream=True)
+            if response.status_code != 200:
+                response.close()
             _ms = (_time.perf_counter() - _t0) * 1000
             if response.status_code == 200 and self._payload_ok(response):
                 return HealthCheckResult(is_healthy=True, message="API访问正常", response_time=_ms, status_code=200)
@@ -257,7 +281,20 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                                    'error': self.last_error or '无数据'}
                     continue
                 last = df.iloc[-1]
+                import math as _m38
+                _vals={}
+                for _k in ('close','open','high','low','volume'):
+                    _v=last.get(_k) if hasattr(last,'get') else None
+                    if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m38.isfinite(float(_v)) or (_k!='volume' and _v<=0) or (_k=='volume' and _v<0):
+                        raise ValueError(f'Yahoo实时价字段{_k}非法:{_v!r}')
+                    _vals[_k]=float(_v)
                 _bar_ts = df.index[-1]
+                try:
+                    _bt=pd.to_datetime(_bar_ts)
+                    if pd.isna(_bt) or _bt>pd.Timestamp.now()+pd.Timedelta(days=1):
+                        raise ValueError('Yahoo bar未来日期')
+                except ValueError: raise
+                except Exception: pass
                 try:
                     _bar_iso = _bar_ts.isoformat()
                     _age_days = (datetime.now() - _bar_ts.to_pydatetime().replace(tzinfo=None)).days
@@ -604,7 +641,9 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         try:
             import requests
             test_url = f"{self.base_url}/v1/finance/trending/US"
-            response = self.session.get(test_url, timeout=self.config.get('api_timeout', 30))
+            response = self.session.get(test_url, timeout=self.config.get('api_timeout', 30), stream=True)
+            if response.status_code != 200:
+                response.close()
             # R248: 原实现将 403(地域封锁)/429(限流)/451 误判为成功，
             # 选中此类数据源后所有数据请求必失败（R247"验证过浅"教训的 HTTP 变体）
             if response.status_code == 200 and self._payload_ok(response):
@@ -665,9 +704,12 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """获取资产列表"""
         try:
             url = f"{self.base_url}/v1/finance/trending/{market or 'US'}"
-            response = self.session.get(url, timeout=self.config.get('api_timeout', 30))
-            if response.status_code == 200 and self._payload_ok(response):
-                data = response.json()
+            response = self.session.get(url, timeout=self.config.get('api_timeout', 30), stream=True)
+            # 单次封顶读取后复用body,不二次读流
+            data = response_json_capped(response) if response.status_code == 200 else None
+            if response.status_code != 200:
+                response.close()
+            if response.status_code == 200 and self._payload_body_ok(data):
                 _quotes = (((data.get('finance') or {}).get('result') or [{}])[0].get('quotes')
                            if isinstance(data,dict) else None) or data.get('quotes', [])
                 result = []
@@ -700,6 +742,17 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             _FREQ = {'D':'1d','d':'1d','1D':'1d','W':'1wk','M':'1mo','60':'60m','1H':'60m','30':'30m','15':'15m','5':'5m','1':'1m'}
             if str(freq) not in _FREQ:
                 raise ValueError(f'未知freq拒绝直通: {freq!r}')
+            # 区间严格解析:垃圾日期/起>止拒绝,不直通上游静默改默认
+            _start_ts = _end_ts = None
+            for _lbl, _val in (('start_date', start_date), ('end_date', end_date)):
+                if _val is not None:
+                    _ts = pd.to_datetime(_val, errors='coerce')
+                    if pd.isna(_ts):
+                        raise ValueError(f'invalid_{_lbl}:{_val!r}')
+                    if _lbl == 'start_date': _start_ts = _ts
+                    else: _end_ts = _ts
+            if _start_ts is not None and _end_ts is not None and _start_ts > _end_ts:
+                raise ValueError('start_date>end_date')
             ticker = yf.Ticker(symbol)
             params = {'interval': _FREQ[str(freq)]}
             if start_date or end_date:
@@ -726,11 +779,27 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     _v = pd.to_numeric(df[_c], errors='coerce')
                     if _v.isna().any() or not _v.map(_m2.isfinite).all() or (_v < 0).any() or (_c != 'volume' and (_v <= 0).any()):
                         _bad = True; break
+            if not _bad:
+                _o,_h,_l,_c=(pd.to_numeric(df[x],errors='coerce') for x in ('open','high','low','close'))
+                if not ((_h>=_l)&(_h>=_o)&(_h>=_c)&(_l<=_o)&(_l<=_c)).all():
+                    _bad = True
+            if not _bad:
+                for _ic in ('symbol','code','ticker'):
+                    if _ic in df.columns and any(str(v).strip().upper() != symbol.strip().upper() for v in df[_ic]):
+                        _bad = True
+            if 'date' not in df.columns:
+                _bad = True
             if not _bad and 'date' in df.columns:
                 _dts = pd.to_datetime(df['date'], errors='coerce')
                 _mx = _dts.max()
                 _now = pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else pd.Timestamp.now()
                 if _dts.isna().any() or _dts.duplicated().any() or not _dts.is_monotonic_increasing or (_dts > _now + pd.Timedelta(hours=1)).any():
+                    _bad = True
+                # 请求区间外行拒绝交付(上游串区间不冒充)
+                _dnaive = _dts.dt.tz_localize(None) if getattr(_dts.dtype,'tz',None) is not None else _dts
+                if _start_ts is not None and (_dnaive < _start_ts.tz_localize(None) if getattr(_start_ts,'tzinfo',None) else _dnaive < _start_ts).any():
+                    _bad = True
+                if _end_ts is not None and (_dnaive > (_end_ts.tz_localize(None) if getattr(_end_ts,'tzinfo',None) else _end_ts) + pd.Timedelta(days=1)).any():
                     _bad = True
             if _bad:
                 self.last_error = f"Yahoo K线缺列/坏值/日期非法拒绝交付: {symbol}"
@@ -746,11 +815,15 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """获取实时行情"""
         try:
             self._require_init()
-            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, (list, tuple)):
-                raise TypeError('symbols须列表')
-            _raw = [s for s in symbols if isinstance(s, str) and s.strip()]
+            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, (list, tuple)) or not symbols:
+                raise TypeError('symbols须非空列表')
+            import yfinance as yf
+            _invalid = [s for s in symbols if not isinstance(s, str) or not s.strip()]
+            _raw = [s.strip() for s in symbols if isinstance(s, str) and s.strip()]
             symbols = list(dict.fromkeys(_raw))
-            _truncated = len(symbols) > 500
+            if not symbols:
+                raise TypeError('symbols无有效代码')
+            _truncated = len(symbols) > 500 or bool(_invalid)
             symbols = symbols[:500]
             if _truncated:
                 self.last_error = 'Yahoo实时报价超500截断,partial'
@@ -763,6 +836,11 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                         result.append({'symbol': symbol, 'price': None, 'stale': True, 'partial': True, 'error': 'Yahoo缺失ticker'})
                     if ticker:
                         info = ticker.info
+                        if not isinstance(info, dict):
+                            raise ValueError('Yahoo info非dict')
+                        _info_sym = info.get('symbol')
+                        if _info_sym is not None and str(_info_sym).strip().upper() != symbol.upper():
+                            raise ValueError(f'Yahoo身份冲突:{_info_sym!r}!={symbol!r}')
                         _price = info.get('currentPrice') or info.get('regularMarketPrice')
                         import math as _m
                         if not (isinstance(_price,(int,float)) and not isinstance(_price,bool) and _m.isfinite(_price) and _price>0):
@@ -791,8 +869,16 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     self.last_error = str(e)
                     result.append({'symbol': symbol, 'price': None, 'stale': True, 'error': str(e)})
                     logger.warning(f"获取{symbol}行情失败: {e}")
+            if _invalid:
+                for _bad_sym in _invalid:
+                    result.append({'symbol': repr(_bad_sym), 'price': None,
+                                   'stale': True, 'partial': True, 'degraded': True,
+                                   'error': 'invalid_symbol'})
             return result
         except Exception as e:
             logger.error(f"获取实时行情失败: {e}")
             self.last_error = str(e)
-            return []
+            _syms = symbols if isinstance(symbols, (list, tuple)) and symbols else [None]
+            return [{'symbol': s, 'price': None, 'stale': True,
+                     'partial': True, 'degraded': True, 'error': str(e)}
+                    for s in _syms]

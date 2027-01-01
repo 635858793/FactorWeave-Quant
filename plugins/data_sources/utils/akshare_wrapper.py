@@ -51,11 +51,21 @@ class AKShareWrapper:
         """
         if not AKSHARE_AVAILABLE:
             raise ImportError("AKShare未安装，无法使用包装器")
-        
-        self.enable_anti_crawler = enable_anti_crawler
-        self.min_delay = min_delay
-        self.max_delay = max_delay
-        self.use_random_headers = use_random_headers
+        import math as _m
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        for _lbl, _v in (('enable_anti_crawler', enable_anti_crawler),
+                         ('use_random_headers', use_random_headers)):
+            if not _ivb(_v):
+                raise ValueError(f'{_lbl}歧义: {_v!r}')
+        for _lbl, _v in (('min_delay', min_delay), ('max_delay', max_delay)):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v) or not (0 <= _v <= 60):
+                raise ValueError(f'{_lbl}须有限0..60: {_v!r}')
+        if max_delay < min_delay:
+            raise ValueError('max_delay<min_delay')
+        self.enable_anti_crawler = _sb(enable_anti_crawler)
+        self.min_delay = float(min_delay)
+        self.max_delay = float(max_delay)
+        self.use_random_headers = _sb(use_random_headers)
         self.last_request_time = 0
         
         # 配置requests会话（如果可能）
@@ -134,54 +144,53 @@ class AKShareWrapper:
         return wrapper
 
 
+_AK_PATCH_TOKEN = object()
+_AK_PATCHED = {}
+
+
 def patch_akshare_headers():
-    """
-    全局修补AKShare的请求头（使用猴子补丁）
-    
-    注意：这是一个全局操作，会影响所有后续的AKShare调用
-    
-    使用方式:
-        from plugins.data_sources.utils.akshare_wrapper import patch_akshare_headers
-        patch_akshare_headers()
-        # 之后所有的akshare调用都会使用随机请求头
-    """
+    """全局修补AKShare请求头:幂等(重复调用不叠层),headers复制补缺
+    不覆盖调用方头,None归一,非mapping报错。"""
     if not AKSHARE_AVAILABLE:
         logger.warning("AKShare未安装，无法应用补丁")
         return False
-    
     try:
         import requests
-        from unittest.mock import patch
-        
-        # 保存原始的requests.get
+        if (_AK_PATCHED and requests.get is _AK_PATCHED.get('get')
+                and requests.post is _AK_PATCHED.get('post')):
+            return True
         original_get = requests.get
         original_post = requests.post
-        
+
+        def _merge_headers(kwargs):
+            _h = kwargs.get('headers')
+            if _h is None:
+                kwargs['headers'] = get_random_headers()
+            elif hasattr(_h, 'items'):
+                _merged = dict(_h.items())
+                _have = {str(k).lower() for k in _merged}
+                for _k, _v in get_random_headers().items():
+                    if _k.lower() not in _have:
+                        _merged[_k] = _v
+                kwargs['headers'] = _merged
+            else:
+                raise TypeError(f'headers须mapping或None: {type(_h).__name__}')
+            return kwargs
+
         def patched_get(*args, **kwargs):
-            """修补后的requests.get，添加随机请求头"""
-            if 'headers' not in kwargs:
-                kwargs['headers'] = get_random_headers()
-            else:
-                # 合并请求头
-                kwargs['headers'].update(get_random_headers())
-            return original_get(*args, **kwargs)
-        
+            return original_get(*args, **_merge_headers(kwargs))
+
         def patched_post(*args, **kwargs):
-            """修补后的requests.post，添加随机请求头"""
-            if 'headers' not in kwargs:
-                kwargs['headers'] = get_random_headers()
-            else:
-                # 合并请求头
-                kwargs['headers'].update(get_random_headers())
-            return original_post(*args, **kwargs)
-        
-        # 应用猴子补丁
+            return original_post(*args, **_merge_headers(kwargs))
+
+        patched_get._xiami_ak_patch_token = _AK_PATCH_TOKEN
+        patched_post._xiami_ak_patch_token = _AK_PATCH_TOKEN
         requests.get = patched_get
         requests.post = patched_post
-        
+        _AK_PATCHED.update(get=patched_get, post=patched_post,
+                           orig_get=original_get, orig_post=original_post)
         logger.info("已为AKShare应用反爬虫请求头补丁")
         return True
-        
     except Exception as e:
         logger.error(f"应用AKShare补丁失败: {e}")
         return False

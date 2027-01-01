@@ -10,6 +10,163 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 
+
+_IDENTITY_COLS = ('symbol', 'stock_code', 'code', 'ts_code')
+
+def _identity_cols(df):
+    return [c for c in _IDENTITY_COLS if c in df.columns]
+
+def _canonical_row_keys(df):
+    """逐行 canonical 标的键:600000 与 600000.SH 同键,错市场
+    (000001.SH/SZ)不合并;裸码在多市场并存时歧义抛错 fail-closed。
+    无身份列返回 None;身份列冲突行用冲突元组键(不与合法行合并)。"""
+    cols = _identity_cols(df)
+    if not cols:
+        return None
+    from core.symbol_identity import canonical_key, parse_symbol
+    raw_keys = []
+    for _pos in range(len(df)):
+        vals = [df.iloc[_pos][c] for c in cols]
+        keys = []
+        for v in vals:
+            if v is None or (isinstance(v, float) and np.isnan(v)) \
+                    or str(v).strip() in ('', 'nan', 'None', '<NA>'):
+                keys.append(None)
+            else:
+                keys.append(canonical_key(v))
+        codes = {parse_symbol(v)[1] for v in vals
+                 if v is not None and str(v).strip() not in ('', 'nan', 'None', '<NA>')}
+        specific = [k for k in keys if k and '.' in k]
+        if len(codes) == 1 and specific and len(set(specific)) == 1:
+            raw_keys.append(specific[0])
+        elif len(codes) == 1 and keys and all(keys) and len(set(keys)) == 1:
+            raw_keys.append(keys[0])
+        else:
+            raw_keys.append('__conflict__:' + '|'.join(str(k) for k in keys))
+    # 裸码合并到同代码唯一市场键;多市场并存时裸码歧义拒绝
+    markets_by_code = {}
+    for k in raw_keys:
+        if k and '.' in k and not k.startswith('__conflict__'):
+            markets_by_code.setdefault(k.split('.')[0], set()).add(k)
+    out = []
+    for k in raw_keys:
+        if k and '.' not in k and not k.startswith('__conflict__'):
+            cands = markets_by_code.get(k, set())
+            if len(cands) > 1:
+                raise ValueError(f'裸代码{k}对应多市场{sorted(cands)},身份歧义拒绝')
+            out.append(next(iter(cands)) if cands else k)
+        else:
+            out.append(k)
+    return out
+
+def _identity_conflict_mask(df):
+    """全身份列逐行互核(按位置 iloc,重复 DatetimeIndex 合法 panel
+    不得因 df.at 重复索引异常全零)。无身份列返全 False。"""
+    cols = _identity_cols(df)
+    mask = np.zeros(len(df), dtype=bool)
+    if len(cols) < 1:
+        return pd.Series(mask, index=df.index)
+    try:
+        from core.symbol_identity import identity_conflict as _ic
+    except Exception:
+        def _ic(vals):
+            vals = [str(v).strip().upper() for v in vals]
+            return len(set(vals)) > 1 or any(not v for v in vals)
+    _col_vals = [list(df[c]) for c in cols]
+    for _pos in range(len(df)):
+        vals = [_col_vals[_i][_pos] for _i in range(len(cols))]
+        if any(v is None or (isinstance(v, float) and np.isnan(v))
+               or str(v).strip() in ('', 'nan', 'None', '<NA>') for v in vals):
+            mask[_pos] = True
+        elif _ic(vals):
+            mask[_pos] = True
+    return pd.Series(mask, index=df.index)
+
+def _apply_identity_gate(result, out_col):
+    """冲突行信号置0并披露 degraded(不串号保留信号)。按位置赋值,
+    重复索引不崩不全零。"""
+    try:
+        mask = _identity_conflict_mask(result)
+    except Exception:
+        result[out_col] = 0
+        result.attrs['degraded'] = 'identity_unverifiable'
+        return result
+    _m = np.asarray(mask, dtype=bool)
+    if _m.any():
+        _arr = np.asarray(result[out_col]).copy()
+        _arr[_m] = 0
+        result[out_col] = _arr
+        _prev = result.attrs.get('degraded')
+        result.attrs['degraded'] = (f'{_prev};identity_conflict_rows'
+                                    if _prev else 'identity_conflict_rows')
+        result.attrs['identity_conflict_rows'] = int(_m.sum())
+    return result
+
+def _guard_time_axis(df):
+    """全滤波入口时间轴守卫(同 market_regime 口径):未来/乱序/重复/
+    多轴冲突拒绝,未来 bar 信号不得保留。panel 按身份组内查单调/
+    重复(同日多标的合法),多轴逐行互核。无时间轴保持既有契约。"""
+    if df is None or len(df) == 0:
+        return
+    if df.columns.has_duplicates:
+        raise ValueError('重复列名拒绝过滤信号')
+    try:
+        from signals.market_regime import _parse_time_series
+    except Exception:
+        def _parse_time_series(_series, _col):
+            _dc = _series
+            if pd.api.types.is_numeric_dtype(_dc) and not pd.api.types.is_bool_dtype(_dc):
+                _txt = _dc.map(lambda _v: str(int(_v)) if pd.notna(_v)
+                               and float(_v) == int(float(_v)) else str(_v))
+                return pd.DatetimeIndex(pd.to_datetime(
+                    _txt, format='%Y%m%d', errors='raise'))
+            return pd.DatetimeIndex(pd.to_datetime(_dc, errors='raise'))
+    _axes = []
+    for _c in ('date', 'datetime', 'trade_date', 'timestamp', 'time'):
+        if _c in df.columns:
+            _axes.append((_c, _parse_time_series(df[_c], _c)))
+    if isinstance(df.index, pd.DatetimeIndex):
+        if df.index.isna().any():
+            raise ValueError('时间索引含NaT拒绝')
+        _axes.append(('index', df.index))
+    if not _axes:
+        return
+    _id_cols = _identity_cols(df)
+    for _name, _vals in _axes:
+        if _vals.isna().any():
+            raise ValueError(f'{_name} 含NaT拒绝')
+        _now = (pd.Timestamp.now(tz=_vals.tz) if _vals.tz is not None
+                else pd.Timestamp.now())
+        if (_vals > _now + pd.Timedelta(days=1)).any():
+            raise ValueError(f'{_name} 未来日期拒绝,未来bar信号不保留')
+        if _id_cols:
+            _tmp = pd.DataFrame({'_k': _canonical_row_keys(df)})
+            _tmp['_t'] = _vals
+            for _, _g in _tmp.groupby('_k', sort=False)['_t']:
+                _gv = pd.DatetimeIndex(_g)
+                if _gv.duplicated().any() or not _gv.is_monotonic_increasing:
+                    raise ValueError(f'{_name} 组内重复/乱序拒绝')
+        elif _vals.duplicated().any() or not _vals.is_monotonic_increasing:
+            raise ValueError(f'{_name} 日期重复/乱序拒绝')
+    for _i in range(len(_axes)):
+        for _j in range(_i + 1, len(_axes)):
+            _a, _b = _axes[_i][1], _axes[_j][1]
+            if (_a.tz is None) != (_b.tz is None):
+                raise ValueError(
+                    f'时间轴冲突拒绝: {_axes[_i][0]} 与 {_axes[_j][0]} 时区不一致')
+            _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+            _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+            if (_an.normalize() != _bn.normalize()).any():
+                raise ValueError(
+                    f'时间轴冲突拒绝: {_axes[_i][0]} 与 {_axes[_j][0]} 不一致')
+            _a_day = bool((_an == _an.normalize()).all())
+            _b_day = bool((_bn == _bn.normalize()).all())
+            if not _a_day and not _b_day and bool(
+                    (np.abs((_an - _bn).total_seconds()) > 1).any()):
+                raise ValueError(
+                    f'时间轴冲突拒绝: {_axes[_i][0]} 与 {_axes[_j][0]} 不一致')
+
+
 def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_cols=None):
     """
     根据信号强度过滤交易信号
@@ -25,6 +182,10 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
     """
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not np.isfinite(threshold) or not (0<=threshold<=1):
         raise ValueError("threshold 须有限且∈[0,1]")
+    _guard_time_axis(df)
+    if signal_col not in df.columns:
+        result=df.copy(); result['filtered_signal']=0
+        result.attrs['degraded']='signal_col_missing'; return result
     if strength_cols is not None and len(strength_cols)==0:
         result=df.copy(); result['filtered_signal']=0; result.attrs['degraded']='strength_cols_empty'; return result
     if df[signal_col].dtype == bool or df[signal_col].map(lambda v: isinstance(v,bool)).any():
@@ -32,11 +193,13 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
     result = df.copy()
     _sig=pd.to_numeric(result[signal_col],errors='coerce')
     result['filtered_signal'] = _sig.where(_sig.isin([-1,0,1]), 0).astype(int)
+    _prob_num = {}
     for _pc in ('buy_prob','sell_prob'):
         if _pc in result.columns:
             if result[_pc].dtype==bool or result[_pc].map(lambda v: isinstance(v,bool)).any():
                 result.loc[result[_pc].map(lambda v: isinstance(v,bool)),'filtered_signal']=0
             _pv=pd.to_numeric(result[_pc],errors='coerce')
+            _prob_num[_pc] = _pv
             result.loc[(_pv.isna())|(_pv<0)|(_pv>1),'filtered_signal']=0
 
     # 如果未指定强度列，使用默认的概率列
@@ -46,11 +209,11 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
 
             # 买入信号必须有足够强的买入概率
             buy_condition = (_sig == 1) & (
-                ~(result['buy_prob'] >= threshold))
+                ~(_prob_num['buy_prob'] >= threshold))
             result.loc[buy_condition, 'filtered_signal'] = 0  # 低于阈值，取消买入信号
 
             # 卖出信号必须有足够强的卖出概率
-            sell_condition = (_sig == -1) & (~(result['sell_prob'] >= threshold))
+            sell_condition = (_sig == -1) & (~(_prob_num['sell_prob'] >= threshold))
             result.loc[sell_condition, 'filtered_signal'] = 0  # 低于阈值，取消卖出信号
         else:
             logger.warning("未找到概率列,信号fail-closed置0")
@@ -71,6 +234,7 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
                 condition = (_sig != 0) & (~(_sv >= threshold))
                 result.loc[condition, 'filtered_signal'] = 0  # 低于阈值，取消信号
 
+    _apply_identity_gate(result, 'filtered_signal')
     # 计算过滤掉的信号数量
     filtered_out = int((_sig != 0).sum()) - int((result['filtered_signal'] != 0).sum())
     print(f"按强度过滤后，移除了 {filtered_out} 个弱信号")
@@ -89,8 +253,11 @@ def filter_signals_by_market_regime(df, signal_col='signal', regime_col='market_
     返回:
         DataFrame: 过滤后的DataFrame
     """
+    _guard_time_axis(df)
     result = df.copy()
 
+    if signal_col not in result.columns:
+        result['filtered_by_regime']=0; result.attrs['degraded']='signal_col_missing'; return result
     # 检查是否存在市场状态列
     if regime_col not in result.columns:
         result['filtered_by_regime']=0; result.attrs['degraded']='regime_col_missing'; return result
@@ -115,6 +282,7 @@ def filter_signals_by_market_regime(df, signal_col='signal', regime_col='market_
     result.loc[bull_market & (_sig == -1),
                'filtered_by_regime'] = 0
 
+    _apply_identity_gate(result, 'filtered_by_regime')
     # 计算过滤掉的信号数量
     filtered_out = sum(result[signal_col] != 0) - \
         sum(result['filtered_by_regime'] != 0)
@@ -137,16 +305,29 @@ def filter_signals_by_volatility(df, signal_col='signal', volatility_col='volati
     """
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not np.isfinite(threshold) or threshold<0:
         raise ValueError("threshold 须有限非负")
+    _guard_time_axis(df)
     result = df.copy()
 
     # 检查波动率列
     if volatility_col not in result.columns:
         # 如果没有波动率列，尝试计算
         if 'close' in result.columns:
-            _sym = next((c for c in ('symbol','stock_code','code','ts_code') if c in result.columns), None)
-            if _sym and result[_sym].nunique(dropna=False) > 1:
-                # panel逐标的算波动,跨标的价格跳变不串联
-                result['volatility'] = result.groupby(_sym, sort=False)['close'].transform(
+            # close 有限正数非bool守卫(同market_regime口径):负价/垃圾价
+            # pct_change算出的波动是假波动,不得据此放行信号
+            if result['close'].dtype == bool or result['close'].map(
+                    lambda v: isinstance(v, (bool, np.bool_))).any():
+                raise ValueError('close bool拒绝计算波动率')
+            _close_num = pd.to_numeric(result['close'], errors='coerce')
+            if _close_num.isna().any() or not np.isfinite(_close_num).all() \
+                    or (_close_num <= 0).any():
+                raise ValueError('close须全行有限正数,坏价拒绝计算波动率')
+            result['close'] = _close_num
+            _sym_cols = _identity_cols(result)
+            _canon_keys = _canonical_row_keys(result) if _sym_cols else None
+            if _canon_keys and len(set(_canon_keys)) > 1:
+                # panel逐标的算波动(canonical分组,600000/.SH不拆组)
+                result['volatility'] = result.groupby(
+                    pd.Series(_canon_keys, index=result.index), sort=False)['close'].transform(
                     lambda x: x.pct_change().rolling(window=20).std() * np.sqrt(252))
             else:
                 result['volatility'] = result['close'].pct_change().rolling(
@@ -155,6 +336,8 @@ def filter_signals_by_volatility(df, signal_col='signal', volatility_col='volati
         else:
             result['filtered_by_volatility']=0; result.attrs['degraded']='volatility_missing'; return result
 
+    if signal_col not in result.columns:
+        result['filtered_by_volatility']=0; result.attrs['degraded']='signal_col_missing'; return result
     # object bool信号拒绝,不原样保留
     if result[signal_col].dtype == bool or result[signal_col].map(lambda v: isinstance(v,bool)).any():
         raise ValueError('bool信号拒绝波动率过滤')
@@ -197,6 +380,7 @@ def filter_signals_by_volatility(df, signal_col='signal', volatility_col='volati
         result.loc[high_volatility & (
             result[signal_col] != 0), 'filtered_by_volatility'] = 0
 
+    _apply_identity_gate(result, 'filtered_by_volatility')
     # 计算过滤掉的信号数量
     filtered_out = sum(result[signal_col] != 0) - \
         sum(result['filtered_by_volatility'] != 0)
@@ -216,7 +400,10 @@ def combine_signal_filters(df, original_signal_col='signal', filter_cols=None):
     返回:
         DataFrame: 包含最终合并信号的DataFrame
     """
+    _guard_time_axis(df)
     result = df.copy()
+    if original_signal_col not in result.columns:
+        result['combined_signal']=0; result.attrs['degraded']='signal_col_missing'; return result
     if filter_cols is not None and not isinstance(filter_cols, (list, tuple)):
         result['combined_signal']=0; result.attrs['degraded']='filter_cols_type_invalid'; return result
     if filter_cols is not None and len(filter_cols)==0:
@@ -260,6 +447,7 @@ def combine_signal_filters(df, original_signal_col='signal', filter_cols=None):
         combined[(filter_vals == 0) | ~np.isfinite(filter_vals) | (filter_vals != combined)] = 0
 
     result['combined_signal'] = combined
+    _apply_identity_gate(result, 'combined_signal')
 
     # 计算过滤掉的信号数量
     filtered_out = sum(result[original_signal_col] !=
@@ -285,8 +473,11 @@ def apply_confirmed_reversal_filter(df, signal_col='signal', trend_reversal_col=
     返回:
         DataFrame: 包含过滤后信号的DataFrame
     """
+    _guard_time_axis(df)
     if trend_reversal_col not in df.columns:
         raise ValueError(f"DataFrame中缺少趋势反转列: {trend_reversal_col}")
+    if signal_col not in df.columns:
+        raise ValueError(f"DataFrame中缺少信号列: {signal_col}")
 
     # 复制DataFrame避免修改原始数据
     result_df = df.copy()
@@ -297,8 +488,6 @@ def apply_confirmed_reversal_filter(df, signal_col='signal', trend_reversal_col=
         result_df.attrs['degraded'] = 'bool_reversal_or_signal_rejected'
         return result_df
 
-    if signal_col not in df.columns:
-        raise ValueError(f"DataFrame中缺少信号列: {signal_col}")
     # 反转/信号列数值域 {-1,0,1}:字符串等非数值域不得全零假无信号,
     # 标 degraded 披露(数值字符串按数值口径转换)
     _rev_num = pd.to_numeric(result_df[trend_reversal_col], errors='coerce')
@@ -321,34 +510,28 @@ def apply_confirmed_reversal_filter(df, signal_col='signal', trend_reversal_col=
     bull_reversal_points = np.where((result_df[trend_reversal_col] == 1).values)[0]
     bear_reversal_points = np.where((result_df[trend_reversal_col] == -1).values)[0]
 
-    _sym_col = next((c for c in ('symbol','stock_code','code','ts_code')
-                     if c in result_df.columns), None)
-    _sym_vals = result_df[_sym_col].values if _sym_col else None
-    for point_idx in bull_reversal_points:
+    # 窗口按每标的 bar 数计:panel 交错时按行数窗口会丢合法信号;
+    # canonical 分组(600000/.SH 同组),组内序号窗口映射回全局位置
+    _canon_keys = _canonical_row_keys(result_df)
+    if _canon_keys is None:
+        _canon_keys = ['__single__'] * len(result_df)
+    _group_positions = {}
+    for _pos, _k in enumerate(_canon_keys):
+        _group_positions.setdefault(_k, []).append(_pos)
+    _ordinal = {}
+    for _positions in _group_positions.values():
+        for _ord, _pos in enumerate(_positions):
+            _ordinal[_pos] = _ord
+    _sig_vals = result_df[signal_col].values
+    _out_col = result_df.columns.get_loc('reversal_filtered_signal')
+    for _points, _want in ((bull_reversal_points, 1), (bear_reversal_points, -1)):
+        for point_idx in _points:
+            _positions = _group_positions[_canon_keys[point_idx]]
+            _ord = _ordinal[point_idx]
+            _window = _positions[_ord:_ord + window_size + 1]
+            for _pos in _window:
+                if _sig_vals[_pos] == _want:
+                    result_df.iloc[_pos, _out_col] = _want
 
-        # 确定窗口范围
-        start_idx = point_idx  # causal: no pre-reversal lookahead window
-        end_idx = min(len(result_df) - 1, point_idx + window_size)
-
-        # 查找窗口范围内的买入信号(窗口不跨标的边界)
-        _pos=np.arange(start_idx,end_idx+1)
-        _mask=(result_df[signal_col].values[_pos]==1)
-        if _sym_vals is not None:
-            _mask &= (_sym_vals[_pos] == _sym_vals[point_idx])
-        result_df.iloc[_pos[_mask], result_df.columns.get_loc('reversal_filtered_signal')] = 1
-
-    # 为每个看跌反转点保留附近的卖出信号
-    for point_idx in bear_reversal_points:
-
-        # 确定窗口范围
-        start_idx = point_idx  # causal: no pre-reversal lookahead window
-        end_idx = min(len(result_df) - 1, point_idx + window_size)
-
-        # 查找窗口范围内的卖出信号(窗口不跨标的边界)
-        _pos=np.arange(start_idx,end_idx+1)
-        _mask=(result_df[signal_col].values[_pos]==-1)
-        if _sym_vals is not None:
-            _mask &= (_sym_vals[_pos] == _sym_vals[point_idx])
-        result_df.iloc[_pos[_mask], result_df.columns.get_loc('reversal_filtered_signal')] = -1
-
+    _apply_identity_gate(result_df, 'reversal_filtered_signal')
     return result_df

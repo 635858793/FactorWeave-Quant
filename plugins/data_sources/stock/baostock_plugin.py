@@ -174,13 +174,73 @@ class BaostockPlugin(IDataSourcePlugin):
         """获取插件信息（property 形式，IDataSourcePlugin 接口要求）"""
         return self.get_plugin_info()
 
+    _CONFIG_KEYS = frozenset({
+        'enabled', 'min_request_interval', 'timeout', 'priority',
+        'weight', 'max_retries', 'retry_count'})
+
     def initialize(self, config: Dict[str, Any] = None) -> bool:
-        """插件初始化"""
+        """插件初始化:config须dict/None,未知键拒绝,enabled strict,
+        SDK不可用返False;日志只打键名不打值(防凭据进日志)。"""
         try:
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                self._login_error = f"config_type_invalid:{type(config).__name__}"
+                self.logger.error(f"Baostock插件初始化失败: config须dict/None, got {type(config).__name__}")
+                return False
+            _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
+            self._config_unknown_keys = _unknown
+            if _unknown:
+                self._login_error = f"config_unknown_keys:{_unknown}"
+                self.logger.error(f"Baostock插件初始化失败: 未知配置键 {_unknown}")
+                return False
             if config:
-                self.logger.debug(f"Baostock插件初始化配置: {config}")
+                self.logger.debug(f"Baostock插件初始化配置键: {sorted(config)}")
+            from core.bool_parsing import strict_bool, is_valid_bool_value
+            if 'enabled' in config:
+                if not is_valid_bool_value(config['enabled']):
+                    self._login_error = "config_enabled_invalid"
+                    self.logger.error("Baostock插件初始化失败: enabled非合法bool值")
+                    return False
+                self._enabled = strict_bool(config['enabled'], default=False)
+                if not self._enabled:
+                    self._login_error = "config_disabled"
+                    self._is_connected_flag = False
+                    self.logger.warning("Baostock插件配置enabled=false,不初始化")
+                    return False
+            elif getattr(self, '_enabled', True) is False:
+                # 无参/无 enabled 键重初始化不得复活显式禁用
+                self._login_error = "config_disabled"
+                self.logger.warning("Baostock插件已显式禁用,无参重初始化不复活")
+                return False
+            else:
+                self._enabled = True
+            import math as _m
+            if 'min_request_interval' in config:
+                _v = config['min_request_interval']
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) or not (0 <= float(_v) <= 60):
+                    self._login_error = "config_min_request_interval_invalid"
+                    self.logger.error("Baostock插件初始化失败: min_request_interval非法")
+                    return False
+                self._min_request_interval = float(_v)
+            if 'timeout' in config:
+                _v = config['timeout']
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) or not (0 < float(_v) <= 300):
+                    self._login_error = "config_timeout_invalid"
+                    self.logger.error("Baostock插件初始化失败: timeout非法")
+                    return False
+                self._config_timeout = float(_v)
+            if not BAOSTOCK_AVAILABLE:
+                self._login_error = "baostock_sdk_unavailable"
+                self.logger.error("Baostock插件初始化失败: baostock SDK未安装")
+                return False
+            self._config = dict(config)
+            self._login_error = None
             return True
         except Exception as e:
+            self._login_error = str(e)
             self.logger.error(f"Baostock插件初始化失败: {e}")
             return False
 
@@ -215,6 +275,11 @@ class BaostockPlugin(IDataSourcePlugin):
         """连接Baostock数据源"""
         t0 = time.time()
         try:
+            if getattr(self, '_enabled', True) is False:
+                self._login_error = "config_disabled"
+                self._is_connected_flag = False
+                self.logger.warning("Baostock插件已禁用,拒绝连接复活")
+                return False
             if not BAOSTOCK_AVAILABLE:
                 self.logger.error("baostock SDK 未安装，无法连接")
                 return False
@@ -363,6 +428,12 @@ class BaostockPlugin(IDataSourcePlugin):
         Returns:
             pd.DataFrame: 标准化K线数据（datetime, open, high, low, close, volume, amount）
         """
+        if count is not None and (isinstance(count,bool) or not isinstance(count,int) or not (1<=count<=200000)):
+            self.last_error=f'invalid_count:{count!r}'
+            _e=pd.DataFrame(); _e.attrs['error']=self.last_error; return _e
+        if getattr(self, '_enabled', True) is False:
+            self.last_error = 'plugin_disabled'
+            return _empty_marked('plugin_disabled')
         if not BAOSTOCK_AVAILABLE:
             self.logger.warning("baostock SDK 不可用，无法获取K线数据")
             return _empty_marked()
@@ -421,10 +492,16 @@ class BaostockPlugin(IDataSourcePlugin):
             query_ec = str(getattr(rs, "error_code", "0"))
             query_em = str(getattr(rs, "error_msg", ""))
 
-            # 收集结果
+            # 收集结果:硬上限防无界物化,超限截断并披露 degraded
+            _cap = 200000
             data_list = []
+            _truncated = False
             while (rs.error_code == '0') and rs.next():
+                if len(data_list) >= _cap:
+                    _truncated = True
+                    break
                 data_list.append(rs.get_row_data())
+            _stream_error = str(getattr(rs, "error_code", "0")) != '0'
 
             if not data_list:
                 if query_ec != "0":
@@ -441,19 +518,36 @@ class BaostockPlugin(IDataSourcePlugin):
 
             df = pd.DataFrame(data_list, columns=rs.fields)
 
-            # 标准化列名与数据类型
-            df = self._standardize_kline_df(df, is_minute)
+            # 标准化+逐行校验(code/adjustflag/OHLC/量额/未来/重复/区间)
+            df = self._standardize_kline_df(
+                df, is_minute, expected_code=bs_code, expected_adj=bs_adj,
+                start_date=bs_start, end_date=bs_end)
+            _attrs = dict(getattr(df, 'attrs', {}) or {})
+            if _truncated or _stream_error:
+                _attrs.update({'partial': True, 'degraded': True,
+                               'truncated': _truncated,
+                               'stream_error': _stream_error})
+            if df.empty:
+                _e = _empty_marked(_attrs.get('error') or 'no_valid_kline_rows')
+                _e.attrs.update(_attrs)
+                self._stats["failed_requests"] += 1
+                return _e
 
             # 限制条数
             if isinstance(count,int) and not isinstance(count,bool) and 0 < count <= 200000 and len(df) > count:
-                df = df.tail(count)
+                df = df.tail(count).copy()
+            df.attrs.update(_attrs)
 
             # 复权标记
             df['adj_type'] = adjustment
             df['adj_source'] = 'plugin'
 
             elapsed = time.time() - start_time
-            self._stats["successful_requests"] += 1
+            if df.attrs.get('degraded') or df.attrs.get('partial'):
+                self.last_partial = True
+                self.last_error = f"baostock_partial:bad_rows={df.attrs.get('bad_rows',0)} truncated={df.attrs.get('truncated',False)}"
+            else:
+                self._stats["successful_requests"] += 1
             self._stats["avg_response_time"] = elapsed
             self.logger.info(
                 f"Baostock成功获取{symbol}的K线数据: {len(df)}条, 复权: {adjustment}, 耗时: {elapsed:.2f}s"
@@ -477,6 +571,9 @@ class BaostockPlugin(IDataSourcePlugin):
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> List[Dict[str, Any]]:
         """获取资产列表（A股股票列表，通过 query_all_stock）"""
+        if getattr(self, '_enabled', True) is False:
+            self.last_error = 'plugin_disabled'
+            return []
         if not BAOSTOCK_AVAILABLE:
             self.logger.warning("baostock SDK 不可用，无法获取资产列表")
             return []
@@ -502,8 +599,15 @@ class BaostockPlugin(IDataSourcePlugin):
             # 手动遍历替代 rs.get_data()：SDK 内部 get_data() 使用已废弃的 DataFrame.append
             # （baostock/data/resultset.py:146），pandas >= 2.0 已移除，会抛 AttributeError
             stock_rows = []
+            _trunc_list = False
             while rs.error_code == '0' and rs.next():
+                if len(stock_rows) >= 20000:
+                    _trunc_list = True
+                    break
                 stock_rows.append(rs.get_row_data())
+            if _trunc_list or str(getattr(rs, 'error_code', '0')) != '0':
+                self.last_partial = True
+                self.last_error = 'stock_list_truncated_or_stream_error'
             if not stock_rows:
                 self.logger.warning("Baostock未返回股票列表 (query_all_stock 成功但结果为空，可能是非交易日)")
                 return []
@@ -784,8 +888,38 @@ class BaostockPlugin(IDataSourcePlugin):
                 return f'{year}-{month}-{day}'
         return None
 
-    def _standardize_kline_df(self, df: pd.DataFrame, is_minute: bool) -> pd.DataFrame:
-        """标准化K线DataFrame列名与数据类型"""
+    def _standardize_kline_df(self, df: pd.DataFrame, is_minute: bool,
+                              expected_code=None, expected_adj=None,
+                              start_date=None, end_date=None) -> pd.DataFrame:
+        """标准化+逐行校验:错票/错复权/坏OHLC/负量额/未来/重复/越界行
+        剔除并 attrs partial/degraded/bad_rows 披露,不计干净成功。"""
+        _bad = 0
+        _orig_len = len(df)
+        if expected_code is not None:
+            if 'code' not in df.columns:
+                _e = _empty_marked('missing_code_column')
+                _e.attrs['bad_rows'] = _orig_len
+                return _e
+            from core.symbol_identity import symbols_match as _sm
+            _exp_std = self._convert_to_standard_symbol(expected_code) or expected_code
+            def _code_ok(v):
+                s = str(v or '').strip()
+                if s.lower() == str(expected_code).lower():
+                    return True
+                std = self._convert_to_standard_symbol(s)
+                return bool(std and _sm(std, _exp_std)) or _sm(s, _exp_std)
+            _mask = df['code'].map(_code_ok)
+            _bad += int((~_mask).sum())
+            df = df[_mask].copy()
+        if expected_adj is not None:
+            if 'adjustflag' not in df.columns:
+                _e = _empty_marked('missing_adjustflag_column')
+                _e.attrs['bad_rows'] = _orig_len
+                return _e
+            _mask = df['adjustflag'].map(
+                lambda v: str(v).strip() == str(expected_adj))
+            _bad += int((~_mask).sum())
+            df = df[_mask].copy()
         # 构造 datetime 列
         if is_minute and 'time' in df.columns:
             # baostock 分钟 time 是 YYYYMMDDHHMMSSmmm 17位串;
@@ -822,15 +956,48 @@ class BaostockPlugin(IDataSourcePlugin):
             [c for c in ('is_st', 'tradestatus') if c in df.columns]
         df = df[keep_cols].copy()
 
-        # 过滤无效行
-        df = df.dropna(subset=['datetime'])
-
-        # 排序并去重
-        df = df.sort_values('datetime').drop_duplicates(subset='datetime', keep='last')
-
-        # 设置索引
+        # 逐行校验:日期/OHLC/量额/未来/重复/区间,坏行剔除计数
+        import numpy as _np
+        _keep = pd.Series(True, index=df.index)
+        _keep &= df['datetime'].notna()
+        for _c in ('open', 'high', 'low', 'close'):
+            if _c not in df.columns:
+                _keep &= False
+            else:
+                _v = pd.to_numeric(df[_c], errors='coerce')
+                df[_c] = _v
+                _keep &= _v.notna() & _np.isfinite(_v) & (_v > 0)
+        if all(_c in df.columns for _c in ('open', 'high', 'low', 'close')):
+            _keep &= (df['high'] >= df[['open', 'close']].max(axis=1)) & \
+                     (df['low'] <= df[['open', 'close']].min(axis=1)) & \
+                     (df['high'] >= df['low'])
+        for _c in ('volume', 'amount'):
+            if _c in df.columns:
+                _v = pd.to_numeric(df[_c], errors='coerce')
+                df[_c] = _v
+                _keep &= _v.notna() & _np.isfinite(_v) & (_v >= 0)
+        if 'prev_close' in df.columns:
+            _v = pd.to_numeric(df['prev_close'], errors='coerce')
+            _keep &= _v.isna() | (_np.isfinite(_v) & (_v >= 0))
+        _now = pd.Timestamp.now()
+        _future_limit = _now.normalize() + pd.Timedelta(days=1) if not is_minute else _now + pd.Timedelta(minutes=5)
+        _keep &= df['datetime'] < _future_limit
+        if start_date:
+            _keep &= df['datetime'] >= pd.Timestamp(start_date)
+        if end_date:
+            _keep &= df['datetime'] < pd.Timestamp(end_date) + pd.Timedelta(days=1)
+        # 重复时间戳:保留首行,其余计坏(不静默去重冒充干净)
+        _dup = df['datetime'].duplicated(keep='first')
+        _keep &= ~_dup
+        _bad += int((~_keep).sum())
+        df = df[_keep].copy()
+        df = df.sort_values('datetime')
         df.set_index('datetime', inplace=True)
-
+        if _bad:
+            df.attrs.update({'partial': True, 'degraded': True, 'bad_rows': _bad})
+        if df.empty:
+            df.attrs.update({'error': 'no_valid_kline_rows', 'degraded': True,
+                             'bad_rows': _bad})
         return df
 
 

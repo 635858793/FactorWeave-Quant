@@ -38,6 +38,7 @@ from pathlib import Path
 
 # 使用相对导入templates（避免sys.path操作）
 from plugins.data_sources.templates.http_api_plugin_template import HTTPAPIPluginTemplate
+from plugins.http_response_cap import response_json_capped
 from core.plugin_types import PluginType, AssetType, DataType
 
 logger = logger.bind(module=__name__)
@@ -243,7 +244,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 import requests
                 self.session = requests.Session()
 
-            response = self.session.get(base_url, timeout=10)
+            response = self.session.get(base_url, timeout=10, stream=True)
+            response.close()  # 只看状态码,不物化响应体
             self.logger.info(f"交易所 {exchange} HTTP {response.status_code}")
             # 403/451/429/500 不是连接成功: 假健康会让死源留在候选首位
             _ok = response.status_code == 200
@@ -652,9 +654,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             start_time = time.time()
             response = self.session.get(
                 url, params=params,
-                timeout=self.config.get('timeout', 30))
+                timeout=self.config.get('timeout', 30), stream=True)
             response.raise_for_status()
-            result = response.json()
+            result = response_json_capped(response)  # 流式封顶10MiB,超限抛错走error路径
             self._record_request(success=True, response_time=time.time() - start_time)
             return result
         except Exception as e:

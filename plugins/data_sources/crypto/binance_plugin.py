@@ -44,6 +44,10 @@ logger = logger.bind(module=__name__)
 
 
 
+def _valid_limit(limit) -> bool:
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 def _empty_error_df(obj=None, msg=None):
     """空表带错误标记:故障/无数据不冒充正常空结果。"""
     df = pd.DataFrame()
@@ -287,39 +291,92 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             return {}
 
     def get_symbol_list(self) -> pd.DataFrame:
-        """
-        获取交易对列表
-
-        Returns:
-            pd.DataFrame: 交易对列表
-        """
+        """获取交易对列表(身份唯一/规格校验:冲突拒绝,缺失精度None披露不填8)"""
         try:
             exchange_info = self.get_exchange_info()
-
             if not exchange_info or 'symbols' not in exchange_info:
                 return _empty_error_df(self)
 
-            symbols_data = [
-                {
-                    'symbol': symbol_info['symbol'],
-                    'base_asset': symbol_info['baseAsset'],
-                    'quote_asset': symbol_info['quoteAsset'],
-                    'status': symbol_info['status'],
-                    'base_precision': symbol_info.get('baseAssetPrecision', 8),
-                    'quote_precision': symbol_info.get('quotePrecision', 8),
-                    'permissions': ','.join(symbol_info.get('permissions', [])),
-                }
-                for symbol_info in exchange_info['symbols']
-                if symbol_info['status'] == 'TRADING'
-            ]
+            import math as _m
+            def _spec(v, positive=True):
+                """规格:缺失->(None,'missing');bool/非有限/非正->(None,'invalid')"""
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    return None, 'missing'
+                if isinstance(v, bool):
+                    return None, 'invalid'
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return None, 'invalid'
+                if not _m.isfinite(fv) or (fv <= 0 if positive else fv < 0):
+                    return None, 'invalid'
+                return fv, None
+            def _prec(v):
+                if v is None:
+                    return None, 'missing'
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    return None, 'invalid'
+                return v, None
+            def _finish(rows, bad, conflicts, missing_spec, invalid_spec, empty_msg):
+                if conflicts:
+                    _drop = set(conflicts)
+                    rows = [r for r in rows if r['symbol'] not in _drop]
+                if not rows:
+                    self.last_error = empty_msg
+                    return _empty_error_df(self)
+                df = pd.DataFrame(rows)
+                # 缺失规格保留None(object列),不被pandas转NaN/填0
+                for _col in df.columns:
+                    if any(r.get(_col) is None for r in rows):
+                        df[_col] = pd.Series([r.get(_col) for r in rows],
+                                             dtype=object, index=df.index)
+                if bad or conflicts or missing_spec or invalid_spec:
+                    df.attrs['degraded'] = True
+                    df.attrs['partial'] = bool(bad or conflicts)
+                    df.attrs['skipped_count'] = bad
+                    df.attrs['conflict_symbols'] = sorted(conflicts)
+                    df.attrs['missing_spec_count'] = missing_spec
+                    df.attrs['invalid_spec_count'] = invalid_spec
+                return df
 
-            if not symbols_data:
-                self.last_error = 'binance_symbols_empty'
-                return _empty_error_df(self)
-            df = pd.DataFrame(symbols_data)
-            self.logger.info(f"获取币安交易对列表成功，共 {len(df)} 个交易对")
+            rows, seen, conflicts = [], {}, set()
+            bad = missing_spec = invalid_spec = 0
+            for symbol_info in exchange_info['symbols']:
+                if not isinstance(symbol_info, dict):
+                    bad += 1; continue
+                if symbol_info.get('status') != 'TRADING':
+                    continue
+                symbol = symbol_info.get('symbol'); base = symbol_info.get('baseAsset')
+                quote = symbol_info.get('quoteAsset')
+                if not all(isinstance(x, str) and x.strip() for x in (symbol, base, quote)):
+                    bad += 1; continue
+                row = {'symbol': symbol.strip(), 'base_asset': base.strip(),
+                       'quote_asset': quote.strip(), 'status': symbol_info.get('status', '')}
+                for _f, _k in (('base_precision', 'baseAssetPrecision'),
+                               ('quote_precision', 'quotePrecision')):
+                    _v, _e = _prec(symbol_info.get(_k))
+                    row[_f] = _v
+                    missing_spec += _e == 'missing'; invalid_spec += _e == 'invalid'
+                _perms = symbol_info.get('permissions')
+                if isinstance(_perms, (list, tuple)) and all(isinstance(x, str) for x in _perms):
+                    row['permissions'] = ','.join(_perms)
+                elif _perms is None:
+                    row['permissions'] = ''; missing_spec += 1
+                else:
+                    row['permissions'] = ''; invalid_spec += 1
+                _prev = seen.get(row['symbol'])
+                if _prev is not None:
+                    if _prev != row:
+                        conflicts.add(row['symbol'])
+                    else:
+                        bad += 1
+                    continue
+                seen[row['symbol']] = row; rows.append(row)
+            df = _finish(rows, bad, conflicts, missing_spec, invalid_spec,
+                         'binance_symbols_empty')
+            if not df.empty:
+                self.logger.info(f"获取币安交易对列表成功，共 {len(df)} 个交易对")
             return df
-
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
             return _empty_error_df(self)
@@ -345,6 +402,9 @@ class BinancePlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: K线数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
@@ -357,7 +417,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             params = {
                 'symbol': symbol.upper(),
                 'interval': binance_interval,
-                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 1000)  # 币安限制最大1000
+                'limit': min(limit, 1000)  # 币安限制最大1000,超限attrs披露
             }
 
             # 添加时间范围
@@ -393,7 +453,10 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             df = df[['open', 'high', 'low', 'close', 'volume', 'quote_volume', 'count']]
 
             from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
-            df = _vk(df, start_date, end_date, limit)
+            df = _vk(df, start_date, end_date, min(limit, 1000))
+            if limit > 1000 and not df.empty:
+                df.attrs.update({'partial': True, 'degraded': True, 'truncated': True,
+                                 'requested_limit': limit, 'effective_limit': 1000})
             if df.empty:
                 self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
@@ -518,49 +581,72 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, limit: int = 100) -> Dict[str, Any]:
-        """
-        获取市场深度
-
-        Args:
-            symbol: 交易对
-            limit: 深度档位（5, 10, 20, 50, 100, 500, 1000, 5000）
-
-        Returns:
-            Dict: 市场深度数据
-        """
+        """市场深度:limit请求前校验,盘口拒bool/交叉/乱序/重复,无时间戳stale_unknown。"""
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return {'error': 'invalid_limit', 'degraded': True}
+        if not isinstance(symbol, str) or not symbol.strip():
+            self.last_error = 'invalid_symbol'
+            return {'error': 'invalid_symbol', 'degraded': True}
         try:
             endpoint = self.config['api_endpoints']['depth']
-            params = {
-                'symbol': symbol.upper(),
-                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 5000)  # 币安限制
-            }
-
+            params = {'symbol': symbol.upper(), 'limit': min(limit, 5000)}
             response = self._request('GET', endpoint, params=params)
-
-            if not response:
-                return {}
-
-            # 转换深度数据
+            if not isinstance(response, dict) or not response:
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
+            for _k in ('symbol', 'product_id'):
+                _v = response.get(_k)
+                if _v is not None and str(_v).upper() != symbol.upper():
+                    self.last_error = 'depth_identity_mismatch'
+                    return {'error': self.last_error, 'degraded': True}
+            def _side(_rows):
+                if not isinstance(_rows, list) or not _rows:
+                    raise ValueError('empty_side')
+                _out = []
+                for _row in _rows:
+                    if not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad_level')
+                    _p, _q = _row[0], _row[1]
+                    if isinstance(_p, bool) or isinstance(_q, bool):
+                        raise ValueError('bool_level')
+                    _p, _q = float(_p), float(_q)
+                    if not (_p == _p and abs(_p) != float('inf') and _p > 0
+                            and _q == _q and abs(_q) != float('inf') and _q >= 0):
+                        raise ValueError('nonfinite_level')
+                    _out.append([_p, _q])
+                return _out
+            try:
+                _bids = _side(response.get('bids')); _asks = _side(response.get('asks'))
+            except (ValueError, TypeError) as e:
+                self.last_error = f'depth_invalid:{e}'
+                return {'error': self.last_error, 'degraded': True}
+            _bp = [x[0] for x in _bids]; _ap = [x[0] for x in _asks]
+            if (_bp != sorted(_bp, reverse=True) or _ap != sorted(_ap)
+                    or len(set(_bp)) != len(_bp) or len(set(_ap)) != len(_ap)
+                    or _bp[0] >= _ap[0]):
+                self.last_error = 'depth_crossed_or_unordered'
+                return {'error': self.last_error, 'degraded': True}
+            _ts = next((response.get(_k) for _k in ('timestamp', 'ts', 'time')
+                        if response.get(_k) not in (None, '')), None)
+            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
+            _flags = _dtf(_ts)
+            _partial = limit > 5000 or len(_bids) > limit or len(_asks) > limit
             depth_data = {
-                'symbol': symbol,
-                'bids': [[float(price), float(qty)] for price, qty in response.get('bids', [])],
-                'asks': [[float(price), float(qty)] for price, qty in response.get('asks', [])],
-                'last_update_id': response.get('lastUpdateId', 0), 'timestamp': None
+                'symbol': symbol.upper(), 'bids': _bids[:limit], 'asks': _asks[:limit],
+                'last_update_id': response.get('lastUpdateId'),
+                'timestamp': _ts, 'received_at': datetime.now().isoformat(),
+                'stale': _flags['stale'], 'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+                'partial': _partial, 'degraded': bool(_partial or _flags['degraded']),
             }
-
-            if not depth_data['bids'] or not depth_data['asks'] or any(
-                    not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
-                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
-                self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
-                self.last_error = 'empty_or_nonfinite_depth'
-                return {}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
-
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
             self.last_error = str(e)
-            return {}
+            return {'error': self.last_error, 'degraded': True}
 
     def get_recent_trades(self, symbol: str, limit: int = 500) -> pd.DataFrame:
         """
@@ -573,12 +659,12 @@ class BinancePlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: 成交数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
         try:
             endpoint = self.config['api_endpoints']['trades']
-            params = {
-                'symbol': symbol.upper(),
-                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 1000)
-            }
+            params = {'symbol': symbol.upper(), 'limit': min(limit, 1000)}
 
             response = self._request('GET', endpoint, params=params)
 

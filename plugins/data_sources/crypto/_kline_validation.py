@@ -1,5 +1,70 @@
+import math
+import time
+from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
+
+
+def parse_source_timestamp(raw):
+    """统一解析交易所源时间戳为 epoch 秒;无戳/非法/bool/非正返 None。
+
+    数字按量级识别 s/ms/us/ns;字符串数字同口径;ISO 字符串按其时区
+    解析,无时区 ISO 按 UTC(交易所时间戳惯例)。不把缺失洗成 0/now。
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        _dt = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        _v = _dt.timestamp()
+        return _v if math.isfinite(_v) and _v > 0 else None
+    if isinstance(raw, str):
+        _s = raw.strip()
+        if not _s or _s in ('-', 'None', 'nan', 'NaN'):
+            return None
+        try:
+            raw = float(_s)
+        except ValueError:
+            try:
+                _dt = datetime.fromisoformat(_s.replace('Z', '+00:00').replace('z', '+00:00'))
+            except ValueError:
+                return None
+            if _dt.tzinfo is None:
+                _dt = _dt.replace(tzinfo=timezone.utc)
+            _v = _dt.timestamp()
+            return _v if math.isfinite(_v) and _v > 0 else None
+    if not isinstance(raw, (int, float)):
+        return None
+    _v = float(raw)
+    if not math.isfinite(_v) or _v <= 0:
+        return None
+    _abs = abs(_v)
+    if _abs >= 1e17:
+        _v /= 1e9
+    elif _abs >= 1e14:
+        _v /= 1e6
+    elif _abs >= 1e11:
+        _v /= 1e3
+    return _v
+
+
+def depth_timestamp_flags(raw, now=None, max_age_seconds=60.0, future_skew_seconds=5.0):
+    """盘口源戳新鲜度:未来>5s 或超龄60s 置 stale/degraded;
+    无戳/不可解析置 stale_unknown/degraded,不冒充新鲜。"""
+    _now = time.time() if now is None else float(now)
+    _ts = parse_source_timestamp(raw)
+    if _ts is None:
+        return {'stale': False, 'stale_unknown': True, 'degraded': True,
+                'timestamp_status': 'stale_unknown', 'timestamp_age_seconds': None}
+    _age = _now - _ts
+    if _age < -future_skew_seconds:
+        return {'stale': True, 'stale_unknown': False, 'degraded': True,
+                'timestamp_status': 'future', 'timestamp_age_seconds': _age}
+    if _age > max_age_seconds:
+        return {'stale': True, 'stale_unknown': False, 'degraded': True,
+                'timestamp_status': 'stale', 'timestamp_age_seconds': _age}
+    return {'stale': False, 'stale_unknown': False, 'degraded': False,
+            'timestamp_status': 'fresh', 'timestamp_age_seconds': _age}
 
 
 def validate_kline_df(df, start_date=None, end_date=None, limit=None):

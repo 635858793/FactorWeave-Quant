@@ -513,6 +513,8 @@ class TrendFollowingManager:
 
         self.engine = get_strategy_engine()
         self.factory = get_strategy_factory()
+        self.last_error = {}
+        self.last_errors = self.last_error
 
         # 注册策略
         self.strategies = {
@@ -526,15 +528,41 @@ class TrendFollowingManager:
         """生成所有策略信号"""
         all_signals = {}
 
+        from core.bool_parsing import strict_bool as _sb
+        self.last_error = {}
+        self.last_errors = self.last_error
         for strategy_name in self.strategies.keys():
             try:
                 result = self.engine.execute_strategy(strategy_name, data)
-                if result.success:
-                    all_signals[strategy_name] = result.signals
+                # 引擎契约 Tuple[List[StrategySignal], Dict info];旧代码访问
+                # result.success 对 tuple 抛错被吞,恒空信号冒充真无信号。
+                if isinstance(result, (tuple, list)) and len(result) == 2:
+                    signals, info = result
+                elif hasattr(result, 'signals') or hasattr(result, 'success'):
+                    signals = getattr(result, 'signals', None)
+                    info = {'success': getattr(result, 'success', None),
+                            'error_message': getattr(result, 'error_message', None),
+                            'degraded': getattr(result, 'degraded', None),
+                            'partial': getattr(result, 'partial', None)}
                 else:
+                    raise ValueError(f"引擎返回形态非法: {type(result).__name__}")
+                if not isinstance(info, dict):
+                    raise ValueError("引擎执行信息非dict")
+                _bad = (not _sb(info.get('success')) or _sb(info.get('degraded'))
+                        or _sb(info.get('partial')) or bool(info.get('error'))
+                        or bool(info.get('error_message')))
+                if _bad:
+                    self.last_error[strategy_name] = str(
+                        info.get('error_message') or info.get('error')
+                        or f"success={info.get('success')!r} degraded={info.get('degraded')!r}")
                     all_signals[strategy_name] = []
+                    continue
+                if not isinstance(signals, (list, tuple)):
+                    raise ValueError("引擎信号非列表")
+                all_signals[strategy_name] = list(signals)
             except Exception as e:
                 logger.info(f"策略 {strategy_name} 执行失败: {e}")
+                self.last_error[strategy_name] = str(e)
                 all_signals[strategy_name] = []
 
         return all_signals
@@ -550,14 +578,22 @@ class TrendFollowingManager:
         signal_counts = {}
         for strategy_name, signals in all_signals.items():
             for signal in signals:
-                key = (signal.timestamp, signal.signal_type)
+                _ids=[getattr(signal,k) for k in ('symbol','code','stock_code','ts_code') if getattr(signal,k,None) is not None]
+                if isinstance(getattr(signal, 'metadata', None), dict):
+                    _ids += [signal.metadata.get(k) for k in ('symbol','code','stock_code','ts_code') if k in signal.metadata]
+                from core.symbol_identity import symbols_match as _sm_id
+                if not _ids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') for v in _ids) or any(not _sm_id(str(a),str(b)) for i,a in enumerate(_ids) for b in _ids[i+1:]):
+                    continue  # 无身份/身份冲突信号不进共识分组
+                _sym = _ids[0]
+                key = (str(_sym), signal.timestamp, signal.signal_type)
                 if key not in signal_counts:
                     signal_counts[key] = []
                 signal_counts[key].append(signal)
 
         # 选择达到最小一致性要求的信号
         for key, signals in signal_counts.items():
-            if len(signals) >= min_agreement:
+            # 共识按不同策略计数,同策略重复信号不凑数
+            if len({getattr(s, 'strategy_name', None) or id(s) for s in signals}) >= min_agreement:
                 # 使用第一个信号作为代表，平均置信度
                 import copy as _copy, math as _math
                 if any(not (isinstance(s.confidence,(int,float)) and not isinstance(s.confidence,bool) and _math.isfinite(s.confidence)) for s in signals):

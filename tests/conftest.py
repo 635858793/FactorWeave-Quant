@@ -26,7 +26,7 @@ _GUI_MOCK_MODULES = [
     #  - strategy_manager_dialog: 模块级重依赖 (core.services.*/gui.components.*), 未纳入真实测试
     #  - intelligent_model_selection_dialog: 模块级硬导入 gui.widgets.intelligent_model_selection.* (L27-29)
     #  - plugin_manager_dialog_unified: PluginManagerDialogUnified 构造创建并 start QTimer (L582-590)
-    #  - ai_prediction_config_dialog: 模块级 import 缺陷
+    #  - ai_prediction_config_dialog: iter199 修构造死路(_setup_ui不存在),offscreen真构造验证,不再mock
     #    (account/distributed 两对话框 BaseDialog/QDialog 导入已修, offscreen 真导入验证, 不再 mock)
     #  - data_management_dialog_unified / webgpu_status_dialog / indicator_selection_dialog /
     #    system_optimizer_dialog / model_training_dialog:
@@ -35,7 +35,6 @@ _GUI_MOCK_MODULES = [
     'gui.dialogs.strategy_manager_dialog',
     'gui.dialogs.intelligent_model_selection_dialog',
     'gui.dialogs.plugin_manager_dialog_unified',
-    'gui.dialogs.ai_prediction_config_dialog',
     'gui.dialogs.data_management_dialog_unified',
     'gui.dialogs.webgpu_status_dialog',
     'gui.dialogs.indicator_selection_dialog',

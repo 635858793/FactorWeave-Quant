@@ -438,6 +438,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             )
             
             self._trade_history.append(trade_result)
+            del self._trade_history[:-10000]  # 历史有界
             self.logger.info(f"均值回归交易执行: {action.value} {signal.symbol} {quantity}@{signal.price}")
             return trade_result
             
@@ -535,5 +536,6 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
         self._initialized = False
         self._config = None
         self._trade_history.clear()
+        if hasattr(self,'_positions'): self._positions.clear()
         self.logger.info("均值回归策略已清理")
 

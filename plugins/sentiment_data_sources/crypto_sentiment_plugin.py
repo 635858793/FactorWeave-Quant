@@ -275,8 +275,34 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         }
 
     def validate_config(self, config: Dict[str, Any]) -> tuple[bool, str]:
-        """验证配置"""
+        """验证配置:未知键/拼写拒绝,enabled等bool strict,数值拒bool/NaN。"""
         try:
+            if not isinstance(config, dict):
+                return False, "配置须为dict"
+            _known = set(self.get_default_config())
+            _unknown = set(config) - _known
+            if _unknown:
+                return False, f"未知配置键拒绝假应用: {sorted(_unknown)}"
+            from core.bool_parsing import is_valid_bool_value
+            for _bk in ('enabled', 'include_altcoins', 'correlation_adjustment',
+                        'enable_dominance_analysis', 'enable_volatility_analysis'):
+                if _bk in config and not is_valid_bool_value(config[_bk]):
+                    return False, f"{_bk}须为bool/true/false: {config[_bk]!r}"
+            for _nk in ('extreme_fear_threshold', 'fear_threshold', 'greed_threshold',
+                        'extreme_greed_threshold', 'traditional_market_impact', 'data_weight',
+                        'sentiment_smoothing', 'update_interval', 'cache_duration',
+                        'defi_sentiment_weight', 'nft_sentiment_weight'):
+                if _nk in config and (isinstance(config[_nk], bool)
+                                      or not isinstance(config[_nk], (int, float))
+                                      or not math.isfinite(float(config[_nk]))):
+                    return False, f"{_nk}须为有限数值: {config[_nk]!r}"
+            for _tk in ('extreme_fear_threshold', 'fear_threshold', 'greed_threshold', 'extreme_greed_threshold'):
+                if _tk in config and not (0 <= float(config[_tk]) <= 100):
+                    return False, f"{_tk}须在0-100"
+            if 'fear_greed_source' in config and config['fear_greed_source'] not in ('alternative_me',):
+                return False, f"未知fear_greed_source: {config['fear_greed_source']!r}"
+            if 'monitored_cryptos' in config and not isinstance(config['monitored_cryptos'], (list, tuple)):
+                return False, "monitored_cryptos须为列表"
             # 验证阈值递增关系
             extreme_fear = config.get("extreme_fear_threshold", 25)
             fear = config.get("fear_threshold", 45)
@@ -326,16 +352,19 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         """获取可用的情绪指标列表"""
         indicators = ["加密货币Fear&Greed指数"]
 
-        if self.get_config("enable_dominance_analysis", True):
+        from core.bool_parsing import strict_bool as _sb
+        if _sb(self.get_config("enable_dominance_analysis", True)):
             indicators.append("比特币主导地位")
 
-        if self.get_config("enable_volatility_analysis", True):
+        if _sb(self.get_config("enable_volatility_analysis", True)):
             indicators.append("加密市场波动率")
 
-        if self.get_config("defi_sentiment_weight", 0.1) > 0:
+        _dw = self.get_config("defi_sentiment_weight", 0.1)
+        if isinstance(_dw, (int, float)) and not isinstance(_dw, bool) and math.isfinite(float(_dw)) and _dw > 0:
             indicators.append("DeFi市场情绪")
 
-        if self.get_config("nft_sentiment_weight", 0.05) > 0:
+        _nw = self.get_config("nft_sentiment_weight", 0.05)
+        if isinstance(_nw, (int, float)) and not isinstance(_nw, bool) and math.isfinite(float(_nw)) and _nw > 0:
             indicators.append("NFT市场情绪")
 
         return indicators
@@ -423,13 +452,19 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         if not weights_str:
             return weights
 
+        if not isinstance(weights_str, str):
+            raise ValueError("crypto_weights须为字符串")
         for item in weights_str.split(","):
             if ":" in item:
                 crypto, weight_str = item.split(":", 1)
                 crypto = crypto.strip().upper()
+                if crypto in weights:
+                    raise ValueError(f"币种权重重复: {crypto}")
+                if crypto not in self.supported_cryptos:
+                    raise ValueError(f"不支持的加密货币权重: {crypto}")
                 try:
                     weight = float(weight_str.strip())
-                    if 0 <= weight <= 1:
+                    if math.isfinite(weight) and 0 <= weight <= 1:
                         weights[crypto] = weight
                     else:
                         raise ValueError(f"权重值必须在0-1之间: {weight}")
@@ -438,23 +473,35 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             else:
                 raise ValueError(f"权重格式错误: {item}")
 
+        if weights and abs(sum(weights.values()) - 1.0) > 1e-6:
+            raise ValueError(f"币种权重和须为1: {sum(weights.values())}")
         return weights
 
+    # 注:本辅助返回0..100内部量纲,未接入SentimentResponse;
+    # 接入时须映射score/50-1到interface契约[-1,1](见iter197b)
     def _calculate_crypto_composite_score(self, sentiment_data: List[SentimentData]) -> float:
         """计算加密货币综合情绪指数"""
         if not sentiment_data:
             return None  # 无数据不补中性50
 
         try:
-            correlation_adjustment = self.get_config("correlation_adjustment", True)
+            from core.bool_parsing import strict_bool as _sb2
+            correlation_adjustment = _sb2(self.get_config("correlation_adjustment", True))
             traditional_impact = self.get_config("traditional_market_impact", 0.3)
+            if isinstance(traditional_impact, bool) or not isinstance(traditional_impact, (int, float)) or not math.isfinite(float(traditional_impact)) or not (0 <= traditional_impact <= 1):
+                return None
 
             total_score = 0.0
             total_weight = 0.0
 
             for data in sentiment_data:
+                # 坏值拒绝不clamp掩盖:bool/NaN/越界0-100整分未知
+                for _v in (data.value, data.score):
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(float(_v)) or not (0 <= float(_v) <= 100):
+                        self._safe_log("warning", f"情绪数据坏值拒绝复合分: value={data.value!r} score={data.score!r}")
+                        return None
                 weight = 1.0
-                confidence = (data.score or 0.0)
+                confidence = float(data.score) / 100.0 if data.score > 1 else float(data.score)
 
                 # 根据指标类型调整权重
                 if "Fear&Greed" in data.indicator_name:
@@ -464,9 +511,15 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 elif "波动率" in data.indicator_name:
                     weight = 1.2
                 elif "DeFi" in data.indicator_name:
-                    weight = self.get_config("defi_sentiment_weight", 0.1) * 10
+                    _w = self.get_config("defi_sentiment_weight", 0.1)
+                    if isinstance(_w, bool) or not isinstance(_w, (int, float)) or not math.isfinite(float(_w)) or not (0 <= _w <= 1):
+                        return None
+                    weight = float(_w) * 10
                 elif "NFT" in data.indicator_name:
-                    weight = self.get_config("nft_sentiment_weight", 0.05) * 20
+                    _w = self.get_config("nft_sentiment_weight", 0.05)
+                    if isinstance(_w, bool) or not isinstance(_w, (int, float)) or not math.isfinite(float(_w)) or not (0 <= _w <= 1):
+                        return None
+                    weight = float(_w) * 20
 
                 # 相关性调整
                 if correlation_adjustment:
@@ -487,13 +540,12 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             else:
                 return None  # 权重为零无有效数据,不补中性
 
-            return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
-
+            if not math.isfinite(composite_score) or not (0 <= composite_score <= 100):
+                return None  # 越界不clamp满分掩盖坏值
+            return round(composite_score, 2)
         except Exception as e:
             self._safe_log("warning", f"计算加密货币综合指数失败: {e}")
-            # 使用简单平均作为备选
-            avg_score = sum(data.value for data in sentiment_data) / len(sentiment_data)
-            return max(0.0, min(100.0, round(avg_score, 2))) if math.isfinite(avg_score) else None
+            return None  # 异常不简单平均clamp冒充复合分
 
 # 插件工厂函数
 def create_crypto_sentiment_plugin() -> CryptoSentimentPlugin:

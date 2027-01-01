@@ -120,6 +120,28 @@ class MACDIndicatorPlugin(IIndicatorPluginV2):
         if isinstance(data.index, pd.DatetimeIndex) and len(data) and \
                 data.index.max() > pd.Timestamp.now(tz=data.index.tz) + pd.Timedelta(hours=1):
             raise ValueError("指标数据含未来时间戳,拒绝计算")
+        # attrs降级门+全日期别名列未来门:降级/未来数据不计算冒充正常指标
+        _attrs = getattr(data, 'attrs', {}) or {}
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        for _k in ('degraded', 'partial', 'stale', 'is_degraded'):
+            if _k in _attrs and _attrs[_k] is not None and (not _ivb(_attrs[_k]) or _sb(_attrs[_k])):
+                raise ValueError(f"指标输入attrs标记{_k}降级,拒绝计算")
+        if _attrs.get('error'):
+            raise ValueError(f"指标输入attrs带error,拒绝计算: {_attrs.get('error')}")
+        if str(_attrs.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale', 'error', 'failed'):
+            raise ValueError("指标输入attrs status降级,拒绝计算")
+        if 'complete' in _attrs and _attrs['complete'] is not None and not _sb(_attrs['complete'], default=True):
+            raise ValueError("指标输入attrs complete=False,拒绝计算")
+        for _dc in ('date', 'datetime', 'trade_date', 'timestamp', 'report_date',
+                    'announce_date', 'announcement_date', 'disclosure_date', '日期', '报告期'):
+            if _dc in data.columns and len(data):
+                _parsed = pd.to_datetime(data[_dc], errors='coerce')
+                if _parsed.isna().any():
+                    raise ValueError(f"指标日期列{_dc}含无效日期,拒绝计算")
+                _max = _parsed.max()
+                _now = pd.Timestamp.now(tz=getattr(_parsed.dtype, 'tz', None))
+                if _max > _now + pd.Timedelta(hours=1):
+                    raise ValueError(f"指标日期列{_dc}含未来日期,拒绝计算")
         _close_raw = data['close']
         if _close_raw.dtype == bool or (_close_raw.dtype == object and any(isinstance(v, bool) for v in _close_raw)):
             raise ValueError("指标close bool非法")

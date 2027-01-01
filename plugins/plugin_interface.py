@@ -317,7 +317,8 @@ class IDataSourcePlugin(IPlugin):
         """
         try:
             # 默认实现：调用test_connection
-            result = self.test_connection()
+            from core.bool_parsing import receipt_ok
+            result = receipt_ok(self.test_connection())
             if result:
                 self._probe_ok_at = datetime.now()
                 self.plugin_state = PluginLifecycle.CONNECTED
@@ -349,7 +350,8 @@ class IDataSourcePlugin(IPlugin):
         _ic = getattr(self, 'is_connected', None)
         if callable(_ic):
             try:
-                return _ic() is True  # 真调用子类探活,不无条件就绪
+                from core.bool_parsing import receipt_ok
+                return receipt_ok(_ic())  # 真调用子类探活,"false"不就绪
             except Exception:
                 return False
         return False  # 无探针未验证不冒充就绪
@@ -374,8 +376,9 @@ class IDataSourcePlugin(IPlugin):
 
         try:
             # 等待连接完成
+            from core.bool_parsing import receipt_ok
             result = self._connection_future.result(timeout=timeout)
-            return result
+            return receipt_ok(result) and self.is_ready()
         except TimeoutError:
             logger.warning(f"[{self.__class__.__name__}] 等待连接超时({timeout}s)")
             return False

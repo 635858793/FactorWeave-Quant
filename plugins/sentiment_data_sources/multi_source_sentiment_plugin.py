@@ -120,6 +120,8 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
         logger.warning("加密市场情绪: 当前无真实API配置，无法获取Crypto Fear&Greed数据")
         return None
 
+    # 注:本辅助返回0..100内部量纲,未接入SentimentResponse;
+    # 接入时须映射score/50-1到interface契约[-1,1](见iter197b)
     def _calculate_composite_score(self, sentiment_data: List[SentimentData]):
         """计算多源综合情绪指数"""
         if not sentiment_data:

@@ -266,29 +266,50 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             Dict: 合约信息
         """
         try:
-            # 检查缓存
+            def _valid_instruments(resp):
+                if not isinstance(resp, dict) or not resp:
+                    return False
+                if resp.get('error') or resp.get('errors'):
+                    return False
+                from core.bool_parsing import strict_bool as _sb
+                if _sb(resp.get('degraded')) or _sb(resp.get('partial')):
+                    return False
+                if 'success' in resp and not _sb(resp.get('success')):
+                    return False
+                if resp.get('code') is not None and str(resp.get('code')) not in ('0', '200', '00000'):
+                    return False
+                if resp.get('status') is not None and str(resp.get('status')).lower() not in ('ok', 'success', '200'):
+                    return False
+                return isinstance(resp.get('data'), list)
+            # 检查缓存(毒化旧缓存不复用)
             current_time = time.time()
-            if not force_refresh and self._instruments_info:
+            if not force_refresh and _valid_instruments(self._instruments_info):
                 if is_fresh_ts(self._instruments_info_time, self._instruments_info_ttl, now=current_time):
                     return __import__('copy').deepcopy(self._instruments_info)
 
-            # 获取合约信息
             endpoint = self.config['api_endpoints']['instruments']
             response = self._request('GET', endpoint)
 
-            if response:
-                self._instruments_info = response
+            if _valid_instruments(response):
+                self._instruments_info = __import__('copy').deepcopy(response)
                 self._instruments_info_time = current_time
                 self.logger.info("获取文华财经合约信息成功")
-                return __import__('copy').deepcopy(response)  # 首返与缓存隔离
+                return __import__('copy').deepcopy(response)
 
-            # 如果API调用失败，返回空合约列表（不返回硬编码mock数据以避免品种参数错误）
-            self.logger.warning("无法从文华财经API获取合约信息，返回空合约列表")
-            return self._get_mock_instruments_info()
+            # error dict/结构错误不入缓存,标degraded
+            self.last_error = str((response or {}).get('error') if isinstance(response, dict)
+                                  else 'invalid_instruments_response')
+            self.logger.warning(f"文华合约信息无效不入缓存: {self.last_error}")
+            _out = self._get_mock_instruments_info()
+            _out.update({'error': self.last_error, 'degraded': True})
+            return _out
 
         except Exception as e:
             self.logger.error(f"获取合约信息失败: {e}")
-            return self._get_mock_instruments_info()
+            self.last_error = str(e)
+            _out = self._get_mock_instruments_info()
+            _out.update({'error': str(e), 'degraded': True})
+            return _out
 
     def _get_mock_instruments_info(self) -> Dict[str, Any]:
         """获取模拟合约信息（用于测试或API不可用时）
@@ -301,38 +322,87 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
         return {'data': []}
 
     def get_symbol_list(self) -> pd.DataFrame:
-        """
-        获取合约列表
-
-        Returns:
-            pd.DataFrame: 合约列表
-        """
+        """获取合约列表(身份唯一/规格校验:冲突拒绝,缺失规格None披露不填10/1/0.1)"""
         try:
             instruments_info = self.get_instruments_info()
+            if not instruments_info or 'data' not in instruments_info or instruments_info.get('degraded') or instruments_info.get('error'):
+                return _empty_error_df(self, instruments_info.get('error') if isinstance(instruments_info, dict) else None)
 
-            if not instruments_info or 'data' not in instruments_info:
-                return _empty_error_df(self)
+            import math as _m
+            def _spec(v, positive=True):
+                """规格:缺失->(None,'missing');bool/非有限/非正->(None,'invalid')"""
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    return None, 'missing'
+                if isinstance(v, bool):
+                    return None, 'invalid'
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return None, 'invalid'
+                if not _m.isfinite(fv) or (fv <= 0 if positive else fv < 0):
+                    return None, 'invalid'
+                return fv, None
+            def _prec(v):
+                if v is None:
+                    return None, 'missing'
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    return None, 'invalid'
+                return v, None
+            def _finish(rows, bad, conflicts, missing_spec, invalid_spec, empty_msg):
+                if conflicts:
+                    _drop = set(conflicts)
+                    rows = [r for r in rows if (r['symbol'], r['exchange']) not in _drop]
+                if not rows:
+                    self.last_error = empty_msg
+                    return _empty_error_df(self)
+                df = pd.DataFrame(rows)
+                # 缺失规格保留None(object列),不被pandas转NaN/填0
+                for _col in df.columns:
+                    if any(r.get(_col) is None for r in rows):
+                        df[_col] = pd.Series([r.get(_col) for r in rows],
+                                             dtype=object, index=df.index)
+                if bad or conflicts or missing_spec or invalid_spec:
+                    df.attrs['degraded'] = True
+                    df.attrs['partial'] = bool(bad or conflicts)
+                    df.attrs['skipped_count'] = bad
+                    df.attrs['conflict_symbols'] = sorted(f'{a}@{b}' for a, b in conflicts)
+                    df.attrs['missing_spec_count'] = missing_spec
+                    df.attrs['invalid_spec_count'] = invalid_spec
+                return df
 
-            symbols_data = []
-
+            rows, seen, conflicts = [], {}, set()
+            bad = missing_spec = invalid_spec = 0
             for inst in instruments_info['data']:
-                symbols_data.append({
-                    'symbol': inst.get('symbol', ''),
-                    'commodity': inst.get('commodity', ''),
-                    'contract': inst.get('contract', ''),
-                    'exchange': inst.get('exchange', ''),
-                    'exchange_name': inst.get('exchange_name', ''),
-                    'name': inst.get('name', ''),
-                    'multiplier': inst.get('multiplier', 10),
-                    'price_tick': inst.get('price_tick', 1),
-                    'margin_rate': inst.get('margin_rate', 0.1),
-                    'status': inst.get('status', 'trading'),
-                })
-
-            df = pd.DataFrame(symbols_data)
-            self.logger.info(f"获取文华财经合约列表成功，共 {len(df)} 个合约")
+                if not isinstance(inst, dict):
+                    bad += 1; continue
+                symbol = inst.get('symbol'); exchange = inst.get('exchange')
+                if not all(isinstance(x, str) and x.strip() for x in (symbol, exchange)):
+                    bad += 1; continue
+                row = {'symbol': symbol.strip(),
+                       'commodity': inst.get('commodity', '') if isinstance(inst.get('commodity', ''), str) else '',
+                       'contract': inst.get('contract', '') if isinstance(inst.get('contract', ''), str) else '',
+                       'exchange': exchange.strip(),
+                       'exchange_name': inst.get('exchange_name', '') if isinstance(inst.get('exchange_name', ''), str) else '',
+                       'name': inst.get('name', '') if isinstance(inst.get('name', ''), str) else '',
+                       'status': inst.get('status', '') if isinstance(inst.get('status', ''), str) else ''}
+                for _f, _pos in (('multiplier', True), ('price_tick', True),
+                                 ('margin_rate', False)):
+                    _v, _e = _spec(inst.get(_f), positive=_pos)
+                    row[_f] = _v
+                    missing_spec += _e == 'missing'; invalid_spec += _e == 'invalid'
+                _key = (row['symbol'], row['exchange'])
+                _prev = seen.get(_key)
+                if _prev is not None:
+                    if _prev != row:
+                        conflicts.add(_key)
+                    else:
+                        bad += 1
+                    continue
+                seen[_key] = row; rows.append(row)
+            df = _finish(rows, bad, conflicts, missing_spec, invalid_spec, 'symbols_empty')
+            if not df.empty:
+                self.logger.info(f"获取文华财经合约列表成功，共 {len(df)} 个合约")
             return df
-
         except Exception as e:
             self.logger.error(f"获取合约列表失败: {e}")
             return _empty_error_df(self)

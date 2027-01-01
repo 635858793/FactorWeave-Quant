@@ -107,12 +107,28 @@ def _nonneg(v):
     return v if _m.isfinite(v) and v>=0 else None
 
 def _stale_unknown(ts):
+    # 无源时间/未来戳(>5s)=新鲜度未知;已知陈旧由_is_stale置stale,不混unknown
     if ts is None: return True
     try:
-        from datetime import timedelta as _td
-        return ts > datetime.now()+_td(hours=1)  # 未来戳不冒充新鲜
+        return (datetime.now(ts.tzinfo) - ts).total_seconds() < -5
     except Exception:
         return True
+def _is_stale(ts, max_age=60):
+    """源时间已知且超龄/未来(>5s容差)=陈旧;无源时间是unknown不是stale。"""
+    if ts is None:
+        return False
+    try:
+        _age = (datetime.now(ts.tzinfo) - ts).total_seconds()
+    except Exception:
+        return True
+    return _age > max_age or _age < -5
+
+def _annotate_freshness(d):
+    _ts = d.get('timestamp')
+    d['stale'] = _is_stale(_ts)
+    d['stale_unknown'] = _stale_unknown(_ts)
+    return d
+
 
 @dataclass
 class MiniQMTConfig(PluginConfig):
@@ -433,6 +449,72 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             _df = pd.DataFrame(); _df.attrs.update(error=str(e), stale=True)
             return _df
 
+    def _validate_kline(self, df, symbol, count=None):
+        """K线交付门:错票/未来/NaN-Inf/重复日期/超count整批拒绝,不入缓存。"""
+        try:
+            import math as _m
+            if count is not None and (isinstance(count,bool) or not isinstance(count,int) or not (1<=count<=200000)):
+                return 'invalid_count'
+            if df is None or not hasattr(df,'empty') or df.empty:
+                return 'empty_kline'
+            if count is not None and len(df)>count:
+                return 'kline_exceeds_count'
+            from core.symbol_identity import symbols_match as _sm
+            for _c in ('code','symbol','stock_code','ts_code'):
+                if _c in df.columns:
+                    _vals=[str(v).strip() for v in df[_c]]
+                    if any(not v or v.lower() in ('nan','none','nat') or not _sm(v,symbol) for v in _vals):
+                        return f'kline_identity_mismatch:{_c}'
+            _attrs=getattr(df,'attrs',{}) or {}
+            for _k in ('code','symbol','stock_code','ts_code'):
+                if _attrs.get(_k) is not None and not _sm(str(_attrs[_k]),symbol):
+                    return 'kline_attrs_identity_mismatch'
+            if _attrs.get('error') or _attrs.get('degraded') is True or str(_attrs.get('degraded','')).strip().lower() in ('true','1'):
+                return 'kline_degraded_attrs'
+            for _c in ('open','high','low','close'):
+                if _c not in df.columns:
+                    return f'kline_missing_{_c}'
+                _v=pd.to_numeric(df[_c],errors='coerce')
+                if _v.isna().any() or not _v.map(_m.isfinite).all() or (_v<=0).any():
+                    return f'kline_bad_{_c}'
+            _o=pd.to_numeric(df['open'],errors='coerce');_h=pd.to_numeric(df['high'],errors='coerce')
+            _l=pd.to_numeric(df['low'],errors='coerce');_cl=pd.to_numeric(df['close'],errors='coerce')
+            if ((_h<_o)|(_h<_cl)|(_l>_o)|(_l>_cl)).any():
+                return 'kline_ohlc_relation'
+            for _c in ('volume','amount'):
+                if _c in df.columns:
+                    _v=pd.to_numeric(df[_c],errors='coerce')
+                    if _v.isna().any() or not _v.map(_m.isfinite).all() or (_v<0).any():
+                        return f'kline_bad_{_c}'
+            _dcols=[c for c in ('date','datetime','timestamp','trade_date','time') if c in df.columns]
+            _series=[]
+            for _c in _dcols:
+                _t=pd.to_datetime(df[_c],errors='coerce')
+                if _t.isna().any():
+                    return f'kline_bad_date:{_c}'
+                _series.append(_t)
+            if isinstance(df.index,pd.DatetimeIndex):
+                if df.index.isna().any():
+                    return 'kline_bad_index_date'
+                _series.append(pd.Series(df.index,index=df.index))
+            if not _series:
+                return 'kline_no_date'
+            _now=pd.Timestamp.now()+pd.Timedelta(days=1)
+            for _t in _series:
+                _tt=_t.dt.tz_localize(None) if getattr(_t.dtype,'tz',None) is not None else _t
+                if (_tt>_now).any():
+                    return 'kline_future_date'
+                if _tt.duplicated().any():
+                    return 'kline_duplicate_date'
+            for _t in _series[1:]:
+                _a=_series[0].dt.tz_localize(None) if getattr(_series[0].dtype,'tz',None) is not None else _series[0]
+                _b=_t.dt.tz_localize(None) if getattr(_t.dtype,'tz',None) is not None else _t
+                if not ((_a==_b)|(_a.dt.normalize()==_b.dt.normalize())).all():
+                    return 'kline_date_columns_conflict'
+            return None
+        except Exception as _e:
+            return f'kline_validation_failed:{_e}'
+
     def get_kline_data(
         self,
         symbol: str,
@@ -455,9 +537,9 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             cache_key = f"{symbol}_{period}_{start_time}_{end_time}_{count}"
             if self.config.enable_cache and cache_key in self._kline_cache:
                 _fetched, _val = self._kline_cache[cache_key]
-                if is_fresh_dt(_fetched, self.config.cache_ttl):
+                if is_fresh_dt(_fetched, self.config.cache_ttl) and not self._validate_kline(_val, symbol, count):
                     return _val.copy()
-                del self._kline_cache[cache_key]
+                del self._kline_cache[cache_key]  # 陈旧/毒化缓存不交付
 
             kline_data = self._xtdata.get_market_data(
                 stock_list=[symbol],
@@ -468,12 +550,13 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             )
             if isinstance(kline_data, dict):
                 kline_data = kline_data.get(symbol)
-            if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
+            _bad_k = self._validate_kline(kline_data, symbol, count) if kline_data is not None else 'empty_kline'
+            if not _bad_k:
                 if self.config.enable_cache:
                     self._kline_cache[cache_key] = (datetime.now(), kline_data.copy()); self._cap_cache(self._kline_cache)
                 self.last_error = None
                 return kline_data.copy()
-            self.last_error = f"miniQMT无K线数据: {symbol}"
+            self.last_error = f"miniQMT K线校验拒绝: {symbol} {_bad_k}"
             _df = pd.DataFrame(); _df.attrs.update(error=self.last_error, stale=True)
             return _df
 
@@ -514,6 +597,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 quote_dict = self._convert_quote_to_dict(data[symbol], symbol)
                 if not quote_dict:
                     continue  # 空转换不入缓存毒化
+                if not self._quote_source_fresh(quote_dict):
+                    # 陈旧/未知源时间不入缓存不推送,不刷last_update_time冒充新鲜
+                    self.logger.warning(f"miniQMT回调报价陈旧/未知拒绝推送: {symbol} stale={quote_dict.get('stale')} stale_unknown={quote_dict.get('stale_unknown')}")
+                    continue
                 if self.config.enable_cache:
                     import copy as _copy
                     self._quote_cache[symbol] = (datetime.now(), _copy.deepcopy(quote_dict)); self._cap_cache(self._quote_cache)
@@ -538,12 +625,16 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         try:
             for symbol in data:
                 level2_dict = self._convert_level2_to_dict(data[symbol], symbol)
+                if not level2_dict or not self._quote_source_fresh(level2_dict):
+                    self.logger.warning(f"miniQMT Level2回调陈旧/未知拒绝推送: {symbol}")
+                    continue
 
-                # 触发回调
+                # 触发回调(逐个deepcopy,一方改动不污染他人)
                 if symbol in self._callbacks:
                     for callback in self._callbacks[symbol]:
                         try:
-                            callback(level2_dict)
+                            import copy as _copy
+                            callback(_copy.deepcopy(level2_dict))
                         except Exception as e:
                             self.logger.error(f"Level-2回调失败: {e}")
 
@@ -556,37 +647,37 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             if isinstance(quote_data, pd.DataFrame):
                 if not quote_data.empty:
                     row = quote_data.iloc[-1]
-                    return {
+                    return _annotate_freshness({
                         'symbol': symbol,
                         'last_price': _pos(row.get('lastPrice')),
-                        'volume': _nonneg(row.get('volume', 0)),
-                        'amount': _nonneg(row.get('amount', 0)),
+                        'volume': _nonneg(row.get('volume')),
+                        'amount': _nonneg(row.get('amount')),
                         'bid_price': _pos(row.get('bidPrice')),
                         'ask_price': _pos(row.get('askPrice')),
-                        'bid_volume': _nonneg(row.get('bidVol', 0)),
-                        'ask_volume': _nonneg(row.get('askVol', 0)),
+                        'bid_volume': _nonneg(row.get('bidVol')),
+                        'ask_volume': _nonneg(row.get('askVol')),
                         'open': _pos(row.get('open')),
                         'high': _pos(row.get('high')),
                         'low': _pos(row.get('low')),
                         'pre_close': _pos(row.get('preClose')),
                         'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(row,'time','timetag','timestamp','datetime'))
-                    }
+                    })
             elif isinstance(quote_data, dict):
-                return {
+                return _annotate_freshness({
                     'symbol': symbol,
                     'last_price': _pos(quote_data.get('lastPrice')),
-                    'volume': _nonneg(quote_data.get('volume', 0)),
-                    'amount': _nonneg(quote_data.get('amount', 0)),
+                    'volume': _nonneg(quote_data.get('volume')),
+                    'amount': _nonneg(quote_data.get('amount')),
                     'bid_price': _pos(quote_data.get('bidPrice')),
                     'ask_price': _pos(quote_data.get('askPrice')),
-                    'bid_volume': _nonneg(quote_data.get('bidVol', 0)),
-                    'ask_volume': _nonneg(quote_data.get('askVol', 0)),
+                    'bid_volume': _nonneg(quote_data.get('bidVol')),
+                    'ask_volume': _nonneg(quote_data.get('askVol')),
                     'open': _pos(quote_data.get('open')),
                     'high': _pos(quote_data.get('high')),
                     'low': _pos(quote_data.get('low')),
                     'pre_close': _pos(quote_data.get('preClose')),
                     'timestamp': _src_ts(quote_data,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(quote_data,'time','timetag','timestamp','datetime'))
-                }
+                })
 
             return {}
 
@@ -600,7 +691,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             if isinstance(level2_data, pd.DataFrame):
                 if not level2_data.empty:
                     row = level2_data.iloc[-1]
-                    return {
+                    return _annotate_freshness({
                         'symbol': symbol,
                         'bids': [
                             {'price': _pos(row.get(f'bidPrice{i}')), 'volume': _nonneg(row.get(f'bidVol{i}'))}
@@ -611,7 +702,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                             for i in range(1, 6) if _pos(row.get(f'askPrice{i}')) is not None
                         ],
                         'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _stale_unknown(_src_ts(row,'time','timetag','timestamp','datetime'))
-                    }
+                    })
 
             return {}
 
@@ -940,20 +1031,21 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             cache_key = f"{symbol}_{period}_{start_date}_{end_date}_{count}"
             if self.config.enable_cache and cache_key in self._kline_cache:
                 _fetched, _val = self._kline_cache[cache_key]
-                if is_fresh_dt(_fetched, self.config.cache_ttl):
+                if is_fresh_dt(_fetched, self.config.cache_ttl) and not self._validate_kline(_val, symbol, count):
                     return _val.copy()
-                del self._kline_cache[cache_key]
+                del self._kline_cache[cache_key]  # 陈旧/毒化缓存不交付
             kline_data = self._xtdata.get_market_data(
                 stock_list=[symbol], period=period,
                 start_time=start_date, end_time=end_date, count=count)
             if isinstance(kline_data, dict):
                 kline_data = kline_data.get(symbol)
-            if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
+            _bad_k = self._validate_kline(kline_data, symbol, count) if kline_data is not None else 'empty_kline'
+            if not _bad_k:
                 if self.config.enable_cache:
                     self._kline_cache[cache_key] = (datetime.now(), kline_data.copy()); self._cap_cache(self._kline_cache)
                 self.last_error = None
                 return kline_data.copy()
-            self.last_error = f"miniQMT无K线数据: {symbol}"
+            self.last_error = f"miniQMT K线校验拒绝: {symbol} {_bad_k}"
             _df = pd.DataFrame(); _df.attrs.update(error=self.last_error, stale=True)
             return _df
         except Exception as e:

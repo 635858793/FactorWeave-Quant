@@ -17,8 +17,24 @@ from core.plugin_types import PluginType, PluginCategory
 from plugins.sentiment_data_sources.base_sentiment_plugin import BaseSentimentPlugin
 from plugins.sentiment_data_sources.config_base import ConfigurablePlugin, PluginConfigField, create_config_file_path, validate_number_range
 from plugins.sentiment_data_source_interface import SentimentData, SentimentResponse
+from plugins.http_response_cap import response_json_capped
 
 import requests
+
+def _redact_secret(text, secret=None):
+    """异常/日志脱敏:URL 中 apikey 等参数与已知 key 原文一律抹除。"""
+    import re as _re
+    _s = str(text)
+    if secret:
+        _s = _s.replace(str(secret), '***')
+        try:
+            from urllib.parse import quote as _q
+            _s = _s.replace(_q(str(secret), safe=''), '***')
+        except Exception:
+            pass
+    return _re.sub(r'(?i)\b(apikey|api_key|token|secret|password)=([^&\s\'\")]+)',
+                   r'\1=***', _s)
+
 
 class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     """VIX恐慌指数插件"""
@@ -391,7 +407,9 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     )
 
             if sentiment_data:
-                composite_score = self._calculate_vix_composite_score(sentiment_data)
+                _raw_score = self._calculate_vix_composite_score(sentiment_data)
+                # interface契约composite_score∈[-1,1]:0..100分映射score/50-1
+                composite_score = (_raw_score / 50.0 - 1.0) if _raw_score is not None else None
                 self._safe_log("info", f"成功获取 {len(sentiment_data)} 项VIX情绪数据")
 
                 return SentimentResponse(
@@ -412,12 +430,12 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 )
 
         except Exception as e:
-            self._safe_log("error", f"VIX数据获取失败: {str(e)}")
+            self._safe_log("error", f"VIX数据获取失败: {_redact_secret(e, self.get_config('alpha_vantage_api_key', '') if hasattr(self, 'get_config') else None)}")
             return SentimentResponse(
                 success=False,
                 data=[],
                 composite_score=None,
-                error_message=f"VIX数据获取失败: {str(e)}",
+                error_message=f"VIX数据获取失败: {_redact_secret(e, self.get_config('alpha_vantage_api_key', '') if hasattr(self, 'get_config') else None)}",
                 data_quality="error",
                 update_time=datetime.now()
             )
@@ -445,10 +463,14 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 }
 
-                response = requests.get(url, params=params, headers=headers, timeout=timeout)
+                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True)
+
+                if response.status_code != 200:
+
+                    response.close()  # 非200不读体,关流防连接泄漏
 
                 if response.status_code == 200:
-                    data = response.json()
+                    data = response_json_capped(response)  # 流式封顶10MiB
                     if data.get('chart') and data['chart']['result']:
                         result = data['chart']['result'][0]
                         meta = result.get('meta', {})
@@ -523,7 +545,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             except requests.exceptions.Timeout:
                 self._safe_log("warning", f"Yahoo Finance请求超时 (尝试 {attempt + 1})")
             except requests.exceptions.RequestException as e:
-                self._safe_log("warning", f"Yahoo Finance网络错误 (尝试 {attempt + 1}): {e}")
+                self._safe_log("warning", f"Yahoo Finance网络错误 (尝试 {attempt + 1}): {_redact_secret(e)}")
             except Exception as e:
                 self._safe_log("error", f"Yahoo Finance数据解析错误 (尝试 {attempt + 1}): {e}")
 
@@ -549,52 +571,72 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'apikey': api_key
                 }
 
-                response = requests.get(url, params=params, timeout=timeout)
+                response = requests.get(url, params=params, timeout=timeout, stream=True)
+
+                if response.status_code != 200:
+
+                    response.close()  # 非200不读体,关流防连接泄漏
 
                 if response.status_code == 200:
-                    data = response.json()
+                    data = response_json_capped(response)  # 流式封顶10MiB
                     if 'Global Quote' in data:
                         quote = data['Global Quote']
-                        price = quote.get('05. price')
-                        change = quote.get('09. change')
-
-                        if price:
-                            vix_value = float(price)
-                            change_value = float(change) if change else None
-
-                            # 基础VIX指标
-                            vix_sentiment = self._convert_vix_to_sentiment(vix_value)
-                            vix_status = self._get_vix_status(vix_value)
-                            vix_signal = self._get_vix_signal(vix_value)
-
-                            main_indicator = SentimentData(
-                                indicator_name="市场恐慌指数",
-                                value=round(vix_sentiment, 2),
-                                status=vix_status,
-                                change=(round(change_value, 2) if change_value is not None else None),
-                                signal=vix_signal,
-                                suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
-                                timestamp=datetime.now(),
-                                source="VIX-AlphaVantage",
-                                score=0.90,  # 未校准规则权重,非置信概率
-                                metadata={
-                                    'raw_vix': vix_value,
-                                    'data_source': 'AlphaVantage',
-                                    'score_basis': 'uncalibrated_rule_weight',
-                                    'timestamp_basis': 'received_at_unknown_source_time',
-                                }
-                            )
-                            sentiment_data.append(main_indicator)
-
-                            self._safe_log("info", f" 成功获取AlphaVantage VIX数据: {vix_value:.2f}")
-                            break
-                        else:
-                            self._safe_log("warning", "AlphaVantage返回的VIX数据格式异常")
+                        if not isinstance(quote, dict):
+                            raise ValueError('AlphaVantage Global Quote非dict')
+                        _sym = str(quote.get('01. symbol') or '').strip().upper()
+                        if _sym not in ('VIX', '^VIX'):
+                            raise ValueError(f'AlphaVantage symbol不符拒绝: {_sym!r}')
+                        def _av_float(_v, _name):
+                            if _v is None or isinstance(_v, bool) or (isinstance(_v, str) and _v.strip().lower() in ('', 'nan', 'inf', '-inf', 'none', '-')):
+                                raise ValueError(f'AlphaVantage {_name}无效: {_v!r}')
+                            _f = float(_v)
+                            if not math.isfinite(_f):
+                                raise ValueError(f'AlphaVantage {_name}非有限: {_v!r}')
+                            return _f
+                        vix_value = _av_float(quote.get('05. price'), 'price')
+                        if vix_value <= 0:
+                            raise ValueError(f'AlphaVantage VIX非正拒绝: {vix_value!r}')
+                        _chg_raw = quote.get('09. change')
+                        change_value = None if _chg_raw is None or (isinstance(_chg_raw, str) and not _chg_raw.strip()) else _av_float(_chg_raw, 'change')
+                        _ltd_raw = str(quote.get('07. latest trading day') or '').strip()
+                        from datetime import date as _date
+                        try:
+                            _ltd = _date.fromisoformat(_ltd_raw[:10])
+                        except ValueError:
+                            raise ValueError(f'AlphaVantage latest trading day无效: {_ltd_raw!r}')
+                        if _ltd > _date.today() + timedelta(days=1):
+                            raise ValueError(f'AlphaVantage latest trading day未来拒绝: {_ltd}')
+                        _ts = datetime(_ltd.year, _ltd.month, _ltd.day)
+                        vix_sentiment = self._convert_vix_to_sentiment(vix_value)
+                        vix_status = self._get_vix_status(vix_value)
+                        vix_signal = self._get_vix_signal(vix_value)
+                        main_indicator = SentimentData(
+                            indicator_name="市场恐慌指数",
+                            value=round(vix_sentiment, 2),
+                            status=vix_status,
+                            change=(round(change_value, 2) if change_value is not None else None),
+                            signal=vix_signal,
+                            suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
+                            timestamp=_ts,
+                            source="VIX-AlphaVantage",
+                            score=0.90,
+                            metadata={
+                                'raw_vix': vix_value,
+                                'symbol': _sym,
+                                'data_source': 'AlphaVantage',
+                                'score_basis': 'uncalibrated_rule_weight',
+                                'timestamp_basis': 'latest_trading_day',
+                                'latest_trading_day': _ltd.isoformat(),
+                            }
+                        )
+                        sentiment_data.append(main_indicator)
+                        self._safe_log("info", f" 成功获取AlphaVantage VIX数据: {vix_value:.2f}")
+                        break
                     elif 'Error Message' in data:
-                        self._safe_log("error", f"AlphaVantage API错误: {data['Error Message']}")
+                        self._safe_log("error", f"AlphaVantage API错误: {_redact_secret(data['Error Message'], api_key)}")
                         break
                     elif 'Note' in data:
-                        self._safe_log("warning", f"AlphaVantage API限制: {data['Note']}")
+                        self._safe_log("warning", f"AlphaVantage API限制: {_redact_secret(data['Note'], api_key)}")
                         if attempt < retry_times:
                             time.sleep(10)  # API限制等待更长时间
                             continue
@@ -603,7 +645,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     self._safe_log("warning", f"AlphaVantage请求失败，状态码: {response.status_code}")
 
             except Exception as e:
-                self._safe_log("error", f"AlphaVantage数据获取错误 (尝试 {attempt + 1}): {e}")
+                self._safe_log("error", f"AlphaVantage数据获取错误 (尝试 {attempt + 1}): {_redact_secret(e, api_key)}")
 
             # 如果是最后一次尝试失败，记录错误
             if attempt == retry_times:

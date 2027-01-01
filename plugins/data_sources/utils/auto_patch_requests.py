@@ -24,9 +24,56 @@ from .retry_helper import (
 
 # 标记是否已应用补丁
 _PATCH_APPLIED = False
+_ORIGINALS = {}
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_ALL_METHODS = _IDEMPOTENT_METHODS | {"POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT"}
 
 # 全局Session对象（带连接池和重试策略）
 _GLOBAL_SESSION = None
+_PATCHED_FUNCS = {}
+_PATCH_TOKEN = object()
+
+
+def _validated_config():
+    """配置白名单+数值域校验:未知键/timeout='false'等拒绝,不直通。"""
+    import math as _m
+    _allowed = {'enable_connection_pool', 'pool_connections', 'pool_maxsize',
+                'max_retries', 'timeout', 'log_level', 'retry_backoff_factor'}
+    _unknown = sorted(set(AUTO_PATCH_CONFIG) - _allowed)
+    if _unknown:
+        raise ValueError(f'AUTO_PATCH_CONFIG未知键: {_unknown}')
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    _cfg = dict(AUTO_PATCH_CONFIG)
+    if not _ivb(_cfg.get('enable_connection_pool', True)):
+        raise ValueError('enable_connection_pool歧义')
+    _cfg['enable_connection_pool'] = _sb(_cfg.get('enable_connection_pool', True), default=True)
+    for _k, _lo, _hi in (('pool_connections', 1, 1000), ('pool_maxsize', 1, 10000),
+                         ('max_retries', 0, 10)):
+        _v = _cfg.get(_k)
+        if isinstance(_v, bool) or not isinstance(_v, int) or not (_lo <= _v <= _hi):
+            raise ValueError(f'{_k}须{_lo}..{_hi}整数: {_v!r}')
+    _t = _cfg.get('timeout', 30)
+    if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _m.isfinite(_t) or not (0 < _t <= 300):
+        raise ValueError(f'timeout须有限0..300: {_t!r}')
+    _bf = _cfg.get('retry_backoff_factor', 1.0)
+    if isinstance(_bf, bool) or not isinstance(_bf, (int, float)) or not _m.isfinite(_bf) or not (0 <= _bf <= 10):
+        raise ValueError(f'retry_backoff_factor须有限0..10: {_bf!r}')
+    if _cfg.get('log_level', 'debug') not in ('debug', 'info', 'warning', 'error'):
+        raise ValueError(f"log_level非法: {_cfg.get('log_level')!r}")
+    return _cfg
+
+
+def _validate_timeout(_t):
+    import math as _m
+    if _t is None:
+        return _validated_config()['timeout']
+    _vals = _t if isinstance(_t, tuple) else (_t,)
+    if isinstance(_t, tuple) and len(_t) != 2:
+        raise ValueError(f'timeout元组须2元: {_t!r}')
+    for _v in _vals:
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v) or not (0 < _v <= 3600):
+            raise ValueError(f'timeout须有限正数: {_t!r}')
+    return _t
 
 # 配置选项
 AUTO_PATCH_CONFIG = {
@@ -53,21 +100,20 @@ def get_global_session():
     """
     global _GLOBAL_SESSION
     
-    if _GLOBAL_SESSION is None and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(AUTO_PATCH_CONFIG.get('enable_connection_pool', True), default=True):
+    _cfg = _validated_config()
+    if _GLOBAL_SESSION is None and _cfg['enable_connection_pool']:
         _GLOBAL_SESSION = requests.Session()
-        
-        # 配置重试策略
         retry_strategy = Retry(
-            total=AUTO_PATCH_CONFIG.get('max_retries', 3),
-            backoff_factor=AUTO_PATCH_CONFIG.get('retry_backoff_factor', 1.0),
+            total=_cfg['max_retries'],
+            backoff_factor=_cfg['retry_backoff_factor'],
             status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["HEAD", "GET", "POST", "PUT", "DELETE", "OPTIONS", "TRACE"]
+            allowed_methods=["HEAD", "GET", "OPTIONS"]  # 非幂等方法不自动重试,防重复下单/写入
         )
         
         # 配置HTTP和HTTPS适配器
         adapter = HTTPAdapter(
-            pool_connections=AUTO_PATCH_CONFIG.get('pool_connections', 10),
-            pool_maxsize=AUTO_PATCH_CONFIG.get('pool_maxsize', 20),
+            pool_connections=_cfg['pool_connections'],
+            pool_maxsize=_cfg['pool_maxsize'],
             max_retries=retry_strategy,
             pool_block=False  # 连接池满时不阻塞
         )
@@ -78,89 +124,87 @@ def get_global_session():
         # 设置Keep-Alive
         _GLOBAL_SESSION.headers.update({'Connection': 'keep-alive'})
         
-        logger.debug(f"创建全局Session对象（连接池:{AUTO_PATCH_CONFIG['pool_connections']}, "
-                    f"最大重试:{AUTO_PATCH_CONFIG['max_retries']}, "
-                    f"超时:{AUTO_PATCH_CONFIG['timeout']}秒）")
+        logger.debug(f"创建全局Session对象（连接池:{_cfg['pool_connections']}, "
+                    f"最大重试:{_cfg['max_retries']}, 超时:{_cfg['timeout']}秒）")
     
     return _GLOBAL_SESSION
 
 
-def _smart_request_with_retry(original_func, *args, **kwargs):
-    """
-    智能请求处理，支持连接错误重试
-    
-    Args:
-        original_func: 原始请求函数
-        *args: 位置参数
-        **kwargs: 关键字参数
-        
-    Returns:
-        请求结果
-    """
-    max_retries = 2
+def _request_method(args, kwargs, explicit=None):
+    if explicit:
+        return str(explicit).upper()
+    if kwargs.get('method'):
+        return str(kwargs['method']).upper()
+    for a in args[:2]:
+        if isinstance(a, str) and a.upper() in _ALL_METHODS:
+            return a.upper()
+    return "GET"
+
+
+def _has_idempotency_key(headers):
+    if not headers:
+        return False
+    try:
+        items = headers.items()
+    except AttributeError:
+        return False
+    return any(str(k).lower() in ("idempotency-key", "x-idempotency-key")
+               and v not in (None, "") for k, v in items)
+
+
+def _smart_request_with_retry(original_func, *args, _method=None, **kwargs):
+    """智能请求:仅幂等方法(或带幂等键)自动重试;headers复制补缺不改
+    调用方,None归一,非mapping报错不静默丢鉴权头;流式body不deepcopy
+    且不重试(已消费无法重发);timeout严格校验。"""
+    _validated_config()
+    method = _request_method(args, kwargs, _method)
+    caller_headers = kwargs.get('headers')
+    if caller_headers is None:
+        base_headers = {}
+    elif hasattr(caller_headers, 'items'):
+        base_headers = dict(caller_headers.items())
+        for _k in base_headers:
+            if not isinstance(_k, str):
+                raise TypeError(f'headers键须字符串: {_k!r}')
+    else:
+        raise TypeError(f'headers须mapping或None: {type(caller_headers).__name__}')
+    _timeout = _validate_timeout(kwargs.get('timeout'))
+    _stream_body = any(hasattr(kwargs.get(_k), '__next__')
+                       for _k in ('data', 'files', 'json'))
+    retryable = (method in _IDEMPOTENT_METHODS or _has_idempotency_key(base_headers)) and not _stream_body
+    max_retries = 2 if retryable else 0
     retry_delay = 1.0
-    
     for attempt in range(max_retries + 1):
         try:
-            # 创建kwargs的副本，避免修改原始参数
-            current_kwargs = kwargs.copy()
-            
-            # 添加默认超时（防止连接挂起）
-            if 'timeout' not in current_kwargs:
-                current_kwargs['timeout'] = AUTO_PATCH_CONFIG.get('timeout', 30)
-            
-            # 添加连接池配置（复用连接，减少RemoteDisconnected）
-            if 'adapter' not in current_kwargs:
-                # 使用Session对象可以复用连接
-                pass  # requests会自动处理连接池
-            
-            # 根据尝试次数选择请求头策略
+            current_kwargs = dict(kwargs)  # 浅拷贝:流对象原样传递不deepcopy
+            current_kwargs['timeout'] = _timeout
+            base = dict(base_headers)
             if attempt == 0:
-                # 第一次尝试：使用智能策略
-                if 'headers' not in current_kwargs or not current_kwargs['headers']:
-                    current_kwargs['headers'] = get_conservative_headers()
-                else:
-                    anti_crawler_headers = get_minimal_anti_crawler_headers()
-                    for key, value in anti_crawler_headers.items():
-                        if key not in current_kwargs['headers']:
-                            current_kwargs['headers'][key] = value
-            elif attempt == 1:
-                # 第二次尝试：使用超保守策略
-                logger.debug("连接错误，使用超保守请求头重试")
-                current_kwargs['headers'] = get_ultra_conservative_headers()
-                # 添加额外延迟
-                import time
-                time.sleep(retry_delay)
+                fill = (get_conservative_headers() if not base
+                        else get_minimal_anti_crawler_headers())
             else:
-                # 最后一次尝试：使用最保守策略
-                logger.debug("连接错误，使用最保守请求头重试")
-                current_kwargs['headers'] = get_ultra_conservative_headers()
-                # 添加更长延迟
+                logger.debug("连接错误，使用超保守请求头补缺重试")
                 import time
-                time.sleep(retry_delay * 2)
-            
+                time.sleep(retry_delay * attempt)
+                fill = get_ultra_conservative_headers()
+            _have = {str(k).lower() for k in base}
+            for key, value in fill.items():
+                if key.lower() not in _have:
+                    base[key] = value
+            current_kwargs['headers'] = base
             return original_func(*args, **current_kwargs)
-            
+        except (TypeError, ValueError):
+            raise
         except Exception as e:
             if is_connection_error(e) and attempt < max_retries:
                 logger.debug(f"检测到连接错误，准备重试 (尝试 {attempt + 1}/{max_retries + 1}): {str(e)[:100]}")
                 continue
-            else:
-                # 非连接错误或重试次数用完
-                if is_connection_error(e):
-                    # 根据配置的日志级别记录（避免刷屏）
-                    log_level = AUTO_PATCH_CONFIG.get('log_level', 'debug')
-                    error_msg = f"连接错误重试失败，已尝试 {attempt + 1} 次: {str(e)[:150]}"
-                    
-                    if log_level == 'error':
-                        logger.error(error_msg)
-                    elif log_level == 'warning':
-                        logger.warning(error_msg)
-                    elif log_level == 'info':
-                        logger.info(error_msg)
-                    else:  # debug
-                        logger.debug(error_msg)
-                raise e
+            if is_connection_error(e):
+                log_level = _validated_config().get('log_level', 'debug')
+                error_msg = f"连接错误重试失败，已尝试 {attempt + 1} 次: {str(e)[:150]}"
+                getattr(logger, log_level if log_level in
+                        ('error', 'warning', 'info') else 'debug')(error_msg)
+            raise
 
 
 def patch_requests_globally():
@@ -175,10 +219,19 @@ def patch_requests_globally():
         bool: 是否成功应用补丁
     """
     global _PATCH_APPLIED
-    
+    _validated_config()
     if _PATCH_APPLIED:
-        logger.debug("requests补丁已经应用，跳过")
-        return True
+        _in_sync = (REQUESTS_AVAILABLE and _PATCHED_FUNCS
+                    and requests.get is _PATCHED_FUNCS.get('get')
+                    and requests.post is _PATCHED_FUNCS.get('post')
+                    and requests.request is _PATCHED_FUNCS.get('request')
+                    and requests.Session.request is _PATCHED_FUNCS.get('session_request'))
+        if _in_sync:
+            logger.debug("requests补丁已经应用，跳过")
+            return True
+        logger.warning("requests补丁状态脱节(外部替换),重新应用")
+        _PATCH_APPLIED = False
+        _PATCHED_FUNCS.clear()
     
     if not REQUESTS_AVAILABLE:
         logger.warning("requests库不可用，无法应用补丁")
@@ -193,18 +246,21 @@ def patch_requests_globally():
         @functools.wraps(original_get)
         def patched_get(*args, **kwargs):
             """修补后的requests.get - 智能反爬虫策略"""
-            return _smart_request_with_retry(original_get, *args, **kwargs)
+            return _smart_request_with_retry(original_get, *args, _method="GET", **kwargs)
         
         @functools.wraps(original_post)
         def patched_post(*args, **kwargs):
             """修补后的requests.post - 智能反爬虫策略"""
-            return _smart_request_with_retry(original_post, *args, **kwargs)
+            return _smart_request_with_retry(original_post, *args, _method="POST", **kwargs)
         
         @functools.wraps(original_request)
         def patched_request(*args, **kwargs):
             """修补后的requests.request - 智能反爬虫策略"""
             return _smart_request_with_retry(original_request, *args, **kwargs)
         
+        _ORIGINALS.update(get=original_get, post=original_post,
+                          request=original_request,
+                          session_request=requests.Session.request)
         # 应用补丁
         requests.get = patched_get
         requests.post = patched_post
@@ -219,7 +275,11 @@ def patch_requests_globally():
             return _smart_request_with_retry(original_session_request, self, *args, **kwargs)
         
         requests.Session.request = patched_session_request
-        
+        for _fn in (patched_get, patched_post, patched_request, patched_session_request):
+            _fn._xiami_patch_token = _PATCH_TOKEN
+        _PATCHED_FUNCS.update(get=patched_get, post=patched_post,
+                              request=patched_request,
+                              session_request=patched_session_request)
         _PATCH_APPLIED = True
         logger.info("已为所有HTTP请求应用反爬虫补丁（requests库）")
         return True
@@ -227,6 +287,29 @@ def patch_requests_globally():
     except Exception as e:
         logger.error(f"应用requests补丁失败: {e}")
         return False
+
+
+def unpatch_requests():
+    """恢复requests原始函数(opt-out);未打补丁时返False。"""
+    global _PATCH_APPLIED
+    if not _PATCH_APPLIED or not REQUESTS_AVAILABLE:
+        return False
+    if not (requests.get is _PATCHED_FUNCS.get('get')
+            and requests.post is _PATCHED_FUNCS.get('post')
+            and requests.request is _PATCHED_FUNCS.get('request')
+            and requests.Session.request is _PATCHED_FUNCS.get('session_request')):
+        logger.warning("requests补丁已脱节,不覆盖外部函数")
+        _PATCH_APPLIED = False
+        _PATCHED_FUNCS.clear()
+        return False
+    requests.get = _ORIGINALS['get']
+    requests.post = _ORIGINALS['post']
+    requests.request = _ORIGINALS['request']
+    requests.Session.request = _ORIGINALS['session_request']
+    _PATCH_APPLIED = False
+    _PATCHED_FUNCS.clear()
+    logger.info("已恢复requests原始函数")
+    return True
 
 
 # 自动应用补丁

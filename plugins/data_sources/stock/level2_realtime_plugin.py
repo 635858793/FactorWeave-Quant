@@ -51,13 +51,34 @@ def _nonneg(v):
     import math as _m
     return v if _m.isfinite(v) and v>=0 else None
 
+def _nonneg_int(v):
+    """量整数或None:缺失/bool/坏值/负数保持None,不填假零。"""
+    _f = _nonneg(v)
+    return int(_f) if _f is not None else None
+
 def _stale_unknown(ts):
+    # 无源时间/未来戳(>5s)=新鲜度未知;已知陈旧由_is_stale置stale,不混unknown
     if ts is None: return True
     try:
-        from datetime import timedelta as _td
-        return ts > datetime.now()+_td(hours=1)  # 未来戳不冒充新鲜
+        return (datetime.now(ts.tzinfo) - ts).total_seconds() < -5
     except Exception:
         return True
+def _is_stale(ts, max_age=60):
+    """源时间已知且超龄/未来(>5s容差)=陈旧;无源时间是unknown不是stale。"""
+    if ts is None:
+        return False
+    try:
+        _age = (datetime.now(ts.tzinfo) - ts).total_seconds()
+    except Exception:
+        return True
+    return _age > max_age or _age < -5
+
+def _annotate_freshness(d):
+    _ts = d.get('timestamp')
+    d['stale'] = _is_stale(_ts)
+    d['stale_unknown'] = _stale_unknown(_ts)
+    return d
+
 
 
 def _src_ts(obj, *keys):
@@ -503,13 +524,16 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v<0):
                 return False
         _ts=quote.get('timestamp')
-        if _ts is not None:
+        # 入缓存前统一新鲜门:已知陈旧/未来戳拒绝入缓存;无源时间入缓存
+        # 但标stale_unknown披露且不推送回调(get_realtime_quote亦拒绝)
+        _unknown = _ts is None or bool(quote.get('stale_unknown'))
+        if not _unknown:
             try:
-                _age=(datetime.now()-_ts).total_seconds()
+                _age=(datetime.now(_ts.tzinfo)-_ts).total_seconds()
             except Exception:
                 return False
-            if _age < -5:
-                logger.warning(f"Level2未来戳报价拒绝毒化缓存: {symbol}"); return False
+            if _age < -5 or _age > 60:
+                logger.warning(f"Level2陈旧/未来戳报价拒绝毒化缓存: {symbol} age={_age:.0f}s"); return False
         if not self._is_subscribed(symbol):
             logger.warning(f"Level2未订阅symbol拒绝注入缓存: {symbol}")
             return False
@@ -523,7 +547,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         if symbol not in self._quote_cache and len(self._quote_cache) >= 5000:
             logger.error("Level2 quote缓存symbol超上限拒绝新symbol")
             return False
-        self._quote_cache[symbol] = __import__('copy').deepcopy(quote)
+        _stored = __import__('copy').deepcopy(quote)
+        _stored['stale'] = False; _stored['stale_unknown'] = _unknown
+        self._quote_cache[symbol] = _stored
         return True
 
     def _handle_sina_message(self, data: Dict):
@@ -542,8 +568,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     'last_price': _pos(data.get('price')),
                     'bid_price': _pos(data.get('bid1')),
                     'ask_price': _pos(data.get('ask1')),
-                    'volume': int(data.get('volume', 0)),
-                    'turnover': _nonneg(data.get('amount', 0))
+                    'volume': _nonneg_int(data.get('volume')),
+                    'turnover': _nonneg(data.get('amount'))
                 }
                 if not self._cache_quote(symbol, _q):
                     return
@@ -554,8 +580,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                         'symbol': symbol,
                         'timestamp': _src_ts(data,'trade_time','time','timestamp'), 'received_at': datetime.now(),
                         'price': _pos(data.get('price')),
-                        'volume': int(data.get('trade_volume', 0)),
-                        'direction': data.get('direction', 'N')
+                        'volume': _nonneg_int(data.get('trade_volume')),
+                        'direction': data.get('direction')  # 缺失=None披露,不编造中性方向
                     }
 
                     if symbol not in self._tick_cache:
@@ -605,8 +631,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                             'last_price': _pos(item.get('f2')),  # 最新价
                             'bid_price': _pos(item.get('f31')),  # 买一价
                             'ask_price': _pos(item.get('f32')),  # 卖一价
-                            'volume': int(item.get('f5', 0)),        # 成交量
-                            'turnover': _nonneg(item.get('f6', 0))     # 成交额
+                            'volume': _nonneg_int(item.get('f5')),        # 成交量
+                            'turnover': _nonneg(item.get('f6'))     # 成交额
                         }
                         if self._cache_quote(symbol, _q):
                             self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
@@ -630,8 +656,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                         'last_price': _pos(quote_data.get('3')),   # 最新价
                         'bid_price': _pos(quote_data.get('10')),   # 买一价
                         'ask_price': _pos(quote_data.get('20')),   # 卖一价
-                        'volume': int(quote_data.get('6', 0)),         # 成交量
-                        'turnover': _nonneg(quote_data.get('37', 0))     # 成交额
+                        'volume': _nonneg_int(quote_data.get('6')),         # 成交量
+                        'turnover': _nonneg(quote_data.get('37'))     # 成交额
                     }
                     if self._cache_quote(symbol, _q):
                         self._notify_callbacks(symbol, 'quote', self._quote_cache[symbol])
@@ -640,7 +666,10 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             logger.error(f"处理腾讯数据失败: {e}")
 
     def _notify_callbacks(self, symbol: str, data_type: str, data: Dict):
-        """通知回调函数"""
+        """通知回调函数;陈旧/新鲜度未知报价不推送冒充实时。"""
+        if isinstance(data, dict) and (data.get('stale') or data.get('stale_unknown')):
+            logger.warning(f"Level2陈旧/未知报价不推送回调: {symbol}")
+            return
         try:
             callbacks = self._callbacks.get(symbol, [])
             for callback in callbacks:

@@ -915,8 +915,17 @@ class TradingWidget(QWidget):
             from PyQt5.QtWidgets import QTableWidgetItem, QAbstractItemView, QHeaderView, QPushButton, QDialog, QVBoxLayout, QLabel
             from PyQt5.QtGui import QFont, QColor, QBrush
             # 1. 分组展示绩效、风险、交易指标
-            perf = results.get('performance') or results.get('metrics') or {}
+            # 扁平metrics dict与{performance/metrics:{...}}两种结构都对齐展示
+            if not isinstance(results, dict):
+                results = {}
+            perf = results.get('performance') or results.get('metrics')
+            if not isinstance(perf, dict) or not perf:
+                perf = {k: v for k, v in results.items()
+                        if k not in ('risk', 'trades', 'error', 'performance', 'metrics')
+                        and isinstance(v, (int, float)) and not isinstance(v, bool)}
             risk = results.get('risk', {})
+            if not isinstance(risk, dict):
+                risk = {}
             trades = results.get('trades', [])
             perf_items = list(perf.items())
             self.performance_table.setRowCount(len(perf_items))
@@ -926,7 +935,8 @@ class TradingWidget(QWidget):
                 item0 = QTableWidgetItem(str(k))
                 item1 = QTableWidgetItem(
                     f"{v:.4f}" if isinstance(v, float) else str(v))
-                if '率' in k or 'return' in k:
+                if ('率' in str(k) or 'return' in str(k)) and isinstance(v, (int, float)) \
+                        and not isinstance(v, bool):
                     item1.setForeground(
                         QColor('green') if v >= 0 else QColor('red'))
                 if i % 2 == 0:
@@ -1263,9 +1273,15 @@ class TradingWidget(QWidget):
         """计算交易信号的实际实现"""
         try:
             strategy_name = self.strategy_combo.currentText()
-            if not strategy_name or strategy_name == "自定义策略":
-                QTimer.singleShot(0, self, lambda: QMessageBox.warning(self, "提示", "请选择一个有效的策略。"))
-                return None
+            _supported = {"MA策略", "均线策略", "MACD策略", "RSI策略",
+                          "布林带策略", "KDJ策略"}
+            if strategy_name not in _supported:
+                _msg = f"策略未实现/不支持: {strategy_name or '(空)'}"
+                logger.error(_msg)
+                QTimer.singleShot(0, self, lambda m=_msg: QMessageBox.warning(self, "提示", m))
+                return {"error": _msg}
+            # 策略名统一:下拉MA策略与内部均线策略同一策略
+            strategy_name = "MA策略" if strategy_name == "均线策略" else strategy_name
 
             logger.info(f"开始计算信号，策略: {strategy_name}")
 
@@ -1279,9 +1295,15 @@ class TradingWidget(QWidget):
             else:
                 return {"error": "交易服务不可用,信号未生成"}
 
-            if signals is None:
-                logger.error(f"策略 {strategy_name} 未能生成信号。")
-                return {"error": f"策略 {strategy_name} 未能生成信号。"}
+            if signals is None or (isinstance(signals, dict) and signals.get('error')):
+                _err = signals.get('error') if isinstance(signals, dict) else f"策略 {strategy_name} 未能生成信号。"
+                logger.error(str(_err))
+                return {"error": str(_err)}
+            if isinstance(signals, dict) and 'signals' in signals:
+                signals = signals['signals']
+            if not isinstance(signals, (list, tuple)):
+                return {"error": f"策略 {strategy_name} 信号形态非法: {type(signals).__name__}"}
+            signals = list(signals)
 
             logger.info(f"成功计算 {len(signals)} 个信号")
 
@@ -1447,14 +1469,50 @@ class TradingWidget(QWidget):
             if kdata is None or kdata.empty:
                 raise ValueError("无法获取股票数据 - 所有数据源都失败")
 
+            if 'close' not in kdata.columns:
+                raise ValueError("K线数据缺close列,无法生成信号")
             signal_data = kdata.copy()
             signal_data['signal'] = 0
-
-            if strategy == "均线策略":
-                ma_short = signal_data['close'].rolling(window=5).mean()
-                ma_long = signal_data['close'].rolling(window=20).mean()
+            _close = pd.to_numeric(signal_data['close'], errors='coerce')
+            if _close.notna().sum() < 2:
+                raise ValueError("K线close有效数据不足,无法回测")
+            # 策略名统一:下拉选项与信号分支对齐,未实现显式报错不静默零信号
+            _strategy = {"均线策略": "MA策略"}.get(strategy, strategy)
+            if _strategy == "MA策略":
+                ma_short = _close.rolling(window=5).mean()
+                ma_long = _close.rolling(window=20).mean()
                 signal_data.loc[ma_short > ma_long, 'signal'] = 1
                 signal_data.loc[ma_short < ma_long, 'signal'] = -1
+            elif _strategy == "MACD策略":
+                _macd = _close.ewm(span=12, adjust=False).mean() - _close.ewm(span=26, adjust=False).mean()
+                _sig = _macd.ewm(span=9, adjust=False).mean()
+                signal_data.loc[_macd > _sig, 'signal'] = 1
+                signal_data.loc[_macd < _sig, 'signal'] = -1
+            elif _strategy == "RSI策略":
+                _delta = _close.diff()
+                _gain = _delta.where(_delta > 0, 0).rolling(window=14).mean()
+                _loss = (-_delta.where(_delta < 0, 0)).rolling(window=14).mean()
+                _rsi = 100 - (100 / (1 + _gain / _loss.replace(0, float('nan'))))
+                signal_data.loc[_rsi < 30, 'signal'] = 1
+                signal_data.loc[_rsi > 70, 'signal'] = -1
+            elif _strategy == "布林带策略":
+                _ma = _close.rolling(window=20).mean()
+                _std = _close.rolling(window=20).std()
+                signal_data.loc[_close < _ma - 2 * _std, 'signal'] = 1
+                signal_data.loc[_close > _ma + 2 * _std, 'signal'] = -1
+            elif _strategy == "KDJ策略":
+                if not {'high', 'low'} <= set(signal_data.columns):
+                    raise ValueError("KDJ策略缺high/low列")
+                _low = pd.to_numeric(signal_data['low'], errors='coerce').rolling(window=9).min()
+                _high = pd.to_numeric(signal_data['high'], errors='coerce').rolling(window=9).max()
+                _rsv = (_close - _low) / (_high - _low).replace(0, float('nan')) * 100
+                _k = _rsv.ewm(com=2).mean()
+                signal_data.loc[_k < 20, 'signal'] = 1
+                signal_data.loc[_k > 80, 'signal'] = -1
+            else:
+                raise ValueError(f"策略未实现/不支持: {strategy}")
+            if not (signal_data['signal'] != 0).any():
+                logger.warning(f"策略 {_strategy} 本区间无非零信号(数据区间内未触发),回测为空仓结果")
 
             engine = UnifiedBacktestEngine(
                 backtest_level=BacktestLevel.PROFESSIONAL)
@@ -1467,19 +1525,37 @@ class TradingWidget(QWidget):
                 slippage_pct=params['slippage']
             )
 
+            # result校验后才报完成:非dict/error/degraded/关键指标非有限一律失败
+            import math as _math
+            from core.bool_parsing import strict_bool as _sb
+            if not isinstance(result, dict) or not result:
+                raise ValueError(f"回测引擎返回非法: {type(result).__name__}")
+            if result.get('error') or _sb(result.get('degraded')) or _sb(result.get('partial')):
+                raise ValueError(f"回测引擎降级/错误: {result.get('error') or result.get('degraded')}")
+            if 'success' in result and not _sb(result.get('success')):
+                raise ValueError(f"回测引擎success非真: {result.get('success')!r}")
+            for _k in ('total_return', 'final_equity'):
+                _v = result.get(_k)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(float(_v)):
+                    raise ValueError(f"回测结果缺失/非有限关键指标: {_k}={_v!r}")
+            def _fin(key, default=None):
+                _v = result.get(key, default)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(float(_v)):
+                    return default
+                return float(_v)
             metrics = {
-                'total_return': result.get('total_return', 0.0),
-                'annual_return': result.get('annualized_return', 0.0),
-                'max_drawdown': result.get('max_drawdown', 0.0),
-                'sharpe_ratio': result.get('sharpe_ratio', 0.0),
-                'volatility': result.get('volatility', 0.0),
-                'win_rate': result.get('win_rate', 0.0),
-                'profit_loss_ratio': result.get('profit_factor', 0.0),
-                'final_capital': result.get('final_equity', params['initial_cash']),
+                'total_return': _fin('total_return'),
+                'annual_return': _fin('annualized_return'),
+                'max_drawdown': _fin('max_drawdown'),
+                'sharpe_ratio': _fin('sharpe_ratio'),
+                'volatility': _fin('volatility'),
+                'win_rate': _fin('win_rate'),
+                'profit_loss_ratio': _fin('profit_factor'),
+                'final_capital': _fin('final_equity'),
                 'total_trades': result.get('total_trades', 0)
             }
-
-            QTimer.singleShot(0, self, lambda m=metrics: self.update_backtest_results(m))
+            metrics = {k: v for k, v in metrics.items() if v is not None}
+            QTimer.singleShot(0, self, lambda m=metrics: self.update_backtest_results({'metrics': m}))
             logger.info("回测完成")
             return True
         except Exception as e:
@@ -1759,6 +1835,9 @@ class TradingWidget(QWidget):
                 results['error'] = f"{stock_code}股票K线数据为空，无法分析"
                 self.set_status_message(results['error'], error=True)
                 return results
+            # 策略名统一:下拉MA策略=均线策略,形态分析策略=形态分析
+            strategy = {"MA策略": "均线策略", "形态分析策略": "形态分析"}.get(strategy, strategy)
+            results['strategy'] = strategy
             # --- 均线策略 ---
             if strategy == "均线策略":
                 fast = safe_int(params.get('快线周期', 5), 5, 1, 120)
@@ -1879,7 +1958,7 @@ class TradingWidget(QWidget):
                 results['indicators'] = {
                     'ADX': adx, 'DX': dx, '+DI': plus_di, '-DI': minus_di}
             else:
-                results['error'] = "请选择策略"
+                results['error'] = f"策略未实现/不支持: {strategy}"
                 self.set_status_message(results['error'], error=True)
             return results
         except Exception as e:

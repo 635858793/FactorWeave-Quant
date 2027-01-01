@@ -27,6 +27,18 @@ from plugins.templates.standard_data_source_plugin import (
     PluginConnectionError, PluginDataQualityError
 )
 from core.plugin_types import AssetType, DataType
+from plugins.http_response_cap import response_text_capped
+
+
+def _sina_text_capped(response):
+    # 新浪行情 GBK;requests 常猜 ISO-8859-1 致中文乱码,显式纠正后封顶读
+    if not getattr(response, 'encoding', None) or \
+            str(response.encoding).lower() in ('iso-8859-1', 'latin-1'):
+        try:
+            response.encoding = 'gbk'
+        except Exception:
+            pass
+    return response_text_capped(response)
 
 
 class SinaConfig(PluginConfig):
@@ -195,10 +207,10 @@ class SinaPlugin(StandardDataSourcePlugin):
 
             # 测试连接 - 获取上证指数
             test_url = f"{self.config.quote_endpoint}sh000001"
-            response = self._session.get(test_url, timeout=self.config.timeout)
+            response = self._session.get(test_url, timeout=self.config.timeout, stream=True)
 
             if response.status_code == 200:
-                content = response.text
+                content = _sina_text_capped(response)
                 if 'sh000001' in content and len(content) > 50:
                     self.logger.info("新浪数据源连接测试成功")
                     return True
@@ -237,9 +249,9 @@ class SinaPlugin(StandardDataSourcePlugin):
             if not self._session:
                 return False
             test_url = f"{self.config.quote_endpoint}sh000001"
-            response = self._session.get(test_url, timeout=self.config.timeout)
+            response = self._session.get(test_url, timeout=self.config.timeout, stream=True)
             if response.status_code == 200:
-                content = response.text
+                content = _sina_text_capped(response)
                 return 'sh000001' in content and len(content) > 50
             return False
         except Exception as e:
@@ -403,7 +415,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 raise PluginConnectionError(f"API请求失败: HTTP {response.status_code}")
 
             # 解析响应
-            content = response.text
+            content = _sina_text_capped(response)
             quotes = self._parse_sina_quotes(content, _sina_to_original)
 
             self.logger.debug(f"获取实时行情成功，数量: {len(quotes)}")
@@ -462,7 +474,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 return _empty_marked()
 
             # JSONP 响应: var _data=[{...},...]; 提取数组部分
-            content = response.text
+            content = _sina_text_capped(response)
             match = re.search(r'\[.*\]', content, re.S)
             if not match:
                 self.logger.warning("新浪历史K线返回格式异常（无JSON数组）")
@@ -682,14 +694,14 @@ class SinaPlugin(StandardDataSourcePlugin):
                 }
 
                 try:
-                    response = self._session.get(url, params=params, timeout=self.config.timeout)
+                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
                     if response.status_code != 200:
                         self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.error(f"获取股票列表第{page}页失败: HTTP {response.status_code}")
                         break
 
                     import json
-                    data = json.loads(response.text)
+                    data = json.loads(_sina_text_capped(response))
 
                     if not isinstance(data, list):
                         self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
@@ -793,14 +805,14 @@ class SinaPlugin(StandardDataSourcePlugin):
                 }
 
                 try:
-                    response = self._session.get(url, params=params, timeout=self.config.timeout)
+                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
                     if response.status_code != 200:
                         self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.warning(f"获取指数列表第{page}页失败: HTTP {response.status_code}")
                         break
 
                     import json
-                    data = json.loads(response.text)
+                    data = json.loads(_sina_text_capped(response))
 
                     if not isinstance(data, list):
                         self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
@@ -934,8 +946,8 @@ class SinaPlugin(StandardDataSourcePlugin):
             self._last_request_time = time.time()
             try:
                 if params:
-                    return self._session.get(url, params=params, timeout=self.config.timeout)
-                return self._session.get(url, timeout=self.config.timeout)
+                    return self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
+                return self._session.get(url, timeout=self.config.timeout, stream=True)
             except requests.RequestException as e:
                 self.logger.error(f"请求失败: {url} - {e}")
                 raise PluginConnectionError(f"网络请求失败: {str(e)}")
@@ -959,13 +971,13 @@ class SinaPlugin(StandardDataSourcePlugin):
                 'num': _days
             }
 
-            response = self._session.get(url, params=params_dict, timeout=self.config.timeout)
+            response = self._session.get(url, params=params_dict, timeout=self.config.timeout, stream=True)
             if response.status_code != 200:
                 self.logger.error(f"资金流API请求失败: HTTP {response.status_code}")
                 return _empty_marked()
 
             # 新浪返回的是JSON格式
-            content = response.text
+            content = _sina_text_capped(response)
             if content and content != 'null':
                 try:
                     import json

@@ -44,6 +44,10 @@ logger = logger.bind(module=__name__)
 
 
 
+def _valid_limit(limit) -> bool:
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 def _empty_error_df(obj=None, msg=None):
     """空表带错误标记:故障/无数据不冒充正常空结果。"""
     df = pd.DataFrame()
@@ -348,6 +352,10 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: K线数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
+        _effective_limit = min(limit, 300)
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
@@ -360,7 +368,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             params = {
                 'instId': symbol.upper(),
                 'bar': okx_interval,
-                'limit': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 300))  # OKX限制最大300
+                'limit': str(_effective_limit)  # OKX限制最大300,非法limit已请求前拒绝
             }
 
             # OKX时间参数格式为毫秒时间戳
@@ -404,7 +412,13 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             df = df.sort_index()
 
             from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
-            df = _vk(df, start_date, end_date, limit)
+            df = _vk(df, start_date, end_date, _effective_limit)  # 返回核行数<=有效limit
+            if not df.empty:
+                df.attrs['requested_limit'] = limit
+                df.attrs['effective_limit'] = _effective_limit
+                if limit > _effective_limit:
+                    df.attrs['partial'] = True; df.attrs['degraded'] = True
+                    df.attrs['truncated'] = True
             if _unconfirmed and not df.empty:
                 df.attrs['unconfirmed_bars']=_unconfirmed; df.attrs['degraded']=True
                 df.attrs['incomplete_last_bar']=True
@@ -527,11 +541,15 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 市场深度数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return {'error': 'invalid_limit', 'degraded': True}
+        _effective_limit = min(limit, 400)
         try:
             endpoint = self.config['api_endpoints']['books']
             params = {
                 'instId': symbol.upper(),
-                'sz': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 400))  # OKX限制
+                'sz': str(_effective_limit)  # OKX限制,非法limit已请求前拒绝不发sz=0
             }
 
             response = self._request('GET', endpoint, params=params)
@@ -548,12 +566,28 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             depth_item = data[0]
             if depth_item.get('instId') and str(depth_item.get('instId')).upper()!=str(symbol).upper():
                 self.last_error='inst_id_mismatch'; return {'error':self.last_error,'degraded':True}
+            _raw_bids = depth_item.get('bids', []) or []
+            _raw_asks = depth_item.get('asks', []) or []
+            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
+            _ts_okx = depth_item.get('ts')  # 缺戳保持 None,不填 0 冒充纪元
+            _flags = _dtf(_ts_okx)
             depth_data = {
                 'symbol': symbol,
-                'bids': [[float(price), float(qty)] for price, qty, *_ in depth_item.get('bids', [])],
-                'asks': [[float(price), float(qty)] for price, qty, *_ in depth_item.get('asks', [])],
-                'timestamp': depth_item.get('ts', 0)
+                'bids': [[float(price), float(qty)] for price, qty, *_ in _raw_bids[:_effective_limit]],
+                'asks': [[float(price), float(qty)] for price, qty, *_ in _raw_asks[:_effective_limit]],
+                'timestamp': _ts_okx,
+                'stale': _flags['stale'], 'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+                'degraded': _flags['degraded'],
+                'requested_limit': limit,
+                'effective_limit': _effective_limit,
+                'truncated': bool(limit > _effective_limit
+                                   or len(_raw_bids) > _effective_limit
+                                   or len(_raw_asks) > _effective_limit),
             }
+            if depth_data['truncated']:
+                depth_data['partial'] = True; depth_data['degraded'] = True
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
                     not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
@@ -581,11 +615,15 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: 成交数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
+        _effective_limit = min(limit, 500)
         try:
             endpoint = self.config['api_endpoints']['trades']
             params = {
                 'instId': symbol.upper(),
-                'limit': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 500))
+                'limit': str(_effective_limit)
             }
 
             response = self._request('GET', endpoint, params=params)
@@ -600,7 +638,14 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             df = pd.DataFrame(data)
 
             if df.empty:
-                return df
+                return _empty_error_df(self)
+            if len(df) > _effective_limit:
+                df = df.head(_effective_limit).copy()
+            df.attrs['requested_limit'] = limit
+            df.attrs['effective_limit'] = _effective_limit
+            if limit > _effective_limit:
+                df.attrs['partial'] = True; df.attrs['degraded'] = True
+                df.attrs['truncated'] = True
 
             # 数据类型转换
             if 'ts' in df.columns:

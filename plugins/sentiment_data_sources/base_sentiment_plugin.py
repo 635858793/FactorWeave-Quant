@@ -120,7 +120,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
             self.cache.clear()
             self._last_fetch_ok_at = None
             self.last_update = None
-            self._disposed=False
+            self._disposed=True  # 初始化成功前终态不复活,失败保持不可用
             # 双配置统一:initialize的config同步进_config,is_enabled/cache_timeout同源
             if hasattr(self,'_config'):
                 _base=self._config if isinstance(self._config,dict) else {}
@@ -145,6 +145,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
             if hasattr(self,'_config'):
                 self._config={**self._config, **__import__('copy').deepcopy(self.config)}
             self.cache_timeout=float(self.config['cache_timeout'])
+            self._disposed=False
             return True
         except Exception as e:
             self._safe_log("error", f"插件初始化失败: {e}")
@@ -175,7 +176,8 @@ class BaseSentimentPlugin(ISentimentDataSource):
         try:
             # 方法1：如果子类实现了_test_connection方法，调用它
             if hasattr(self, '_test_connection'):
-                return self._test_connection()
+                from core.bool_parsing import receipt_ok as _rok
+                return _rok(self._test_connection())
 
             # 方法2：快速连接测试（不执行耗时的数据获取）
             # 只检查基本配置和初始化状态
@@ -205,7 +207,8 @@ class BaseSentimentPlugin(ISentimentDataSource):
         try:
             # 方法1：如果子类实现了_test_connection_async方法，调用它
             if hasattr(self, '_test_connection_async'):
-                return self._test_connection_async()
+                from core.bool_parsing import receipt_ok as _rok
+                return _rok(self._test_connection_async())
 
             # 方法2：尝试获取测试数据（可能耗时）
             import threading
@@ -216,10 +219,12 @@ class BaseSentimentPlugin(ISentimentDataSource):
             def test_fetch():
                 try:
                     test_response = self.fetch_sentiment_data()
-                    if test_response and hasattr(test_response, 'success'):
-                        result[0] = test_response.success
-                    elif test_response is not None:
-                        result[0] = True
+                    from core.bool_parsing import strict_bool as _sb
+                    result[0] = bool(test_response is not None
+                        and _sb(getattr(test_response,'success',False))
+                        and not _sb(getattr(test_response,'degraded',False))
+                        and not _sb(getattr(test_response,'stale',False))
+                        and getattr(test_response,'data',None))
                 except Exception as e:
                     self._safe_log("debug", f"异步连接测试异常: {e}")
                     result[0] = False
@@ -247,8 +252,11 @@ class BaseSentimentPlugin(ISentimentDataSource):
         """
         try:
             # 方法1：如果子类实现了_is_connected方法，调用它
+            if getattr(self,'_disposed',False):
+                return False
             if hasattr(self, '_is_connected'):
-                return self._is_connected()
+                from core.bool_parsing import receipt_ok as _rok
+                return _rok(self._is_connected())
 
             # 有Key/已初始化不算连接: 须真实fetch成功且新鲜(300s)
             from core.cache_freshness import is_fresh_dt
@@ -299,7 +307,19 @@ class BaseSentimentPlugin(ISentimentDataSource):
                 return SentimentResponse(success=False, data=[],
                     composite_score=None, error_message='raw_fetch_returned_none',
                     update_time=datetime.now())
-            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(response, 'success', False)) and getattr(response, 'data', None):
+            _sb2=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool
+            _cs=getattr(response,'composite_score',None)
+            _bad_payload = (_sb2(getattr(response,'degraded',False)) or _sb2(getattr(response,'stale',False))
+                or bool(getattr(response,'error_message',None))
+                or (_cs is not None and (isinstance(_cs,bool) or not isinstance(_cs,(int,float)) or _cs!=_cs or abs(_cs)==float('inf') or not (-1<=_cs<=1)))
+                or any(isinstance(getattr(d,'value',None),bool) or not isinstance(getattr(d,'value',None),(int,float)) or getattr(d,'value')!=getattr(d,'value') or abs(getattr(d,'value'))==float('inf')
+                       or isinstance(getattr(d,'score',0),bool) or not isinstance(getattr(d,'score',0),(int,float)) or getattr(d,'score',0)!=getattr(d,'score',0) or abs(getattr(d,'score',0))==float('inf') or not (0<=getattr(d,'score',0)<=1)
+                       for d in (getattr(response,'data',None) or [])))
+            if _bad_payload and _sb2(getattr(response,'success',False)):
+                response.degraded=True; response.stale=True
+                self.cache.pop('sentiment_data',None)
+                return response  # degraded/NaN不入成功缓存不刷连接新鲜度
+            if _sb2(getattr(response, 'success', False)) and getattr(response, 'data', None):
                 try:
                     _q = self.validate_data_quality(response.data)
                     response.quality_score = (float(_q) if isinstance(_q, (int, float)) and not isinstance(_q, bool) and _q == _q and abs(_q) != float('inf') else None)

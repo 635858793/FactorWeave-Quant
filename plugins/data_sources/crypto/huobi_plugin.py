@@ -43,6 +43,10 @@ logger = logger.bind(module=__name__)
 
 
 
+def _valid_limit(limit) -> bool:
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 def _empty_error_df(obj=None, msg=None):
     """空表带错误标记:故障/无数据不冒充正常空结果。"""
     df = pd.DataFrame()
@@ -268,39 +272,85 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             return {}
 
     def get_symbol_list(self) -> pd.DataFrame:
-        """
-        获取交易对列表
-
-        Returns:
-            pd.DataFrame: 交易对列表
-        """
+        """获取交易对列表(身份唯一/规格校验:冲突拒绝,缺失精度None披露不填8)"""
         try:
             symbols_info = self.get_symbols_info()
-
             if not symbols_info or 'data' not in symbols_info:
                 return _empty_error_df(self)
 
-            symbols_data = [
-                {
-                    'symbol': symbol_info.get('symbol', ''),
-                    'base_asset': symbol_info.get('base-currency', ''),
-                    'quote_asset': symbol_info.get('quote-currency', ''),
-                    'status': symbol_info.get('state', ''),
-                    'price_precision': symbol_info.get('price-precision', 8),
-                    'amount_precision': symbol_info.get('amount-precision', 8),
-                    'value_precision': symbol_info.get('value-precision', 8),
-                }
-                for symbol_info in symbols_info['data']
-                if symbol_info.get('state') == 'online'
-            ]
+            import math as _m
+            def _spec(v, positive=True):
+                """规格:缺失->(None,'missing');bool/非有限/非正->(None,'invalid')"""
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    return None, 'missing'
+                if isinstance(v, bool):
+                    return None, 'invalid'
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return None, 'invalid'
+                if not _m.isfinite(fv) or (fv <= 0 if positive else fv < 0):
+                    return None, 'invalid'
+                return fv, None
+            def _prec(v):
+                if v is None:
+                    return None, 'missing'
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    return None, 'invalid'
+                return v, None
+            def _finish(rows, bad, conflicts, missing_spec, invalid_spec, empty_msg):
+                if conflicts:
+                    _drop = set(conflicts)
+                    rows = [r for r in rows if r['symbol'] not in _drop]
+                if not rows:
+                    self.last_error = empty_msg
+                    return _empty_error_df(self)
+                df = pd.DataFrame(rows)
+                # 缺失规格保留None(object列),不被pandas转NaN/填0
+                for _col in df.columns:
+                    if any(r.get(_col) is None for r in rows):
+                        df[_col] = pd.Series([r.get(_col) for r in rows],
+                                             dtype=object, index=df.index)
+                if bad or conflicts or missing_spec or invalid_spec:
+                    df.attrs['degraded'] = True
+                    df.attrs['partial'] = bool(bad or conflicts)
+                    df.attrs['skipped_count'] = bad
+                    df.attrs['conflict_symbols'] = sorted(conflicts)
+                    df.attrs['missing_spec_count'] = missing_spec
+                    df.attrs['invalid_spec_count'] = invalid_spec
+                return df
 
-            if not symbols_data:
-                self.last_error = 'symbols_empty'
-                return _empty_error_df(self)
-            df = pd.DataFrame(symbols_data)
-            self.logger.info(f"获取火币交易对列表成功，共 {len(df)} 个交易对")
+            rows, seen, conflicts = [], {}, set()
+            bad = missing_spec = invalid_spec = 0
+            for symbol_info in symbols_info['data']:
+                if not isinstance(symbol_info, dict):
+                    bad += 1; continue
+                if symbol_info.get('state') != 'online':
+                    continue
+                symbol = symbol_info.get('symbol'); base = symbol_info.get('base-currency')
+                quote = symbol_info.get('quote-currency')
+                if not all(isinstance(x, str) and x.strip() for x in (symbol, base, quote)):
+                    bad += 1; continue
+                row = {'symbol': symbol.strip(), 'base_asset': base.strip(),
+                       'quote_asset': quote.strip(), 'status': symbol_info.get('state', '')}
+                for _f, _k in (('price_precision', 'price-precision'),
+                               ('amount_precision', 'amount-precision'),
+                               ('value_precision', 'value-precision')):
+                    _v, _e = _prec(symbol_info.get(_k))
+                    row[_f] = _v
+                    missing_spec += _e == 'missing'; invalid_spec += _e == 'invalid'
+                _prev = seen.get(row['symbol'])
+                if _prev is not None:
+                    if _prev != row:
+                        conflicts.add(row['symbol'])
+                    else:
+                        bad += 1
+                    continue
+                seen[row['symbol']] = row; rows.append(row)
+            df = _finish(rows, bad, conflicts, missing_spec, invalid_spec, 'symbols_empty')
+            if not df.empty:
+                self.logger.info(f"获取火币交易对列表成功，共 {len(df)} 个交易对")
             return df
-
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
             return _empty_error_df(self)
@@ -326,6 +376,9 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
         Returns:
             pd.DataFrame: K线数据
         """
+        if not _valid_limit(limit):
+            self.last_error = 'invalid_limit'
+            return _empty_error_df(self, 'invalid_limit')
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
@@ -338,7 +391,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             params = {
                 'symbol': symbol.lower(),
                 'period': huobi_interval,
-                'size': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 2000)  # 火币限制最大2000
+                'size': min(limit, 2000)  # 火币限制最大2000,超限attrs披露
             }
 
             # 发送请求
@@ -388,7 +441,10 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 df = df[df.index <= end_date]
 
             from plugins.data_sources.crypto._kline_validation import validate_kline_df as _vk
-            df = _vk(df, start_date, end_date, limit)
+            df = _vk(df, start_date, end_date, min(limit, 2000))
+            if limit > 2000 and not df.empty:
+                df.attrs.update({'partial': True, 'degraded': True, 'truncated': True,
+                                 'requested_limit': limit, 'effective_limit': 2000})
             if df.empty:
                 self.last_error = df.attrs.get('error','invalid_kline_rows'); return df
             self.logger.info(f"获取 {symbol} K线数据成功，共 {len(df)} 条记录")
@@ -517,11 +573,44 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 return {'error': self.last_error, 'degraded': True}
 
             tick = response.get('tick', {})
+            if not isinstance(tick, dict):
+                self.last_error = 'depth_invalid_tick'
+                return {'error': self.last_error, 'degraded': True}
+            for _k in ('symbol', 'product_id'):
+                _v = tick.get(_k) or response.get(_k)
+                if _v is not None and str(_v).lower() != str(symbol).lower():
+                    self.last_error = 'depth_identity_mismatch'
+                    return {'error': self.last_error, 'degraded': True}
+            def _side_h(_rows):
+                if not isinstance(_rows, list) or not _rows:
+                    raise ValueError('empty_side')
+                _out = []
+                for _row in _rows:
+                    if not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad_level')
+                    if isinstance(_row[0], bool) or isinstance(_row[1], bool):
+                        raise ValueError('bool_level')
+                    _out.append([float(_row[0]), float(_row[1])])
+                return _out
+            try:
+                _bids_h = _side_h(tick.get('bids')); _asks_h = _side_h(tick.get('asks'))
+            except (ValueError, TypeError) as e:
+                self.last_error = f'depth_invalid:{e}'
+                return {'error': self.last_error, 'degraded': True}
+            _bp = [x[0] for x in _bids_h]; _ap = [x[0] for x in _asks_h]
+            if _bp != sorted(_bp, reverse=True) or _ap != sorted(_ap) or len(set(_bp)) != len(_bp) or len(set(_ap)) != len(_ap):
+                self.last_error = 'depth_unordered'
+                return {'error': self.last_error, 'degraded': True}
+            _ts_h = tick.get('ts') if tick.get('ts') not in (None, '') else response.get('ts')
+            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
+            _flags = _dtf(_ts_h)
             depth_data = {
-                'symbol': symbol,
-                'bids': [[float(price), float(qty)] for price, qty in tick.get('bids', [])],
-                'asks': [[float(price), float(qty)] for price, qty in tick.get('asks', [])],
-                'timestamp': tick.get('ts', 0)
+                'symbol': symbol, 'bids': _bids_h, 'asks': _asks_h,
+                'timestamp': _ts_h, 'stale': _flags['stale'],
+                'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+                'degraded': _flags['degraded'],
             }
 
             if not depth_data['bids'] or not depth_data['asks'] or any(

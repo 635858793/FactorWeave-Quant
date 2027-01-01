@@ -17,6 +17,22 @@ from core.plugin_types import PluginType, PluginCategory
 from plugins.sentiment_data_sources.base_sentiment_plugin import BaseSentimentPlugin
 from plugins.sentiment_data_sources.config_base import ConfigurablePlugin, PluginConfigField, create_config_file_path, validate_api_key, validate_number_range
 from plugins.sentiment_data_source_interface import SentimentData, SentimentResponse
+from plugins.http_response_cap import response_json_capped
+
+def _redact_secret(text, secret=None):
+    """异常/日志脱敏:URL 中 apikey 等参数与已知 key 原文一律抹除。"""
+    import re as _re
+    _s = str(text)
+    if secret:
+        _s = _s.replace(str(secret), '***')
+        try:
+            from urllib.parse import quote as _q
+            _s = _s.replace(_q(str(secret), safe=''), '***')
+        except Exception:
+            pass
+    return _re.sub(r'(?i)\b(apikey|api_key|token|secret|password)=([^&\s\'\")]+)',
+                   r'\1=***', _s)
+
 
 class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     """FMP情绪数据源插件"""
@@ -272,18 +288,27 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 )
 
             if sentiment_data:
-                composite_score = self._calculate_fmp_composite_score(sentiment_data)
+                _raw_score = self._calculate_fmp_composite_score(sentiment_data)
+                # interface契约composite_score∈[-1,1]:0..100分映射score/50-1
+                composite_score = (_raw_score / 50.0 - 1.0) if _raw_score is not None else None
                 _requested = limited_symbols
                 _got = {getattr(d, 'metadata', {}).get('symbol') for d in sentiment_data}
                 _failed = [x for x in _requested if x not in _got]
-                _partial = bool(_failed)
+                _skipped = {k: v for k, v in
+                            getattr(self, 'last_skipped_row_counts', {}).items() if v}
+                _partial = bool(_failed or _skipped)
                 self.last_failed_symbols = _failed
+                _msgs = []
+                if _failed:
+                    _msgs.append(f"部分标的失败: {_failed}")
+                if _skipped:
+                    _msgs.append(f"跳过坏行计数: {_skipped}")
                 return SentimentResponse(
                     success=not _partial,
                     data=sentiment_data,
                     composite_score=composite_score,
                     data_quality="partial" if _partial else "real",
-                    error_message=(f"部分标的失败: {_failed}" if _partial else None),
+                    error_message=("; ".join(_msgs) if _msgs else None),
                     update_time=datetime.now()
                 )
             else:
@@ -297,12 +322,12 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 )
 
         except Exception as e:
-            self._safe_log("error", f"FMP数据获取失败: {str(e)}")
+            self._safe_log("error", f"FMP数据获取失败: {_redact_secret(e, self.get_config('api_key', '') if hasattr(self, 'get_config') else None)}")
             return SentimentResponse(
                 success=False,
                 data=[],
                 composite_score=None,
-                error_message=f"FMP数据获取失败: {str(e)}",
+                error_message=f"FMP数据获取失败: {_redact_secret(e, self.get_config('api_key', '') if hasattr(self, 'get_config') else None)}",
                 data_quality="error",
                 update_time=datetime.now()
             )
@@ -310,6 +335,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     def _fetch_real_fmp_data(self, api_key: str, symbols: List[str]) -> List[SentimentData]:
         """获取真实FMP数据"""
         sentiment_data = []
+        self.last_skipped_row_counts = {}
         timeout = self.get_config("request_timeout", 10)
         retry_times = self.get_config("retry_times", 3)
         if isinstance(timeout,bool) or not isinstance(timeout,(int,float)) or not (0<timeout<=60):
@@ -321,52 +347,78 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             for attempt in range(retry_times + 1):
                 try:
                     # 调用真实的FMP API - 社交情绪数据
-                    response = requests.get("https://financialmodelingprep.com/api/v4/historical/social-sentiment", params={"symbol": symbol, "apikey": api_key}, timeout=timeout)
+                    response = requests.get("https://financialmodelingprep.com/api/v4/historical/social-sentiment", params={"symbol": symbol, "apikey": api_key}, timeout=timeout, stream=True)
+                    if response.status_code != 200:
+                        response.close()  # 非200不读体,关流防连接泄漏
 
                     if response.status_code == 200:
-                        data = response.json()
+                        data = response_json_capped(response)  # 流式封顶10MiB
                         if data and isinstance(data, list) and len(data) > 0:
-                            # 处理真实API响应
-                            _rows = [r for r in data if isinstance(r, dict)
-                                     and str(r.get('symbol', symbol)).upper() == str(symbol).upper()]
-                            if not _rows:
+                            # 身份严格:缺 symbol 的行丢弃,不用请求 symbol 冒充响应身份;
+                            # 缺有限 score/change/合法日期的行跳过计数,不编分不填中性。
+                            _skipped = 0
+                            _candidates = []
+                            for r in data:
+                                if not isinstance(r, dict) \
+                                        or not isinstance(r.get('symbol'), str) \
+                                        or r['symbol'].strip().upper() != str(symbol).strip().upper():
+                                    _skipped += 1
+                                    continue
+                                _score = r.get('stocktwitsBullishPercent')
+                                _change = r.get('change')
+                                def _finite(_v):
+                                    return isinstance(_v, (int, float)) \
+                                        and not isinstance(_v, bool) \
+                                        and math.isfinite(float(_v))
+                                if not _finite(_score) or not (0 <= float(_score) <= 100) \
+                                        or not _finite(_change):
+                                    _skipped += 1
+                                    continue
+                                try:
+                                    _dt = datetime.fromisoformat(str(r.get('date'))[:19])
+                                except (TypeError, ValueError):
+                                    _skipped += 1
+                                    continue
+                                if _dt > datetime.now() + timedelta(minutes=5):
+                                    _skipped += 1
+                                    continue
+                                _candidates.append((_dt, r))
+                            if not hasattr(self, 'last_skipped_row_counts') \
+                                    or not isinstance(self.last_skipped_row_counts, dict):
+                                self.last_skipped_row_counts = {}
+                            self.last_skipped_row_counts[symbol] = _skipped
+                            if _skipped:
+                                self._safe_log("warning",
+                                    f"FMP {symbol} 跳过身份缺失/坏分/坏日期行 {_skipped} 条")
+                            if not _candidates:
                                 break
-                            latest_data = max(_rows, key=lambda r: str(r.get('date', '')))
-
-                            sentiment_score = latest_data.get('stocktwitsBullishPercent')
-                            if sentiment_score is not None and (not isinstance(sentiment_score,(int,float)) or isinstance(sentiment_score,bool) or sentiment_score!=sentiment_score or abs(sentiment_score)==float('inf')):
-                                self._safe_log("warning", f"FMP情绪分非有限,跳过 {symbol}: {sentiment_score!r}")
-                                break
-                            if sentiment_score is not None and not (0 <= sentiment_score <= 100):
-                                self._safe_log("warning", f"FMP情绪分越界跳过 {symbol}: {sentiment_score!r}")
-                                break
-                            if sentiment_score is None:
-                                # 缺字段不填50冒充中性实测,跳过该symbol
-                                self._safe_log("warning", f"FMP数据缺stocktwitsBullishPercent字段,跳过 {symbol}")
-                                break
-
+                            _dt, latest_data = max(_candidates, key=lambda x: x[0])
+                            sentiment_score = float(latest_data['stocktwitsBullishPercent'])
                             status = self._get_sentiment_status(sentiment_score)
                             signal = self._get_trading_signal(sentiment_score)
-
+                            _bear = latest_data.get('stocktwitsBearishPercent')
                             sentiment_item = SentimentData(
                                 indicator_name=f"{symbol}社交情绪",
-                                value=round(float(sentiment_score), 2),
+                                value=round(sentiment_score, 2),
                                 status=status,
-                                change=(round(float(latest_data['change']), 2) if isinstance(latest_data.get('change'),(int,float)) and latest_data['change']==latest_data['change'] and abs(latest_data['change'])!=float('inf') else None),
+                                change=round(float(latest_data['change']), 2),
                                 signal=signal,
                                 suggestion=f"{symbol}社交媒体情绪{status}，建议{signal}",
-                                timestamp=self._parse_data_date(latest_data.get('date')),
+                                timestamp=_dt,
                                 source="FMP-Real",
-                                score=None,  # 无校准依据,不写死0.90高置信
+                                # score 省略走接口默认 0.0 未校准规则权重;
+                                # 旧 score=None 撞 SentimentData 校验恒崩,不编高置信分
                                 metadata={
                                     'api_source': 'FMP',
                                     'symbol': symbol,
                                     'bullish_percent': sentiment_score,
-                                    'bearish_percent': latest_data.get('stocktwitsBearishPercent'),
-                                    'last_updated': latest_data.get('date', '')
+                                    'bearish_percent': (float(_bear) if isinstance(_bear, (int, float))
+                                                        and not isinstance(_bear, bool)
+                                                        and math.isfinite(float(_bear)) else None),
+                                    'last_updated': latest_data.get('date', ''),
+                                    'skipped_row_count': _skipped,
                                 }
                             )
-
                             sentiment_data.append(sentiment_item)
                             self._safe_log("info", f" 成功获取 {symbol} 的真实FMP数据")
                             break  # 成功获取，跳出重试循环
@@ -401,13 +453,13 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                         self._safe_log("error", f"FMP API最终失败，跳过 {symbol}")
 
                 except requests.exceptions.RequestException as e:
-                    self._safe_log("warning", f"FMP API网络错误: {symbol} (尝试 {attempt + 1}): {e}")
+                    self._safe_log("warning", f"FMP API网络错误: {symbol} (尝试 {attempt + 1}): {_redact_secret(e, api_key)}")
                     if attempt == retry_times:
                         # 最后一次尝试失败，跳过该股票
                         self._safe_log("error", f"FMP API最终失败，跳过 {symbol}")
 
                 except Exception as e:
-                    self._safe_log("error", f"获取 {symbol} 数据异常 (尝试 {attempt + 1}): {e}")
+                    self._safe_log("error", f"获取 {symbol} 数据异常 (尝试 {attempt + 1}): {_redact_secret(e, api_key)}")
                     if attempt == retry_times:
                         # 最后一次尝试失败，跳过该股票
                         self._safe_log("error", f"FMP API最终失败，跳过 {symbol}")
