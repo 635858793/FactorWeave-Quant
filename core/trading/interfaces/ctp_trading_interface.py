@@ -350,7 +350,7 @@ class CTPTradingInterface(TradingInterface):
         logger.info("正在断开CTP连接...")
         if self._app:
             try:
-                if self._app.stop() is False:
+                if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._app.stop(), none_ok=True):
                     logger.error("停止CTP应用返回失败,保留引用待重试")
                     return False
             except Exception as e:
@@ -601,11 +601,19 @@ class CTPTradingInterface(TradingInterface):
             finally:
                 with self._order_lock:
                     _inflight.discard(order_id)
-            if _cr is False or _cr == -1:
+            # 明确成功回执才受理:True/严格int 0;False/-1失败;其余
+            # (generator/None/字符串/未知对象)UNKNOWN待对账不冒充受理
+            if _cr is False or (isinstance(_cr, int) and not isinstance(_cr, bool) and _cr == -1):
                 return ExecutionResult(order_id=order_id,status=ExecutionStatus.FAILED,
                     message="CTP撤单返回失败",error_code="CTP_CANCEL_FAILED")
-            return ExecutionResult(order_id=order_id,status=ExecutionStatus.PENDING,
-                message="CTP撤单请求已受理",details={"operation":"cancel","cancel_confirmed":False})
+            if _cr is True or (isinstance(_cr, int) and not isinstance(_cr, bool) and _cr == 0):
+                return ExecutionResult(order_id=order_id,status=ExecutionStatus.PENDING,
+                    message="CTP撤单请求已受理",details={"operation":"cancel","cancel_confirmed":False})
+            return ExecutionResult(order_id=order_id,status=ExecutionStatus.UNKNOWN,
+                message=f"CTP撤单回执形态未知待对账: {type(_cr).__name__}",
+                error_code="CANCEL_RECEIPT_UNKNOWN",
+                details={"operation":"cancel","cancel_confirmed":False,
+                         "reconciliation_required":True})
         except Exception as e:
             logger.error(f"取消CTP订单失败: {e}")
             return ExecutionResult(order_id=order_id,status=ExecutionStatus.FAILED,

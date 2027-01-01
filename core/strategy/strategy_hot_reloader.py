@@ -45,6 +45,7 @@ class StrategyReloadInfo:
     reloaded_count: int = 0
     is_active: bool = False
     loaded_class: Any = None  # 重载后真正加载的类 (旧版只 import 不留引用, 假成功)
+    last_error: Optional[str] = None
 
 
 class StrategyHotReloader:
@@ -201,6 +202,8 @@ class StrategyHotReloader:
         Returns:
             ReloadResult: 卸载结果
         """
+        from core.bool_parsing import strict_bool as _sb_final
+        final = _sb_final(final)  # "false" 不得触发终局墓碑
         try:
             info = self._strategies[strategy_name]
             module_name = info.module_path.replace('/', '.').replace('\\', '.').strip('.')
@@ -303,15 +306,28 @@ class StrategyHotReloader:
                 _norm=lambda _p: _p.replace('/', '.').replace('\\', '.').strip('.').removesuffix('.py')
                 if _n!=strategy_name and _norm(_i.module_path)==_norm(info.module_path) and _i.is_active:
                     _c=getattr(module,_i.class_name,None)
-                    if isinstance(_c,type):
+                    if not isinstance(_c,type):
+                        _i.is_active=False; _i.loaded_class=None
+                        _i.last_error=f'same_module_class_missing:{_i.class_name}'
+                        self.last_reload_error=_i.last_error
+                        logger.error(f"同模块策略类缺失置inactive: {_n} {_i.last_error}")
+                    else:
                         _i.loaded_class=_c
                         try:
                             from core.strategy.strategy_registry import get_strategy_registry as _gr
+                            _rok=__import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok
                             _r=_gr()
                             if _r.get_strategy_class(_n) is not _c:
-                                _r.unregister(_n, for_reload=True); _r.register(_n,_c)
-                        except Exception:
+                                if not _rok(_r.unregister(_n, for_reload=True)):
+                                    raise RuntimeError('same_module_unregister_failed')
+                                if not _rok(_r.register(_n,_c)):
+                                    raise RuntimeError('same_module_register_failed')
+                            _i.last_error=None
+                        except Exception as _se:
                             _i.is_active=False; _i.loaded_class=None
+                            _i.last_error=f'same_module_registry_sync_failed:{_se}'
+                            self.last_reload_error=_i.last_error
+                            logger.error(f"同模块策略注册表同步失败置inactive: {_n} {_se}")
             # 同步注册表,引擎不跑旧类;同步失败整体失败
             try:
                 from core.strategy.strategy_registry import get_strategy_registry

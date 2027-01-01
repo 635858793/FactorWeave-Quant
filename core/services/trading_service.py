@@ -121,7 +121,7 @@ class TradingOrder:
     filled_quantity: int = 0
     filled_price: Optional[Decimal] = None
     commission: Decimal = Decimal('0')
-    account_id: str = 'default'
+    account_id: Optional[str] = None  # 无默认账户:确认前必须显式指定,防串号
 
     @property
     def is_active(self) -> bool:
@@ -470,7 +470,8 @@ class TradingService(BaseService, ModeAwareMixin):
 
     def create_order(self, symbol: str, symbol_name: str, order_type: OrderType,
                      side: OrderSide, quantity: int, price: Optional[Decimal] = None,
-                     client_order_id: Optional[str] = None) -> Tuple[bool, str]:
+                     client_order_id: Optional[str] = None,
+                     account_id: Optional[str] = None) -> Tuple[bool, str]:
         """创建订单. client_order_id 幂等: 同键重试返回原订单, 不重复下单."""
         if self.get_mode() == TradingMode.LIVE:
             return False, "模拟盘不支持真实下单,请走OrderService/券商链路"
@@ -483,7 +484,7 @@ class TradingService(BaseService, ModeAwareMixin):
             # 此前不含会静默返回原单冒充幂等命中。价格归一化:
             # Decimal('10.00') 与 Decimal('10.0') 是同一载荷,
             # str 直比会误杀合法重试。check-add 全程持锁防并发双创建。
-            fingerprint=(symbol,str(order_type),str(side),int(quantity),
+            fingerprint=(symbol,str(order_type),str(side),int(quantity),account_id,
                          str(price.normalize()) if price is not None else None)
             with self._order_lock:
                 if client_order_id:
@@ -500,7 +501,7 @@ class TradingService(BaseService, ModeAwareMixin):
                             seen.move_to_end(str(client_order_id))
                             return True, oid
                 order_id=str(uuid.uuid4())
-                order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price)
+                order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price,account_id=account_id)
                 if client_order_id:
                     self._idem_seen[str(client_order_id)]=(order_id,fingerprint)
                     while len(self._idem_seen)>10000: self._idem_seen.popitem(last=False)

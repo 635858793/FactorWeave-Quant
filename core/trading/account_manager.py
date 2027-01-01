@@ -423,7 +423,7 @@ class AccountManager:
                         logger.error(f"update_account不接受{_f}变更须走专用方法: {account.account_id}")
                         return False
                 _merged = copy.deepcopy(account)
-                for _f in ('balance','total_balance','available_balance','frozen_balance','market_value',
+                for _f in ('balance','available_balance','frozen_balance','market_value',
                            'total_assets','profit_loss','profit_loss_ratio',
                            'metadata','user_id','create_time','status',
                            'trading_day','margin_ratio','maintenance_margin'):
@@ -470,6 +470,12 @@ class AccountManager:
             List[Account]: 账户列表
         """
         try:
+            if not isinstance(query, AccountQuery):
+                self.last_query_error = f'query须AccountQuery: {type(query).__name__}'; return []
+            try:
+                query.validate()  # 空身份/坏枚举不得扩大为全表
+            except Exception as _ve:
+                self.last_query_error = str(_ve); return []
             if query.limit is not None and (isinstance(query.limit, bool) or not isinstance(query.limit, int) or not (1 <= query.limit <= 10000)):
                 self.last_query_error = f'limit非法: {query.limit!r}'; return []
             if isinstance(query.offset, bool) or not isinstance(query.offset, int) or not (0 <= query.offset <= 200000):
@@ -481,16 +487,16 @@ class AccountManager:
             with self._account_lock:
                 accounts = list(self._accounts.values())
 
-                if query.account_id:
+                if query.account_id is not None:
                     accounts = [a for a in accounts if a.account_id == query.account_id]
 
-                if query.user_id:
+                if query.user_id is not None:
                     accounts = [a for a in accounts if a.user_id == query.user_id]
 
-                if query.account_type:
+                if query.account_type is not None:
                     accounts = [a for a in accounts if getattr(a.account_type,'value',a.account_type) == getattr(query.account_type,'value',query.account_type)]
 
-                if query.status:
+                if query.status is not None:
                     accounts = [a for a in accounts if getattr(a.status,'value',a.status) == getattr(query.status,'value',query.status)]
 
                 if query.sort_by == "create_time":
@@ -654,6 +660,12 @@ class AccountManager:
             List[Position]: 持仓列表
         """
         try:
+            if not isinstance(query, PositionQuery):
+                self.last_query_error = f'query须PositionQuery: {type(query).__name__}'; return []
+            try:
+                query.validate()
+            except Exception as _ve:
+                self.last_query_error = str(_ve); return []
             with self._position_lock:
                 if query.limit is not None and (isinstance(query.limit, bool) or not isinstance(query.limit, int) or not (0 <= query.limit <= 200000)):
                     self.last_query_error = f'limit非法: {query.limit!r}'; return []
@@ -665,16 +677,16 @@ class AccountManager:
                     self.last_query_error = f'sort_order未知: {query.sort_order!r}'; return []
                 positions = list(self._positions.values())
 
-                if query.account_id:
+                if query.account_id is not None:
                     positions = [p for p in positions if p.account_id == query.account_id]
 
-                if query.asset_type:
+                if query.asset_type is not None:
                     positions = [p for p in positions if getattr(p.asset_type,'value',p.asset_type) == getattr(query.asset_type,'value',query.asset_type)]
 
-                if query.stock_code:
+                if query.stock_code is not None:
                     positions = [p for p in positions if p.stock_code == query.stock_code]
 
-                if query.side:
+                if query.side is not None:
                     positions = [p for p in positions if getattr(p.side,'value',p.side) == getattr(query.side,'value',query.side)]
 
                 if query.sort_by == "open_time":
@@ -728,7 +740,7 @@ class AccountManager:
             logger.error(f"删除持仓失败: {e}")
             return False
 
-    def update_fund_info(self, fund_info: FundInfo) -> bool:
+    def update_fund_info(self, fund_info: FundInfo, _force_restore: bool = False) -> bool:
         """更新资金信息
 
         Args:
@@ -747,8 +759,16 @@ class AccountManager:
                     return False
                 _old_fund = self._fund_infos.get(fund_info.account_id)
                 if _old_fund is not None and getattr(fund_info,'update_time',None) is not None and getattr(_old_fund,'update_time',None) is not None and fund_info.update_time < _old_fund.update_time:
-                    logger.warning("陈旧资金信息拒绝覆盖新数据")
-                    return False
+                    if _force_restore is not True:
+                        logger.warning("陈旧资金信息拒绝覆盖新数据")
+                        return False
+                    # 内部回滚专用:陈旧门不拦恢复旧值,保留审计痕迹
+                    self.last_fund_restore_audit = {
+                        'account_id': fund_info.account_id,
+                        'reason': 'force_restore_rollback',
+                        'restored_update_time': str(fund_info.update_time),
+                        'overwritten_update_time': str(_old_fund.update_time)}
+                    logger.warning(f"资金回滚force-restore: {self.last_fund_restore_audit}")
                 if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.repository.save_fund_info(fund_info)):
                     logger.error(f"保存资金信息到数据库失败: {fund_info.account_id}")
                     return False
@@ -952,10 +972,10 @@ class AccountManager:
             logger.error(f"账户不存在拒绝整行更新: {account.account_id}"); return False
         if str(getattr(getattr(_cur,'status',None),'value',getattr(_cur,'status',''))).lower() in ('closed','frozen','inactive'):
             # 状态/余额以现值为准,批量保存不得复活冻结/关闭账户
-            for _f in ('status','balance','total_balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','trading_day','margin_ratio','maintenance_margin'):
+            for _f in ('status','balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','trading_day','margin_ratio','maintenance_margin'):
                 if hasattr(_cur,_f): setattr(account,_f,copy.deepcopy(getattr(_cur,_f)))
         else:
-            for _f in ('balance','total_balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','status','trading_day','margin_ratio','maintenance_margin'):
+            for _f in ('balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','status','trading_day','margin_ratio','maintenance_margin'):
                 if hasattr(_cur,_f): setattr(account,_f,copy.deepcopy(getattr(_cur,_f)))
         if not self._save_account_safe(account):
             logger.error(f"保存账户到数据库失败: {account.account_id}")
@@ -1087,7 +1107,7 @@ class AccountManager:
                 logger.warning(f"非真实券商接口资金拒绝落盘真实账户: {account_id}")
                 self.last_sync_error = 'non_real_broker_fund_rejected'
                 return False
-            if not getattr(trading_interface, '_logged_in', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(trading_interface, '_logged_in', False)) is not True:
                 logger.warning(f"交易接口未登录, 资金不同步: {account_id}")
                 self.last_sync_error = 'trading_interface_not_logged_in'
                 return False
@@ -1113,6 +1133,7 @@ class AccountManager:
                 if (getattr(trading_interface, '_session_generation', None) != _gen0
                         or getattr(trading_interface, 'bound_account_id', None) != _bound0
                         or getattr(trading_interface, 'is_real_broker', False) is not True
+                        or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(trading_interface, '_logged_in', False)) is not True
                         or self.get_account(account_id) is None):
                     self.last_sync_error = 'sync_identity_changed_during_query'
                     return False
@@ -1125,10 +1146,14 @@ class AccountManager:
     def _apply_synced_fund(self, account_id, fund_info, _assessed=None) -> bool:
         try:
             _old_fund = self.get_fund_info(account_id)
+            from core.bool_parsing import strict_bool as _sb_fund
+            def _unassessed(_k):
+                _v = (_assessed or {}).get(_k)
+                return _v is not None and not _sb_fund(_v)
             if _old_fund is not None and _assessed:
-                if _assessed.get('market_value_assessed') is False:
+                if _unassessed('market_value_assessed'):
                     fund_info.market_value = _old_fund.market_value
-                if _assessed.get('profit_assessed') is False:
+                if _unassessed('profit_assessed'):
                     fund_info.profit_loss = _old_fund.profit_loss
             if not self.update_fund_info(fund_info):
                 logger.warning(f"资金信息落盘失败: {account_id}")
@@ -1158,16 +1183,16 @@ class AccountManager:
                     logger.warning(f"日初权益写入失败: {_de}")
                 _internal.available_balance = fund_info.available_balance
                 _internal.frozen_balance = fund_info.frozen_balance
-                _internal.balance = fund_info.total_balance
+                _internal.balance = fund_info.total_balance  # balance=含冻结总余额,total_balance派生同值不另加frozen
                 _internal.market_value = fund_info.market_value
                 _internal.total_assets = fund_info.total_assets
-                _internal.update_time = (_snap[5] if (_assessed and (_assessed.get('market_value_assessed') is False or _assessed.get('profit_assessed') is False) and _old_fund is not None) else (getattr(fund_info,'update_time',None) or _snap[5]))
+                _internal.update_time = (_snap[5] if (_assessed and (_unassessed('market_value_assessed') or _unassessed('profit_assessed')) and _old_fund is not None) else (getattr(fund_info,'update_time',None) or _snap[5]))
                 if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.repository.save_account(copy.deepcopy(_internal))):
                     (_internal.available_balance, _internal.frozen_balance, _internal.balance,
                      _internal.market_value, _internal.total_assets, _internal.update_time) = _snap
                     # 资金已落盘而账户失败=部分应用: 回滚旧资金(无旧则清内存并标记)
                     if _old_fund is not None:
-                        self.last_sync_error = 'fund_rollback_failed' if not self.update_fund_info(_old_fund) else self.last_sync_error
+                        self.last_sync_error = 'fund_rollback_failed' if not self.update_fund_info(_old_fund, _force_restore=True) else self.last_sync_error
                     else:
                         with self._fund_info_lock:
                             self._fund_infos.pop(account_id, None)
@@ -1217,8 +1242,9 @@ class AccountManager:
                 logger.warning(f"非真实券商接口持仓拒绝同步真实账户: {account_id}")
                 self.last_sync_error = 'non_real_broker_position_rejected'
                 return False
-            if not getattr(trading_interface, '_logged_in', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(trading_interface, '_logged_in', False)) is not True:
                 logger.warning(f"交易接口未登录: {account_id}")
+                self.last_sync_error = 'trading_interface_not_logged_in'
                 return False
 
             _gen0 = getattr(trading_interface, '_session_generation', None)
@@ -1253,6 +1279,7 @@ class AccountManager:
                 if (getattr(trading_interface, '_session_generation', None) != _gen0
                         or getattr(trading_interface, 'bound_account_id', None) != _bound0
                         or getattr(trading_interface, 'is_real_broker', False) is not True
+                        or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(trading_interface, '_logged_in', False)) is not True
                         or self.get_account(account_id) is None):
                     self.last_sync_error = 'sync_identity_changed_during_query'
                     return False
@@ -1850,6 +1877,110 @@ class AccountManager:
             return True
         except Exception as e:
             logger.error(f"结算冻结资金失败: {e}")
+            return False
+
+    def settle_margin_open(self, account_id: str, reserved_slice: float,
+                           actual_fee: float, margin_held_slice: float,
+                           restricted_proceeds: float = 0.0) -> bool:
+        """保证金开仓成交原子结算。
+
+        预留片中 margin_held_slice 转持仓保证金继续冻结(不回可用),
+        其余预留(费用预估)扣实际费用后退可用;开空卖出款
+        restricted_proceeds 入冻结受限,不得当可用资金重复开仓。
+        """
+        if getattr(self, '_shutdown', False):
+            return False
+        try:
+            for _v in (reserved_slice, actual_fee, margin_held_slice,
+                       restricted_proceeds):
+                if not self._finite_amount(_v, allow_zero=True):
+                    return False
+            if margin_held_slice > reserved_slice + 1e-6:
+                return False
+            with self._account_lock:
+                if getattr(self, '_shutdown', False):
+                    return False
+                account = self._accounts.get(account_id)
+                if not account or not self._account_finite(account):
+                    return False
+                if str(getattr(account.status, 'value', account.status)).lower() not in ('active', 'frozen'):
+                    return False
+                _fee_part = reserved_slice - margin_held_slice
+                # 全额预留片须真冻结:margin_held 部分虽继续冻结不回可用,
+                # 但若冻结总额<reserved_slice,差额等于凭空造保证金,
+                # fail-closed拒绝待对账(与settle_frozen_cash同口径)
+                if account.frozen_balance + 1e-6 < reserved_slice:
+                    logger.error(
+                        f"冻结不足拒绝保证金开仓结算: 需全额{reserved_slice:.2f} "
+                        f"有{account.frozen_balance:.2f}")
+                    return False
+                _new_avail = account.available_balance + _fee_part - actual_fee
+                _new_frozen = account.frozen_balance - _fee_part + restricted_proceeds
+                if _new_avail < -1e-6 or _new_frozen < -1e-6:
+                    logger.error("保证金开仓结算将致余额为负,拒绝待对账")
+                    return False
+                _snap = (account.frozen_balance, account.available_balance,
+                         account.balance, account.update_time)
+                account.frozen_balance = max(0.0, _new_frozen)
+                account.available_balance = max(0.0, _new_avail)
+                account.balance += restricted_proceeds - actual_fee
+                account.update_time = datetime.now()
+                if not self._save_account_safe(account):
+                    (account.frozen_balance, account.available_balance,
+                     account.balance, account.update_time) = _snap
+                    return False
+            self._publish_safe('margin_open_settled', account_id=account_id,
+                               reserved_slice=reserved_slice,
+                               actual_fee=actual_fee,
+                               margin_held_slice=margin_held_slice,
+                               restricted_proceeds=restricted_proceeds)
+            return True
+        except Exception as e:
+            logger.error(f"保证金开仓结算失败: {e}")
+            return False
+
+    def settle_margin_close(self, account_id: str, margin_release: float,
+                            pnl_delta: float) -> bool:
+        """保证金平仓原子结算:释放对应保证金,可用/总额只增减
+        实际盈亏减费用(pnl_delta),不按名义额全额扣款/入账。"""
+        if getattr(self, '_shutdown', False):
+            return False
+        try:
+            if not self._finite_amount(margin_release, allow_zero=True) \
+                    or not self._finite_amount(pnl_delta, allow_negative=True):
+                return False
+            with self._account_lock:
+                if getattr(self, '_shutdown', False):
+                    return False
+                account = self._accounts.get(account_id)
+                if not account or not self._account_finite(account):
+                    return False
+                if str(getattr(account.status, 'value', account.status)).lower() not in ('active', 'frozen'):
+                    return False
+                if account.frozen_balance + 1e-6 < margin_release:
+                    logger.error("冻结保证金不足拒绝平仓释放")
+                    return False
+                _new_avail = account.available_balance + margin_release + pnl_delta
+                if _new_avail < -1e-6:
+                    logger.error("平仓结算将致可用为负,拒绝待对账")
+                    return False
+                _snap = (account.frozen_balance, account.available_balance,
+                         account.balance, account.update_time)
+                account.frozen_balance = max(
+                    0.0, account.frozen_balance - margin_release)
+                account.available_balance = max(0.0, _new_avail)
+                account.balance += pnl_delta
+                account.update_time = datetime.now()
+                if not self._save_account_safe(account):
+                    (account.frozen_balance, account.available_balance,
+                     account.balance, account.update_time) = _snap
+                    return False
+            self._publish_safe('margin_close_settled', account_id=account_id,
+                               margin_release=margin_release,
+                               pnl_delta=pnl_delta)
+            return True
+        except Exception as e:
+            logger.error(f"保证金平仓结算失败: {e}")
             return False
 
     def update_available_balance(self, account_id: str, delta: float) -> bool:

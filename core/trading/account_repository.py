@@ -20,6 +20,7 @@ from core.trading.account_models import (
 from core.containers import ServiceContainer
 from core.events import EventBus
 from core.utils.crypto_utils import get_crypto_utils
+from core.bool_parsing import strict_bool
 
 
 class AccountRepository:
@@ -491,7 +492,8 @@ class AccountRepository:
             return False
 
     def get_account(self, account_id: str, raise_on_error: bool = False) -> Optional[Account]:
-        """获取账户"""
+        """获取账户;返回行 account_id 须与请求一致,错号拒绝交付。"""
+        self.last_query_error = None
         try:
             db_service = self._get_database_service()
 
@@ -501,12 +503,26 @@ class AccountRepository:
             if result:
                 # 解密敏感字段
                 result = self.crypto_utils.decrypt_account_data(result)
-                return Account.from_dict(result)
+                _row_id = result.get('account_id') if isinstance(result, dict) else getattr(result, 'account_id', None)
+                if str(_row_id) != str(account_id):
+                    self.last_query_error = f'account_id_mismatch: requested={account_id!r} row={_row_id!r}'
+                    logger.error(f"获取账户错号拒绝: {self.last_query_error}")
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return None
+                _acct = Account.from_dict(result)
+                if str(_acct.account_id) != str(account_id):
+                    self.last_query_error = f'account_id_mismatch: requested={account_id!r} parsed={_acct.account_id!r}'
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return None
+                return _acct
             return None
 
         except Exception as e:
             logger.error(f"获取账户失败: {e}")
-            if raise_on_error:
+            self.last_query_error = str(e)
+            if strict_bool(raise_on_error):
                 raise  # DB故障 != 账户不存在,防刷新删内存账户
             return None
 
@@ -516,22 +532,26 @@ class AccountRepository:
         self.last_query_truncated = False
         self.last_query_error = None
         try:
+            if query is not None:
+                if not isinstance(query, AccountQuery):
+                    raise TypeError(f'query须AccountQuery: {type(query).__name__}')
+                query.validate()  # 变异后空身份/坏枚举不得扩大为全表
             db_service = self._get_database_service()
 
             sql = "SELECT * FROM accounts WHERE 1=1"
             params = {}
 
             if query:
-                if query.account_id:
+                if query.account_id is not None:
                     sql += " AND account_id = :account_id"
                     params['account_id'] = query.account_id
-                if query.user_id:
+                if query.user_id is not None:
                     sql += " AND user_id = :user_id"
                     params['user_id'] = query.user_id
-                if query.account_type:
+                if query.account_type is not None:
                     sql += " AND account_type = :account_type"
                     params['account_type'] = getattr(query.account_type,'value',query.account_type)
-                if query.status:
+                if query.status is not None:
                     sql += " AND status = :status"
                     params['status'] = getattr(query.status,'value',query.status)
 
@@ -558,7 +578,7 @@ class AccountRepository:
                     logger.error(f"Failed to create account from dict (row {i}): {e}, data keys: {list(r.keys()) if isinstance(r, dict) else type(r)}")
                     self.last_query_error = f'account_parse_failed_row_{i}: {e}'
                     self.last_query_partial = True  # 部分解析失败不冒充全量
-                    if raise_on_error:
+                    if strict_bool(raise_on_error):
                         raise  # 解析失败静默丢账户=部分成功冒充全量,刷新路径必须传播
             logger.debug(f"get_accounts: returning {len(accounts)} accounts, account_ids: {[a.account_id for a in accounts]}")
             return accounts
@@ -566,7 +586,7 @@ class AccountRepository:
         except Exception as e:
             logger.error(f"获取账户列表失败: {e}")
             self.last_query_error = str(e)  # 故障与真空可分 (迭代112)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise  # 刷新路径不得把DB故障冒充无账户清空内存
             return []
 
@@ -660,22 +680,26 @@ class AccountRepository:
         self.last_query_truncated = False
         self.last_query_error = None
         try:
+            if query is not None:
+                if not isinstance(query, PositionQuery):
+                    raise TypeError(f'query须PositionQuery: {type(query).__name__}')
+                query.validate()
             db_service = self._get_database_service()
 
             sql = "SELECT * FROM positions WHERE 1=1"
             params = {}
 
             if query:
-                if query.account_id:
+                if query.account_id is not None:
                     sql += " AND account_id = :account_id"
                     params['account_id'] = query.account_id
-                if query.asset_type:
+                if query.asset_type is not None:
                     sql += " AND asset_type = :asset_type"
                     params['asset_type'] = getattr(query.asset_type,'value',query.asset_type)
-                if query.stock_code:
+                if query.stock_code is not None:
                     sql += " AND stock_code = :stock_code"
                     params['stock_code'] = query.stock_code
-                if query.side:
+                if query.side is not None:
                     sql += " AND side = :side"
                     params['side'] = getattr(query.side,'value',query.side)
 
@@ -695,7 +719,7 @@ class AccountRepository:
         except Exception as e:
             logger.error(f"获取持仓列表失败: {e}")
             self.last_query_error = str(e)  # 故障与真空可分 (迭代112)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise
             return []
 
@@ -766,7 +790,8 @@ class AccountRepository:
             return False
 
     def get_fund_info(self, account_id: str, raise_on_error: bool = False) -> Optional[FundInfo]:
-        """获取资金信息"""
+        """获取资金信息;返回行 account_id 须与请求一致,错号拒绝交付。"""
+        self.last_query_error = None
         try:
             db_service = self._get_database_service()
 
@@ -774,34 +799,61 @@ class AccountRepository:
             result = db_service.fetch_one(sql, {'account_id': account_id}, pool_name="tradeaccount_sqlite")
 
             if result:
-                return FundInfo.from_dict(result)
+                _row_id = result.get('account_id') if isinstance(result, dict) else getattr(result, 'account_id', None)
+                if str(_row_id) != str(account_id):
+                    self.last_query_error = f'account_id_mismatch: requested={account_id!r} row={_row_id!r}'
+                    logger.error(f"获取资金信息错号拒绝: {self.last_query_error}")
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return None
+                _fund = FundInfo.from_dict(result)
+                if str(_fund.account_id) != str(account_id):
+                    self.last_query_error = f'account_id_mismatch: requested={account_id!r} parsed={_fund.account_id!r}'
+                    if strict_bool(raise_on_error):
+                        raise ValueError(self.last_query_error)
+                    return None
+                return _fund
             return None
 
         except Exception as e:
             logger.error(f"获取资金信息失败: {e}")
-            if raise_on_error:
+            self.last_query_error = str(e)
+            if strict_bool(raise_on_error):
                 raise
             return None
 
     def get_all_fund_infos(self, raise_on_error: bool = False, limit: int = 1000) -> List[FundInfo]:
-        """获取所有资金信息"""
+        """获取所有资金信息;上限1000,截断披露,重复 account_id 整批拒绝。"""
+        self.last_query_error = None
+        self.last_query_truncated = False
+        self.last_query_partial = False
         try:
             db_service = self._get_database_service()
 
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 self.last_query_error = 'limit无效'
-                if raise_on_error: raise ValueError('limit无效')
+                if strict_bool(raise_on_error): raise ValueError('limit无效')
                 return []
-            _cap = min(limit, 200000)
+            _cap = min(limit, 1000)
             sql = f"SELECT * FROM fund_infos ORDER BY update_time DESC, account_id ASC LIMIT {_cap + 1}"
             results = db_service.fetch_all(sql, pool_name="tradeaccount_sqlite") or []
-            self.last_query_truncated = len(results) > _cap
+            self.last_query_truncated = limit > 1000 or len(results) > _cap
             results = results[:_cap]
+            _ids = [str(r.get('account_id') if isinstance(r, dict)
+                        else getattr(r, 'account_id', None)) for r in results]
+            if len(set(_ids)) != len(_ids):
+                _dups = sorted({_i for _i in _ids if _ids.count(_i) > 1})
+                self.last_query_error = f'duplicate_account_id:{_dups}'
+                self.last_query_partial = True
+                logger.error(f"资金信息重复account_id整批拒绝: {_dups}")
+                if strict_bool(raise_on_error):
+                    raise ValueError(self.last_query_error)
+                return []
             return [FundInfo.from_dict(r) for r in results]
 
         except Exception as e:
             logger.error(f"获取资金信息列表失败: {e}")
             self.last_query_error = str(e)
-            if raise_on_error:
+            if strict_bool(raise_on_error):
                 raise
             return []

@@ -38,6 +38,21 @@ def _valid_database_id(v):
     return None
 
 
+def _conflicting_strategy_names(rows):
+    """同名多行(active+disabled双行或重复active)身份歧义集合:
+    三读路径(get_class/metadata/list)统一fail-closed,不按行序放行。"""
+    _seen = {}
+    for _r in rows or []:
+        if not isinstance(_r, dict):
+            continue
+        _n = _r.get('name')
+        if _n is None:
+            continue
+        _seen.setdefault(_n, []).append(strict_bool(_r.get('is_active')))
+    return {_n for _n, _acts in _seen.items()
+            if len(_acts) > 1 or (any(_acts) and not all(_acts))}
+
+
 class StrategyInfo:
     """策略信息类，用于封装策略基本信息"""
 
@@ -307,6 +322,11 @@ class StrategyRegistry:
                     if _lst is not None:
                         if len(_lst) >= 5000 and all(_i.get('name') != strategy_name for _i in _lst):
                             return None  # 分页截断禁用状态未知fail-closed
+                        if strategy_name in _conflicting_strategy_names(_lst):
+                            self._strategies.pop(strategy_name, None)
+                            self._metadata.pop(strategy_name, None)
+                            self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
+                            return None
                         for _info in _lst:
                             if _info.get('name') == strategy_name and not strict_bool(_info.get('is_active')):
                                 self._strategies.pop(strategy_name, None)
@@ -340,8 +360,16 @@ class StrategyRegistry:
                 self._ensure_database_service()
                 if getattr(self, '_database_service_initialized', False) and self.database_service:
                     try:
-                        _lst = self.database_service.list_strategies()
+                        try:
+                            _lst = self.database_service.list_strategies(limit=5000)
+                        except TypeError:
+                            _lst = self.database_service.list_strategies()
                         if _lst is None:
+                            return None
+                        if strategy_name in _conflicting_strategy_names(_lst):
+                            self._strategies.pop(strategy_name, None)
+                            self._metadata.pop(strategy_name, None)
+                            self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
                             return None
                         for _info in _lst:
                             if _info.get('name') == strategy_name and not strict_bool(_info.get('is_active')):
@@ -356,16 +384,26 @@ class StrategyRegistry:
                 if self.database_service:
                     # 先从数据库获取策略信息
                     try:
-                        all_strategies = self.database_service.list_strategies(is_active=True)
-                    except TypeError:
-                        all_strategies = self.database_service.list_strategies()
+                        # 不过滤is_active:过滤会藏起同名disabled行假放行
+                        try:
+                            all_strategies = self.database_service.list_strategies(limit=5000)
+                        except TypeError:
+                            all_strategies = self.database_service.list_strategies()
+                    except Exception:
+                        return None
                     if all_strategies is None:
                         self.last_db_error = getattr(
                             self.database_service, 'last_list_strategies_error', 'db_error')
                         return None
+                    _conflicts = _conflicting_strategy_names(all_strategies)
+                    if strategy_name in _conflicts:
+                        self._strategies.pop(strategy_name, None)
+                        self._metadata.pop(strategy_name, None)
+                        self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
+                        return None
                     for strategy_info in all_strategies:
                         # 一次全表扫描缓存全部元数据,list_strategies不再O(n^2)
-                        if strict_bool(strategy_info.get('is_active')) and strategy_info['name'] not in self._metadata and len(self._metadata) < 1024:
+                        if strict_bool(strategy_info.get('is_active')) and strategy_info['name'] not in _conflicts and strategy_info['name'] not in self._metadata and len(self._metadata) < 1024:
                             import copy as _c2
                             _m = _c2.deepcopy(strategy_info.get('metadata', {}) or {})
                             _m.update({'name': strategy_info['name'], 'version': strategy_info.get('version'),
@@ -413,7 +451,10 @@ class StrategyRegistry:
             try:
                 self._ensure_database_service()
                 if self.database_service:
-                    db_strategies = self.database_service.list_strategies()
+                    try:
+                        db_strategies = self.database_service.list_strategies(limit=5000)
+                    except TypeError:
+                        db_strategies = self.database_service.list_strategies()
                     if db_strategies is None:
                         # DB故障: 列表仅内存部分, 标degraded不冒充完整
                         self.last_list_degraded = True
@@ -422,10 +463,14 @@ class StrategyRegistry:
                     else:
                         self.last_list_degraded = False
                         _disabled = {s['name'] for s in db_strategies if not strict_bool(s.get('is_active'))}
-                        for _dn in _disabled:
+                        _conflicts = _conflicting_strategy_names(db_strategies)
+                        _excluded = _disabled | _conflicts
+                        for _dn in _excluded:
                             self._strategies.pop(_dn, None); self._metadata.pop(_dn, None)
-                        all_strategies -= _disabled
-                        all_strategies.update(s['name'] for s in db_strategies if strict_bool(s.get('is_active')) and (s['name'] not in self._tombstones or s['name'] in self._strategies))
+                        all_strategies -= _excluded
+                        if _conflicts:
+                            self.last_db_error = f'duplicate_strategy_rows:{sorted(map(str,_conflicts))}'
+                        all_strategies.update(s['name'] for s in db_strategies if strict_bool(s.get('is_active')) and s['name'] not in _excluded and (s['name'] not in self._tombstones or s['name'] in self._strategies))
                 else:
                     self.logger.warning("DatabaseService不可用，无法从数据库获取策略列表")
             except Exception as e:
@@ -793,12 +838,18 @@ class StrategyRegistry:
                 return None
 
             try:
-                all_strategies = self.database_service.list_strategies(is_active=True)
-            except TypeError:
-                all_strategies = self.database_service.list_strategies()
+                try:
+                    all_strategies = self.database_service.list_strategies(limit=5000)
+                except TypeError:
+                    all_strategies = self.database_service.list_strategies()
+            except Exception:
+                return None
             if all_strategies is None:
                 self.last_db_error = getattr(
                     self.database_service, 'last_list_strategies_error', 'db_error')
+                return None
+            if strategy_name in _conflicting_strategy_names(all_strategies):
+                self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
                 return None
             db_info = None
             for strategy_info in all_strategies:

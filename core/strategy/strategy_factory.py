@@ -210,20 +210,28 @@ class StrategyFactory:
                     self._creation_stats['failed_database_loads'] +=1
                     return None
 
-                # 先从数据库查找策略
+                # 先从数据库查找策略:全量列行(is_active 过滤会藏起
+                # 同名 disabled 行,enabled 行冒充唯一身份交付)
                 try:
-                    all_strategies = self.database_service.list_strategies(is_active=True)
-                except TypeError:
                     all_strategies = self.database_service.list_strategies()
-                if all_strategies is None:
+                except TypeError:
+                    all_strategies = self.database_service.list_strategies(
+                        is_active=None)
+                if all_strategies is None or isinstance(all_strategies, dict) \
+                        or not hasattr(all_strategies, '__iter__'):
                     self.logger.error(f"数据库故障, 策略列表不可用: {strategy_name}")
                     self._creation_stats['failed_database_loads'] += 1
                     return None
-                strategy_info = None
-                for s in all_strategies:
-                    if s['name'] == strategy_name:
-                        strategy_info = s
-                        break
+                _matches = [s for s in all_strategies
+                            if isinstance(s, dict)
+                            and s.get('name') == strategy_name]
+                if len(_matches) > 1:
+                    self.logger.error(
+                        f"策略同名多行身份冲突拒绝加载: {strategy_name} x{len(_matches)}")
+                    self.last_load_error = 'duplicate_strategy_name'
+                    self._creation_stats['failed_database_loads'] += 1
+                    return None
+                strategy_info = _matches[0] if _matches else None
 
                 if strategy_info and not strict_bool(strategy_info.get('is_active', False)):
                     self.logger.error(f"策略已禁用拒绝回载: {strategy_name}")
@@ -331,6 +339,7 @@ class StrategyFactory:
             策略名称到实例的映射
         """
         loaded_strategies = {}
+        self.last_batch_load_error = None
         try:
             self.logger.info(
                 f"开始从数据库批量加载策略: category={category}, type={strategy_type}")
@@ -341,17 +350,36 @@ class StrategyFactory:
                 self.last_batch_load_error = 'database_service_unavailable'
                 return {}
 
-            # 获取策略列表
-            strategies_info = self.database_service.list_strategies(
-                strategy_type=strategy_type, is_active=True)
-            if strategies_info is None:
+            # 获取策略列表:全量列行后内存过滤,同名多行(含 disabled)
+            # 身份冲突整名不加载,不被 is_active 过滤藏起
+            try:
+                strategies_info = self.database_service.list_strategies(
+                    strategy_type=strategy_type)
+            except TypeError:
+                strategies_info = self.database_service.list_strategies()
+            if strategies_info is not None and not isinstance(strategies_info, dict) \
+                    and hasattr(strategies_info, '__iter__'):
+                strategies_info = [s for s in strategies_info
+                                   if isinstance(s, dict)]
+                from collections import Counter as _Counter
+                _name_counts = _Counter(s.get('name') for s in strategies_info)
+                _dup_names = {_n for _n, _c in _name_counts.items() if _c > 1}
+                if _dup_names:
+                    self.last_batch_load_error = (
+                        f'duplicate_strategy_name:{sorted(map(str, _dup_names))}')
+                    strategies_info = [s for s in strategies_info
+                                       if s.get('name') not in _dup_names]
+                strategies_info = [s for s in strategies_info
+                                   if strict_bool(s.get('is_active', False))]
+            if strategies_info is None or isinstance(strategies_info, dict):
                 self.logger.error("数据库故障, 策略列表不可用(非无策略)")
                 self.last_batch_load_error = getattr(
                     self.database_service, 'last_list_strategies_error', 'db_error')
                 return {}
             if not strategies_info:
                 self.logger.warning("数据库中没有找到匹配的策略")
-                self.last_batch_load_error = None
+                if not str(getattr(self, 'last_batch_load_error', '') or '').startswith('duplicate_strategy_name'):
+                    self.last_batch_load_error = None
                 return {}
 
             # 如果需要按category过滤，在内存中过滤
@@ -382,8 +410,10 @@ class StrategyFactory:
 
             self.logger.info(
                 f"批量加载完成: 成功 {success_count} 个, 失败 {failed_count} 个")
+            _dup_err = getattr(self, 'last_batch_load_error', None)
             self.last_batch_load_error = (
-                f'failed_{failed_count}' if failed_count else None)
+                _dup_err if str(_dup_err or '').startswith('duplicate_strategy_name')
+                else (f'failed_{failed_count}' if failed_count else None))
             self.last_batch_load_failed = failed_count
             return loaded_strategies
 

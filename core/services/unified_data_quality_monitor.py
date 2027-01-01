@@ -1198,21 +1198,45 @@ class UnifiedDataQualityMonitor:
         history = self.get_quality_history(data_source, table_name, days)
 
         if not history:
-            return {}
+            return {'data_source': data_source, 'table_name': table_name,
+                    'period_days': days, 'check_count': 0, 'raw_count': 0,
+                    'invalid_count': 0, 'average_score': None, 'min_score': None,
+                    'max_score': None, 'score_trend': 'unknown',
+                    'latest_score': None, 'timestamps': [], 'scores': []}
 
-        scores = [record['overall_score'] for record in history]
-        timestamps = [record['check_timestamp'] for record in history]
-
+        def _valid_score(v):
+            if isinstance(v, bool) or v is None:
+                return None
+            try:
+                fv = float(v)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return fv if fv == fv and abs(fv) != float('inf') and 0.0 <= fv <= 1.0 else None
+        _pairs = [(_valid_score(r.get('overall_score')), r.get('check_timestamp'))
+                  for r in history if isinstance(r, dict)]
+        _valid = [(s, t) for s, t in _pairs if s is not None]
+        scores = [s for s, _ in _valid]
+        timestamps = [t for _, t in _valid]
+        if len(scores) < 2:
+            _trend = 'unknown'  # 样本不足/NaN不落stable冒充平稳
+        elif scores[0] > scores[-1]:
+            _trend = 'improving'
+        elif scores[0] < scores[-1]:
+            _trend = 'declining'
+        else:
+            _trend = 'stable'
         return {
             'data_source': data_source,
             'table_name': table_name,
             'period_days': days,
-            'check_count': len(history),
-            'average_score': np.mean(scores),
-            'min_score': min(scores),
-            'max_score': max(scores),
-            'score_trend': 'improving' if len(scores) > 1 and scores[0] > scores[-1] else 'declining' if len(scores) > 1 and scores[0] < scores[-1] else 'stable',
-            'latest_score': scores[0] if scores else 0,
+            'check_count': len(scores),
+            'raw_count': len(history),
+            'invalid_count': len(history) - len(scores),
+            'average_score': float(np.mean(scores)) if scores else None,
+            'min_score': min(scores) if scores else None,
+            'max_score': max(scores) if scores else None,
+            'score_trend': _trend,
+            'latest_score': scores[0] if scores else None,
             'timestamps': timestamps,
             'scores': scores
         }
@@ -1236,7 +1260,15 @@ class UnifiedDataQualityMonitor:
             _ts = getattr(r, 'check_timestamp', None)
             _ages.append((_now - _ts).total_seconds() if isinstance(_ts, datetime) else None)
         _stale = any(a is None or a < -60 or a > 86400 for a in _ages)
-        _finite = [r for r in reports if isinstance(r.overall_score,(int,float)) and r.overall_score == r.overall_score and abs(r.overall_score) != float('inf')]
+        def _score_or_none(v):
+            if isinstance(v, bool) or v is None:
+                return None
+            try:
+                fv = float(v)  # Decimal实测分合法,不得排除
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return fv if fv == fv and abs(fv) != float('inf') and 0.0 <= fv <= 1.0 else None
+        _finite = [r for r in reports if _score_or_none(getattr(r, 'overall_score', None)) is not None]
         if not _finite:
             return {'overall_score': None, **{d: None for d in dims},
                     'assessed': False, 'report_count': len(reports), 'stale': _stale}
@@ -1248,8 +1280,16 @@ class UnifiedDataQualityMonitor:
             vals = []
             for r in reports:
                 for dim, score in (getattr(r, 'dimension_scores', {}) or {}).items():
-                    if getattr(dim, 'value', str(dim)) == d:
-                        vals.append(float(score.score))
+                    if getattr(dim, 'value', str(dim)) != d:
+                        continue
+                    _st = str(getattr(getattr(score, 'status', None), 'value',
+                                      getattr(score, 'status', '')) or '').lower()
+                    _det = getattr(score, 'details', None) or {}
+                    if _st in ('skipped', 'unknown') or (isinstance(_det, dict) and _det.get('unknown')):
+                        continue  # 未评估占位0不进均值
+                    _v = _score_or_none(getattr(score, 'score', score))
+                    if _v is not None:
+                        vals.append(_v)
             out[d] = sum(vals) / len(vals) if vals else None
         return out
 

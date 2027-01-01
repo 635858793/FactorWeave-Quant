@@ -99,8 +99,100 @@ class AdaptiveStopLoss(StopLossStrategy):
                            position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
         """计算止损价格; 无有效组件返回 None(调用方降级固定比例)"""
         try:
-            # 1. 检查数据有效性
-            if data is None or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
+            # 1. 检查数据有效性:直调最低校验(身份/时间/方向/OHLC),
+            # 不借错票/未来/乱序K线或平仓方向算止损
+            self.last_degraded = None; self.last_components = []
+            if data is None or not hasattr(data, 'columns') or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
+                self.last_degraded = 'invalid_input'
+                return None
+            if position_info is not None and not isinstance(position_info, dict):
+                self.last_degraded = 'position_info_not_dict'
+                return None
+            _pos_raw = position_info or {}
+            # 方向:显式持仓量为0/bool/冲突=未评估拒绝,不默认多头
+            _qty_keys = [k for k in ('position','quantity','qty','shares','volume')
+                         if _pos_raw.get(k) is not None]
+            if _qty_keys:
+                for _k in _qty_keys:
+                    _v = _pos_raw.get(_k)
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not math.isfinite(float(_v)) or float(_v) == 0:
+                        self.last_degraded = 'invalid_position_direction'
+                        return None
+            for _k in ('entry_price','highest_price','lowest_price'):
+                _v = _pos_raw.get(_k)
+                if _v is not None and (isinstance(_v, bool)
+                        or not isinstance(_v, (int, float))
+                        or not math.isfinite(float(_v)) or float(_v) <= 0):
+                    self.last_degraded = f'invalid_{_k}'
+                    return None
+            # 身份:数据身份列须单值字符串,与position_info标的互核
+            _data_ids = []
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if _idc in data.columns:
+                    _raw = list(data[_idc])
+                    if any(not isinstance(v, str) or not v.strip()
+                           or v.strip().lower() in ('nan','none','<na>','true','false')
+                           for v in _raw):
+                        self.last_degraded = 'kdata_identity_type_invalid'
+                        return None
+                    _vals = {v.strip().upper() for v in _raw}
+                    if len(_vals) != 1:
+                        self.last_degraded = 'kdata_multi_symbol'
+                        return None
+                    _data_ids.extend(_vals)
+            _pos_ids = [_pos_raw.get(k) for k in ('symbol','stock_code','code','ts_code')
+                        if _pos_raw.get(k) is not None]
+            if _pos_ids:
+                if any(not isinstance(v, str) or not v.strip() for v in _pos_ids):
+                    self.last_degraded = 'position_identity_type_invalid'
+                    return None
+                if _data_ids:
+                    from core.symbol_identity import symbols_match as _sm_sl
+                    if any(not _sm_sl(str(v), _data_ids[0]) for v in _pos_ids):
+                        self.last_degraded = 'symbol_mismatch'
+                        return None
+            # 时间轴:存在则须单调无重复不未来(tz统一比较)
+            for _tc in ('date','datetime','trade_date','timestamp','time'):
+                if _tc in data.columns:
+                    try:
+                        _ax = pd.DatetimeIndex(pd.to_datetime(data[_tc], errors='coerce'))
+                    except Exception:
+                        self.last_degraded = f'kdata_time_invalid:{_tc}'
+                        return None
+                    if _ax.isna().any() or _ax.duplicated().any() \
+                            or not _ax.is_monotonic_increasing:
+                        self.last_degraded = f'kdata_time_invalid:{_tc}'
+                        return None
+                    _now = pd.Timestamp.now(tz=_ax.tz) if _ax.tz is not None else pd.Timestamp.now()
+                    if (_ax > _now + pd.Timedelta(days=1)).any():
+                        self.last_degraded = f'kdata_time_future:{_tc}'
+                        return None
+            if isinstance(data.index, pd.DatetimeIndex):
+                if data.index.isna().any() or data.index.duplicated().any() \
+                        or not data.index.is_monotonic_increasing:
+                    self.last_degraded = 'kdata_index_time_invalid'
+                    return None
+            # OHLC全行有限正数且一致,坏价不进ATR/MA融合
+            if not all(c in data.columns for c in ('high','low','close')):
+                self.last_degraded = 'kdata_ohlc_missing'
+                return None
+            _num = {}
+            for _c in ('open','high','low','close'):
+                if _c not in data.columns:
+                    continue
+                if data[_c].dtype == bool or (data[_c].dtype == object
+                        and data[_c].map(lambda v: isinstance(v, bool)).any()):
+                    self.last_degraded = 'kdata_price_bool'
+                    return None
+                _v = pd.to_numeric(data[_c], errors='coerce')
+                if not bool((_v.notna() & np.isfinite(_v) & (_v > 0)).all()):
+                    self.last_degraded = 'kdata_price_invalid'
+                    return None
+                _num[_c] = _v
+            if bool(((_num['high'] < _num['low']) | (_num['close'] > _num['high'])
+                     | (_num['close'] < _num['low'])).any()):
+                self.last_degraded = 'kdata_ohlc_inconsistent'
                 return None
 
             # 2. 获取或初始化持仓信息(深拷贝,不改写调用方dict防跨账户串最高价)

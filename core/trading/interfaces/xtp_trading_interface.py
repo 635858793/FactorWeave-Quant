@@ -365,7 +365,7 @@ class XTPTradingInterface(TradingInterface):
                 if account:
                     fund_info = FundInfo(
                         account_id=account_id,
-                        total_balance=account.balance + account.frozen_balance,
+                        total_balance=account.balance,  # balance含冻结,不双计
                         available_balance=account.available_balance,
                         frozen_balance=account.frozen_balance,
                         market_value=account.market_value,

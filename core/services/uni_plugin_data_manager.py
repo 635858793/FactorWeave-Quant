@@ -19,7 +19,7 @@ import pandas as pd
 import re
 
 from loguru import logger
-from core.bool_parsing import strict_bool
+from core.bool_parsing import strict_bool, receipt_ok
 from core.plugin_types import AssetType, DataType, PluginType
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult
 from core.tet_data_pipeline import TETDataPipeline, StandardQuery, StandardData
@@ -1277,7 +1277,7 @@ class UniPluginDataManager:
         try:
             # 检查插件是否有连接状态方法
             if hasattr(plugin, 'is_connected'):
-                return plugin.is_connected()
+                return receipt_ok(plugin.is_connected())
             elif hasattr(plugin, 'connected'):
                 return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(plugin.connected)
             elif hasattr(plugin, '_connected'):
@@ -1289,12 +1289,16 @@ class UniPluginDataManager:
                 if hasattr(plugin, 'health_check'):
                     result = plugin.health_check()
                     if isinstance(result, dict):
+                        if strict_bool(result.get('degraded')) or result.get('error'):
+                            return False
                         if 'is_healthy' in result:
-                            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result['is_healthy'])
+                            return strict_bool(result['is_healthy'])
                         if 'healthy' in result:
-                            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result['healthy'])
-                        return str(result.get('status', '')).lower() in ('healthy', 'ok', 'connected')
-                    return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result, 'is_healthy', False))
+                            return strict_bool(result['healthy'])
+                        return receipt_ok(result)
+                    if hasattr(result, 'is_healthy'):
+                        return strict_bool(result.is_healthy) and not strict_bool(getattr(result, 'degraded', None))
+                    return receipt_ok(result)
                 else:
                     # R248: 原实现默认认为插件可用（恒 True），是无连接状态检查能力插件的
                     # 隐性"恒已连接"通道。改为判定未连接（宁缺毋滥，宁可触发重连也不误判可用）。
@@ -1334,7 +1338,7 @@ class UniPluginDataManager:
             # 尝试连接插件
             if hasattr(plugin, 'connect'):
                 result = plugin.connect()
-                if result:
+                if receipt_ok(result):
                     logger.info(f"插件 {plugin_id} 连接成功")
                     return True
                 else:
@@ -1342,11 +1346,13 @@ class UniPluginDataManager:
                     return False
             elif hasattr(plugin, 'initialize'):
                 result = plugin.initialize()
-                if result is False:
-                    logger.warning(f"插件 {plugin_id} 初始化返回失败")
-                    return False
-                if result is None and not self._check_plugin_connection(plugin, plugin_id):
-                    logger.warning(f"插件 {plugin_id} 初始化无返回值且连接未验证")
+                if result is None:
+                    # void初始化须连接探活复核才算成功
+                    if not self._check_plugin_connection(plugin, plugin_id):
+                        logger.warning(f"插件 {plugin_id} 初始化无返回值且连接未验证")
+                        return False
+                elif not receipt_ok(result):
+                    logger.warning(f"插件 {plugin_id} 初始化回执非成功: {result!r}")
                     return False
                 logger.info(f"插件 {plugin_id} 初始化成功")
                 return True

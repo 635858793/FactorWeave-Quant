@@ -508,7 +508,15 @@ class MiniQMTTradingInterface(TradingInterface):
                 order_id=_ex_int
             )
 
-            # 检查结果
+            # 检查结果:严格 int 0 才受理(False==0/0.0/"0"/generator 不冒充)
+            if isinstance(cancel_result, bool) or not isinstance(cancel_result, int):
+                self._stats['failed_cancels'] += 1
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单回执形态未知待对账: {type(cancel_result).__name__}",
+                    error_code="CANCEL_RECEIPT_UNKNOWN",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
             if cancel_result != 0:
                 self._stats['failed_cancels'] += 1
                 error_msg = self._get_error_message(cancel_result)

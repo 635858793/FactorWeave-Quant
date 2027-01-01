@@ -41,6 +41,17 @@ class ParameterRange:
     values: Optional[List[Any]] = None
     distribution: str = "uniform"  # uniform, normal, log_uniform
 
+    def __post_init__(self):
+        if self.values is not None:
+            if isinstance(self.values, (str, bytes)) \
+                    or not isinstance(self.values, (list, tuple)):
+                raise ValueError(
+                    f'ParameterRange values须list/tuple: {type(self.values).__name__}')
+            if len(self.values) == 0:
+                # 空候选集不得静默回退min/max网格冒充已指定候选
+                raise ValueError('ParameterRange values不能为空')
+            self.values = copy.deepcopy(list(self.values))
+
     def generate_values(self, count: int = 10, deterministic: bool = False) -> List[Any]:
         """生成参数值列表; 范围非有限/倒置抛错不生成NaN参数"""
         for _b in (self.min_value, self.max_value, self.step):
@@ -48,6 +59,8 @@ class ParameterRange:
                 raise ValueError('ParameterRange bound nonfinite')
         if self.min_value is not None and self.max_value is not None and self.min_value > self.max_value:
             raise ValueError('ParameterRange min>max')
+        if self.values is not None and len(self.values) == 0:
+            raise ValueError('ParameterRange values不能为空')
         if not self.values and (self.min_value is None or self.max_value is None):
             raise ValueError('ParameterRange无values时min/max必填有限数值')
         if isinstance(count,bool) or not isinstance(count,int) or count<1 or count>100000: raise ValueError('count无效')
@@ -281,9 +294,21 @@ class ParameterValidator:
         _pt = param.param_type
         def _tn(_t): return f"{getattr(_t,'__module__','')}.{getattr(_t,'__qualname__',getattr(_t,'__name__',str(_t)))}"
         _pt_name = _tn(_pt) if isinstance(_pt,type) else (','.join(_tn(t) for t in _pt) if isinstance(_pt,(tuple,list)) else str(_pt))
-        key_data = (f"{param.name}_{_pt_name}_{_tn(type(value))}:{value!r}_"
-                    f"{param.min_value}_{param.max_value}_{getattr(param,'choices',None)!r}_"
-                    f"{getattr(param,'required',None)}")
+        def _tag(_v):
+            # 全字段带类型标记(iter190):min=0与'0'、required=True与'True'、
+            # choices=[1]与['1']/1与True不得同键串号
+            if isinstance(_v, (list, tuple)):
+                return f"{type(_v).__name__}[{','.join(_tag(_x) for _x in _v)}]"
+            if isinstance(_v, (set, frozenset)):
+                return f"{type(_v).__name__}{{{','.join(sorted(_tag(_x) for _x in _v))}}}"
+            if isinstance(_v, dict):
+                return 'dict{' + ','.join(
+                    f"{_tag(_k)}:{_tag(_v[_k])}" for _k in sorted(_v, key=repr)) + '}'
+            return f"{_tn(type(_v))}:{_v!r}"
+        key_data = (f"{_tag(param.name)}_{_pt_name}_{_tag(value)}_"
+                    f"{_tag(param.min_value)}_{_tag(param.max_value)}_"
+                    f"{_tag(getattr(param,'choices',None))}_"
+                    f"{_tag(getattr(param,'required',None))}")
         return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()[:16]
 
     def _cache_result(self, cache_key: str, result: bool, use_cache: bool, error: str = ""):
@@ -347,33 +372,60 @@ class StrategyParameterManager:
             'presets_saved': 0
         }
 
+    _MAX_TEMPLATES = 1024
+    _MAX_PRESETS = 1024
+
+    @staticmethod
+    def _valid_entry_name(name, kind):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f'{kind}名称须非空字符串')
+        return name.strip()
+
     def register_parameter_template(self, template_name: str,
                                     parameters: Dict[str, StrategyParameter]):
-        """注册参数模板"""
+        """注册参数模板:名称非空、上限1024、覆盖不计新增。"""
         if getattr(self, '_shutdown', False):
             raise RuntimeError('参数管理器已关闭,拒绝注册复活')
+        template_name = self._valid_entry_name(template_name, '模板')
+        if not isinstance(parameters, dict) or len(parameters) > 1024:
+            raise ValueError('模板参数须dict且不超过1024项')
         with self._lock:
+            _is_new = template_name not in self._parameter_templates
+            if _is_new and len(self._parameter_templates) >= self._MAX_TEMPLATES:
+                raise ValueError('参数模板超1024上限拒绝新增')
             self._parameter_templates[template_name] = __import__('copy').deepcopy(parameters)
-            self._stats['templates_created'] += 1
+            if _is_new:
+                self._stats['templates_created'] += 1
 
     def get_parameter_template(self, template_name: str) -> Optional[Dict[str, StrategyParameter]]:
         """获取参数模板"""
+        if not isinstance(template_name, str) or not template_name.strip():
+            return None
         with self._lock:
-            _v=self._parameter_templates.get(template_name)
+            _v=self._parameter_templates.get(template_name.strip())
             return __import__('copy').deepcopy(_v) if _v is not None else None
 
     def save_parameter_preset(self, preset_name: str, parameters: Dict[str, Any]):
-        """保存参数预设"""
+        """保存参数预设:名称非空、上限1024、覆盖不计新增。"""
         if getattr(self, '_shutdown', False):
             raise RuntimeError('参数管理器已关闭,拒绝保存复活')
+        preset_name = self._valid_entry_name(preset_name, '预设')
+        if not isinstance(parameters, dict) or len(parameters) > 1024:
+            raise ValueError('预设参数须dict且不超过1024项')
         with self._lock:
+            _is_new = preset_name not in self._parameter_presets
+            if _is_new and len(self._parameter_presets) >= self._MAX_PRESETS:
+                raise ValueError('参数预设超1024上限拒绝新增')
             self._parameter_presets[preset_name] = __import__('copy').deepcopy(parameters)
-            self._stats['presets_saved'] += 1
+            if _is_new:
+                self._stats['presets_saved'] += 1
 
     def load_parameter_preset(self, preset_name: str) -> Optional[Dict[str, Any]]:
         """加载参数预设"""
+        if not isinstance(preset_name, str) or not preset_name.strip():
+            return None
         with self._lock:
-            _v=self._parameter_presets.get(preset_name)
+            _v=self._parameter_presets.get(preset_name.strip())
             return __import__('copy').deepcopy(_v) if _v is not None else None
 
     def validate_strategy_parameters(self, strategy: BaseStrategy,
@@ -635,9 +687,18 @@ class StrategyParameterManager:
                              bounds=(float(pr.min_value), float(pr.max_value))))
 
         evaluation_history = []
+        _failed = [0]
 
         def wrapped_objective(**kwargs):
-            score = float(self._evaluate_parameters(strategy, data, kwargs, objective_function))
+            try:
+                score = float(self._evaluate_parameters(strategy, data, kwargs, objective_function))
+            except Exception:
+                _failed[0] += 1
+                raise
+            import math as _mb
+            if not _mb.isfinite(score):
+                _failed[0] += 1
+                raise ValueError('bayesian score非有限')
             evaluation_history.append({'parameters': kwargs.copy(), 'score': score})
             return score
 
@@ -658,11 +719,47 @@ class StrategyParameterManager:
             maximize=True,
         )
 
+        # best 逐项复核:键集/域/score有限且与历史 argmax 一致,不一致
+        # 以历史为准重算;partial/failed/total 回填不报假完整
+        import math as _mb2
+        _best_params = getattr(result, 'best_params', None)
+        _best_score = getattr(result, 'best_score', None)
+        _hist_best = max(evaluation_history, key=lambda _h: _h['score']) if evaluation_history else None
+        def _in_domain(_name, _v):
+            _pr = parameter_ranges[_name]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _mb2.isfinite(float(_v)):
+                return False
+            if _pr.values:
+                return any(float(_v) == float(_x) for _x in _pr.values
+                           if isinstance(_x, (int, float)) and not isinstance(_x, bool))
+            return float(_pr.min_value) - 1e-9 <= float(_v) <= float(_pr.max_value) + 1e-9
+        _best_ok = (isinstance(_best_params, dict)
+                    and set(_best_params) == set(param_names)
+                    and all(_in_domain(_n, _best_params[_n]) for _n in param_names)
+                    and isinstance(_best_score, (int, float))
+                    and not isinstance(_best_score, bool)
+                    and _mb2.isfinite(float(_best_score))
+                    and _hist_best is not None
+                    and abs(float(_best_score) - float(_hist_best['score'])) <= 1e-9
+                    and all(abs(float(_best_params[_n]) - float(_hist_best['parameters'][_n])) <= 1e-9
+                            for _n in param_names))
+        if not _best_ok:
+            if _hist_best is not None:
+                _best_params = dict(_hist_best['parameters'])
+                _best_score = float(_hist_best['score'])
+            else:
+                _best_params, _best_score = {}, float('-inf')
+        _partial = bool(_failed[0] or len(evaluation_history) < max_evaluations
+                        or not _best_ok)
         return ParameterOptimizationResult(
-            best_parameters=result.best_params,
-            best_score=result.best_score,
+            best_parameters=_best_params,
+            best_score=float(_best_score),
             optimization_history=evaluation_history,
             total_evaluations=len(evaluation_history),
+            failed_combinations=int(_failed[0]),
+            total_combinations=int(max_evaluations),
+            partial=_partial,
+            error=None if evaluation_history else 'bayesian_no_successful_evaluations',
             convergence_info={'method': 'gaussian_process_bayesian', 'n_initial': n_initial,
                             'n_iter': max(1, max_evaluations - n_initial)}
         )
@@ -1006,7 +1103,21 @@ class StrategyParameterManager:
         """导出参数到文件"""
         try:
             if not isinstance(parameters,dict): raise ValueError('parameters须dict')
+            if not parameters:
+                self.last_export_error = 'empty_parameters'
+                raise ValueError('空参数拒绝导出{}冒充成功')
+            def _depth(v, _d=0):
+                if _d > 32: raise ValueError('参数嵌套超32层')
+                if isinstance(v, dict):
+                    if any(not isinstance(_k, str) for _k in v):
+                        raise ValueError('参数键须字符串')
+                    for _x in v.values(): _depth(_x, _d + 1)
+                elif isinstance(v, (list, tuple)):
+                    for _x in v: _depth(_x, _d + 1)
+            _depth(parameters)
             _text = json.dumps(parameters, indent=2, ensure_ascii=False, allow_nan=False)  # 不可JSON/NaN拒绝,不静默转字符串
+            if len(_text.encode('utf-8')) > 10 * 1024 * 1024:
+                raise ValueError('参数导出超10MB上限')
             _tmp = str(filepath) + '.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
                 f.write(_text)
@@ -1019,16 +1130,31 @@ class StrategyParameterManager:
     def import_parameters(self, filepath: Union[str, Path]) -> Optional[Dict[str, Any]]:
         """从文件导入参数"""
         try:
+            import os as _os_imp
+            if _os_imp.path.getsize(filepath) > 10 * 1024 * 1024:
+                raise ValueError('参数文件超10MB上限')
+            def _no_dup(pairs):
+                _out = {}
+                for _k, _v in pairs:
+                    if _k in _out:
+                        raise ValueError(f'参数文件重复键拒绝静默覆盖: {_k!r}')
+                    _out[_k] = _v
+                return _out
             with open(filepath, 'r', encoding='utf-8') as f:
-                _d=json.load(f, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'非有限常量{c}')))
-            if not isinstance(_d,dict): raise ValueError('参数文件须dict')
+                _d=json.load(f, object_pairs_hook=_no_dup,
+                             parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'非有限常量{c}')))
+            if not isinstance(_d,dict) or not _d:
+                raise ValueError('参数文件须非空dict')
             import math as _m
-            def _chk(v):
+            def _chk(v, _depth=0):
+                if _depth > 32: raise ValueError('参数嵌套超32层')
                 if isinstance(v,float) and not _m.isfinite(v): raise ValueError('参数非有限')
                 if isinstance(v,dict):
-                    for x in v.values(): _chk(x)
+                    if len(v) > 10000: raise ValueError('参数键数超上限')
+                    for x in v.values(): _chk(x, _depth + 1)
                 if isinstance(v,list):
-                    for x in v: _chk(x)
+                    if len(v) > 100000: raise ValueError('参数列表超上限')
+                    for x in v: _chk(x, _depth + 1)
             _chk(_d); return _d
         except Exception as e:
             warnings.warn(f"Failed to import parameters: {e}")
@@ -1075,7 +1201,9 @@ def get_parameter_manager() -> StrategyParameterManager:
     global _parameter_manager
 
     with _manager_lock:
-        if _parameter_manager is None or getattr(_parameter_manager, '_shutdown', False):
+        if _parameter_manager is not None and getattr(_parameter_manager, '_shutdown', False):
+            raise RuntimeError('参数管理器已shutdown,get不复活;须显式initialize_parameter_manager()重建')
+        if _parameter_manager is None:
             _parameter_manager = StrategyParameterManager()
 
         return _parameter_manager

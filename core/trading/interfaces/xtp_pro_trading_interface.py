@@ -199,7 +199,9 @@ class XTPProTradingInterface(TradingInterface):
             for name, fn in steps:
                 try:
                     _r = fn()
-                    if _r is False or _r == -1:
+                    _minus_one = (isinstance(_r, (int, float))
+                                  and not isinstance(_r, bool) and _r == -1)
+                    if _minus_one or not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_r, none_ok=True):
                         logger.error(f"XTP Pro {name}返回失败")
                         ok = False
                 except Exception as e:
@@ -723,7 +725,7 @@ class XTPProTradingInterface(TradingInterface):
                     from core.trading.account_models import FundInfo
                     fund_info = FundInfo(
                         account_id=account_id,
-                        total_balance=account.balance + account.frozen_balance,
+                        total_balance=account.balance,  # balance含冻结,不双计
                         available_balance=account.available_balance,
                         frozen_balance=account.frozen_balance,
                         market_value=account.market_value,
