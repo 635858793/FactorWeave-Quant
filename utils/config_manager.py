@@ -110,9 +110,18 @@ class ConfigManager(QObject):
                 row = cursor.fetchone()
                 if row:
                     try:
-                        return json.loads(row[0])
+                        _v = json.loads(row[0])
                     except Exception:
                         return row[0]
+                    if key == 'risk' and isinstance(_v, dict):
+                        # 存量risk旧键无消费方且被risk_manager拒假应用,剔除披露
+                        _legacy = [k for k in ('max_daily_loss', 'max_single_trade',
+                                               'max_positions', 'stop_loss_enabled')
+                                   if k in _v]
+                        if _legacy:
+                            logger.warning(f'存量risk旧键已剔除: {_legacy}')
+                            _v = {k: v for k, v in _v.items() if k not in _legacy}
+                    return _v
                 return default
         else:
             return default

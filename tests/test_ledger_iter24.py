@@ -206,7 +206,7 @@ def test_realtime_standardize_validate_real_chain():
     out = eng.standardize_realtime_data(
         {"code": "600000.SH", "last_price": "10.5", "volume": "1000"},
         data_type="tick", plugin_id="p1")
-    assert out["symbol"] == "600000" and out["price"] == 10.5
+    assert out["symbol"] == "600000.SH" and out["price"] == 10.5  # canonical全键不剥市场
     assert out["source_plugin"] == "p1"
     v = ProfessionalDataValidator.__new__(ProfessionalDataValidator)
     assert v.validate_realtime_data(out) is True

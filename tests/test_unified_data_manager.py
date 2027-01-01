@@ -781,7 +781,8 @@ class TestUnifiedDataManager:
 
         result = data_manager.add_stock({'code': '600000', 'name': '测试'})
 
-        assert result is False
+        # iter195:DuckDB异常回退SQLite成功,不再假失败
+        assert result is True
 
     def test_exception_handling_update_stock(self, data_manager):
         """测试更新股票时的异常处理"""
