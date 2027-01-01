@@ -215,6 +215,13 @@ class CacheRecommendation:
         return asdict(self)
 
 
+def _cache_budget_bytes(config) -> float:
+    import math as _m
+    _mb=getattr(config,'max_memory_mb',None)
+    if isinstance(_mb,bool) or not isinstance(_mb,(int,float)) or not _m.isfinite(_mb) or _mb<=0:
+        return -1.0  # 非法预算 fail-closed,NaN 不得绕过字节预算
+    return float(_mb)*1024*1024
+
 class MemoryCache:
     """内存缓存实现"""
 
@@ -270,6 +277,8 @@ class MemoryCache:
             except Exception:
                 size = len(str(value))
 
+            if size > _cache_budget_bytes(self.config):
+                return False  # 超预算/非法预算在深拷贝物化前拒绝
             # 创建缓存条目
             # 存副本:生产者事后原地修改不毒化缓存
             try:
@@ -278,15 +287,25 @@ class MemoryCache:
                     value.copy(deep=True) if type(value).__name__ in ('DataFrame','Series') else _c.deepcopy(value))
             except Exception:
                 return False
+            _ttl = ttl if ttl is not None else self.config.default_ttl
+            if isinstance(_ttl, bool):
+                return False
+            if isinstance(_ttl, (int, float)):
+                if not (_ttl == _ttl and abs(_ttl) != float('inf') and _ttl > 0):
+                    return False
+                _ttl = timedelta(seconds=float(_ttl))  # int秒数归一,get不抛TypeError
+            elif isinstance(_ttl, timedelta):
+                if not (timedelta(0) < _ttl <= timedelta(days=3650)):
+                    return False
+            elif _ttl is not None:
+                return False
             entry = CacheEntry(
                 key=key,
                 value=_stored,
-                ttl=ttl if ttl is not None else self.config.default_ttl,
+                ttl=_ttl,
                 size=size
             )
 
-            if size > self.config.max_memory_mb*1024*1024:
-                return False  # single entry exceeds budget: not cached
             self._evict_if_needed(size, replacing_key=key)
 
             # 添加到缓存
@@ -333,7 +352,7 @@ class MemoryCache:
         _eff_len = len(self._cache) - (1 if _old is not None else 0)
         _eff_size = self._stats.total_size - (_old.size if _old is not None else 0)
         while (_eff_len >= self.config.max_size or
-               _eff_size + new_entry_size > self.config.max_memory_mb * 1024 * 1024):
+               _eff_size + new_entry_size > _cache_budget_bytes(self.config)):
 
             if not self._cache:
                 break
@@ -408,8 +427,12 @@ class DiskCache:
         index_path = self.cache_dir / "index.json"
         try:
             if index_path.exists():
+                if index_path.stat().st_size > 64 * 1024 * 1024:
+                    raise ValueError('disk cache index too large')
                 with open(index_path, 'r') as f:
                     _loaded = json.load(f)
+                if isinstance(_loaded, dict) and len(_loaded) > 200000:
+                    raise ValueError('disk cache index too many entries')
                 # 毒化索引自愈(迭代102): 非dict条目隔离丢弃,不整盘失效
                 if isinstance(_loaded, dict):
                     self._index = {k: v for k, v in _loaded.items()
@@ -445,6 +468,8 @@ class DiskCache:
             _tmp=index_path.with_name(f'index.json.{__import__("os").getpid()}.tmp')
             with open(_tmp,'w') as f: json.dump(_merged,f)
             _tmp.replace(index_path)
+            if hasattr(self, '_index_deleted'):
+                self._index_deleted.clear()  # 落盘后墓碑已对账,不无界保留
             return True
         except Exception as e:
             logger.error(f"Failed to save disk cache index: {e}")
@@ -468,7 +493,8 @@ class DiskCache:
                     _ttl_s = float(entry_info['ttl'])
                 except Exception:
                     self.delete(key); self._stats.misses += 1; return None
-                if _ttl_s != _ttl_s or not (-timedelta(seconds=60) <= datetime.now() - created_at <= timedelta(seconds=_ttl_s)):
+                import math as _m
+                if not _m.isfinite(_ttl_s) or _ttl_s<=0 or not (-timedelta(seconds=60) <= datetime.now() - created_at <= timedelta(seconds=_ttl_s)):
                     self.delete(key)
                     self._stats.misses += 1
                     return None
@@ -491,7 +517,8 @@ class DiskCache:
 
                 # 更新访问信息
                 entry_info['last_accessed'] = datetime.now().isoformat()
-                entry_info['access_count'] = entry_info.get('access_count', 0) + 1
+                _ac=entry_info.get('access_count',0)
+                entry_info['access_count'] = (_ac+1) if isinstance(_ac,int) and not isinstance(_ac,bool) and _ac>=0 else 1  # 坏字段隔离不删有效值
 
                 self._stats.hits += 1
                 return value
@@ -526,6 +553,14 @@ class DiskCache:
 
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         """设置缓存值,返回是否真存入"""
+        import math as _m
+        if isinstance(ttl,bool):
+            return False
+        if isinstance(ttl,(int,float)):
+            if not _m.isfinite(ttl) or ttl<=0: return False
+            ttl=timedelta(seconds=float(ttl))
+        elif ttl is not None and (not isinstance(ttl,timedelta) or not (timedelta(0)<ttl<=timedelta(days=3650))):
+            return False
         with self._lock:
             cache_path = self._get_cache_path(key)
 
@@ -538,6 +573,10 @@ class DiskCache:
                 # 迭代121: set 前试序列化+safe_load 回读校验,
                 # 自定义类写入成功读出必丢不得报成功
                 _blob = pickle.dumps(value)
+                if len(_blob) > _cache_budget_bytes(self.config):
+                    self.last_set_degraded = True
+                    logger.error(f"单条缓存超预算拒绝写入(落盘前): {key}")
+                    return False  # 不替换正式文件,旧有效值保留
                 from utils.safe_pickle import safe_loads as _safe_loads
                 _safe_loads(_blob)
                 # 写入文件
@@ -558,10 +597,10 @@ class DiskCache:
                 }
 
                 self._stats.sets += 1
-                self._stats.total_size = sum(int(v.get('size',0)) for v in self._index.values() if isinstance(v, dict))
+                self._stats.total_size = sum(v.get('size',0) for v in self._index.values() if isinstance(v, dict) and isinstance(v.get('size',0),int) and not isinstance(v.get('size',0),bool) and v.get('size',0)>=0)
                 self._stats.entry_count = len(self._index)
                 # disk budget eviction (LRU by last_accessed)
-                _budget=self.config.max_memory_mb*1024*1024
+                _budget=_cache_budget_bytes(self.config)
                 if size > _budget:
                     # 超预算拒绝不得销毁旧有效值
                     if not self._rollback_disk_entry(key, cache_path, _old_info, _old_bytes):
@@ -617,7 +656,8 @@ class DiskCache:
                     cache_path.unlink()
 
                 # 更新统计
-                self._stats.total_size -= entry_info.get('size', 0)
+                _sz=entry_info.get('size',0)
+                self._stats.total_size -= _sz if isinstance(_sz,int) and not isinstance(_sz,bool) and _sz>=0 else 0
                 self._stats.deletes += 1
 
                 del self._index[key]
@@ -758,7 +798,8 @@ class CacheService(BaseService):
         self._operation_history: deque = deque(maxlen=10000)
 
         # 访问模式分析
-        self._access_patterns: Dict[str, List[datetime]] = defaultdict(list)
+        from collections import deque as _deque
+        self._access_patterns = defaultdict(lambda: _deque(maxlen=1000))
         self._hot_keys: Set[str] = set()
         self._cold_keys: Set[str] = set()
 
@@ -864,8 +905,11 @@ class CacheService(BaseService):
         """启动后台任务"""
         try:
             # 启动清理任务
-            if not hasattr(self, '_data_executor') or self._data_executor is None:
+            if getattr(self,'_bg_started',False):
+                return
+            if not hasattr(self, '_data_executor') or self._data_executor is None or getattr(self._data_executor,'_shutdown',False):
                 self._data_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='SvcBg')
+            self._bg_started=True
             if True:
                 self._data_executor.submit(self._cleanup_loop)
 
@@ -879,7 +923,7 @@ class CacheService(BaseService):
             logger.info("✓ Background tasks started")
 
         except Exception as e:
-            logger.error(f"Failed to start background tasks: {e}")
+            self._bg_started=False; logger.error(f"Failed to start background tasks: {e}"); raise
 
     def _validate_cache_functionality(self) -> None:
         """验证缓存功能"""
@@ -1009,6 +1053,9 @@ class CacheService(BaseService):
                 if _ns is not None and _ns.default_ttl is not None:
                     ttl = _ns.default_ttl
 
+        with self._namespace_lock:
+            if namespace not in self._namespaces and len(self._namespaces)>=1024:
+                return False  # 命名空间满在写入前拒绝,不留无登记幽灵值
         try:
             with self._namespace_lock:
                 _ns_meta = self._namespaces.get(namespace)
@@ -1062,6 +1109,7 @@ class CacheService(BaseService):
             if stored:
                 with self._namespace_lock:
                     if namespace not in self._namespaces and len(self._namespaces)>=1024:
+                        self.delete(key, namespace=namespace)  # 回滚已存值
                         return False
                     if namespace not in self._namespaces:
                         self._namespaces[namespace] = NamespaceMetadata(name=namespace)
@@ -1297,15 +1345,15 @@ class CacheService(BaseService):
                     _oldest = next(iter(self._access_patterns))
                     del self._access_patterns[_oldest]
                     self._hot_keys.discard(_oldest); self._cold_keys.discard(_oldest)
-                # 记录访问时间
-                self._access_patterns[key].append(current_time)
-
-                # 只保留最近一小时的访问记录
+                # 单键 deque 上限1000 + 队首过期清理,不全表过滤(O(n^2)热点)
+                _dq = self._access_patterns[key]
+                if getattr(_dq, 'maxlen', None) != 1000:
+                    from collections import deque as _dq_cls
+                    _dq = self._access_patterns[key] = _dq_cls(_dq, maxlen=1000)
+                _dq.append(current_time)
                 one_hour_ago = current_time - timedelta(hours=1)
-                self._access_patterns[key] = [
-                    t for t in self._access_patterns[key]
-                    if t > one_hour_ago
-                ]
+                while _dq and _dq[0] <= one_hour_ago:
+                    _dq.popleft()
 
                 # 更新热键和冷键集合
                 access_count = len(self._access_patterns[key])
@@ -1445,7 +1493,8 @@ class CacheService(BaseService):
                     if not recent_accesses:
                         keys_to_remove.append(key)
                     else:
-                        self._access_patterns[key] = recent_accesses
+                        from collections import deque as _dq
+                        self._access_patterns[key] = _dq(recent_accesses, maxlen=1000)
 
                 for key in keys_to_remove:
                     del self._access_patterns[key]
@@ -1558,6 +1607,9 @@ class CacheService(BaseService):
                 self._hot_keys.clear()
                 self._cold_keys.clear()
 
+            _ex=getattr(self,'_data_executor',None)
+            if _ex is not None: _ex.shutdown(wait=True)
+            self._bg_started=False
             logger.info("CacheService disposed successfully")
 
         except Exception as e:
@@ -1613,9 +1665,19 @@ class CacheService(BaseService):
             是否创建成功
         """
         try:
+            import math as _m
+            if not isinstance(name, str) or not name.strip() or len(name) > 128:
+                return False
+            if max_size is not None and (isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0):
+                return False
+            if default_ttl is not None and (not isinstance(default_ttl, timedelta) or default_ttl.total_seconds() <= 0):
+                return False
             with self._namespace_lock:
                 if name in self._namespaces:
                     logger.warning(f"Namespace '{name}' already exists")
+                    return False
+                if len(self._namespaces) >= 1024:
+                    logger.warning("命名空间已达1024上限,拒绝创建")
                     return False
 
                 self._namespaces[name] = NamespaceMetadata(
@@ -2091,10 +2153,15 @@ class CacheService(BaseService):
             config = config_manager.get_config(config_name)
             
             if config:
-                if self._l1_cache:
-                    self._l1_cache._max_size = config.get('max_size', 5000)
-                if self._l2_cache:
-                    self._l2_cache._max_size = config.get('max_size', 50000)
+                _ms = config.get('max_size', 5000)
+                if isinstance(_ms,bool) or not isinstance(_ms,int) or _ms<=0:
+                    logger.error(f"DB缓存配置max_size非法拒绝应用: {_ms!r}")
+                    return False
+                self._l1_config.max_size = _ms
+                if self._l2_config is not None:
+                    self._l2_config.max_size = _ms
+                if not self._shrink_caches():
+                    return False
                 
                 logger.info(f"已从数据库加载缓存配置: {config_name}")
                 return True
@@ -2131,9 +2198,29 @@ class CacheService(BaseService):
             logger.error(f"保存配置到数据库失败: {e}")
             return False
 
+    def _shrink_caches(self) -> bool:
+        """缩容真删除:L1扣字节统计,L2删索引+文件;失败不报成功。"""
+        _ok=True
+        for _cache,_cfg in ((self._l1_cache,self._l1_config),(self._l2_cache,self._l2_config)):
+            if _cache is None or _cfg is None: continue
+            _store=getattr(_cache,'_cache',None)
+            if not isinstance(_store,dict):
+                _store=getattr(_cache,'_index',None)
+            if isinstance(_store,dict):
+                from core.bool_parsing import receipt_ok as _rok
+                while len(_store)>_cfg.max_size:
+                    _victim=next(iter(_store)); _before=len(_store)
+                    if not _rok(_cache.delete(_victim)):
+                        _ok=False; break
+                    if len(_store)>=_before:
+                        _ok=False; break  # 回执称成功但无进展,防死循环
+        return _ok
+
     def update_config(self, config: Dict[str, Any]) -> bool:
         """动态更新缓存配置(整批校验后原子应用, 非法不半应用)"""
         try:
+            if not isinstance(config, dict):
+                raise ValueError(f'config须为dict: {type(config).__name__}')
             import math as _m
             _unknown=set(config)-{'strategy','max_size','max_size_l2','default_ttl_minutes'}
             if _unknown:
@@ -2141,33 +2228,44 @@ class CacheService(BaseService):
             _strategy = None
             if 'strategy' in config:
                 _strategy = CacheStrategy[str(config['strategy']).upper()]
+            # 容量上限:L1/L2 默认 5000/50000,动态配置不得无界放大 OOM/永生缓存
+            _CAPS = {'max_size': 200_000, 'max_size_l2': 500_000}
             for _k in ('max_size', 'max_size_l2'):
                 if _k in config:
                     _v = config[_k]
-                    if isinstance(_v, bool) or not isinstance(_v, int) or _v <= 0:
-                        raise ValueError(f"{_k}非法: {_v!r}")
+                    if isinstance(_v, bool) or not isinstance(_v, int) or not (0 < _v <= _CAPS[_k]):
+                        raise ValueError(f"{_k}非法(1..{_CAPS[_k]}): {_v!r}")
             if 'default_ttl_minutes' in config:
                 _t = config['default_ttl_minutes']
-                if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _m.isfinite(_t) or _t <= 0:
-                    raise ValueError(f"default_ttl_minutes非法: {_t!r}")
-            if 'max_size' in config and self._l1_cache:
-                self._l1_cache._max_size = config['max_size']
-                self._l1_config.max_size = config['max_size']
-            if 'max_size_l2' in config and self._l2_cache:
-                self._l2_config.max_size = config['max_size_l2']
-                self._l2_cache._max_size = config['max_size_l2']
-            if _strategy is not None:
-                self._l1_config.strategy = _strategy
-                self._l2_config.strategy = _strategy
-            if 'default_ttl_minutes' in config:
-                self._l1_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
-                self._l2_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
-            # 缩容立即驱逐超限(登记表对账在get/put,此处清幽灵键)
-            for _cache,_cfg in ((self._l1_cache,self._l1_config),(self._l2_cache,self._l2_config)):
-                _store=getattr(_cache,'_cache',None) or getattr(_cache,'cache',None)
-                if isinstance(_store,dict):
-                    while len(_store)>_cfg.max_size:
-                        _store.pop(next(iter(_store)),None)
+                if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _m.isfinite(_t) or not (0 < _t <= 10_080):
+                    raise ValueError(f"default_ttl_minutes非法(0,10080]: {_t!r}")
+            _snap=(self._l1_config.max_size,self._l2_config.max_size if self._l2_config else None,
+                   self._l1_config.strategy,self._l2_config.strategy if self._l2_config else None,
+                   self._l1_config.default_ttl,self._l2_config.default_ttl if self._l2_config else None)
+            def _rollback():
+                self._l1_config.max_size,self._l1_config.strategy,self._l1_config.default_ttl=_snap[0],_snap[2],_snap[4]
+                if self._l2_config: self._l2_config.max_size,self._l2_config.strategy,self._l2_config.default_ttl=_snap[1],_snap[3],_snap[5]
+                if self._l1_cache: self._l1_cache._max_size=_snap[0]
+                if self._l2_cache and _snap[1] is not None: self._l2_cache._max_size=_snap[1]
+            try:
+                if 'max_size' in config:
+                    self._l1_config.max_size = config['max_size']
+                    if self._l1_cache: self._l1_cache._max_size = config['max_size']
+                if 'max_size_l2' in config:
+                    if self._l2_config: self._l2_config.max_size = config['max_size_l2']
+                    if self._l2_cache: self._l2_cache._max_size = config['max_size_l2']
+                if _strategy is not None:
+                    self._l1_config.strategy = _strategy
+                    if self._l2_config: self._l2_config.strategy = _strategy
+                if 'default_ttl_minutes' in config:
+                    self._l1_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
+                    if self._l2_config: self._l2_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
+                if not self._shrink_caches():
+                    _rollback()
+                    return False
+            except Exception:
+                _rollback()
+                raise
             
             logger.info(f"缓存配置已动态更新: {config}")
             return True

@@ -60,9 +60,9 @@ def parse(cron_expr):
 def is_valid(cron_expr):
     try:
         parse(cron_expr)
-        return True
     except (ValueError, AttributeError):
         return False
+    return has_match(cron_expr)  # 不可能日期(2月31日)不放行永不执行任务
 
 
 def field_matches(value, field_expr, lo, hi):

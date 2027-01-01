@@ -62,7 +62,8 @@ class AlertMessage:
         """获取告警指纹用于去重"""
         _md=self.metadata or {}
         _key={k:_md.get(k) for k in ('symbol','account_id','rule_id','stock_code') if k in _md}
-        content = f"{self.level.value}:{self.category}:{self.message}:{self.source}:{sorted(_key.items())}" 
+        _parts=[str(self.level.value),str(self.category),str(self.message),str(self.source),repr(sorted(_key.items()))]
+        content = ''.join(f'{len(_p)}:{_p}' for _p in _parts)
         return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
 
 
@@ -284,13 +285,18 @@ class AlertDeduplicationService:
         Returns:
             bool: 是否应该去重
         """
-        if self.config.strategy == DeduplicationStrategy.TIME_WINDOW:
+        _strat = self.config.strategy
+        if isinstance(_strat, str):
+            try: _strat = DeduplicationStrategy(_strat)
+            except ValueError: return True  # 未知策略fail-closed去重不放行洪泛
+            self.config.strategy = _strat
+        if _strat == DeduplicationStrategy.TIME_WINDOW:
             return self._check_time_window_dedup(alert)
-        elif self.config.strategy == DeduplicationStrategy.CONTENT_HASH:
+        elif _strat == DeduplicationStrategy.CONTENT_HASH:
             return self._check_content_hash_dedup(alert)
-        elif self.config.strategy == DeduplicationStrategy.LEVEL_BASED:
+        elif _strat == DeduplicationStrategy.LEVEL_BASED:
             return self._check_level_based_dedup(alert)
-        elif self.config.strategy == DeduplicationStrategy.HYBRID:
+        elif _strat == DeduplicationStrategy.HYBRID:
             return self._check_hybrid_dedup(alert)
 
         return False

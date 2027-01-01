@@ -2759,6 +2759,10 @@ class AISelectionIntegrationService:
                 except (TypeError,ValueError): raise ValueError(f"权重 {_k} 必须为数值")
                 if _fv!=_fv or abs(_fv)==float('inf') or _fv<0:
                     raise ValueError(f"权重 {_k} 必须为有限非负数值")
+        for _f in ('max_stocks','time_period','sma_period'):
+            _v = getattr(criteria, _f, None)
+            if _v is not None and (isinstance(_v,bool) or not isinstance(_v,int)):
+                raise ValueError(f"{_f} 须整数")
         # 验证选股数量
         if criteria.max_stocks < 1:
             raise ValueError("选股数量必须大于0")
@@ -3720,15 +3724,15 @@ class AISelectionIntegrationService:
             if result.portfolio_metrics and isinstance(result.portfolio_metrics, dict):
                 detailed_scores = result.portfolio_metrics.get("detailed_scores", {})
             
-            _status = result.status.value if result.status else "completed"
+            _status = result.status.value if result.status else "unknown"
             return {
-                "success": _status not in ("failed", "error"),
-                "degraded": _status not in ("completed", "success"),
+                "success": _status == "completed",
+                "degraded": _status != "completed",
                 "data": {
                     "result_id": result.result_id,
                     "strategy_id": result.strategy_id,
                     "selection_date": result.selection_date,
-                    "status": result.status.value if result.status else "completed",
+                    "status": result.status.value if result.status else "unknown",
                     "selected_stocks": result.selected_stocks,
                     "stock_scores": result.stock_scores,
                     "detailed_scores": detailed_scores,

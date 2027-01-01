@@ -609,8 +609,16 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                               historical_data: List[PerformanceMetric]) -> Optional[AnomalyDetectionResult]:
         """检测异常"""
         try:
-            # 提取数据点
-            values = [md.value for md in historical_data]
+            # 提取数据点:非有限最新点=degraded异常,不静默None假健康
+            import math as _m
+            _raw = [md.value for md in historical_data]
+            if not _raw or isinstance(_raw[-1],bool) or not isinstance(_raw[-1],(int,float)) or not _m.isfinite(_raw[-1]):
+                _fin=[float(v) for v in _raw if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)]
+                return AnomalyDetectionResult(component=component,metric_name=metric,
+                    anomaly_score=1.0,severity=AlertSeverity.WARNING,is_anomaly=True,
+                    detection_time=datetime.now(),values=_fin[-10:],
+                    baseline=float(statistics.median(_fin)) if _fin else 0.0,threshold=0.0)
+            values = [float(v) for v in _raw if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)]
             
             # 计算统计指标
             mean_value = statistics.mean(values)
@@ -640,8 +648,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
             is_outlier_iqr = latest_value < lower_bound or latest_value > upper_bound
             
             # 确定异常分数和严重性
-            max_z_score = max(z_scores)
-            anomaly_score = min(max_z_score / self.anomaly_detection_config["z_score_threshold"], 1.0)
+            anomaly_score = min(latest_z_score / self.anomaly_detection_config["z_score_threshold"], 1.0)
             
             severity = AlertSeverity.INFO
             if anomaly_score > 0.7:
@@ -1073,9 +1080,10 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
     
     def stop_monitoring(self) -> bool:
         """停止性能监控;任一未确认返False"""
+        from core.bool_parsing import receipt_ok as _rok
         _chart_ok = self.stop_chart_monitoring()
         _super = super().stop_monitoring()
-        return bool(_chart_ok) and (_super is not False)
+        return _rok(_chart_ok) and _rok(_super, none_ok=True)
     
     def get_performance_trends(self, component: Optional[str] = None, 
                              metric: Optional[str] = None) -> List[PerformanceTrend]:

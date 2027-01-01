@@ -104,7 +104,29 @@ class AssetFallbackLoader:
         """
         method_name = f"_get_{asset_type.value.lower()}_asset_list"
         method = getattr(self, method_name, self._get_default_asset_list)
-        return method(asset_type, market, **filters)
+        df = method(asset_type, market, **filters)
+        # market/filters真过滤(此前静默忽略,错市场列表冒充结果)
+        if df is None:
+            return _empty_assets()
+        _attrs = dict(getattr(df, 'attrs', {}) or {})
+        if market:
+            _alias = {'上海': 'SH', '深圳': 'SZ', '北京': 'BJ', '香港': 'HK',
+                      '港股': 'HK', '美股': 'US', 'H股': 'HK'}
+            _m = _alias.get(str(market).strip(), str(market).strip().upper())
+            if 'market' not in df.columns:
+                _e = _empty_assets('market_column_missing'); _e.attrs.update(_attrs)
+                _e.attrs['degraded'] = True; return _e
+            df = df[df['market'].astype(str).str.strip().str.upper() == _m]
+            if df.empty:
+                _attrs.update(degraded=True, partial=True,
+                              error=f'no_assets_for_market:{_m}')
+        for _k, _v in (filters or {}).items():
+            if _k not in df.columns:
+                _e = _empty_assets(f'unsupported_filter:{_k}'); _e.attrs.update(_attrs)
+                _e.attrs['degraded'] = True; return _e
+            df = df[df[_k].astype(str) == str(_v)]
+        df = df.copy(); df.attrs.update(_attrs)
+        return df
 
     def _get_default_asset_list(self,
                                  asset_type: AssetType,

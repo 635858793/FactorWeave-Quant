@@ -28,14 +28,107 @@ class BettaFishMonitoringIntegration:
         
         logger.info("BettaFishMonitoringIntegration initialized")
     
+    @staticmethod
+    def _validate_config(config) -> Optional[str]:
+        """键白名单+阈值数值域校验,返回错误串或 None。任意 dict 不得返 True。"""
+        import math as _m
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        def _num(v, lo=None, hi=None, lo_exclusive=False):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+                return False
+            if lo is not None and (v <= lo if lo_exclusive else v < lo):
+                return False
+            return hi is None or v <= hi
+        def _int(v, lo, hi):
+            return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+        _top = {'external_alerts', 'thresholds', 'visualization'}
+        if set(config) - _top:
+            return f"未知配置键: {sorted(set(config) - _top)}"
+        _alerts = config.get('external_alerts', {})
+        if not isinstance(_alerts, dict) or set(_alerts) - {'email', 'sms', 'webhook'}:
+            return 'external_alerts 须 dict 且键在 email/sms/webhook 内'
+        _required = {'email': ('smtp_server', 'username', 'password', 'from_email', 'to_emails'),
+                     'sms': ('api_key', 'api_secret', 'from_number', 'to_numbers'),
+                     'webhook': ('webhook_url',)}
+        for _ch, _cfg in _alerts.items():
+            if not isinstance(_cfg, dict):
+                return f'external_alerts.{_ch} 须 dict'
+            if 'enabled' in _cfg and not _ivb(_cfg['enabled']):
+                return f'external_alerts.{_ch}.enabled 须合法 bool 值'
+            if _sb(_cfg.get('enabled', False)):
+                for _k in _required[_ch]:
+                    _v = _cfg.get(_k)
+                    if _k in ('to_emails', 'to_numbers'):
+                        if not isinstance(_v, (list, tuple)) or not _v or not all(
+                                isinstance(x, str) and x.strip() for x in _v):
+                            return f'external_alerts.{_ch}.{_k} 须非空字符串列表'
+                    elif not isinstance(_v, str) or not _v.strip():
+                        return f'external_alerts.{_ch}.{_k} 启用时必填非空字符串'
+            if _ch == 'email' and 'smtp_port' in _cfg and not _int(_cfg['smtp_port'], 1, 65535):
+                return 'external_alerts.email.smtp_port 须 1-65535 整数'
+            if _ch == 'webhook' and 'headers' in _cfg and not isinstance(_cfg['headers'], dict):
+                return 'external_alerts.webhook.headers 须 dict'
+        _th = config.get('thresholds', {})
+        if not isinstance(_th, dict) or set(_th) - {'performance', 'trend_analysis', 'anomaly_detection'}:
+            return 'thresholds 须 dict 且键在 performance/trend_analysis/anomaly_detection 内'
+        _perf = _th.get('performance', {})
+        if not isinstance(_perf, dict):
+            return 'thresholds.performance 须 dict'
+        for _comp, _metrics in _perf.items():
+            if not isinstance(_metrics, dict):
+                return f'thresholds.performance.{_comp} 须 dict'
+            for _metric, _lim in _metrics.items():
+                if not isinstance(_lim, dict) or set(_lim) - {'warning', 'critical'} or not _lim:
+                    return f'thresholds.performance.{_comp}.{_metric} 须 warning/critical dict'
+                for _k, _v in _lim.items():
+                    if not _num(_v, lo=0):
+                        return f'thresholds.performance.{_comp}.{_metric}.{_k} 须有限非负数'
+                if 'warning' in _lim and 'critical' in _lim and _lim['warning'] > _lim['critical']:
+                    return f'thresholds.performance.{_comp}.{_metric} warning 不得大于 critical'
+        _trend_rules = {'window_size': lambda v: _int(v, 1, 8760),
+                        'min_data_points': lambda v: _int(v, 1, 100000),
+                        'confidence_threshold': lambda v: _num(v, 0, 1),
+                        'change_rate_threshold': lambda v: _num(v, lo=0)}
+        _anom_rules = {'window_size': lambda v: _int(v, 1, 8760),
+                       'min_data_points': lambda v: _int(v, 1, 100000),
+                       'z_score_threshold': lambda v: _num(v, lo=0, lo_exclusive=True),
+                       'iqr_multiplier': lambda v: _num(v, lo=0, lo_exclusive=True)}
+        for _sec, _rules in (('trend_analysis', _trend_rules), ('anomaly_detection', _anom_rules)):
+            _cfg = _th.get(_sec, {})
+            if not isinstance(_cfg, dict) or set(_cfg) - set(_rules):
+                return f'thresholds.{_sec} 键须在 {sorted(_rules)} 内'
+            for _k, _v in _cfg.items():
+                if not _rules[_k](_v):
+                    return f'thresholds.{_sec}.{_k} 数值域非法: {_v!r}'
+        _viz = config.get('visualization', {})
+        if not isinstance(_viz, dict) or set(_viz) - {'enabled', 'update_interval', 'chart_size', 'dpi'}:
+            return 'visualization 须 dict 且键在 enabled/update_interval/chart_size/dpi 内'
+        if 'enabled' in _viz and not _ivb(_viz['enabled']):
+            return 'visualization.enabled 须合法 bool 值'
+        if 'update_interval' in _viz and not _num(_viz['update_interval'], lo=0, lo_exclusive=True):
+            return 'visualization.update_interval 须有限正数'
+        if 'dpi' in _viz and not _int(_viz['dpi'], 1, 1200):
+            return 'visualization.dpi 须 1-1200 整数'
+        if 'chart_size' in _viz:
+            _cs = _viz['chart_size']
+            if not isinstance(_cs, (list, tuple)) or len(_cs) != 2 or not all(
+                    _num(x, lo=0, lo_exclusive=True) for x in _cs):
+                return 'visualization.chart_size 须两个有限正数'
+        return None
+
     def configure(self, config: Dict[str, Any]) -> bool:
-        """配置监控服务:已初始化时不假装已应用,须重启。"""
+        """配置监控服务:白名单+域校验,非法返 False 不存;已初始化不假装已应用。"""
         if not isinstance(config,dict):
             raise ValueError('config须dict')
         import copy as _c
         if self.is_initialized:
             self.last_configure_error='already_initialized_requires_restart'
             logger.warning("BettaFish已初始化,新配置未应用(需重启)")
+            return False
+        _err = self._validate_config(config)
+        if _err:
+            self.last_configure_error = _err
+            logger.error(f"BettaFish配置非法拒绝: {_err}")
             return False
         self.integration_config = _c.deepcopy(config)
         self.last_configure_error=None
@@ -71,6 +164,7 @@ class BettaFishMonitoringIntegration:
             logger.info("BettaFish monitoring integration initialized successfully")
             
         except Exception as e:
+            self.is_initialized = False  # 子配置/启动任一失败不置位,不假报已初始化
             logger.error(f"Failed to initialize BettaFish monitoring integration: {e}")
             raise
     
@@ -116,6 +210,7 @@ class BettaFishMonitoringIntegration:
             
         except Exception as e:
             logger.error(f"Failed to configure external alert channels: {e}")
+            raise  # 子配置失败上抛,initialize 不得吞错置 is_initialized
     
     async def _configure_monitoring_thresholds(self):
         """配置监控阈值"""
@@ -146,6 +241,7 @@ class BettaFishMonitoringIntegration:
             
         except Exception as e:
             logger.error(f"Failed to configure monitoring thresholds: {e}")
+            raise  # 子配置失败上抛,initialize 不得吞错置 is_initialized
     
     async def _configure_visualization_options(self):
         """配置可视化选项"""
@@ -161,6 +257,7 @@ class BettaFishMonitoringIntegration:
             
         except Exception as e:
             logger.error(f"Failed to configure visualization options: {e}")
+            raise  # 子配置失败上抛,initialize 不得吞错置 is_initialized
     
     async def _register_event_listeners(self):
         """注册事件监听器"""
@@ -184,6 +281,7 @@ class BettaFishMonitoringIntegration:
             
         except Exception as e:
             logger.error(f"Failed to register event listeners: {e}")
+            raise  # 子配置失败上抛,initialize 不得吞错置 is_initialized
     
     async def _on_service_started(self, event_data):
         """处理服务启动事件"""

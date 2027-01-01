@@ -688,22 +688,30 @@ class AIExplainabilityService(BaseService):
     def get_explanation_history(self, stock_code: str, days: int = 30) -> List[Dict[str, Any]]:
         """获取解释历史"""
         try:
+            import re as _re
+            if not isinstance(stock_code,str) or not _re.fullmatch(r'[A-Za-z0-9._-]{1,32}',stock_code):
+                self.last_history_error='invalid_stock_code'; return []
+            if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=365):
+                self.last_history_error='invalid_days'; return []
             sql = """
-            SELECT * FROM ai_explanations 
-            WHERE selection_result_id LIKE ? 
-            AND created_at >= ?
+            SELECT * FROM ai_explanations
+            WHERE selection_result_id LIKE ? ESCAPE '\'
+            AND created_at >= ? AND created_at <= ?
             ORDER BY created_at DESC
+            LIMIT 501
             """
-            
             cutoff_date = datetime.now() - timedelta(days=days)
-            
+            _bs=chr(92); _esc=stock_code.replace(_bs,_bs*2).replace('%',_bs+'%').replace('_',_bs+'_')
             with self._database_service.get_connection("analytics_duckdb") as conn:
-                rows = conn.execute(sql, (f"{stock_code}_%", cutoff_date))
-                
-            return [dict(row) for row in rows]
-            
+                _rows = conn.execute(sql, ("%"+chr(92)+"_"+_esc, cutoff_date, datetime.now()))
+                rows = _rows.fetchall() if hasattr(_rows,'fetchall') else _rows
+            self.last_history_error=None
+            _out=[dict(row) for row in rows if isinstance(row,dict)]
+            self.last_history_truncated=len(_out)>500
+            return _out[:500]
         except Exception as e:
             logger.error(f"Failed to get explanation history for {stock_code}: {e}")
+            self.last_history_error=str(e)
             return []
 
     def _do_health_check(self) -> Dict[str, Any]:
@@ -714,7 +722,7 @@ class AIExplainabilityService(BaseService):
                 conn.execute("SELECT 1")
             
             return {
-                "status": "healthy",
+                "status": "healthy" if self._event_bus else "degraded",
                 "service": "AIExplainabilityService",
                 "timestamp": datetime.now().isoformat(),
                 "dependencies": {

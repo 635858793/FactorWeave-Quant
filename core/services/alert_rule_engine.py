@@ -336,6 +336,7 @@ class AlertRule:
     last_execution: Optional[datetime] = None
     execution_count: int = 0
     last_reset_hour: int = field(default_factory=lambda: datetime.now().hour)
+    last_reset_date: object = field(default_factory=lambda: datetime.now().date())
     unknown_evaluations: int = 0  # 条件未评估计数,不静默吞告警
 
     def should_execute(self) -> bool:
@@ -366,9 +367,10 @@ class AlertRule:
 
         # 检查每小时执行次数限制
         current_hour = now.hour
-        if current_hour != self.last_reset_hour:
+        if current_hour != self.last_reset_hour or getattr(self,'last_reset_date',None) != now.date():
             self.execution_count = 0
             self.last_reset_hour = current_hour
+            self.last_reset_date = now.date()
 
         if self.execution_count >= self.max_executions_per_hour:
             return False
@@ -606,11 +608,15 @@ class AlertRuleEngine:
                     _old = min(self._metrics_ts, key=lambda k: self._metrics_ts[k]) if self._metrics_ts else None
                     if _old is not None:
                         self._metrics_cache.pop(_old,None); self._metrics_ts.pop(_old,None); self._historical_cache.pop(_old,None)
-            self._metrics_cache.update(__import__('copy').deepcopy(metrics))
-            for _k in metrics: self._metrics_ts[_k] = _now
+            _items=list(metrics.items())[:512]
+            self._metrics_cache.update(__import__('copy').deepcopy(dict(_items)))
+            for _k,_v in _items: self._metrics_ts[_k] = _now
+            while len(self._metrics_cache)>512:
+                _old=min(self._metrics_ts, key=lambda k: self._metrics_ts[k])
+                self._metrics_cache.pop(_old,None); self._metrics_ts.pop(_old,None); self._historical_cache.pop(_old,None)
 
             # 更新历史数据
-            for metric_name, value in metrics.items():
+            for metric_name, value in _items:
                 if metric_name not in self._historical_cache:
                     self._historical_cache[metric_name] = []
 
@@ -693,7 +699,9 @@ class AlertRuleEngine:
         if self._monitoring:
             self.logger.warning("告警规则引擎已在运行")
             return
-
+        import math as _m
+        if isinstance(monitor_interval,bool) or not isinstance(monitor_interval,(int,float)) or not _m.isfinite(monitor_interval) or monitor_interval<=0:
+            raise ValueError('monitor_interval须有限正数')
         self._monitor_interval = monitor_interval
         self._monitoring = True
 
@@ -985,9 +993,11 @@ def get_alert_rule_engine(dedup_service: AlertDeduplicationService = None) -> Al
     """
     global _alert_rule_engine
 
-    if _alert_rule_engine is None:
-        _alert_rule_engine = AlertRuleEngine(dedup_service)
-
+    if _alert_rule_engine is not None:
+        if dedup_service is not None and _alert_rule_engine.dedup_service is not dedup_service:
+            raise RuntimeError('AlertRuleEngine单例已绑其他dedup_service,拒绝静默串绑')
+        return _alert_rule_engine
+    _alert_rule_engine = AlertRuleEngine(dedup_service)
     return _alert_rule_engine
 
 

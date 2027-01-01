@@ -73,6 +73,12 @@ class ParsedAnnouncement:
     mentioned_products: List[str] = field(default_factory=list)
     mentioned_regions: List[str] = field(default_factory=list)
 
+    # iter178: 批量身份/逐项回执,失败不静默错位
+    source_id: Any = None
+    source_symbol: Any = None
+    parse_error: str = None
+    confidence_calibrated: bool = False  # 份额分未校准,不得当概率
+
     # 元数据
     parse_time: datetime = field(default_factory=datetime.now)
     parser_version: str = "1.0"
@@ -184,6 +190,10 @@ class AnnouncementParser:
             ParsedAnnouncement: 解析结果
         """
         try:
+            if not isinstance(title,str) or not isinstance(content,str):
+                raise TypeError('title/content须字符串')
+            if len(content)>200000 or len(title)>10000:
+                raise ValueError('公告文本超上限拒绝正则放大')
             logger.debug(f"开始解析公告: {title[:50]}...")
 
             # 1. 公告分类
@@ -235,11 +245,12 @@ class AnnouncementParser:
             logger.error(f"公告解析失败: {e}")
             # 返回基础解析结果
             return ParsedAnnouncement(
-                original_title=title,
-                original_content=content,
+                original_title=title if isinstance(title,str) else '',
+                original_content=content if isinstance(content,str) else '',
                 category="其他公告",
                 subcategory="",
-                confidence_score=0.0  # 解析失败不编造0.5
+                confidence_score=0.0,  # 解析失败不编造0.5
+                parse_error=f'{type(e).__name__}: {e}'
             )
 
     def _classify_announcement(self, title: str, content: str) -> Tuple[str, str, float]:
@@ -276,7 +287,8 @@ class AnnouncementParser:
 
             # 计算置信度
             total_score = sum(category_scores.values())
-            confidence = max_score / total_score if total_score > 0 else 0.0
+            # iter178: 单关键词份额1.0冒充置信;按证据量封顶,仍未校准
+            confidence = (max_score / total_score if total_score > 0 else 0.0) * min(1.0, max_score/5.0)
 
             # 子分类（简化处理）
             subcategory = self._get_subcategory(best_category, title, content)
@@ -336,12 +348,17 @@ class AnnouncementParser:
                 # 提取业绩相关指标
 
                 # 净利润
-                net_profit_pattern = r'净利润.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
-                matches = re.findall(net_profit_pattern, text)
-                if matches:
-                    _v = self._convert_amount(matches[0])
-                    if _v is not None:
-                        metrics['净利润'] = _v
+                # iter178: 亏损符号不得丢;上年同期不冒充本期
+                _np=None
+                for _m in re.finditer(r'(上年同期|去年同期|上期|本期|报告期)?[^。；;]{0,12}?净利润\s*(亏损|为负|负)?\s*(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元', text):
+                    if _m.group(1) in ('上年同期','去年同期','上期'):
+                        continue
+                    _v=self._convert_amount(_m.group(3))
+                    if _v is None: continue
+                    if _m.group(2): _v=-abs(_v)
+                    _np=_v; break
+                if _np is not None:
+                    metrics['净利润'] = _np
 
                 # 营业收入
                 revenue_pattern = r'营业收入.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
@@ -352,10 +369,10 @@ class AnnouncementParser:
                         metrics['营业收入'] = _v
 
                 # 同比增长率
-                growth_pattern = r'同比.*?增长.*?(\d+\.?\d*)%'
-                matches = re.findall(growth_pattern, text)
-                if matches:
-                    metrics['同比增长率'] = float(matches[0])
+                _gm=re.search(r'同比.*?(增长|上升|下降|减少|下滑).*?(\d+\.?\d*)%', text)
+                if _gm:
+                    _gv=float(_gm.group(2))
+                    metrics['同比增长率'] = -_gv if _gm.group(1) in ('下降','减少','下滑') else _gv
 
             elif category == "重大事项":
                 # 提取投资金额
@@ -379,7 +396,11 @@ class AnnouncementParser:
                 holding_pattern = r'持股比例.*?(\d+\.?\d*)%'
                 matches = re.findall(holding_pattern, text)
                 if matches:
-                    metrics['持股比例'] = float(matches[0])
+                    _hv=float(matches[0])
+                    if 0<=_hv<=100:
+                        metrics['持股比例'] = _hv
+                    else:
+                        metrics['持股比例_越界'] = _hv  # iter178 不原样接受
 
                 # 变动股数
                 shares_pattern = r'(增持|减持).*?(-?[\d,]+\.?\d*(?:万|千|百|十)?)股'
@@ -730,20 +751,27 @@ class AnnouncementParser:
 
             parsed_results = []
 
+            if isinstance(announcements,(str,bytes)) or not isinstance(announcements,(list,tuple)) or len(announcements)>10000:
+                raise ValueError('announcements须列表且<=10000')
             for i, announcement in enumerate(announcements):
                 try:
+                    if not isinstance(announcement,dict):
+                        raise TypeError('公告条目须dict')
                     title = announcement.get('title', '')
                     content = announcement.get('content', '')
-
                     parsed = self.parse_announcement(title, content)
+                    parsed.source_id = announcement.get('id', i)
+                    parsed.source_symbol = announcement.get('symbol')
                     parsed_results.append(parsed)
-
                     if (i + 1) % 10 == 0:
                         logger.info(f"批量解析进度: {i + 1}/{len(announcements)}")
-
                 except Exception as e:
+                    # iter178: 逐项回执占位,下标不与输入错位
                     logger.error(f"解析第{i+1}条公告失败: {e}")
-                    continue
+                    _fail=ParsedAnnouncement(original_title='',original_content='',category='其他公告',subcategory='',confidence_score=0.0,parse_error=f'{type(e).__name__}: {e}')
+                    _fail.source_id=announcement.get('id',i) if isinstance(announcement,dict) else i
+                    _fail.source_symbol=announcement.get('symbol') if isinstance(announcement,dict) else None
+                    parsed_results.append(_fail)
 
             logger.info(f"批量解析完成: 成功{len(parsed_results)}/{len(announcements)}条")
             return parsed_results

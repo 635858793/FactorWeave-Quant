@@ -387,7 +387,14 @@ class DataService(BaseService):
 
     def _start_background_tasks(self) -> None:
         """启动后台任务"""
+        if getattr(self,'_bg_started',False):
+            return
         try:
+            if getattr(self._data_executor,'_shutdown',False):
+                self._data_executor = ThreadPoolExecutor(max_workers=40, thread_name_prefix='DataService-Worker')
+            if getattr(self._cache_executor,'_shutdown',False):
+                self._cache_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix='DataService-Cache')
+            self._bg_started=True
             # 启动缓存清理任务
             self._data_executor.submit(self._cache_cleanup_loop)
 
@@ -400,7 +407,7 @@ class DataService(BaseService):
             logger.info("✓ Background tasks started")
 
         except Exception as e:
-            logger.error(f"Failed to start background tasks: {e}")
+            self._bg_started=False; logger.error(f"Failed to start background tasks: {e}"); raise
 
     def _validate_system_health(self) -> None:
         """验证系统健康状态"""
@@ -417,17 +424,30 @@ class DataService(BaseService):
 
             healthy_components = 0
             for name, component in components.items():
-                if component is not None:
-                    healthy_components += 1
-                    logger.info(f"✓ {name}: Healthy")
+                # 非 None 只证明对象存在,不证明可用;须有真实探针才报 Healthy
+                _probe = getattr(component, 'health_check', None) if component is not None else None
+                if component is not None and callable(_probe):
+                    try:
+                        _ok = _probe()
+                        _ok = self._probe_healthy(_ok)
+                    except Exception:
+                        _ok = False
+                    if _ok:
+                        healthy_components += 1
+                        logger.info(f"✓ {name}: Healthy (probe)")
+                    else:
+                        logger.warning(f"⚠ {name}: probe failed/degraded")
+                elif component is not None:
+                    logger.info(f"◐ {name}: present, health unverified (no probe)")
                 else:
                     logger.warning(f"⚠ {name}: Not available")
 
-            if healthy_components < 4:  # 至少需要4个核心组件
+            _present = sum(1 for c in components.values() if c is not None)
+            if _present < 4:  # 至少需要4个核心组件存在(健康另计,不冒充)
                 self._status = DataServiceStatus.DEGRADED
                 logger.warning(f"System running in degraded mode: {healthy_components}/{len(components)} components healthy")
             else:
-                logger.info(f"✓ System health validation passed: {healthy_components}/{len(components)} components healthy")
+                logger.info(f"System components present: {_present}/{len(components)}, probe-healthy: {healthy_components}")
 
         except Exception as e:
             logger.error(f"System health validation failed: {e}")
@@ -463,6 +483,81 @@ class DataService(BaseService):
                 logger.error(f"Error in performance monitoring loop: {e}")
                 self._shutdown_event.wait(60)
 
+    @staticmethod
+    def _probe_healthy(probe_result) -> bool:
+        """健康探针 strict 判定:"false"/{"is_healthy":"false"}/degraded 不假健康。"""
+        from core.bool_parsing import strict_bool as _sb
+        if isinstance(probe_result, dict):
+            if _sb(probe_result.get('degraded')):
+                return False
+            for _k in ('is_healthy', 'healthy', 'ok', 'success'):
+                if _k in probe_result:
+                    return _sb(probe_result.get(_k))
+            if 'status' in probe_result:
+                return str(probe_result.get('status') or '').strip().lower() in (
+                    'ok', 'success', 'healthy', 'ready', 'running', 'active')
+            return False
+        if _sb(getattr(probe_result, 'degraded', None)):
+            return False
+        for _a in ('is_healthy', 'healthy', 'ok', 'success'):
+            if hasattr(probe_result, _a):
+                return _sb(getattr(probe_result, _a))
+        if hasattr(probe_result, 'status'):
+            _st = getattr(probe_result, 'status')
+            _st = getattr(_st, 'value', _st)
+            return str(_st or '').strip().lower() in (
+                'ok', 'success', 'healthy', 'ready', 'running', 'active')
+        return _sb(probe_result)
+
+    @staticmethod
+    def _identity_matches(data, expected_symbol, *extra_sources) -> bool:
+        """结果身份与请求互核:任一身份来源(symbol/code/stock_code/ts_code,
+        含 DataFrame 身份列/attrs/metadata/结果对象属性)与请求不一致即拒绝。
+        无身份信息时不误杀(由上层其它门把关)。"""
+        from core.symbol_identity import symbols_match, validate_identity_columns
+        expected = str(expected_symbol or '').strip()
+        candidates = []
+        def _collect(src):
+            if src is None:
+                return
+            if isinstance(src, dict):
+                for _k in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    if src.get(_k) not in (None, ''):
+                        candidates.append(src.get(_k))
+            else:
+                for _k in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    _v = getattr(src, _k, None)
+                    if _v not in (None, ''):
+                        candidates.append(_v)
+        for _src in extra_sources:
+            _collect(_src)
+        _collect(getattr(data, 'attrs', None) if data is not None else None)
+        if isinstance(data, dict):
+            _collect(data)
+        elif isinstance(data, (list, tuple)):
+            for _row in data:
+                if isinstance(_row, dict):
+                    _collect(_row)
+        if expected:
+            for _cand in candidates:
+                if not symbols_match(_cand, expected):
+                    return False
+        elif len(candidates) > 1:
+            for _cand in candidates[1:]:
+                if not symbols_match(_cand, candidates[0]):
+                    return False
+        if data is not None and hasattr(data, 'columns'):
+            try:
+                validate_identity_columns(data, expected=expected or None)
+            except Exception:
+                return False
+        return True
+
+    def _is_disposed(self) -> bool:
+        return bool(getattr(self, '_disposed', False)) or (
+            getattr(self, '_shutdown_event', None) is not None
+            and self._shutdown_event.is_set())
+
     def get_data(self, request: DataRequest) -> DataResponse:
         """
         获取数据 - 主要接口方法
@@ -474,18 +569,29 @@ class DataService(BaseService):
             数据响应
         """
         start_time = time.time()
-
+        if self._is_disposed():
+            return DataResponse(request_id=request.request_id,
+                                error='service_disposed',
+                                processing_time=0.0)
         try:
             with self._request_lock:
                 self._metrics.total_requests += 1
                 self._pending_requests[request.request_id] = request
 
             # 检查缓存
-            if self._config["enable_cache"] and request.access_mode in [DataAccessMode.CACHED, DataAccessMode.HYBRID]:
+            if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self._config.get("enable_cache")) and request.access_mode in [DataAccessMode.CACHED, DataAccessMode.HYBRID]:
                 cached_response = self._get_from_cache(request)
                 if cached_response:
                     self._metrics.cache_hits += 1
+                    self._metrics.successful_requests += 1
                     cached_response.processing_time = time.time() - start_time
+                    with self._request_lock:
+                        self._pending_requests.pop(request.request_id, None)
+                        import copy as _cp2
+                        _s=_cp2.copy(cached_response); _s.data=None
+                        self._completed_requests[request.request_id]=_s
+                        while len(self._completed_requests)>1000:
+                            self._completed_requests.pop(next(iter(self._completed_requests)))
                     return cached_response
                 else:
                     self._metrics.cache_misses += 1
@@ -495,11 +601,14 @@ class DataService(BaseService):
 
             # 更新缓存(迭代71: 空/错误/降级结果不入缓存防毒化)
             _d = response.data if response else None
+            from core.bool_parsing import strict_bool as _sb_cache
             _cacheable = (response and response.error is None and _d is not None
                           and not (hasattr(_d, 'empty') and _d.empty)
                           and not (isinstance(_d, (list, dict, tuple, set)) and len(_d) == 0)
-                          and not (response.metadata or {}).get('degraded') and not (response.metadata or {}).get('stale'))
-            if _cacheable and self._config["enable_cache"]:
+                          and not _sb_cache((response.metadata or {}).get('degraded'))
+                          and not _sb_cache((response.metadata or {}).get('stale'))
+                          and self._identity_matches(_d, request.symbol, response.metadata))
+            if _cacheable and _sb_cache(self._config.get("enable_cache")):
                 self._update_cache(request, response)
 
             # 更新统计
@@ -560,6 +669,9 @@ class DataService(BaseService):
             cached_entry = self._unified_cache.get(cache_key, namespace=self._cache_namespace)
             if cached_entry is not None:
                 data, timestamp, quality = cached_entry
+                if not self._identity_matches(data, request.symbol):
+                    logger.warning(f"缓存身份与请求不一致拒绝错票: {request.symbol}")
+                    return None
                 if is_fresh_dt(timestamp, ttl):
                     return DataResponse(
                         request_id=request.request_id,
@@ -594,7 +706,7 @@ class DataService(BaseService):
                     source = self._data_sources[source_name]
 
                     # 使用TET引擎进行查询
-                    if self._tet_engine:
+                    if self._data_pipeline is not None:
                         # StandardQuery无frequency/parameters字段(恒TypeError被吞全源失败);
                         # 真传provider路由到该源,关TET内fallback防重复执行与健康误标
                         query = StandardQuery(
@@ -609,21 +721,31 @@ class DataService(BaseService):
                             fallback_enabled=False
                         )
 
-                        result = self._tet_engine.execute_query(query)
+                        # TETRouterEngine 只做插件选择、无 execute_query;
+                        # 真查询走 TETDataPipeline.process(此前恒 AttributeError
+                        # 被吞并误标每个数据源不健康)
+                        if self._data_pipeline is None:
+                            raise RuntimeError('TETDataPipeline unavailable')
+                        result = self._data_pipeline.process(query)
                         # 迭代71: 必须查success/error_message/空帧/attrs标记,
                         # 失败空结果不得包装成功入缓存毒化
                         _err = getattr(result, 'error_message', None) if result else 'no result'
                         _attrs = getattr(getattr(result, 'data', None), 'attrs', {}) or {}
                         _empty = result is None or result.data is None or (
                             hasattr(result.data, 'empty') and result.data.empty)
-                        if result and getattr(result, 'success', False) and not _err \
-                                and not _attrs.get('error') and not _empty:
+                        from core.bool_parsing import receipt_ok as _receipt_ok, strict_bool as _sb_res
+                        _identity_ok = bool(result) and not _empty and self._identity_matches(
+                            result.data, request.symbol,
+                            getattr(result, 'metadata', None), result,
+                            getattr(result, 'query', None))
+                        if result and _receipt_ok(result) and not _err \
+                                and not _attrs.get('error') and not _empty and _identity_ok:
                             quality = self._assess_data_quality(result.data, request)
                             _meta = dict(result.metadata or {})
-                            if _attrs.get('partial') or _attrs.get('degraded'):
+                            if _sb_res(_attrs.get('partial')) or _sb_res(_attrs.get('degraded')):
                                 _meta['degraded'] = True
-                                _meta['partial'] = bool(_attrs.get('partial'))
-                            if _attrs.get('stale'):
+                                _meta['partial'] = _sb_res(_attrs.get('partial'))
+                            if _sb_res(_attrs.get('stale')):
                                 _meta['stale'] = True
                                 _meta['as_of'] = _attrs.get('as_of')
                             return DataResponse(
@@ -699,6 +821,12 @@ class DataService(BaseService):
 
     def _update_cache(self, request: DataRequest, response: DataResponse) -> None:
         """更新缓存 - 使用统一缓存服务"""
+        if self._is_disposed():
+            return
+        if response is None or not self._identity_matches(
+                response.data, request.symbol, response.metadata):
+            logger.warning(f"结果身份与请求不一致拒绝入缓存错票: {request.symbol}")
+            return
         try:
             cache_key = self._generate_cache_key(request)
             cache_entry = (response.data, response.timestamp, response.quality)
@@ -707,7 +835,7 @@ class DataService(BaseService):
             if self._unified_cache is None:
                 return
 
-            if not self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace):
+            if not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace)):
                 logger.error(f"缓存写入失败,不登记: {cache_key}")
                 return
             self._cache_metadata[cache_key] = {'meta': __import__('copy').deepcopy(response.metadata or {}), 'ts': datetime.now()}
@@ -728,8 +856,13 @@ class DataService(BaseService):
 
         if request.parameters:
             import hashlib as _hl, json as _json
-            key_parts.append(_hl.sha256(_json.dumps(request.parameters, sort_keys=True, default=str).encode()).hexdigest())
-        return "|".join(key_parts)
+            def _typed(v):
+                if isinstance(v,dict):
+                    return {f"{type(k).__name__}:{k}":_typed(x) for k,x in v.items()}
+                if isinstance(v,(list,tuple)): return [_typed(x) for x in v]
+                return [type(v).__name__, v if isinstance(v,(str,int,float,bool)) or v is None else str(v)]
+            key_parts.append(_hl.sha256(_json.dumps(_typed(request.parameters), sort_keys=True).encode()).hexdigest())
+        return "|".join(f"{len(str(x))}:{x}" for x in key_parts)
 
     def _cleanup_expired_cache(self) -> None:
         """清理过期缓存 - 统一缓存服务自动管理TTL，此方法保留用于清理元数据"""
@@ -757,7 +890,7 @@ class DataService(BaseService):
                 try:
                     if hasattr(source, 'health_check'):
                         health_result = source.health_check()
-                        is_healthy = health_result.is_healthy if hasattr(health_result, 'is_healthy') else False
+                        is_healthy = self._probe_healthy(health_result)
                     else:
                         is_healthy = False  # 无探针=未验证,不假设健康
 
@@ -866,6 +999,7 @@ class DataService(BaseService):
         try:
             logger.info("Disposing DataService resources...")
 
+            self._bg_started=False
             _errors=[]
             for _name,_ex in (('data',self._data_executor),('cache',self._cache_executor)):
                 if _ex:

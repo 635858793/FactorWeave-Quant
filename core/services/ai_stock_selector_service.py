@@ -172,6 +172,7 @@ class AIStockSelector:
                 logger.info("机器学习模型训练完成")
                 
             elif self.model_type == 'dl':
+                from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
                 # 定义回调函数
                 early_stopping = EarlyStopping(
                     monitor='val_loss',
@@ -245,16 +246,38 @@ class AIStockSelector:
         :param criteria: 选股条件（如行业、市值、因子阈值等）
         :return: 推荐股票代码列表
         """
+        if not isinstance(criteria, dict):
+            raise ValueError('criteria须dict')
         df = self._kdata_preprocess(stock_data, context="AI选股")
         if df is None or df.empty:
             self.last_selection_error = 'empty_input'
             return []
         self.last_selection_error = None
+        # 身份门:code列必填、逐行非空字符串、不得重复(坏身份原样返回=串号/500)
+        if 'code' not in df.columns:
+            self.last_selection_error = 'code_column_missing'
+            raise ValueError('选股数据缺code列拒绝假空选股')
+        _codes = df['code'].tolist()
+        if any(not isinstance(c, str) or not c.strip() for c in _codes):
+            self.last_selection_error = 'code_invalid'
+            raise ValueError('code须逐行非空字符串')
+        if len(set(_codes)) != len(_codes):
+            self.last_selection_error = 'code_duplicated'
+            raise ValueError('code重复拒绝选股')
+        for _ck, _cv in criteria.items():
+            if _ck != 'industry' and (isinstance(_cv, bool)
+                    or not isinstance(_cv, (int, float))
+                    or _cv != _cv or abs(_cv) == float('inf')):
+                raise ValueError(f'criteria.{_ck}须有限数值')
         _known={'industry','市值_min','市值_max','pe_min','pe_max','pb_min','pb_max','roe_min','roe_max','threshold'}
         _unknown=set(criteria or {})-_known
         if _unknown:
             self.last_selection_error=f'unknown_criteria:{sorted(_unknown)}'
             raise ValueError(f"未知选股条件不得静默忽略: {sorted(_unknown)}")
+        if 'threshold' in criteria and not (self.model is not None and self.is_trained):
+            # threshold仅训练模型路径生效,未训练时静默忽略=假过滤
+            self.last_selection_error = 'threshold_requires_trained_model'
+            raise ValueError('threshold条件在未训练模型下不生效,拒绝静默忽略')
         if self.model_type in ('ml','dl') and (self.model is None or not self.is_trained):
             self.degraded=True
             self.degraded_reason=self.degraded_reason or 'model_untrained_factor_fallback'

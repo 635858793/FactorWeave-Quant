@@ -462,6 +462,7 @@ class AIPredictionService(BaseService):
         Returns:
             预测结果字典
         """
+        if getattr(self,'_disposed',False): return None
         try:
             if prediction_type == PredictionType.EXECUTION_TIME:
                 return self.predict_execution_time(data)
@@ -1007,9 +1008,12 @@ class AIPredictionService(BaseService):
         import time, math as _math
         cache_ttl = self.cache_config.get('cache_ttl', 300)
         max_cache_size = self.cache_config.get('max_cache_size', 1000)
-        if isinstance(cache_ttl, bool) or not isinstance(cache_ttl, (int, float)) or not _math.isfinite(cache_ttl) or cache_ttl <= 0:
+        # 配置上限:ttl<=24h、条数<=10000,域外回退默认并披露(不无界放大)
+        if isinstance(cache_ttl, bool) or not isinstance(cache_ttl, (int, float)) or not _math.isfinite(cache_ttl) or not (0 < cache_ttl <= 86_400):
+            logger.warning(f"cache_ttl域外回退300: {cache_ttl!r}")
             cache_ttl = 300
-        if isinstance(max_cache_size, bool) or not isinstance(max_cache_size, int) or max_cache_size <= 0:
+        if isinstance(max_cache_size, bool) or not isinstance(max_cache_size, int) or not (0 < max_cache_size <= 10_000):
+            logger.warning(f"max_cache_size域外回退1000: {max_cache_size!r}")
             max_cache_size = 1000
         current_time = time.time()
 
@@ -1344,10 +1348,11 @@ class AIPredictionService(BaseService):
 
             self._cache_misses += 1
             prediction = self._generate_pattern_prediction(kdata, patterns)
-            if _cache_on and '_hashfailed' not in cache_key and not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
+            if _cache_on and '_hashfailed' not in cache_key and not (isinstance(prediction, dict) and (__import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(prediction.get('degraded')) or __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(prediction.get('insufficient_data')))):
                 import copy as _copy
                 self._predictions_cache[cache_key] = _copy.deepcopy(prediction)
                 self._cache_timestamps[cache_key] = time.time()
+                self._check_cache_expiry_and_limit()  # 写入后立即执行上限淘汰
             return prediction
 
         except Exception as e:
@@ -1577,6 +1582,8 @@ class AIPredictionService(BaseService):
             logger.warning("没有有效的形态数据，使用无形态预测")
             return self._predict_without_patterns(kdata)
 
+        buy_signals = [p for p in valid_patterns if p.get('signal_type') == 'bullish']
+        sell_signals = [p for p in valid_patterns if p.get('signal_type') == 'bearish']
         incremental_model = self._models.get(PredictionType.PATTERN)
         if self._is_incremental_model(incremental_model):
             metadata = self._model_metadata.get(PredictionType.PATTERN, {})
@@ -2203,6 +2210,8 @@ class AIPredictionService(BaseService):
             predictions = model.predict(feature_array)
 
             if model.is_classifier:
+                if isinstance(predictions[0], bool) or str(type(predictions[0]).__name__) == 'bool_':
+                    return self._unknown_prediction('incremental_bool_class', 'error')
                 predicted_class = int(predictions[0])
                 proba = model.predict_proba(feature_array)
                 confidence = float(np.max(proba)) if proba is not None and np.isfinite(np.asarray(proba, dtype=float)).all() else None  # 无概率/非有限不编造
@@ -2292,7 +2301,14 @@ class AIPredictionService(BaseService):
             2: '上涨'
         }
 
-        if predicted_class not in (0, 1, 2) or confidence is None or not np.isfinite(float(confidence)):
+        # 域校验:predicted_class 严格整数 0..2(bool/截断拒绝),
+        # confidence 有限非 bool 且在 [0,1](域外不钳制冒充)
+        if isinstance(predicted_class, bool) or not isinstance(predicted_class, (int, np.integer)) \
+                or int(predicted_class) not in (0, 1, 2):
+            return self._unknown_prediction('ai_model', 'error')
+        predicted_class = int(predicted_class)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float, np.integer, np.floating)) \
+                or not np.isfinite(float(confidence)) or not (0.0 <= float(confidence) <= 1.0):
             return self._unknown_prediction('ai_model', 'error')
         class_list = class_names.get(prediction_type, ['下跌', '震荡', '上涨'])
         predicted_label = class_list[predicted_class]
@@ -2763,12 +2779,68 @@ class AIPredictionService(BaseService):
             return not (isinstance(v,float) and not _m.isfinite(v))
         if not _finite(new_config):
             raise ValueError('配置含非有限数值')
-        for _k,_v in new_config.items():
-            _cur=self.model_config.get(_k)
-            if isinstance(_cur,bool) and not isinstance(_v,bool):
-                raise ValueError(f'配置 {_k} 须bool')
-            if isinstance(_cur,(int,float)) and not isinstance(_cur,bool) and (isinstance(_v,bool) or not isinstance(_v,(int,float))):
-                raise ValueError(f'配置 {_k} 须数值')
+        # 数值域表:阈值类 0-1,计数/窗口/周期类正数有界,-999/12345 类越界整批拒绝
+        _domains = {
+            'confidence_threshold': (0.0, 1.0), 'default_confidence_threshold': (0.0, 1.0),
+            'performance_threshold': (0.0, 1.0),
+            'prediction_horizon': (1, 60), 'max_prediction_horizon': (1, 60),
+            'feature_window': (1, 500), 'cache_size': (1, 10000),
+            'max_cache_size': (1, 10000), 'model_update_interval': (1, 720),
+            'min_data_points': (1, 100000), 'max_data_rows': (1, 10000000),
+            'cache_ttl': (1, 86400),
+        }
+        def _validate(_k, _cur, _v):
+            if isinstance(_cur, bool):
+                if not isinstance(_v, bool):
+                    raise ValueError(f'配置 {_k} 须bool')
+                return
+            if isinstance(_cur, dict):
+                # 嵌套 dict 不得被 "false"/标量整体替换
+                if not isinstance(_v, dict):
+                    raise ValueError(f'配置 {_k} 须dict,拒绝标量替换')
+                _unknown_nested = set(_v) - set(_cur)
+                if _unknown_nested:
+                    raise ValueError(f'配置 {_k} 未知嵌套键: {sorted(_unknown_nested)}')
+                for _nk, _nv in _v.items():
+                    _validate(f'{_k}.{_nk}', _cur[_nk], _nv)
+                return
+            if isinstance(_cur, (list, tuple)):
+                if not isinstance(_v, (list, tuple)):
+                    raise ValueError(f'配置 {_k} 须列表')
+                return
+            if isinstance(_cur, str):
+                if not isinstance(_v, str) or not _v.strip():
+                    raise ValueError(f'配置 {_k} 须非空字符串')
+                if _k == 'model_type' and _v not in (
+                        AIModelType.DEEP_LEARNING, AIModelType.ENSEMBLE,
+                        AIModelType.STATISTICAL, AIModelType.RULE_BASED,
+                        AIModelType.TRANSFORMER, AIModelType.LSTM, AIModelType.CNN):
+                    raise ValueError(f'配置 model_type 非法: {_v!r}')
+                return
+            if isinstance(_cur, (int, float)):
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(_v):
+                    raise ValueError(f'配置 {_k} 须有限数值')
+                if isinstance(_cur, int) and not isinstance(_v, int):
+                    raise ValueError(f'配置 {_k} 须整数')
+                _leaf = _k.rsplit('.', 1)[-1]
+                if _leaf in _domains:
+                    _lo, _hi = _domains[_leaf]
+                    if not (_lo <= _v <= _hi):
+                        raise ValueError(f'配置 {_k} 越界[{_lo},{_hi}]: {_v!r}')
+                elif 'threshold' in _leaf or _leaf.endswith(('_rate', '_ratio')):
+                    if not (0.0 <= _v <= 1.0):
+                        raise ValueError(f'配置 {_k} 阈值须在[0,1]: {_v!r}')
+                elif _cur >= 0 and _v < 0:
+                    raise ValueError(f'配置 {_k} 不得为负: {_v!r}')
+                elif abs(_v) > max(100000, abs(_cur) * 100):
+                    raise ValueError(f'配置 {_k} 量级异常: {_v!r}')
+                return
+            # 当前值类型未知:新值类型须一致,不裸替换
+            if type(_v) is not type(_cur):
+                raise ValueError(f'配置 {_k} 类型须与现值一致')
+        for _k, _v in new_config.items():
+            _validate(_k, self.model_config.get(_k), _v)
         self.model_config.update(_c.deepcopy(new_config))
         logger.info(f"配置已更新: {new_config}")
         return True
@@ -2883,9 +2955,9 @@ class AIPredictionService(BaseService):
         return validation_result
 
     def dispose(self):
-        """清理资源"""
-        self.clear_cache()
-        self._models.clear()
+        self.clear_cache(); self._models.clear()
+        try: super().dispose()
+        except Exception: self._disposed=True; self._initialized=False
         logger.info("AI预测服务已清理")
 
     def _predict_with_patterns_deep_learning(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
@@ -3256,7 +3328,7 @@ class AIPredictionService(BaseService):
         features.append(float(thread_count))
 
         # GPU使用特征
-        use_gpu = task_config.get('use_gpu', False)
+        use_gpu = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config.get('use_gpu', False))
         features.append(1.0 if use_gpu else 0.0)
 
         # 数据复杂度特征
@@ -3284,7 +3356,7 @@ class AIPredictionService(BaseService):
             record_count = task_config.get('record_count', 100)
             batch_size = task_config.get('batch_size', 1000)
             thread_count = max(task_config.get('thread_count', 1), 1)
-            use_gpu = task_config.get('use_gpu', False)
+            use_gpu = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task_config.get('use_gpu', False))
 
             # 基础时间计算（每1000条记录约1秒）
             base_time = record_count / 1000.0
@@ -3472,8 +3544,15 @@ class AIPredictionService(BaseService):
         try:
             if not self._validate_kdata(kdata):
                 raise ValueError('无效的K线数据')
+            _close = pd.to_numeric(kdata['close'], errors='coerce') if 'close' in kdata.columns else None
+            if _close is None or _close.map(lambda x: isinstance(x,bool)).any() or not np.isfinite(_close).all() or (_close <= 0).any():
+                return {'status': 'error', 'message': 'close含NaN/Inf/非正,风险未评估',
+                        'risk_level': 'unknown', 'risk_score': None, 'assessed': False, 'forecast_days': 0}
             # 计算收益率
-            returns = kdata['close'].pct_change().dropna()
+            returns = _close.pct_change().dropna()
+            if len(returns) < 19 or not np.isfinite(returns).all():
+                return {'status': 'error', 'message': '有效收益样本不足,风险未评估',
+                        'risk_level': 'unknown', 'risk_score': None, 'assessed': False, 'forecast_days': 0}
 
             # Z-score异常检测
             z_scores = np.abs((returns - returns.mean()) / returns.std())
@@ -4287,8 +4366,15 @@ class AIPredictionService(BaseService):
                     'forecast_days': 0
                 }
 
+            _close = pd.to_numeric(kdata['close'], errors='coerce') if 'close' in kdata.columns else None
+            if _close is None or _close.map(lambda x: isinstance(x,bool)).any() or not np.isfinite(_close).all() or (_close <= 0).any():
+                return {'status': 'error', 'message': 'close含NaN/Inf/非正,风险未评估',
+                        'risk_level': 'unknown', 'risk_score': None, 'assessed': False, 'forecast_days': 0}
             # 计算收益率
-            returns = kdata['close'].pct_change().dropna()
+            returns = _close.pct_change().dropna()
+            if len(returns) < 19 or not np.isfinite(returns).all():
+                return {'status': 'error', 'message': '有效收益样本不足,风险未评估',
+                        'risk_level': 'unknown', 'risk_score': None, 'assessed': False, 'forecast_days': 0}
 
             # 计算波动率（20日滚动）
             volatility = returns.rolling(window=20).std()

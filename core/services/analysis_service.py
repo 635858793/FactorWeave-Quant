@@ -341,9 +341,15 @@ class AnalysisService(BaseService):
     def register_indicator(self, config: IndicatorConfig) -> bool:
         """注册指标"""
         try:
+            from core.bool_parsing import strict_bool as _sb
+            config.enabled = _sb(config.enabled, default=False)
             with self._indicator_lock:
+                _old = self._indicators.get(config.indicator_id)
+                if _old is None:
+                    self._analysis_metrics.total_indicators += 1
+                elif _sb(_old.enabled, default=False):
+                    self._analysis_metrics.active_indicators -= 1
                 self._indicators[config.indicator_id] = config
-                self._analysis_metrics.total_indicators += 1
                 if config.enabled:
                     self._analysis_metrics.active_indicators += 1
 
@@ -772,6 +778,10 @@ class AnalysisService(BaseService):
     def get_indicator_values(self, indicator_id: str, symbol: str,
                              timeframe: TimeFrame = TimeFrame.DAILY) -> List[IndicatorValue]:
         """获取指标值"""
+        from core.bool_parsing import strict_bool as _sb
+        _cfg = self._indicators.get(indicator_id)
+        if _cfg is not None and not _sb(_cfg.enabled, default=False):
+            return []  # 禁用指标不交付陈旧值
         with self._indicator_lock:
             indicator_data = self._indicator_values.get(indicator_id, {})
             values = []
@@ -923,6 +933,54 @@ class AnalysisService(BaseService):
             # 统一为小写列名
             df.columns = [str(c).lower() for c in df.columns]
             date_col = date_col.lower() if date_col else None
+
+            # 身份/坏行整批门:行内身份列存在则全行核对,错票不贴
+            # 请求标签;OHLC有限为正且关系成立、量额非负、日期
+            # 不未来/不重复/严格递增,任一坏行整批拒绝不冒充完整
+            # 全身份列(含 ts_code)逐行互核且与请求标的一致才贴标签:
+            # 任一行未知/冲突/错票整批拒绝,不只取首身份列
+            _id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code')
+                        if c in df.columns]
+            if _id_cols:
+                from core.symbol_identity import identity_conflict as _ic, symbols_match as _sm
+                for _i in range(len(df)):
+                    _vals = [df[c].iloc[_i] for c in _id_cols]
+                    if any(v is None or str(v).strip() in ('', 'nan', 'None', 'NaN', '<NA>')
+                           for v in _vals) or _ic(_vals) \
+                            or not all(_sm(v, symbol) for v in _vals):
+                        logger.warning(f"分析{symbol}行内身份不一致整批拒绝: {_vals!r}")
+                        return []
+            if date_col is None or date_col not in df.columns:
+                return []
+            _times = pd.to_datetime(df[date_col], errors='coerce')
+            if (_times.isna().any() or _times.duplicated().any()
+                    or not _times.is_monotonic_increasing
+                    or (_times > pd.Timestamp.now()
+                        + pd.Timedelta(days=1)).any()):
+                logger.warning(f"分析{symbol}日期坏行/未来/重复/乱序整批拒绝")
+                return []
+            _ohlc = {}
+            for _c in ('open', 'high', 'low', 'close'):
+                if _c not in df.columns:
+                    return []
+                _v = pd.to_numeric(df[_c], errors='coerce')
+                if not (_v.notna() & np.isfinite(_v) & (_v > 0)).all():
+                    logger.warning(f"分析{symbol} OHLC坏行整批拒绝")
+                    return []
+                _ohlc[_c] = _v
+            if not ((_ohlc['high'] >= _ohlc['low'])
+                    & (_ohlc['high'] >= _ohlc['open'])
+                    & (_ohlc['high'] >= _ohlc['close'])
+                    & (_ohlc['low'] <= _ohlc['open'])
+                    & (_ohlc['low'] <= _ohlc['close'])).all():
+                logger.warning(f"分析{symbol} OHLC关系坏行整批拒绝")
+                return []
+            for _c in ('volume', 'amount'):
+                if _c in df.columns:
+                    _v = pd.to_numeric(df[_c], errors='coerce')
+                    if not (_v.notna() & np.isfinite(_v) & (_v >= 0)).all():
+                        logger.warning(f"分析{symbol}量额坏行整批拒绝")
+                        return []
 
             for _, row in df.iterrows():
                 try:

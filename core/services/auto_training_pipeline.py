@@ -492,15 +492,16 @@ class AutoTrainingPipeline:
         for _k in ('test_accuracy', 'test_f1', 'majority_baseline_accuracy',
                    'test_balanced_accuracy'):
             _v = evaluation_result.get(_k)
-            if _v is not None and (not isinstance(_v, (int, float))
+            if _v is not None and (isinstance(_v, bool)
+                                   or not isinstance(_v, (int, float))
                                    or not _math.isfinite(_v)
                                    or not (0.0 <= _v <= 1.0)):
                 return False
         _n = evaluation_result.get('test_sample_count')
-        if not isinstance(_n, int) or _n < int(getattr(config, 'min_test_samples', 30)):
+        if isinstance(_n, bool) or not isinstance(_n, int) or _n < int(getattr(config, 'min_test_samples', 30)):
             return False
-        # 截面代码序切分指标不是时间外样本,不得冒充OOS放行部署
-        if evaluation_result.get('test_basis') != 'temporal_oos' and not getattr(config, 'allow_cross_sectional_deploy', False):
+        from core.bool_parsing import strict_bool as _sb
+        if evaluation_result.get('test_basis') != 'temporal_oos' and not _sb(getattr(config, 'allow_cross_sectional_deploy', False)):
             return False
         # 检查准确率
         if 'test_accuracy' in evaluation_result:
@@ -537,7 +538,8 @@ class AutoTrainingPipeline:
         pickle 文件被篡改后加载即任意代码执行; 默认拒绝部署并抛错,
         调用方 result.deployed 保持 False, 不假报部署成功。
         """
-        if not getattr(config, 'allow_unsafe_pickle_deploy', False):
+        from core.bool_parsing import strict_bool as _sb
+        if not _sb(getattr(config, 'allow_unsafe_pickle_deploy', False)):
             raise RuntimeError(
                 "模型部署已拒绝: pickle 序列化不安全, 须显式 "
                 "allow_unsafe_pickle_deploy=True 并确保目录可信")

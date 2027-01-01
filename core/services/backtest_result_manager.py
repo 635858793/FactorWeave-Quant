@@ -33,7 +33,51 @@ class BacktestResult:
     trades: List[Dict[str, Any]]  # 交易记录
     duration: float  # 回测耗时（秒）
     is_professional: bool = False  # 是否为专业回测
-    
+
+    def __post_init__(self):
+        # 直构校验:空code/未来时间/NaN results/任意trades/is_professional="false"
+        import math as _m, time as _t
+        if not isinstance(self.stock_code, str) or not self.stock_code.strip():
+            raise ValueError(f'stock_code须非空字符串: {self.stock_code!r}')
+        self.stock_code = self.stock_code.strip()
+        if not isinstance(self.stock_name, str):
+            raise ValueError('stock_name须字符串')
+        if not isinstance(self.strategy_name, str) or not self.strategy_name.strip():
+            raise ValueError(f'strategy_name须非空字符串: {self.strategy_name!r}')
+        for _f in ('backtest_time', 'duration'):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(_v) or _v < 0:
+                raise ValueError(f'{_f}须有限非负: {_v!r}')
+            setattr(self, _f, float(_v))
+        if self.backtest_time <= 0 or self.backtest_time > _t.time() + 300:
+            raise ValueError(f'backtest_time未来/非法: {self.backtest_time!r}')
+        if not isinstance(self.backtest_results, dict):
+            raise ValueError('backtest_results须dict')
+        if not isinstance(self.trades, list) or not all(
+                isinstance(t, dict) for t in self.trades):
+            raise ValueError('trades须list[dict]')
+        if len(self.trades) > 100000:
+            raise ValueError('trades超100000上限')
+        def _chk(v, depth=0):
+            if depth > 20:
+                raise ValueError('backtest_results嵌套过深')
+            if isinstance(v, float) and not _m.isfinite(v):
+                raise ValueError('backtest_results/trades含NaN/Inf拒绝')
+            if isinstance(v, dict):
+                for _k, _x in v.items():
+                    if not isinstance(_k, str):
+                        raise ValueError('backtest_results键须字符串')
+                    _chk(_x, depth + 1)
+            elif isinstance(v, (list, tuple)):
+                for _x in v:
+                    _chk(_x, depth + 1)
+        _chk(self.backtest_results); _chk(self.trades)
+        from core.bool_parsing import is_valid_bool_value as _ibv, strict_bool as _sb12
+        if not _ibv(self.is_professional):
+            raise ValueError(f'is_professional非法: {self.is_professional!r}')
+        self.is_professional = _sb12(self.is_professional)
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         return asdict(self)
@@ -82,6 +126,10 @@ class BacktestResultManager:
         self._cache_service = cache_service
         
         self._results: Dict[str, List[BacktestResult]] = {}
+        self._max_stock_keys = 1000  # distinct stock key上限,超限淘汰最旧
+        self.degraded = False
+        self.last_query_error = None
+        self.last_evicted_stock = None
         self._lock = RLock()  # add/delete 持锁调用 _save_to_json 再入锁, Lock 必死锁
         
         self._duckdb_available = False
@@ -278,8 +326,14 @@ class BacktestResultManager:
         result = __import__('copy').deepcopy(result)
         with self._lock:
             if result.stock_code not in self._results:
+                if len(self._results) >= self._max_stock_keys:
+                    _oldest = min(self._results, key=lambda c: max(
+                        (r.backtest_time for r in self._results[c]), default=0))
+                    del self._results[_oldest]
+                    self.last_evicted_stock = _oldest
+                    logger.warning(f"回测结果stock key超{self._max_stock_keys}上限淘汰最旧: {_oldest}")
                 self._results[result.stock_code] = []
-            
+
             self._results[result.stock_code].append(result)
             self._results[result.stock_code].sort(key=lambda r: r.backtest_time)
             if len(self._results[result.stock_code]) > 10:
@@ -328,8 +382,8 @@ class BacktestResultManager:
                 result.stock_name,
                 result.strategy_name,
                 datetime.datetime.fromtimestamp(result.backtest_time),
-                json.dumps(result.backtest_results, default=str),
-                json.dumps(result.trades, default=str),
+                json.dumps(result.backtest_results, default=str, allow_nan=False),
+                json.dumps(result.trades, default=str, allow_nan=False),
                 result.duration,
                 result.is_professional
             ]
@@ -338,6 +392,7 @@ class BacktestResultManager:
             return True
         except Exception as e:
             logger.warning(f"保存到 DuckDB 失败，回退到 JSON: {e}")
+            self.degraded = True; self.last_query_error = f'db_save_fallback_json:{e}'
             return self._save_to_json(result.stock_code)
     
     def _safe_persistence_path(self, stock_code: str):
@@ -365,7 +420,7 @@ class BacktestResultManager:
                     results_dict = [result.to_dict() for result in results]
                 
                 with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(results_dict, f, ensure_ascii=False, indent=2, default=str)
+                    json.dump(results_dict, f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
             
             logger.debug(f"保存回测结果到文件: {file_path}")
             return True
@@ -407,11 +462,13 @@ class BacktestResultManager:
         """
         if getattr(self, '_disposed', False):
             return False
+        if stock_code is not None and (not isinstance(stock_code,str) or not stock_code.strip()):
+            raise ValueError('stock_code须非空字符串或None(全清)')
         ok = True
         with self._lock:
             import copy as _copy
             _snap = _copy.deepcopy(self._results)
-            if stock_code:
+            if stock_code is not None:
                 ok = self._delete_from_db(stock_code) and ok
                 ok = self._delete_persistence_file(stock_code) and ok
                 if ok:
@@ -438,6 +495,25 @@ class BacktestResultManager:
             logger.warning(f"从 DuckDB 删除失败: {e}")
             return False
     
+    def _delete_one_from_db(self, result) -> bool:
+        """只删一条匹配行;无匹配行视为已不在DB(不删其他历史)。"""
+        if not self._duckdb_available:
+            return True
+        try:
+            import datetime
+            self._execute_sql(
+                f"DELETE FROM {self._TABLE_NAME} WHERE rowid IN ("
+                f"SELECT rowid FROM {self._TABLE_NAME} "
+                f"WHERE stock_code = ? AND strategy_name = ? AND backtest_time = ? "
+                f"ORDER BY rowid LIMIT 1)",
+                [result.stock_code, result.strategy_name,
+                 datetime.datetime.fromtimestamp(result.backtest_time)])
+            return True
+        except Exception as e:
+            logger.warning(f"从 DuckDB 删除单条失败: {e}")
+            self.degraded = True; self.last_query_error = str(e)
+            return False
+
     def _delete_all_from_db(self) -> bool:
         """从 DuckDB 清空结果; 失败返回 False 不吞"""
         if not self._duckdb_available:
@@ -460,18 +536,17 @@ class BacktestResultManager:
         Returns:
             是否删除成功
         """
+        if getattr(self,'_disposed',False): return False
+        if isinstance(result_index,bool) or not isinstance(result_index,int): return False
         with self._lock:
             if stock_code in self._results and 0 <= result_index < len(self._results[stock_code]):
                 _removed = self._results[stock_code][result_index]
                 del self._results[stock_code][result_index]
-                # 同步 DB: 旧只写 JSON, 重启从 DB 加载已删结果复活
+                # 同步 DB:只删目标行(rowid子查询LIMIT1,按code+strategy+time
+                # 身份定位),不得删该股全部历史再回写内存9条丢DB-only历史
                 ok = True
                 if self._duckdb_available:
-                    remaining=list(self._results[stock_code])
-                    ok = self._delete_from_db(stock_code) and ok
-                    if ok:  # 删失败再回写=重复/复活,禁止
-                        for r in remaining:
-                            ok = self._save_to_db(r) and ok
+                    ok = self._delete_one_from_db(_removed) and ok
                 ok = self._save_to_json(stock_code) and ok
                 if not ok:
                     self._results[stock_code].insert(result_index, _removed)
@@ -505,6 +580,10 @@ class BacktestResultManager:
 
     @classmethod
     def _matches(cls,result,min_return,max_return,min_success_rate,max_success_rate):
+        import math as _m
+        for _b in (min_return,max_return,min_success_rate,max_success_rate):
+            if _b is not None and (isinstance(_b,bool) or not isinstance(_b,(int,float)) or not _m.isfinite(float(_b))):
+                return False  # NaN过滤界不等于无过滤
         # DB/内存同一口径; 缺指标时有过滤条件即不匹配(旧内存缺省0/DB忽略过滤)
         if min_return is not None or max_return is not None:
             v=cls._metric(result,['avg_return','total_return'],[('risk_metrics',['总收益率','total_return']),('performance',['total_return','avg_return'])])
@@ -549,6 +628,10 @@ class BacktestResultManager:
             page_size = 10
         if page_size > 1000:
             page_size = 1000
+        import math as _mf
+        for _n,_v in (('start_time',start_time),('end_time',end_time),('min_return',min_return),('max_return',max_return),('min_success_rate',min_success_rate),('max_success_rate',max_success_rate)):
+            if _v is not None and (isinstance(_v,(bool,str)) or not isinstance(_v,(int,float)) or not _mf.isfinite(_v)):
+                raise ValueError(f'{_n}须有限数值: {_v!r}')
         
         if self._duckdb_available:
             return self._get_filtered_from_db(
@@ -591,11 +674,16 @@ class BacktestResultManager:
                 params.append(datetime.datetime.fromtimestamp(end_time))
             
             where_clause = " AND ".join(conditions) if conditions else "1=1"
-            # 不在 SQL 分页: return/success 在 JSON 内, 先全量取基础条件再用与内存相同口径过滤分页
-            select_sql = f"SELECT * FROM {self._TABLE_NAME} WHERE {where_clause} ORDER BY backtest_time DESC"
-            columns, data = self._execute_sql(select_sql, params)
+            _has_metric_filter = any(v is not None for v in (min_return,max_return,min_success_rate,max_success_rate))
+            _offset=(page-1)*page_size
+            if not _has_metric_filter:
+                # 无 JSON 内过滤:SQL 直接 COUNT+LIMIT/OFFSET,不全表物化大 JSON
+                _cc,_cd=self._execute_sql(f"SELECT COUNT(*) FROM {self._TABLE_NAME} WHERE {where_clause}", params)
+                _total=int(_cd[0][0]) if _cd else 0
+                select_sql = f"SELECT * FROM {self._TABLE_NAME} WHERE {where_clause} ORDER BY backtest_time DESC LIMIT ? OFFSET ?"
+                columns, data = self._execute_sql(select_sql, params+[page_size,_offset])
             results = []
-            if columns and data:
+            if not _has_metric_filter and columns and data:
                 for row in data:
                     row_dict = dict(zip(columns, row))
                     backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
@@ -608,12 +696,65 @@ class BacktestResultManager:
                         backtest_results=backtest_results, trades=trades,
                         duration=float(row_dict.get('duration', 0)),
                         is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
-            results=[r for r in results if self._matches(r,min_return,max_return,min_success_rate,max_success_rate)]
-            total=len(results); offset=(page-1)*page_size
-            results=results[offset:offset+page_size]
-            return results, total
+            if not _has_metric_filter:
+                return results, _total
+            else:
+                # return/success 在 JSON 内:分批扫描轻列(不含trades),
+                # 只保留当页匹配+计数,不全物化全部结果对象
+                _batch = 1000
+                _scan_offset = 0
+                total = 0
+                _page = []
+                while True:
+                    select_sql = (f"SELECT rowid AS _rowid, stock_code, stock_name, strategy_name,"
+                                  f" backtest_time, backtest_results, duration, is_professional"
+                                  f" FROM {self._TABLE_NAME} WHERE {where_clause}"
+                                  f" ORDER BY backtest_time DESC, rowid DESC LIMIT ? OFFSET ?")
+                    columns, data = self._execute_sql(
+                        select_sql, params + [_batch, _scan_offset])
+                    if not data:
+                        break
+                    for row in data:
+                        row_dict = dict(zip(columns, row))
+                        try:
+                            _br = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
+                            _bt = row_dict['backtest_time']
+                            _r = BacktestResult(
+                                stock_code=row_dict['stock_code'],
+                                stock_name=row_dict.get('stock_name', '') or '',
+                                strategy_name=row_dict.get('strategy_name', ''),
+                                backtest_time=_bt.timestamp() if isinstance(_bt, datetime.datetime) else float(_bt),
+                                backtest_results=_br, trades=[],
+                                duration=float(row_dict.get('duration', 0) or 0),
+                                is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False)))
+                        except Exception as _re:
+                            self.degraded = True
+                            self.last_query_error = f'bad_db_row_skipped:{_re}'
+                            continue
+                        if self._matches(_r, min_return, max_return,
+                                         min_success_rate, max_success_rate):
+                            if _offset <= total < _offset + page_size:
+                                _page.append((row_dict.get('_rowid'), _r))
+                            total += 1
+                    _scan_offset += len(data)
+                    if len(data) < _batch:
+                        break
+                if _page:
+                    _ids = [rid for rid, _ in _page]
+                    _ph = ",".join("?" * len(_ids))
+                    _tc, _td = self._execute_sql(
+                        f"SELECT rowid AS _rowid, trades FROM {self._TABLE_NAME} WHERE rowid IN ({_ph})", _ids)
+                    _tmap = {dict(zip(_tc, row))['_rowid']: dict(zip(_tc, row)).get('trades') for row in (_td or [])}
+                    for rid, r in _page:
+                        _tj = _tmap.get(rid)
+                        _tr = json.loads(_tj) if _tj else []
+                        if not isinstance(_tr, list) or not all(isinstance(t, dict) for t in _tr):
+                            raise ValueError('DB trades形态非法')
+                        r.trades = _tr
+                return [r for _, r in _page], total
         except Exception as e:
             logger.warning(f"DuckDB 查询失败，回退到内存: {e}")
+            self.degraded = True; self.last_query_error = f'db_query_fallback_memory:{e}'
             return self._get_filtered_from_memory(
                 stock_code, strategy_name, start_time, end_time,
                 min_return, max_return, min_success_rate, max_success_rate,
@@ -683,7 +824,7 @@ class BacktestResultManager:
             
             if file_format == 'json':
                 with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, ensure_ascii=False, indent=2, default=str)
+                    json.dump(export_data, f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
             elif file_format == 'csv':
                 import pandas as pd
                 df = pd.json_normalize(export_data)
@@ -714,6 +855,7 @@ class BacktestResultManager:
             columns, data = self._execute_sql(select_sql)
             stock_results: Dict[str, List[BacktestResult]] = {}
             for row in (data or []):
+              try:
                 row_dict = dict(zip(columns, row))
                 backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
                 trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
@@ -725,8 +867,19 @@ class BacktestResultManager:
                     backtest_results=backtest_results, trades=trades,
                     duration=float(row_dict.get('duration', 0) or 0),
                     is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
+              except Exception as _re:
+                self.degraded = True
+                self.last_query_error = f'bad_db_row_skipped:{_re}'
+                continue
             for sc in stock_results:
                 stock_results[sc] = sorted(stock_results[sc], key=lambda r: r.backtest_time)[-10:]
+            if len(stock_results) > self._max_stock_keys:
+                _keep = sorted(stock_results, key=lambda c: max(
+                    (r.backtest_time for r in stock_results[c]), default=0),
+                    reverse=True)[:self._max_stock_keys]
+                stock_results = {c: stock_results[c] for c in _keep}
+                self.degraded = True
+                self.last_query_error = 'stock_keys_capped_on_load'
             with self._lock:
                 self._results = stock_results  # 空也替换,旧内存不得冒充当前
             self.last_load_error = None
@@ -734,6 +887,7 @@ class BacktestResultManager:
             return True
         except Exception as e:
             self.last_load_error = str(e)
+            self.degraded = True; self.last_query_error = f'db_load_fallback_json:{e}'
             logger.warning(f"从 DuckDB 加载失败，回退到 JSON: {e}")
             return self._load_from_json()
 
@@ -765,9 +919,17 @@ class BacktestResultManager:
             except Exception as e:
                 failures.append(filename)
                 logger.error(f"回测结果文件损坏跳过: {filename}: {e}")
+        if len(loaded) > self._max_stock_keys:
+            _keep = sorted(loaded, key=lambda c: max(
+                (r.backtest_time for r in loaded[c]), default=0),
+                reverse=True)[:self._max_stock_keys]
+            loaded = {c: loaded[c] for c in _keep}
+            failures.append('stock_keys_capped_on_load')
         with self._lock:
             self._results = loaded
         self.last_load_failures = failures
+        if failures:
+            self.degraded = True
         logger.info(f"从 JSON 加载回测结果: {len(loaded)} 个股票, 损坏{len(failures)}")
         return not failures
 

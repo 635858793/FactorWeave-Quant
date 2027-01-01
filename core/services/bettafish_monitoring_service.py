@@ -454,9 +454,10 @@ class BettaFishMonitoringService:
             
             # 确定组件状态
             status = ComponentStatus.HEALTHY
-            if not health_result.get("healthy", False):  # 缺失不假设健康
+            from core.bool_parsing import strict_bool as _sb
+            if not _sb(health_result.get("healthy")):  # 缺失/字符串false不假设健康
                 status = ComponentStatus.FAILED
-            elif health_result.get("degraded", False):
+            elif _sb(health_result.get("degraded")):
                 status = ComponentStatus.DEGRADED
             
             return ComponentHealth(
@@ -1134,6 +1135,19 @@ class BettaFishMonitoringService:
             self.logger.error(f"Failed to generate performance report: {e}")
             return {"error": str(e), "report_time": datetime.now().isoformat()}
     
+    def dispose(self) -> bool:
+        """同步释放:停监控线程并清状态,未确认停止返False。"""
+        try:
+            if self.stop_monitoring() is False:
+                return False
+            self.metrics_history.clear()
+            self.active_alerts.clear()
+            self.component_health.clear()
+            return True
+        except Exception as e:
+            self.logger.error(f"Error disposing BettaFish monitoring service: {e}")
+            return False
+
     async def shutdown(self):
         """关闭监控服务"""
         try:
@@ -1169,8 +1183,20 @@ def get_bettafish_monitoring_service() -> Optional[BettaFishMonitoringService]:
     return _bettafish_monitoring_service
 
 
+_bettafish_lock = __import__('threading').Lock()
+
+
 def initialize_bettafish_monitoring_service(event_bus=None) -> BettaFishMonitoringService:
-    """初始化BettaFish监控服务"""
+    """初始化BettaFish监控服务:先dispose旧实例,失败保留旧实例抛错。"""
     global _bettafish_monitoring_service
-    _bettafish_monitoring_service = BettaFishMonitoringService(event_bus)
-    return _bettafish_monitoring_service
+    with _bettafish_lock:
+        _old = _bettafish_monitoring_service
+        if _old is not None:
+            _dispose = getattr(_old, 'dispose', None) or getattr(_old, 'stop_monitoring', None)
+            if callable(_dispose):
+                _r = _dispose()
+                from core.bool_parsing import strict_bool as _sb_bf
+                if _r is not None and not _sb_bf(_r):
+                    raise RuntimeError("旧BettaFish监控实例dispose未确认,拒绝替换泄漏旧线程")
+        _bettafish_monitoring_service = BettaFishMonitoringService(event_bus)
+        return _bettafish_monitoring_service

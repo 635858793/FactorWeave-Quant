@@ -65,16 +65,23 @@ class DataMaskingService(ConfigurableService):
 
             import copy as _copy; masked_data = _copy.deepcopy(data)
             
-            for field in fields:
-                if field not in masked_data:
-                    continue
-                
-                value = masked_data[field]
-                if value is None:
-                    continue
-                
-                masked_value = self._apply_masking_rule(field, value)
-                masked_data[field] = masked_value
+            _fields = {fields} if isinstance(fields, str) else set(fields or [])
+            def _mask_node(node, depth=0):
+                if depth > 32:
+                    return '***'  # 超深 fail-closed,不原样泄漏
+                if isinstance(node, dict):
+                    return {k: (self._mask_sensitive_value(k, v) if k in _fields and v is not None
+                                else _mask_node(v, depth+1)) for k, v in node.items()}
+                if isinstance(node, list):
+                    return [_mask_node(v, depth+1) for v in node]
+                if isinstance(node, tuple):
+                    if len(node) == 2 and node[0] in _fields and node[1] is not None:
+                        return (node[0], self._mask_sensitive_value(node[0], node[1]))
+                    return tuple(_mask_node(v, depth+1) for v in node)
+                if isinstance(node, (set, frozenset)):
+                    return type(node)(_mask_node(v, depth+1) for v in node)
+                return node
+            masked_data = _mask_node(masked_data)
             
             self._event_bus.publish(
                 'data.masked',
@@ -90,9 +97,22 @@ class DataMaskingService(ConfigurableService):
             self._metrics['error_count'] += 1
             self._metrics['last_error'] = str(e)
             import copy as _copy; masked_data = _copy.deepcopy(data)
-            for field in fields:
-                if masked_data.get(field) is not None:
-                    masked_data[field] = '***'
+            _dfields = {fields} if isinstance(fields, str) else set(fields or [])
+            def _deep_mask(node, depth=0):
+                if depth > 32:
+                    return '***'
+                if isinstance(node, dict):
+                    return {k: ('***' if k in _dfields and v is not None else _deep_mask(v, depth+1)) for k, v in node.items()}
+                if isinstance(node, list):
+                    return [_deep_mask(v, depth+1) for v in node]
+                if isinstance(node, tuple):
+                    if len(node) == 2 and node[0] in _dfields and node[1] is not None:
+                        return (node[0], '***')
+                    return tuple(_deep_mask(v, depth+1) for v in node)
+                if isinstance(node, (set, frozenset)):
+                    return type(node)(_deep_mask(v, depth+1) for v in node)
+                return node
+            masked_data = _deep_mask(masked_data)
             masked_data['_masking_degraded'] = True
             return masked_data
 
@@ -125,6 +145,16 @@ class DataMaskingService(ConfigurableService):
             self._metrics['error_count'] += 1
             self._metrics['last_error'] = str(e)
             return '***' if value is not None else value
+
+    def _mask_sensitive_value(self, field_name: str, value: Any) -> Any:
+        # 敏感字段容器整体脱敏:内层键不在字段集时标量秘密不得明文保留
+        if isinstance(value, dict):
+            return {k: self._mask_sensitive_value(field_name, v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._mask_sensitive_value(field_name, v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(self._mask_sensitive_value(field_name, v) for v in value)
+        return self._apply_masking_rule(field_name, value) if value is not None else value
 
     def _apply_masking_rule(self, field_name: str, value: Any) -> Any:
         """
@@ -164,9 +194,8 @@ class DataMaskingService(ConfigurableService):
             return email
         if '@' not in email:
             return '***'
-        local, domain = email.split('@')
-        if len(local) > 2:
-            local = local[:2] + '***'
+        local, domain = email.split('@', 1)
+        local = (local[:1] + '***') if local else '***'
         return f"{local}@{domain}"
 
     def _mask_id_card(self, id_card: str) -> str:
