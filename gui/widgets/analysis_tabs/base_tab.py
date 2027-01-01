@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import QColor, QKeySequence
 import pandas as pd
+import numpy as np
 import time
 import traceback
 from datetime import datetime
@@ -109,6 +110,8 @@ class BaseAnalysisTab(QWidget):
             # 数据验证
             if not self._validate_kdata(kdata):
                 logger.warning(f"{self.__class__.__name__}: 无效的K线数据")
+                self.current_kdata=None; self.kdata=None; self.data_hash=None
+                self.error_occurred.emit("K线数据无效,已清空旧数据")
                 return
 
             # 检测数据是否变化
@@ -155,10 +158,22 @@ class BaseAnalysisTab(QWidget):
                 self.set_kdata(new_data)
                 return
 
-            # 合并数据
             if isinstance(self.current_kdata, pd.DataFrame) and isinstance(new_data, pd.DataFrame):
-                # 对于pandas DataFrame，使用concat
-                self.current_kdata = pd.concat([self.current_kdata, new_data], ignore_index=True)
+                # 身份核对:异标的不得混入同一序列
+                from core.symbol_identity import symbols_match as _sm
+                for _c in ('symbol','stock_code','code','ts_code'):
+                    if _c in self.current_kdata.columns and _c in new_data.columns:
+                        _a={str(v) for v in self.current_kdata[_c].dropna().unique()}
+                        _b={str(v) for v in new_data[_c].dropna().unique()}
+                        if len(_a)!=1 or len(_b)!=1 or not _sm(list(_a)[0],list(_b)[0]):
+                            self.error_occurred.emit("追加数据标的不一致,拒绝合并"); return
+                _merged = pd.concat([self.current_kdata, new_data], ignore_index=False)
+                _tcol = next((c for c in ('datetime','date','trade_date','timestamp') if c in _merged.columns), None)
+                if _tcol:
+                    _merged = _merged.drop_duplicates(subset=[_tcol], keep='last').sort_values(_tcol)
+                else:
+                    _merged = _merged[~_merged.index.duplicated(keep='last')].sort_index()
+                self.current_kdata = _merged.reset_index(drop=True) if _tcol else _merged
                 self.kdata = self.current_kdata  # 保持兼容性
             elif hasattr(self.current_kdata, 'extend') and hasattr(new_data, '__iter__'):
                 # 对于列表等可迭代对象
@@ -286,8 +301,18 @@ class BaseAnalysisTab(QWidget):
         try:
             if isinstance(kdata, pd.DataFrame):
                 if len(kdata) > 0:
-                    last_rows = kdata.tail(5).to_string()
-                    return f"{len(kdata)}_{hash(last_rows)}"
+                    import hashlib
+                    _h=hashlib.sha256()
+                    _h.update(str(list(kdata.columns)).encode())
+                    _h.update(str(kdata.attrs.get('symbol','')).encode())
+                    _idx=[0,len(kdata)//2,len(kdata)-1]
+                    _sample=pd.concat([kdata.head(5),kdata.iloc[_idx],kdata.tail(5)])
+                    _h.update(_sample.to_string().encode())
+                    # 全量数值指纹:历史修订必须触发刷新
+                    _num=kdata.select_dtypes(include='number')
+                    if not _num.empty:
+                        _h.update(np.nan_to_num(_num.values.astype(float),nan=0.0).tobytes())
+                    return f"{len(kdata)}_{_h.hexdigest()}"
             return str(hash(kdata.to_numpy().tobytes()))
         except Exception:
             return str(time.time())  # fallback

@@ -894,6 +894,14 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             logger.error(f"更新指标数据失败: {str(e)}")
             self.error_occurred.emit(f"更新指标数据失败: {str(e)}")
 
+    def update_canvas(self):
+        # iter178: 此前调用不存在方法渲染回调必崩
+        _c=getattr(self,'canvas',None)
+        if _c is not None and hasattr(_c,'draw_idle'):
+            _c.draw_idle()
+            return True
+        return False
+
     def _on_priority_render_complete(self, task_id: str, result):
         """处理优先级渲染完成事件"""
         logger.debug(f"接收到优先级渲染完成信号: {task_id}")

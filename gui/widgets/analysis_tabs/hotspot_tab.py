@@ -21,16 +21,18 @@ from core.utils.user_error import show_user_error
 def _safe_num(value, default: float = 0.0) -> float:
     """安全转换为浮点数 (容错 None/字符串/缺失值)"""
     try:
-        if value is None:
+        import math as _m
+        if value is None or isinstance(value, bool):
             return default
         if isinstance(value, str):
             value = value.strip().replace('%', '').replace(',', '')
             if value in ('', '-', '--', 'nan', 'None'):
                 return default
-            return float(value)
+            _v = float(value)
+            return _v if _m.isfinite(_v) else default
         if isinstance(value, (int, float)):
             num = float(value)
-            if pd.isna(num):
+            if pd.isna(num) or not _m.isfinite(num):
                 return default
             return num
         return default

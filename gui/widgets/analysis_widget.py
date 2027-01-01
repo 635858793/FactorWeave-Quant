@@ -185,6 +185,15 @@ class AnalysisWidget(QWidget):
         except Exception as e:
             logger.warning(f"初始化形态过滤器选项失败: {e}")
 
+    def _update_pattern_filter_options(self):
+        # iter178: 此前调用不存在方法初始化必失败;无过滤控件时明示未接入不假成功
+        _tab=getattr(self,'pattern_tab',None)
+        _fn=getattr(_tab,'update_pattern_filter_options',None) or getattr(_tab,'refresh_pattern_filters',None)
+        if callable(_fn):
+            return _fn()
+        logger.info("形态过滤选项控件未接入,跳过初始化(未评估)")
+        return False
+
     def show_loading(self, message="正在分析..."):
         """显示加载状态"""
         if self.is_loading:
@@ -668,8 +677,14 @@ class AnalysisWidget(QWidget):
     def _do_set_kdata(self, kdata):
         """实际执行K线数据设置"""
         try:
-            if kdata is None or kdata.empty:
-                logger.warning("传入的K线数据为空")
+            if kdata is None or (hasattr(kdata, 'empty') and kdata.empty):
+                # iter169: 空数据清陈旧, 上一只股票不冒充当前
+                logger.warning("传入的K线数据为空, 已清陈旧数据")
+                self.current_kdata = None
+                for _tab in getattr(self, 'tab_components', {}).values():
+                    if hasattr(_tab, 'set_kdata'):
+                        try: _tab.set_kdata(None)
+                        except Exception: pass
                 return
 
             # 预处理数据
@@ -773,7 +788,7 @@ class AnalysisWidget(QWidget):
     def _do_batch_update_indicators(self, indicators: List[str]):
         """实际执行批量指标更新"""
         try:
-            if not self.current_kdata or self.current_kdata.empty:
+            if self.current_kdata is None or self.current_kdata.empty:  # iter169: DataFrame真值判断必崩
                 return
 
             logger.info(f"批量更新指标: {indicators}")

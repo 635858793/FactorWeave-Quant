@@ -27,13 +27,12 @@ class ResponsiveHelper:
                 app = QApplication.instance()
                 if app:
                     self._cached_dpr = app.devicePixelRatio()
+                    self._cache_valid = True
                 else:
-                    self._cached_dpr = 1.0
-                self._cache_valid = True
+                    return 1.0  # 无QApplication不缓存假DPR,真DPR后到可生效
             except Exception as e:
                 logger.warning(f"获取设备像素比失败: {e}")
-                self._cached_dpr = 1.0
-                self._cache_valid = True
+                return 1.0
         
         return self._cached_dpr
     
@@ -52,9 +51,14 @@ class ResponsiveHelper:
         Returns:
             调整后的间距值
         """
+        import math as _m
+        if isinstance(base_value, bool) or not isinstance(base_value, (int, float)) \
+                or not _m.isfinite(base_value) or base_value < 0:
+            raise ValueError(f"间距须有限非负: {base_value!r}")
+        if base_value == 0:
+            return 0
         dpr = self.get_device_pixel_ratio()
         result = int(base_value * dpr)
-        
         if result < 1:
             result = 1
         
@@ -86,6 +90,11 @@ class ResponsiveHelper:
         Returns:
             调整后的边距元组 (top, right, bottom, left)
         """
+        import math as _m
+        for _v in (top, right, bottom, left):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m.isfinite(_v) or _v < 0:
+                raise ValueError(f"边距须有限非负: {_v!r}")
         dpr = self.get_device_pixel_ratio()
         return (
             int(top * dpr),
@@ -109,7 +118,9 @@ class ResponsiveHelper:
             logger.warning("父窗口组件为空，返回默认值 100")
             return 100
         
-        if percentage <= 0 or percentage > 1:
+        import math as _m
+        if isinstance(percentage, bool) or not isinstance(percentage, (int, float)) \
+                or not _m.isfinite(percentage) or percentage <= 0 or percentage > 1:
             logger.warning(f"百分比值无效: {percentage}，使用默认值 0.5")
             percentage = 0.5
         

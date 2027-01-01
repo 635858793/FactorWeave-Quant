@@ -497,9 +497,10 @@ class MetricsPanel(QWidget):
         """更新指标表格"""
         try:
             def _fmt(key, fmt_str):
-                if key not in metrics:
-                    return "--"
-                return fmt_str.format(metrics[key])
+                _v = metrics.get(key)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v != _v or abs(_v) == float('inf'):
+                    return "--"  # present-but-invalid 显示未评估,不假零/不崩
+                return fmt_str.format(_v)
 
             def _fmt_pct(key):
                 return _fmt(key, "{:.2%}")
@@ -513,11 +514,14 @@ class MetricsPanel(QWidget):
             def _fmt_f0(key):
                 return _fmt(key, "{:.0f}")
 
-            total_return = metrics.get('total_return', 0)
-            annualized_return = metrics.get('annualized_return', 0)
-            sharpe_ratio = metrics.get('sharpe_ratio', 0)
-            max_drawdown = metrics.get('max_drawdown', 0)
-            win_rate = metrics.get('win_rate', 0)
+            def _safe(key):
+                _v = metrics.get(key)
+                return float(_v) if not isinstance(_v, bool) and isinstance(_v, (int, float)) and _v == _v and abs(_v) != float('inf') else None
+            total_return = _safe('total_return')
+            annualized_return = _safe('annualized_return')
+            sharpe_ratio = _safe('sharpe_ratio')
+            max_drawdown = _safe('max_drawdown')
+            win_rate = _safe('win_rate')
 
             table_data = [
                 [_fmt_pct('total_return'), _fmt_pct('annualized_return'), _fmt_f3('sharpe_ratio'),
@@ -537,14 +541,17 @@ class MetricsPanel(QWidget):
                         item.setText(table_data[row][col])
 
                         if row == 0:
-                            if col == 0:
+                            _vals = [total_return, annualized_return, sharpe_ratio, max_drawdown, win_rate]
+                            if _vals[col] is None:
+                                color = "#a0aec0"
+                            elif col == 0:
                                 color = "#10b981" if total_return >= 0 else "#ef4444"
                             elif col == 1:
                                 color = "#10b981" if annualized_return >= 0 else "#ef4444"
                             elif col == 2:
                                 color = "#10b981" if sharpe_ratio >= 1.0 else "#f59e0b" if sharpe_ratio >= 0.5 else "#ef4444"
                             elif col == 3:
-                                color = "#10b981" if max_drawdown <= 0.1 else "#f59e0b" if max_drawdown <= 0.2 else "#ef4444"
+                                color = "#10b981" if abs(max_drawdown) <= 0.1 else "#f59e0b" if abs(max_drawdown) <= 0.2 else "#ef4444"
                             else:
                                 color = "#10b981" if win_rate >= 0.6 else "#f59e0b" if win_rate >= 0.5 else "#ef4444"
 
@@ -1383,7 +1390,7 @@ class ControlPanel(QWidget):
                 raise
             
             engine_type_text = self.engine_type.currentText()
-            if engine_type_text == "自动选择（推荐）":
+            if engine_type_text == "自动选择（推荐）" and self.auto_select.isChecked():
                 use_vectorized_engine = self.use_vectorized.isChecked()
                 auto_select_engine = True
             elif engine_type_text == "向量化引擎":
@@ -2410,7 +2417,11 @@ class ProfessionalBacktestWidget(QWidget):
             # 更新进度
             self.control_panel.update_progress(0, "开始回测", "正在初始化...")
 
-            stock_code = params.get('stock_code', '000001')
+            stock_code = params.get('stock_code') or params.get('symbol')
+            if not isinstance(stock_code,str) or not stock_code.strip():
+                logger.error("回测缺stock_code拒绝编造默认000001")
+                self.control_panel.update_progress(0, "回测未启动", "缺股票代码")
+                return
             period = params.get('period', '1y')
             strategy_name = params.get('strategy', 'MA策略')
 
@@ -2753,7 +2764,9 @@ class ProfessionalBacktestWidget(QWidget):
         """从系统框架获取真实股票数据（带超时控制）"""
         try:
             # 检查缓存
-            cache_key = f"{stock_code}_{period}"
+            if period not in ('分时','5分钟','15分钟','30分钟','60分钟','日线','周线','月线','tick','5m','15m','30m','60m','1d','1w','1M','1m','3m','6m','1y','2y','5y','2w'):
+                raise ValueError(f'未知周期拒绝: {period!r}')
+            cache_key = (str(stock_code), str(period))
             _hit = self.stock_data_cache.get(cache_key)
             if _hit is not None:
                 import time as _t
@@ -3070,7 +3083,11 @@ class ProfessionalBacktestWidget(QWidget):
             for field in numeric_fields:
                 if field in results:
                     value = results[field]
-                    if value is None or (isinstance(value, (int, float)) and not np.isfinite(value)):
+                    if isinstance(value, bool):
+                        logger.warning(f"字段{field}bool冒充指标,记未评估")
+                        results[field] = None
+                        results['degraded'] = True
+                    elif value is None or (isinstance(value, (int, float)) and not np.isfinite(value)):
                         logger.warning(f"字段{field}未评估/非有限: {value},不补0")
                         results[field] = None
                         results['degraded'] = True
@@ -3092,8 +3109,8 @@ class ProfessionalBacktestWidget(QWidget):
 
             # 验证最大回撤范围
             if results.get('max_drawdown') is not None:
-                if results['max_drawdown'] < -1.0 or results['max_drawdown'] > 0.0:
-                    logger.warning(f"最大回撤异常: {results['max_drawdown']:.2%}，将被限制在[-100%, 0%]范围内")
+                if abs(results['max_drawdown']) > 1.0:
+                    logger.warning(f"最大回撤异常: {results['max_drawdown']:.2%}(幅度口径须≤100%)")
                     results['degraded'] = True  # 保留原值不clip
 
             # 验证交易记录
@@ -3133,16 +3150,19 @@ class ProfessionalBacktestWidget(QWidget):
                 return
             import time
 
-            self.backtest_completed.emit(results)
-
+            # backtest_completed 在处理成功后才发(见函数尾),不先报完成再失败
             # 记录执行时间
             self.execution_time = time.time() - self.start_time if hasattr(self, 'start_time') else 0.0
 
             logger.info(f"回测完成，执行时间：{self.execution_time:.2f}s")
-            logger.info(f"回测结果总览: total_return={results.get('total_return', 0):.4f}, "
-                       f"max_drawdown={results.get('max_drawdown', 0):.4f}, "
-                       f"sharpe_ratio={results.get('sharpe_ratio', 0):.4f}, "
-                       f"trade_count={results.get('trade_count', 0)}")
+            def _fmt4(_k):
+                _v = results.get(_k)
+                return f"{_v:.4f}" if not isinstance(_v, bool) and isinstance(_v, (int, float)) and _v == _v and abs(_v) != float('inf') else "未评估"
+            logger.info(f"回测结果总览: total_return={_fmt4('total_return')}, "
+                       f"max_drawdown={_fmt4('max_drawdown')}, "
+                       f"sharpe_ratio={_fmt4('sharpe_ratio')}, "
+                       f"trade_count={results.get('trade_count')}, "
+                       f"degraded={bool(results.get('degraded'))}")
 
             # 更新进度到 100%
             self.control_panel.update_progress(100, "回测完成", "回测已完成")
@@ -3237,13 +3257,15 @@ class ProfessionalBacktestWidget(QWidget):
                             logger.info(f"非初始资金的数据点数量：{len(non_initial)}/{len(equity_curve)}")
                             
                             # 从回测结果中提取风险指标（这些是整体指标，不是时间序列）
+                            def _fin(v):
+                                return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and v==v and abs(v)!=float('inf') else None
                             risk_metrics_for_chart = {
-                                'var_95': results.get('var_95', 0) or 0,
-                                'cvar_95': results.get('cvar_95', 0) or 0,
-                                'sharpe_ratio': results.get('sharpe_ratio', 0) or 0
+                                'var_95': _fin(results.get('var_95')),
+                                'cvar_95': _fin(results.get('cvar_95')),
+                                'sharpe_ratio': _fin(results.get('sharpe_ratio'))
                             }
                             
-                            logger.info(f"提取风险指标：VaR={risk_metrics_for_chart['var_95']:.6f}, CVaR={risk_metrics_for_chart['cvar_95']:.6f}, Sharpe={risk_metrics_for_chart['sharpe_ratio']:.3f}")
+                            logger.info(f"提取风险指标：{risk_metrics_for_chart}")
                             
                             # 计算回撤曲线
                             running_max = initial_capital
@@ -3265,7 +3287,7 @@ class ProfessionalBacktestWidget(QWidget):
                                 
                                 # 创建数据点，包含风险指标
                                 data_point = {
-                                    'timestamp': datetime.now(),
+                                    'timestamp': None,  # 无真实日期轴不盖now,bar_index定位
                                     'cumulative_return': (value / initial_capital - 1),
                                     'current_drawdown': current_drawdown,  # ✅ 使用计算的回撤值
                                     'capital': value,
@@ -3315,11 +3337,16 @@ class ProfessionalBacktestWidget(QWidget):
                 # 备用方案：直接检查关键预警
                 self._check_critical_alerts(results)
 
+            self.backtest_completed.emit(results)
             self.alerts_panel.add_alert('success', f'回测完成: {self.current_stock_code}')
 
         except Exception as e:
             logger.error(f"处理回测完成失败：{e}")
-            # 【新增】通知用户并恢复状态
+            try:
+                if hasattr(self, 'metrics_panel') and self.metrics_panel:
+                    self.metrics_panel.update_metrics({})  # 清旧指标表不残留冒充本轮
+            except Exception:
+                pass
             try:
                 self.control_panel.update_progress(0, "回测失败", f"回测完成处理失败：{str(e)}")
                 self.control_panel.on_stop_backtest()
@@ -3668,7 +3695,7 @@ class ProfessionalBacktestWidget(QWidget):
                         stop_loss_pct=stop_loss_pct if stop_loss_pct > 0 else None,
                         take_profit_pct=take_profit_pct if take_profit_pct > 0 else None,
                         max_holding_periods=max_holding_periods,
-                        enable_compound=params.get('enable_compound', True),
+                        enable_compound=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('enable_compound', True), default=True),
                         benchmark_data=params.get('benchmark_data'),
                         mode_context=mode_context,
                         progress_callback=progress_callback  # 使用真实进度回调
@@ -3694,22 +3721,28 @@ class ProfessionalBacktestWidget(QWidget):
                 if isinstance(final_result, dict):
                     # 统一引擎返回的字典格式
                     try:
+                        # 缺失指标保留None未评估不填0;degraded/warnings原样透传,
+                        # 否则校验函数看到字段齐全永不触发未评估分支=假零冒充结果
                         final_results = {
                             'equity_curve': final_result.get('equity_curve'),
                             'trades': final_result.get('trades', []),
-                            'total_trades': final_result.get('total_trades', 0),
-                            'total_return': final_result.get('total_return', 0.0),
-                            'max_drawdown': final_result.get('max_drawdown', 0.0),
-                            'sharpe_ratio': final_result.get('sharpe_ratio', 0.0),
-                            'win_rate': final_result.get('win_rate', 0.0),
-                            'profit_factor': final_result.get('profit_factor', 0.0),
-                            'volatility': final_result.get('volatility', 0.0),
-                            'annualized_return': final_result.get('annualized_return', 0.0),
-                            'calmar_ratio': final_result.get('calmar_ratio', 0.0),
-                            'sortino_ratio': final_result.get('sortino_ratio', 0.0),
-                            'var_95': final_result.get('var_95', 0.0),
-                            'cvar_95': final_result.get('cvar_95', 0.0),
-                            'trade_count': final_result.get('total_trades', 0),
+                            'total_trades': final_result.get('total_trades'),
+                            'total_return': final_result.get('total_return'),
+                            'max_drawdown': final_result.get('max_drawdown'),
+                            'sharpe_ratio': final_result.get('sharpe_ratio'),
+                            'win_rate': final_result.get('win_rate'),
+                            'profit_factor': final_result.get('profit_factor'),
+                            'volatility': final_result.get('volatility'),
+                            'annualized_return': final_result.get('annualized_return'),
+                            'calmar_ratio': final_result.get('calmar_ratio'),
+                            'sortino_ratio': final_result.get('sortino_ratio'),
+                            'var_95': final_result.get('var_95'),
+                            'cvar_95': final_result.get('cvar_95'),
+                            'trade_count': final_result.get('total_trades'),
+                            'degraded': final_result.get('degraded'),
+                            'warnings': final_result.get('warnings'),
+                            'metrics_status': final_result.get('metrics_status'),
+                            'error': final_result.get('error'),
                             'data_rows': len(final_result.get('equity_curve', [])) if final_result.get('equity_curve') is not None else 0
                         }
                         logger.info(f"成功获取完整回测结果，交易次数: {final_results['total_trades']}")
@@ -3787,7 +3820,10 @@ class ProfessionalBacktestWidget(QWidget):
                     self.current_results = final_results
                     
                     # 通过信号更新进度到 100%（修复工作线程无法使用 QTimer 的问题）
-                    self.request_progress_update.emit(100, "回测完成", "回测已完成")
+                    _deg = bool(final_results.get('degraded')) if isinstance(final_results, dict) else False
+                    self.request_progress_update.emit(
+                        100, "回测完成(降级/未评估)" if _deg else "回测完成",
+                        "结果含未评估指标,见降级标记" if _deg else "回测已完成")
                     
                     # 通过信号调用主线程的 UI 更新方法（修复工作线程无法使用 QTimer 的问题）
                     self.request_ui_update.emit(final_results)

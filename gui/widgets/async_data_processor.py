@@ -40,6 +40,8 @@ class AsyncDataProcessor(QObject):
                 # 8GB以下内存，保守的线程数
                 max_workers = min(cpu_count, 4)
 
+        if isinstance(max_workers,bool) or not isinstance(max_workers,int) or not (1<=max_workers<=32):
+            raise ValueError(f"max_workers须为1..32整数: {max_workers!r}")
         self.max_workers = max_workers
         self.thread_pool = ThreadPoolExecutor(max_workers=max_workers)
 
@@ -78,15 +80,13 @@ class AsyncDataProcessor(QObject):
             params: 指标参数
         """
         start_time = time.time()
-
         try:
-            # 检查数据大小，决定是否需要分块处理
-            if len(data) <= self._chunk_size:
-                # 小数据集，直接处理
-                self._process_small_dataset(data, indicators, params)
-            else:
-                # 大数据集，分块处理
-                self._process_large_dataset(data, indicators, params)
+            if not isinstance(indicators,(list,tuple)) or not indicators or len(indicators)>64 or any(not isinstance(x,str) or not x.strip() for x in indicators) or len(set(indicators))!=len(indicators):
+                raise ValueError("indicators须为<=64个不重复非空字符串")
+            if params is None: params={}
+            if not isinstance(params,dict): raise ValueError("params须为dict")
+            # 有状态指标整表计算(按指标并行),分块独立算边界缺历史值错误
+            self._process_small_dataset(data, list(indicators), params)
 
         except Exception as e:
             self.calculation_error.emit(str(e))
@@ -266,7 +266,9 @@ class AsyncDataProcessor(QObject):
             _fp = _hl.sha256((repr(list(map(str, data.columns))) + repr([str(d) for d in data.dtypes])).encode()
                 + pd.util.hash_pandas_object(data, index=True).values.tobytes()).hexdigest()[:16]
             _pfp = _hl.sha256(repr(sorted(params.items())).encode()).hexdigest()[:12]
-            cache_key = f"{indicator}_{_pfp}_{len(data)}_{_fp}"
+            _attrs=getattr(data,'attrs',{}) or {}
+            _ident=repr(sorted((str(k),repr(v)) for k,v in _attrs.items() if k in ('symbol','stock_code','code','source','data_source','adj_type','adjustment','frequency','period')))
+            cache_key = f"{indicator}_{_pfp}_{len(data)}_{_fp}_{_hl.sha256(_ident.encode()).hexdigest()[:8]}"
 
             # 检查缓存
             self._cache_lookups = getattr(self, '_cache_lookups', 0) + 1
@@ -279,7 +281,8 @@ class AsyncDataProcessor(QObject):
             # 使用新的指标服务计算（模块级函数为 **params 签名，需关键字传参）
             result = calculate_indicator(indicator, data, **params)
 
-            # 缓存结果
+            if result is None or (isinstance(result,(list,dict,set)) and not result) or (hasattr(result,'empty') and result.empty) or (isinstance(result,tuple) and (not result or any(x is None or (hasattr(x,'empty') and x.empty) for x in result))):
+                return result  # 空结果不入正缓存
             with self._cache_lock:
                 if len(self._cache) >= 512:
                     self._cache.pop(next(iter(self._cache)))
@@ -341,7 +344,8 @@ class AsyncDataProcessor(QObject):
                 try:
                     # 按原索引对齐合并:缺块留NaN标partial,不截断贴回错位
                     merged_series = pd.concat(chunks).reindex(original_index)
-                    if merged_series.isna().all() and len(original_index):
+                    _allna = bool(merged_series.isna().all().all()) if isinstance(merged_series,pd.DataFrame) else bool(merged_series.isna().all())
+                    if _allna and len(original_index):
                         merged_results.setdefault('_errors', []).append(f"merge {indicator_name}: all missing")
                     merged_results[indicator_name] = merged_series
                 except Exception as e:

@@ -575,10 +575,10 @@ class DataQualityMonitorWidget(QWidget):
         overview_layout = QGridLayout(overview_group)
 
         # 质量指标卡片
-        self.create_metric_card(overview_layout, "数据完整性", "95.2%", QColor(144, 238, 144), 0, 0)
-        self.create_metric_card(overview_layout, "数据准确性", "98.7%", QColor(144, 238, 144), 0, 1)
-        self.create_metric_card(overview_layout, "数据及时性", "92.1%", QColor(255, 255, 0), 0, 2)
-        self.create_metric_card(overview_layout, "数据一致性", "89.5%", QColor(255, 182, 193), 0, 3)
+        self.create_metric_card(overview_layout, "数据完整性", "--/未评估", QColor(144, 238, 144), 0, 0)
+        self.create_metric_card(overview_layout, "数据准确性", "--/未评估", QColor(144, 238, 144), 0, 1)
+        self.create_metric_card(overview_layout, "数据及时性", "--/未评估", QColor(255, 255, 0), 0, 2)
+        self.create_metric_card(overview_layout, "数据一致性", "--/未评估", QColor(255, 182, 193), 0, 3)
 
         layout.addWidget(overview_group)
 
@@ -628,67 +628,14 @@ class DataQualityMonitorWidget(QWidget):
         layout.addWidget(card, row, col)
 
     def load_quality_data(self):
-        """加载质量数据"""
-        # 模拟质量报告数据
-        reports = [
-            {
-                'time': datetime.now() - timedelta(hours=1),
-                'source': 'tongdaxin',
-                'asset_type': 'stock_a',
-                'issue': '数据缺失',
-                'severity': '中等',
-                'status': '已修复'
-            },
-            {
-                'time': datetime.now() - timedelta(hours=2),
-                'source': 'eastmoney',
-                'asset_type': 'stock_a',
-                'issue': '数据延迟',
-                'severity': '轻微',
-                'status': '监控中'
-            },
-            {
-                'time': datetime.now() - timedelta(hours=3),
-                'source': 'yahoo',
-                'asset_type': 'stock_us',
-                'issue': '连接超时',
-                'severity': '严重',
-                'status': '待处理'
-            }
-        ]
-
-        self.reports_table.setRowCount(len(reports))
-
-        for row, report in enumerate(reports):
-            # 检查时间
-            time_item = QTableWidgetItem(report['time'].strftime("%H:%M:%S"))
-            self.reports_table.setItem(row, 0, time_item)
-
-            # 数据源
-            source_item = QTableWidgetItem(report['source'])
-            self.reports_table.setItem(row, 1, source_item)
-
-            # 资产类型
-            asset_item = QTableWidgetItem(report['asset_type'])
-            self.reports_table.setItem(row, 2, asset_item)
-
-            # 问题类型
-            issue_item = QTableWidgetItem(report['issue'])
-            self.reports_table.setItem(row, 3, issue_item)
-
-            # 严重程度
-            severity_item = QTableWidgetItem(report['severity'])
-            if report['severity'] == '严重':
-                severity_item.setBackground(QColor(255, 182, 193))
-            elif report['severity'] == '中等':
-                severity_item.setBackground(QColor(255, 255, 0))
-            else:
-                severity_item.setBackground(QColor(144, 238, 144))
-            self.reports_table.setItem(row, 4, severity_item)
-
-            # 状态
-            status_item = QTableWidgetItem(report['status'])
-            self.reports_table.setItem(row, 5, status_item)
+        """加载质量数据: 未接入真实质量服务, 如实标未评估不编造报告(iter169)。"""
+        self.reports_table.setRowCount(1)
+        self.reports_table.setItem(0, 0, QTableWidgetItem("--"))
+        self.reports_table.setItem(0, 1, QTableWidgetItem("未接入"))
+        self.reports_table.setItem(0, 2, QTableWidgetItem("--"))
+        self.reports_table.setItem(0, 3, QTableWidgetItem("数据质量服务未接入, 未评估"))
+        self.reports_table.setItem(0, 4, QTableWidgetItem("--"))
+        self.reports_table.setItem(0, 5, QTableWidgetItem("未评估"))
 
 
 class DataManagementWidget(QWidget):

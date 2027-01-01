@@ -1413,7 +1413,7 @@ class DataQualityControlCenter(QWidget):
         """执行真实的质量扫描"""
         try:
             # 获取数据源进行扫描
-            scan_results = {'issues': [], 'metrics': {}}
+            scan_results = {'issues': [], 'metrics': {}, 'partial': False, 'failed_sources': []}
 
             # 调用数据质量监控器进行真实扫描
             if self.quality_monitor and hasattr(self.quality_monitor, 'check_data_quality'):
@@ -1435,10 +1435,14 @@ class DataQualityControlCenter(QWidget):
 
                             # 转换结果格式
                             scan_results['issues'].extend(self._convert_quality_report_to_issues(quality_report))
-                            scan_results['metrics'].update(self._convert_quality_report_to_metrics(quality_report))
+                            _src=data_source_info.get('source_name','unknown')
+                            for _mk,_mv in self._convert_quality_report_to_metrics(quality_report).items():
+                                scan_results['metrics'][f"{_src}:{_mk}"]=_mv
 
                     except Exception as e:
                         logger.warning(f"扫描数据源失败 {data_source_info}: {e}")
+                        scan_results['partial']=True
+                        scan_results['failed_sources'].append(str(data_source_info.get('source_name','unknown')))
                         continue
 
             return scan_results if scan_results['issues'] or scan_results['metrics'] else None
@@ -1471,16 +1475,16 @@ class DataQualityControlCenter(QWidget):
                         else:
                             cleaning_results['failed_count'] += 1
                             cleaning_results['repairs'].append({
-                                'issue_id': issue.issue_id,
+                                'issue_id': issue.id,
                                 'success': False,
                                 'reason': '自动修复失败或置信度不足'
                             })
 
                     except Exception as e:
-                        logger.warning(f"修复问题失败 {issue.issue_id}: {e}")
+                        logger.warning(f"修复问题失败 {issue.id}: {e}")
                         cleaning_results['failed_count'] += 1
                         cleaning_results['repairs'].append({
-                            'issue_id': issue.issue_id,
+                            'issue_id': issue.id,
                             'success': False,
                             'reason': str(e)
                         })
@@ -1648,6 +1652,9 @@ class DataQualityControlCenter(QWidget):
                         existing_issue = existing
                         break
 
+                if existing_issue and existing_issue.resolved:
+                    existing_issue.resolved=False
+                    existing_issue.resolution_note='复扫仍存在,重新打开'
                 if not existing_issue:
                     self.quality_issues.append(issue)
 

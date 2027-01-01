@@ -842,16 +842,19 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
         wave_line = "（未检测到波浪结构）"
         if elliott_waves and isinstance(elliott_waves[-1], dict):
             last_wave = elliott_waves[-1]
-            confidence = last_wave.get('score', 0)
-            try:
-                conf_str = f"{float(confidence):.3f}"
-            except (TypeError, ValueError):
-                conf_str = str(confidence)
+            confidence = last_wave.get('score')
+            conf_str = (f"{float(confidence):.3f}"
+                        if not isinstance(confidence, bool)
+                        and isinstance(confidence, (int, float))
+                        and confidence == confidence and abs(confidence) != float('inf')
+                        else "未评估")
             wave_line = (f"{last_wave.get('wave', '未知')}（{last_wave.get('type', '')}），"
                          f"未校准评分 {conf_str}，状态: {last_wave.get('status', '')}")
 
         def _fmt(v):
-            return f"{v:.2f}" if v is not None else "无"
+            return (f"{v:.2f}" if not isinstance(v, bool)
+                    and isinstance(v, (int, float)) and v == v
+                    and abs(v) != float('inf') else "无")
 
         # 支撑/阻力参考区间文案
         if fib_support is not None and fib_resistance is not None:
