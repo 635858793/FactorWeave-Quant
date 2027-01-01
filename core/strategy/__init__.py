@@ -216,9 +216,11 @@ def _register_builtin_strategies(registry: StrategyRegistry):
     try:
         # 内置策略会通过装饰器自动注册
         # 这里只需要确保模块被导入
+        from .strategy_registry import process_pending_registrations
+        process_pending_registrations()
         builtin_strategies = [
-            'MAStrategy', 'MACDStrategy', 'RSIStrategy',
-            'KDJStrategy', 'BollingerBandsStrategy'
+            'MA策略', 'MACD策略', 'RSI策略',
+            'KDJ策略', '布林带策略', '形态分析策略'
         ]
 
         registered_count = 0
@@ -368,7 +370,8 @@ def evaluate_strategy_performance(strategy_name: str, signals: List[StrategySign
             signals, data, **kwargs)
         result = metrics.to_dict()
         result['strategy_name'] = strategy_name
-        result['success'] = True
+        from core.bool_parsing import strict_bool as _sb
+        result['success'] = _sb(result.get('assessed')) and not _sb(result.get('degraded'))
         return result
     except Exception as e:
         logger.error(f"性能评估失败 {strategy_name}: {e}")

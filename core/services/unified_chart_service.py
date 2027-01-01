@@ -7,6 +7,7 @@ from loguru import logger
 """
 
 import copy
+import time
 from typing import Dict, Any, Optional, List, Callable
 from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThread, pyqtSlot
 from PyQt5.QtWidgets import QWidget, QVBoxLayout
@@ -421,13 +422,25 @@ class UnifiedChartService(QObject):
             if self.cache:
                 cached_data = self.cache.get(cache_key, namespace="chart_service")
                 if cached_data:
-                    logger.debug(f"从缓存获取图表数据: {stock_code}")
-                    _cd=copy.deepcopy(cached_data)
-                    if isinstance(_cd,dict): _cd['from_cache']=True; _cd.setdefault('cached_at',_cd.get('_cached_at'))
-                    if self.data_loader and self.data_loader.isRunning(): self.data_loader.stop()
-                    if chart_id: self.update_chart(chart_id,_cd)
-                    self.chart_updated.emit(stock_code, _cd)
-                    return
+                    # 身份互核:缓存命中须 stock_code/period 与请求一致,串号不发出,
+                    # 落到下方真加载;缺身份字段同样不认(fail-closed)
+                    _got_code = str(cached_data.get('stock_code') or '').strip().upper() \
+                        if isinstance(cached_data, dict) else ''
+                    _got_period = str(cached_data.get('period') or '').strip().upper() \
+                        if isinstance(cached_data, dict) else ''
+                    if _got_code != str(stock_code or '').strip().upper() \
+                            or _got_period != str(period or '').strip().upper():
+                        logger.warning(
+                            f"图表缓存身份不一致拒绝发出: 请求={stock_code}/{period} "
+                            f"缓存={_got_code or '?'}/{_got_period or '?'}")
+                    else:
+                        logger.debug(f"从缓存获取图表数据: {stock_code}")
+                        _cd=copy.deepcopy(cached_data)
+                        if isinstance(_cd,dict): _cd['from_cache']=True; _cd.setdefault('cached_at',_cd.get('_cached_at'))
+                        if self.data_loader and self.data_loader.isRunning(): self.data_loader.stop()
+                        if chart_id: self.update_chart(chart_id,_cd)
+                        self.chart_updated.emit(stock_code, _cd)
+                        return
 
             # 停止之前的加载
             if self.data_loader and self.data_loader.isRunning():
@@ -663,6 +676,13 @@ _chart_service_instance = None
 def get_unified_chart_service(config_manager=None, theme_manager=None, data_source=None) -> UnifiedChartService:
     """获取或创建统一图表服务的单例"""
     global _chart_service_instance
+    if _chart_service_instance is not None:
+        for _nm, _arg, _cur in (('config_manager', config_manager, getattr(_chart_service_instance,'config_manager',None)),
+                                ('theme_manager', theme_manager, getattr(_chart_service_instance,'theme_manager',None)),
+                                ('data_source', data_source, getattr(_chart_service_instance,'data_source',None))):
+            if _arg is not None and _cur is not _arg:
+                raise RuntimeError(f'UnifiedChartService单例已绑其他{_nm},拒绝静默串绑')
+        return _chart_service_instance
     if _chart_service_instance is None:
         service_container = get_service_container()
         _chart_service_instance = UnifiedChartService(
@@ -709,6 +729,7 @@ def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs):
         # 创建一个替代组件，确保它具有必要的接口
         from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
         from PyQt5.QtCore import pyqtSignal
+        _chart_err = str(e)  # except变量块后删除,先捕获
 
         class FallbackChartWidget(QWidget):
             """当ChartWidget创建失败时使用的替代组件"""
@@ -718,7 +739,7 @@ def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs):
             def __init__(self, parent=None):
                 super().__init__(parent)
                 layout = QVBoxLayout(self)
-                self.error_label = QLabel(f"图表创建失败:\n{e}")
+                self.error_label = QLabel(f"图表创建失败:\n{_chart_err}")
                 self.error_label.setStyleSheet("color: red;")
                 layout.addWidget(self.error_label)
 

@@ -195,7 +195,7 @@ class StrategyDatabaseManager:
                 cursor.execute(
                     'SELECT id, is_active FROM strategies WHERE name = ?', (strategy_name,))
                 existing = cursor.fetchone()
-                if existing and not existing['is_active']:
+                if existing and not strict_bool(existing['is_active']):
                     self.logger.warning(f"已禁用策略重注册拒绝: {strategy_name}")
                     self.last_register_disabled = strategy_name
                     raise ValueError(f"策略已禁用,拒绝重注册: {strategy_name}")
@@ -293,8 +293,8 @@ class StrategyDatabaseManager:
                             'value': self._deserialize_value(param_dict['param_value'], param_dict['param_type']),
                             'type': param_dict['param_type'],
                             'description': param_dict['description'],
-                            'min_value': self._deserialize_value(param_dict['min_value'], param_dict['param_type']) if param_dict['min_value'] else None,
-                            'max_value': self._deserialize_value(param_dict['max_value'], param_dict['param_type']) if param_dict['max_value'] else None
+                            'min_value': self._deserialize_value(param_dict['min_value'], param_dict['param_type']) if param_dict['min_value'] not in (None,'') else None,
+                            'max_value': self._deserialize_value(param_dict['max_value'], param_dict['param_type']) if param_dict['max_value'] not in (None,'') else None
                         }
 
                     strategy_info['parameters'] = parameters
@@ -346,8 +346,13 @@ class StrategyDatabaseManager:
                 self.last_list_truncated = len(_rows) > _lim
                 for row in _rows[:_lim]:
                     strategy_info = dict(row)
-                    strategy_info['metadata'] = json.loads(
-                        strategy_info['metadata'])
+                    try:
+                        strategy_info['metadata'] = json.loads(
+                            strategy_info['metadata']) if strategy_info.get('metadata') else {}
+                    except Exception:
+                        # 一行坏JSON不毒化整批:保留行并标记
+                        strategy_info['metadata'] = {}
+                        strategy_info['metadata_error'] = 'invalid_json'
                     strategies.append(strategy_info)
 
                 self.last_list_strategies_error = None
@@ -376,7 +381,7 @@ class StrategyDatabaseManager:
                 row = cursor.fetchone()
                 if not row:
                     raise ValueError(f"策略不存在: {strategy_name}")
-                if not row['is_active']:
+                if not strict_bool(row['is_active']):
                     raise ValueError(f"已禁用策略拒绝改参数: {strategy_name}")
                 if not parameters:
                     raise ValueError("空参数集拒绝整表替换删光参数")
@@ -452,7 +457,7 @@ class StrategyDatabaseManager:
                 row = cursor.fetchone()
                 if not row:
                     raise ValueError(f"策略不存在: {strategy_name}")
-                if not row['is_active']:
+                if not strict_bool(row['is_active']):
                     raise ValueError(f"已禁用策略拒绝保存执行结果: {strategy_name}")
                 strategy_id = row['id']
                 # 插入执行记录
@@ -533,7 +538,7 @@ class StrategyDatabaseManager:
                 cursor = conn.cursor()
 
                 cursor.execute(
-                    'UPDATE strategies SET is_active = 0 WHERE name = ?', (strategy_name,))
+                    'UPDATE strategies SET is_active = 0 WHERE name = ? AND is_active = 1', (strategy_name,))
 
                 if cursor.rowcount > 0:
                     conn.commit()
@@ -564,7 +569,7 @@ class StrategyDatabaseManager:
                     vals=(strategy_data.get('strategy_type','CUSTOM'),strategy_data.get('version','1.0.0'),
                           strategy_data.get('author',''),strategy_data.get('description',''),
                           strategy_data.get('category',''),json.dumps(strategy_data.get('metadata',{}), allow_nan=False),class_path)
-                    if row and not (row['is_active'] if hasattr(row,'keys') else row[1]):
+                    if row and not strict_bool(row['is_active'] if hasattr(row,'keys') else row[1]):
                         raise ValueError('已禁用策略拒绝导入改写')
                     if row:
                         sid=row['id'] if hasattr(row,'keys') else row[0]
@@ -607,6 +612,8 @@ class StrategyDatabaseManager:
 
                 if strategy_names is not None and (isinstance(strategy_names,(str,bytes)) or not isinstance(strategy_names,(list,tuple))):
                     self.last_export_error='strategy_names须列表'; return None
+                if strategy_names is not None and len(strategy_names)==0:
+                    return []  # 空选择不导出全部
                 if strategy_names:
                     strategy_names=list(dict.fromkeys(strategy_names))
                     if len(strategy_names) > 5000:
@@ -693,6 +700,9 @@ class StrategyDatabaseManager:
 
             strategy_info = strategy_data[0]
 
+            if not output_path:
+                self.last_export_error = 'output_path_required'
+                return False
             if output_path:
                 # 保存到文件
                 output_file = Path(output_path)
@@ -740,8 +750,12 @@ class StrategyDatabaseManager:
                 executions = []
                 for row in cursor.fetchall():
                     execution = dict(row)
-                    execution['performance_metrics'] = json.loads(
-                        execution['performance_metrics'])
+                    try:
+                        execution['performance_metrics'] = json.loads(
+                            execution['performance_metrics']) if execution.get('performance_metrics') else {}
+                    except Exception:
+                        execution['performance_metrics'] = {}
+                        execution['metrics_error'] = 'invalid_json'
                     executions.append(execution)
 
                 return executions
@@ -810,6 +824,8 @@ class StrategyDatabaseManager:
                     raise ValueError(f'int参数类型不符拒绝截断: {value!r}')
                 return value
             elif param_type == 'float':
+                if isinstance(value,bool) or not isinstance(value,(int,float)):
+                    raise ValueError(f'float参数类型不符: {value!r}')
                 import math as _m; _v=float(value)
                 if not _m.isfinite(_v): raise ValueError('参数非有限')
                 return _v

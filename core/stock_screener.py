@@ -5,6 +5,7 @@ from loguru import logger
 实现选股策略的筛选逻辑,包括技术指标筛选、基本面筛选、资金流向筛选等
 """
 
+import os
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, Optional, List, Union, Tuple
@@ -463,6 +464,9 @@ class StockScreener:
         if len(macd) < 2:
             return False
 
+        if signal not in ("金叉", "死叉", "多头", "空头"):
+            logger.warning(f"未知MACD信号拒绝落入空头分支: {signal!r}")
+            return False
         if signal == "金叉":
             return macd['DIF'].iloc[-2] < macd['DEA'].iloc[-2] and macd['DIF'].iloc[-1] > macd['DEA'].iloc[-1]
         elif signal == "死叉":
@@ -486,12 +490,17 @@ class StockScreener:
         if len(rsi) < 1:
             return False
 
+        if operator not in (">", "<", ">=", "<=", "=="):
+            logger.warning(f"未知RSI算子拒绝落入<=分支: {operator!r}")
+            return False
         if operator == ">":
             return rsi.iloc[-1] > value
         elif operator == "<":
             return rsi.iloc[-1] < value
         elif operator == ">=":
             return rsi.iloc[-1] >= value
+        elif operator == "==":
+            return rsi.iloc[-1] == value
         else:  # "<="
             return rsi.iloc[-1] <= value
 
@@ -507,12 +516,19 @@ class StockScreener:
         """
         try:
             # 获取资金流向数据
+            if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 365):
+                logger.warning(f"days须1..365整数: {days!r}"); return None
             capital_flow = self.data_manager.get_capital_flow(stock)
-            if capital_flow is None or capital_flow.empty:
+            if capital_flow is None or capital_flow.empty or 'main_force' not in capital_flow:
                 return None
-
-            # 计算最近days天的净流入
-            return capital_flow['main_force'].tail(days).sum()
+            _win = capital_flow['main_force'].tail(days)
+            if len(_win) < days:
+                return None  # 窗口不完整不冒充days天合计
+            import numpy as _np
+            _vals = _win.to_numpy(dtype=float) if not _win.dtype == bool else None
+            if _vals is None or not _np.isfinite(_vals).all():
+                return None  # NaN部分和不披露即假合计
+            return float(_vals.sum())
 
         except Exception as e:
             logger.warning(f"获取主力资金失败: {str(e)}")
@@ -530,18 +546,35 @@ class StockScreener:
         """
         try:
             # 获取北向资金数据
+            if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 365):
+                logger.warning(f"days须1..365整数: {days!r}"); return None
             north_money = self.data_manager.get_north_money(stock)
-            if north_money is None or north_money.empty:
+            if north_money is None or north_money.empty or 'amount' not in north_money:
                 return None
-
-            # 计算最近days天的净流入
-            return north_money['amount'].tail(days).sum()
+            _win = north_money['amount'].tail(days)
+            if len(_win) < days:
+                return None
+            import numpy as _np
+            _vals = _win.to_numpy(dtype=float) if not _win.dtype == bool else None
+            if _vals is None or not _np.isfinite(_vals).all():
+                return None
+            return float(_vals.sum())
 
         except Exception as e:
             logger.warning(f"获取北向资金失败: {str(e)}")
             return None
 
-    def save_strategy(self, strategy_type: str, conditions: dict, template_name: str = None):
+    @staticmethod
+    def _template_path(template_name):
+        """模板名围栏:拒绝路径分隔/穿越,返回目录内路径或None。"""
+        import re as _re
+        if not isinstance(template_name, str) or not _re.fullmatch(r'[\w\-\u4e00-\u9fff]{1,64}', template_name.strip()):
+            return None
+        _dir = os.path.realpath("templates/stock_screener")
+        _path = os.path.realpath(os.path.join(_dir, f"{template_name.strip()}.json"))
+        return _path if os.path.dirname(_path) == _dir else None
+
+    def save_strategy(self, strategy_type: str, conditions: dict, template_name: str = None) -> bool:
         """保存选股策略
 
         Args:
@@ -559,18 +592,20 @@ class StockScreener:
                 "create_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
 
-            # 保存到文件
-            template_dir = "templates/stock_screener"
-            os.makedirs(template_dir, exist_ok=True)
-            template_path = os.path.join(template_dir, f"{template_name}.json")
-
-            with open(template_path, "w", encoding="utf-8") as f:
+            template_path = self._template_path(template_name)
+            if template_path is None:
+                logger.error(f"模板名非法拒绝路径穿越: {template_name!r}")
+                return False
+            os.makedirs(os.path.dirname(template_path), exist_ok=True)
+            _tmp = template_path + f".tmp{os.getpid()}"
+            with open(_tmp, "w", encoding="utf-8") as f:
                 json.dump(template, f, ensure_ascii=False, indent=4)
-
-            logger.error(f"策略模板已保存: {template_name}")
-
+            os.replace(_tmp, template_path)
+            logger.info(f"策略模板已保存: {template_name}")
+            return True
         except Exception as e:
-            logger.info(f"保存策略模板失败: {str(e)}")
+            logger.error(f"保存策略模板失败: {str(e)}")
+            return False
 
     def load_strategy(self, template_name: str) -> tuple:
         """加载选股策略模板
@@ -582,8 +617,9 @@ class StockScreener:
             (strategy_type, conditions): 策略类型和条件
         """
         try:
-            template_path = os.path.join(
-                "templates/stock_screener", f"{template_name}.json")
+            template_path = self._template_path(template_name)
+            if template_path is None:
+                raise ValueError(f"模板名非法: {template_name!r}")
             if not os.path.exists(template_path):
                 raise FileNotFoundError(f"模板文件不存在: {template_name}")
 
@@ -619,21 +655,25 @@ class StockScreener:
             logger.error(f"获取策略模板列表失败: {str(e)}")
             return []
 
-    def delete_template(self, template_name: str):
+    def delete_template(self, template_name: str) -> bool:
         """删除策略模板
 
         Args:
             template_name: 模板名称
         """
         try:
-            template_path = os.path.join(
-                "templates/stock_screener", f"{template_name}.json")
+            template_path = self._template_path(template_name)
+            if template_path is None:
+                logger.error(f"模板名非法拒绝删除: {template_name!r}")
+                return False
             if os.path.exists(template_path):
                 os.remove(template_path)
-                logger.error(f"策略模板已删除: {template_name}")
-
+                logger.info(f"策略模板已删除: {template_name}")
+                return True
+            return False
         except Exception as e:
-            logger.info(f"删除策略模板失败: {str(e)}")
+            logger.error(f"删除策略模板失败: {str(e)}")
+            return False
 
     def get_indicator_categories(self):
         """获取指标分类"""

@@ -108,7 +108,7 @@ class RuleCondition:
             elif operator == RuleOperator.IN_LIST:
                 return actual in expected if isinstance(expected, (list, tuple)) else False
             elif operator == RuleOperator.NOT_IN_LIST:
-                return actual not in expected if isinstance(expected, (list, tuple)) else True
+                return actual not in expected if isinstance(expected, (list, tuple)) else False  # 非法配置fail-closed
             else:
                 return False
 
@@ -167,13 +167,14 @@ class RoutingRuleConfig:
                 result = condition.evaluate(context)
                 results.append(result)
 
-            # 根据逻辑组合结果
-            if self.condition_logic.upper() == "AND":
+            # 根据逻辑组合结果:未知逻辑 fail-closed,不默认 AND 放行
+            _logic = str(self.condition_logic or '').strip().upper()
+            if _logic == "AND":
                 return all(results)
-            elif self.condition_logic.upper() == "OR":
+            elif _logic == "OR":
                 return any(results)
             else:
-                return all(results)  # 默认AND逻辑
+                return False
 
         except Exception as e:
             logger.error(f"检查规则匹配失败: {e}")
@@ -345,7 +346,10 @@ class RoutingRuleManager:
     def _load_rules_from_config(self):
         """从配置服务加载规则"""
         try:
-            config_data = self.config_service.get_config("routing_rules", {})
+            config_data = __import__("copy").deepcopy(self.config_service.get("routing_rules", {}))
+            if not isinstance(config_data, dict):
+                logger.error("routing_rules配置非dict,拒绝加载")
+                return
 
             for rule_id, rule_data in config_data.items():
                 try:
@@ -435,7 +439,7 @@ class RoutingRuleManager:
                 rule_config = self.rules[rule_id]
                 import copy as _copy
                 _snapshot = _copy.deepcopy(rule_config)
-                _allowed={'name','description','enabled','priority','conditions','condition_logic','target_sources','min_success_rate','quality_weight','speed_weight','availability_weight'}
+                _allowed={'name','description','enabled','priority','conditions','condition_logic','preferred_sources','fallback_sources','strategy','min_quality_score','max_response_time','min_success_rate','quality_weight','speed_weight','availability_weight'}
                 for field, value in updates.items():
                     if field not in _allowed:
                         self.rules[rule_id]=_snapshot; return False
@@ -445,6 +449,17 @@ class RoutingRuleManager:
                         except Exception: self.rules[rule_id]=_snapshot; return False
                     if isinstance(value,float) and not __import__('math').isfinite(value):
                         self.rules[rule_id]=_snapshot; return False
+                    if field=='condition_logic':
+                        if not isinstance(value,str) or value.strip().upper() not in ('AND','OR'):
+                            self.rules[rule_id]=_snapshot; return False
+                        value=value.strip().upper()
+                    if field in ('priority','min_success_rate','quality_weight','speed_weight','availability_weight','min_quality_score','max_response_time') and (isinstance(value,bool) or not isinstance(value,(int,float))):
+                        self.rules[rule_id]=_snapshot; return False
+                    if field in ('preferred_sources','fallback_sources') and (not isinstance(value,list) or not all(isinstance(x,str) and x for x in value)):
+                        self.rules[rule_id]=_snapshot; return False
+                    if field=='strategy':
+                        try: value=RoutingStrategy(value)
+                        except Exception: self.rules[rule_id]=_snapshot; return False
                     setattr(rule_config, field, __import__('copy').deepcopy(value))
                 rule_config.updated_at = datetime.now()
                 if not self._save_rule_to_config(rule_config):
@@ -495,6 +510,8 @@ class RoutingRuleManager:
 
     def list_rules(self, enabled_only: bool = False) -> List[RoutingRuleConfig]:
         """列出所有规则"""
+        from core.bool_parsing import strict_bool as _sb
+        enabled_only=_sb(enabled_only)
         try:
             rules = list(self.rules.values())
 
@@ -594,14 +611,23 @@ class RoutingRuleManager:
 
             # 应用自定义配置
             if custom_config:
+                _allowed={'description','enabled','priority','condition_logic','preferred_sources','fallback_sources','strategy','min_quality_score','max_response_time','min_success_rate','quality_weight','speed_weight','availability_weight'}
                 for field, value in custom_config.items():
-                    if hasattr(rule_config, field):
-                        setattr(rule_config, field, value)
+                    if field not in _allowed:
+                        logger.error(f"模板custom_config未知/身份字段拒绝: {field}"); return None
+                    if field=='enabled':
+                        from core.bool_parsing import strict_bool as _sb
+                        try: value=_sb(value)
+                        except Exception: return None
+                    if field=='strategy':
+                        try: value=RoutingStrategy(value)
+                        except Exception: return None
+                    setattr(rule_config, field, __import__('copy').deepcopy(value))
 
             # 创建规则
             if self.create_rule(rule_config):
                 template.usage_count += 1
-                return rule_config
+                return self.get_rule(rule_id)
 
             return None
 
@@ -610,56 +636,86 @@ class RoutingRuleManager:
             return None
 
     def validate_rule(self, rule_config: RoutingRuleConfig) -> Dict[str, Any]:
-        """验证规则配置"""
+        """验证规则配置:有限数值/类型/枚举白名单,NaN 与字符串源不放行。"""
+        import math as _m
+        errors, warnings = [], []
+
+        def _finite(v):
+            return not isinstance(v, bool) and isinstance(v, (int, float)) \
+                and _m.isfinite(float(v))
+
         try:
-            validation_result = {
-                'is_valid': True,
-                'errors': [],
-                'warnings': []
-            }
-
-            # 检查基本字段
-            if not rule_config.rule_id:
-                validation_result['errors'].append("规则ID不能为空")
-
-            if not rule_config.name:
-                validation_result['errors'].append("规则名称不能为空")
-
-            # 检查条件
-            if not rule_config.conditions:
-                validation_result['warnings'].append("规则没有设置条件，将匹配所有请求")
-
-            # 检查数据源
-            if not rule_config.preferred_sources and not rule_config.fallback_sources:
-                validation_result['errors'].append("必须至少指定一个首选或备用数据源")
-
-            # 检查权重
-            total_weight = rule_config.quality_weight + rule_config.speed_weight + rule_config.availability_weight
-            if abs(total_weight - 1.0) > 0.01:
-                validation_result['warnings'].append(f"权重总和应为1.0，当前为{total_weight:.3f}")
-
-            # 检查阈值
-            if rule_config.min_quality_score < 0 or rule_config.min_quality_score > 1:
-                validation_result['errors'].append("最小质量分数应在0-1之间")
-
-            if rule_config.max_response_time <= 0:
-                validation_result['errors'].append("最大响应时间应大于0")
-
-            if rule_config.min_success_rate < 0 or rule_config.min_success_rate > 1:
-                validation_result['errors'].append("最小成功率应在0-1之间")
-
-            # 设置验证结果
-            validation_result['is_valid'] = len(validation_result['errors']) == 0
-
-            return validation_result
-
+            if not isinstance(rule_config.rule_id, str) or not rule_config.rule_id.strip():
+                errors.append("规则ID须非空字符串")
+            if not isinstance(rule_config.name, str) or not rule_config.name.strip():
+                errors.append("规则名称须非空字符串")
+            if not isinstance(rule_config.description, str):
+                errors.append("description须字符串")
+            if isinstance(rule_config.priority, bool) \
+                    or not isinstance(rule_config.priority, int):
+                errors.append("priority须整数拒绝bool")
+            _logic = rule_config.condition_logic
+            if not isinstance(_logic, str) or _logic.strip().upper() not in ('AND', 'OR'):
+                errors.append(f"condition_logic只认AND/OR: {_logic!r}")
+            for _f in ('preferred_sources', 'fallback_sources'):
+                _v = getattr(rule_config, _f)
+                if not isinstance(_v, list) or not all(
+                        isinstance(x, str) and x.strip() for x in _v):
+                    errors.append(f"{_f}须非空字符串列表")
+            if isinstance(rule_config.preferred_sources, list) \
+                    and isinstance(rule_config.fallback_sources, list) \
+                    and not rule_config.preferred_sources \
+                    and not rule_config.fallback_sources:
+                errors.append("必须至少指定一个首选或备用数据源")
+            if not isinstance(rule_config.strategy, RoutingStrategy):
+                errors.append(f"strategy须RoutingStrategy枚举: {rule_config.strategy!r}")
+            from core.bool_parsing import is_valid_bool_value as _ivb
+            if not _ivb(rule_config.enabled):
+                errors.append("enabled须布尔值")
+            if not isinstance(rule_config.conditions, list):
+                errors.append("conditions须列表")
+            else:
+                if not rule_config.conditions:
+                    warnings.append("规则没有设置条件，将匹配所有请求")
+                for _c in rule_config.conditions:
+                    if not isinstance(_c, RuleCondition) \
+                            or not isinstance(_c.condition_type, RuleConditionType) \
+                            or not isinstance(_c.operator, RuleOperator):
+                        errors.append(f"条件类型/操作符须枚举: {_c!r}")
+                        continue
+                    _val = _c.value
+                    if isinstance(_val, float) and not _m.isfinite(_val):
+                        errors.append("条件值须有限")
+                    if isinstance(_val, (list, tuple)) and any(
+                            isinstance(x, float) and not _m.isfinite(x) for x in _val):
+                        errors.append("条件列表值须有限")
+                    if _c.field_name is not None and not isinstance(_c.field_name, str):
+                        errors.append("field_name须字符串或None")
+            for _f, _lo, _hi in (('min_quality_score', 0, 1),
+                                 ('min_success_rate', 0, 1),
+                                 ('quality_weight', 0, 1),
+                                 ('speed_weight', 0, 1),
+                                 ('availability_weight', 0, 1)):
+                _v = getattr(rule_config, _f)
+                if not _finite(_v) or not (_lo <= float(_v) <= _hi):
+                    errors.append(f"{_f}须[{_lo},{_hi}]有限数: {_v!r}")
+            if not _finite(rule_config.max_response_time) \
+                    or float(rule_config.max_response_time) <= 0:
+                errors.append(f"max_response_time须有限正数: {rule_config.max_response_time!r}")
+            if all(_finite(getattr(rule_config, _f)) for _f in
+                   ('quality_weight', 'speed_weight', 'availability_weight')):
+                total_weight = (rule_config.quality_weight + rule_config.speed_weight
+                                + rule_config.availability_weight)
+                if abs(total_weight - 1.0) > 0.01:
+                    warnings.append(f"权重总和应为1.0，当前为{total_weight:.3f}")
+            for _f in ('match_count', 'success_count'):
+                _v = getattr(rule_config, _f)
+                if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                    errors.append(f"{_f}须非负整数")
+            return {'is_valid': not errors, 'errors': errors, 'warnings': warnings}
         except Exception as e:
             logger.error(f"验证规则失败: {e}")
-            return {
-                'is_valid': False,
-                'errors': [f'验证过程异常: {e}'],
-                'warnings': []
-            }
+            return {'is_valid': False, 'errors': [f'验证过程异常: {e}'], 'warnings': []}
 
     def export_rules(self, rule_ids: List[str] = None) -> Dict[str, Any]:
         """导出规则配置"""
@@ -698,6 +754,9 @@ class RoutingRuleManager:
 
     def import_rules(self, import_data: Dict[str, Any], overwrite: bool = False) -> Dict[str, Any]:
         """导入规则配置"""
+        from core.bool_parsing import strict_bool as _sb
+        try: overwrite=_sb(overwrite)
+        except Exception: return {'success_count':0,'error_count':1,'errors':['overwrite须布尔']}
         try:
             import_result = {
                 'success_count': 0,
@@ -762,6 +821,7 @@ class RoutingRuleManager:
                         _old_rule = self.rules[rule_id]
                         self.rules[rule_id] = rule_config
                         if self._save_rule_to_config(rule_config):
+                            self._clear_cache()  # 覆盖后陈旧匹配缓存不得继续服役
                             import_result['success_count'] += 1
                         else:
                             self.rules[rule_id] = _old_rule  # 落盘失败回滚防分叉
@@ -792,8 +852,10 @@ class RoutingRuleManager:
     def _save_rule_to_config(self, rule_config: RoutingRuleConfig) -> bool:
         """保存规则到配置服务"""
         try:
-            # 获取现有配置
-            config_data = self.config_service.get_config("routing_rules", {})
+            # 获取现有配置(深拷贝副本上改,保存失败不污染源配置)
+            config_data = __import__("copy").deepcopy(self.config_service.get("routing_rules", {}))
+            if not isinstance(config_data, dict):
+                return False
 
             # 转换为可序列化格式
             rule_dict = asdict(rule_config)
@@ -810,7 +872,7 @@ class RoutingRuleManager:
             # 更新配置
             config_data[rule_config.rule_id] = rule_dict
 
-            return self.config_service.set_config("routing_rules", config_data) is not False
+            return __import__("core.bool_parsing",fromlist=["receipt_ok"]).receipt_ok(self.config_service.set("routing_rules", __import__("copy").deepcopy(config_data)))
         except Exception as e:
             logger.error(f"保存规则到配置失败: {e}")
             return False
@@ -818,11 +880,13 @@ class RoutingRuleManager:
     def _remove_rule_from_config(self, rule_id: str) -> bool:
         """从配置服务中删除规则"""
         try:
-            config_data = self.config_service.get_config("routing_rules", {})
+            config_data = __import__("copy").deepcopy(self.config_service.get("routing_rules", {}))
+            if not isinstance(config_data, dict):
+                return False
 
             if rule_id in config_data:
                 del config_data[rule_id]
-                return self.config_service.set_config("routing_rules", config_data) is not False
+                return __import__("core.bool_parsing",fromlist=["receipt_ok"]).receipt_ok(self.config_service.set("routing_rules", __import__("copy").deepcopy(config_data)))
             return True
         except Exception as e:
             logger.error(f"从配置删除规则失败: {e}")

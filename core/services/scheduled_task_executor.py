@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set
 from PyQt5.QtCore import QObject, pyqtSignal, QTimer
 from loguru import logger
 
+from core.bool_parsing import strict_bool, receipt_ok
 from core.importdata.import_config_manager import ImportConfigManager
 from core.services import cron_match
 
@@ -53,6 +54,7 @@ class ScheduledTaskExecutor(QObject):
         self._last_check: Optional[datetime] = None
         self.missed_runs: List[Dict] = []
         self._lock = threading.Lock()
+        self._check_lock = threading.Lock()  # check_and_execute防并发重复执行
 
         logger.info("定时任务执行器初始化完成")
 
@@ -102,7 +104,14 @@ class ScheduledTaskExecutor(QObject):
         """检查并执行到期的任务"""
         if not self.running:
             return
+        if not self._check_lock.acquire(blocking=False):
+            logger.warning("定时检查已在执行,跳过并发重复扫描"); return
+        try:
+            self._check_and_execute_locked()
+        finally:
+            self._check_lock.release()
 
+    def _check_and_execute_locked(self):
         try:
             tasks = self.config_manager.get_import_tasks()
             checked_count = 0
@@ -116,7 +125,7 @@ class ScheduledTaskExecutor(QObject):
             for task in tasks:
                 checked_count += 1
 
-                if not task.enabled:
+                if not strict_bool(getattr(task, 'enabled', False)):  # "false" 字符串不得照常执行
                     disabled_count += 1
                     continue
 
@@ -141,7 +150,8 @@ class ScheduledTaskExecutor(QObject):
                     _due = now
                 if _due is not None:
                     if _due.replace(second=0, microsecond=0) < now.replace(second=0, microsecond=0):
-                        self.missed_runs.append({'task_id': task.task_id, 'scheduled_at': _due.isoformat(),
+                        if not any(m.get('task_id')==task.task_id and m.get('scheduled_at')==_due.isoformat() for m in self.missed_runs):
+                            self.missed_runs.append({'task_id': task.task_id, 'scheduled_at': _due.isoformat(),
                                                  'detected_at': now.isoformat()})
                         del self.missed_runs[:-500]  # 有界台账,防长驻无界增长
                         logger.warning(f"定时任务漏跑补执行: {task.task_id} 应于{_due}执行")
@@ -205,7 +215,9 @@ class ScheduledTaskExecutor(QObject):
                     self.task_executed.emit(task_id, False, f"导入引擎创建失败: {e}")
                     return False
 
-            success = bool(self.import_engine.start_task(task_id))
+            # 回执 strict 判定:生成器/协程/{"success":False}/"false" 不计成功,
+            # 失败不更新 last_executed、不发成功信号(下方 else 分支)
+            success = receipt_ok(self.import_engine.start_task(task_id))
             if success:
                 with self._lock: self.last_executed[task_id]=datetime.now()
                 logger.info(f"定时任务启动成功: {task_id}")
@@ -226,12 +238,12 @@ class ScheduledTaskExecutor(QObject):
             scheduled = []
 
             for task in tasks:
-                if hasattr(task, 'schedule_cron') and task.schedule_cron and task.enabled:
+                if hasattr(task, 'schedule_cron') and task.schedule_cron and strict_bool(getattr(task, 'enabled', False)):
                     scheduled.append({
                         'task_id': task.task_id,
                         'task_name': task.name,
                         'schedule_cron': task.schedule_cron,
-                        'enabled': task.enabled,
+                        'enabled': strict_bool(getattr(task, 'enabled', False)),
                         'data_source': task.data_source,
                         'asset_type': task.asset_type
                     })
@@ -258,14 +270,16 @@ class ScheduledTaskExecutor(QObject):
 
 
 _scheduled_task_executor: Optional[ScheduledTaskExecutor] = None
+_executor_lock = threading.Lock()
 
 
 def get_scheduled_task_executor() -> ScheduledTaskExecutor:
     """获取定时任务执行器实例"""
     global _scheduled_task_executor
-    if _scheduled_task_executor is None:
-        _scheduled_task_executor = ScheduledTaskExecutor()
-    return _scheduled_task_executor
+    with _executor_lock:
+        if _scheduled_task_executor is None:
+            _scheduled_task_executor = ScheduledTaskExecutor()
+        return _scheduled_task_executor
 
 
 def start_scheduled_task_executor(import_engine=None):
@@ -280,6 +294,7 @@ def start_scheduled_task_executor(import_engine=None):
 def stop_scheduled_task_executor():
     """停止定时任务执行器"""
     global _scheduled_task_executor
-    if _scheduled_task_executor:
-        _scheduled_task_executor.stop()
-        _scheduled_task_executor = None
+    with _executor_lock:
+        if _scheduled_task_executor:
+            _scheduled_task_executor.stop()
+            _scheduled_task_executor = None

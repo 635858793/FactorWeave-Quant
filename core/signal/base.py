@@ -28,6 +28,45 @@ class Signal:
     confidence: float  # 0.0-1.0
     metadata: Dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    confidence_calibrated: bool = False
+    confidence_source: str = "uncalibrated"
+    def __post_init__(self):
+        import math as _m
+        if not isinstance(self.symbol, str) or not self.symbol.strip():
+            raise ValueError(f"Signal symbol须非空字符串: {self.symbol!r}")
+        self.symbol = self.symbol.strip()
+        if not isinstance(self.signal_type, str) or self.signal_type.strip().lower() not in ('buy','sell','hold'):
+            raise ValueError(f"Signal signal_type非法: {self.signal_type!r}")
+        self.signal_type = self.signal_type.strip().lower()
+        from datetime import date as _date
+        if not isinstance(self.timestamp, _date):
+            raise ValueError(f"Signal timestamp须日期时间: {self.timestamp!r}")
+        if not isinstance(self.metadata, dict):
+            raise ValueError("Signal metadata须dict")
+        import copy as _cp
+        self.metadata = _cp.deepcopy(self.metadata)  # 外部活引用不毒化
+        from datetime import datetime as _dt, timedelta as _td
+        _ts = self.timestamp if isinstance(self.timestamp, _dt) else _dt(self.timestamp.year, self.timestamp.month, self.timestamp.day)
+        _now = _dt.now(_ts.tzinfo) if _ts.tzinfo else _dt.now()
+        if _ts > _now + _td(days=1):
+            raise ValueError(f"Signal timestamp未来拒绝: {self.timestamp!r}")
+        _md_syms = [self.metadata[k] for k in ('symbol','stock_code','code','ts_code') if self.metadata.get(k)]
+        if _md_syms:
+            from core.symbol_identity import identity_conflict as _ic
+            if _ic([self.symbol] + _md_syms):
+                raise ValueError(f"Signal metadata身份与symbol冲突: {_md_syms!r} vs {self.symbol!r}")
+        if not isinstance(self.reason, str):
+            raise ValueError("Signal reason须字符串")
+        from core.bool_parsing import strict_bool as _sb
+        self.confidence_calibrated = _sb(self.confidence_calibrated)
+        for _k in ('strength','confidence','price'):
+            _v=getattr(self,_k)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)):
+                raise ValueError(f"Signal {_k} 非有限数值: {_v!r}")
+        if not (0.0<=float(self.strength)<=1.0) or not (0.0<=float(self.confidence)<=1.0):
+            raise ValueError("Signal strength/confidence 须∈[0,1]")
+        if float(self.price)<=0:
+            raise ValueError("Signal price 须>0")
 
 
 class BaseSignal:
@@ -53,6 +92,8 @@ class BaseSignal:
         # 信号存储
         self._buy_signals: List[Signal] = []
         self._sell_signals: List[Signal] = []
+        self._buy_signal_times: List[datetime] = []
+        self._sell_signal_times: List[datetime] = []
         
         # 默认参数
         self._set_default_params()
@@ -76,6 +117,13 @@ class BaseSignal:
         cloned = self.__class__(name=self.name)
         cloned._params = __import__('copy').deepcopy(self._params)
         cloned._cache = __import__('copy').deepcopy(self._cache)
+        cloned._buy_signals = __import__('copy').deepcopy(getattr(self, '_buy_signals', []))
+        cloned._sell_signals = __import__('copy').deepcopy(getattr(self, '_sell_signals', []))
+        cloned._buy_signal_times = __import__('copy').deepcopy(getattr(self, '_buy_signal_times', []))
+        cloned._sell_signal_times = __import__('copy').deepcopy(getattr(self, '_sell_signal_times', []))
+        cloned.last_error = getattr(self, 'last_error', None)
+        cloned.degraded = bool(getattr(self, 'degraded', False))
+        cloned.partial = bool(getattr(self, 'partial', False))
         return cloned
 
     def calculate(self, data: pd.DataFrame, symbol: str = "") -> List[Signal]:
@@ -92,6 +140,7 @@ class BaseSignal:
         self.last_error = None
         self.degraded = False
         self.partial = False
+        self._buy_signals.clear(); self._sell_signals.clear()  # 失败路径不留旧信号残留
         try:
             # 数据验证和标准化
             if data is None or len(data) == 0:
@@ -105,6 +154,12 @@ class BaseSignal:
                 data, symbol, "D"
             )
             
+            # 标准化剔除坏行/未来行须披露降级,不得报完整
+            _attrs = getattr(standardized_data, 'attrs', {}) or {}
+            if _attrs.get('partial') or _attrs.get('degraded') or _attrs.get('dropped_rows'):
+                self.partial = True
+                self.degraded = True
+                self.last_error = 'standardize_partial:dropped_rows={}'.format(_attrs.get('dropped_rows'))
             if standardized_data is None or len(standardized_data) == 0:
                 logger.warning(f"数据标准化失败 - {symbol}")
                 self.last_error = 'standardize_failed'
@@ -206,28 +261,30 @@ class BaseSignal:
                 
                 # 评估买入信号
                 buy_signal = self._check_buy_signal(data, indicators, i)
-                if buy_signal:
+                if buy_signal and self._valid_unit(buy_signal.get('strength')) is not None \
+                        and self._valid_unit(buy_signal.get('confidence')) is not None:
                     signals.append(Signal(
                         symbol=symbol,
                         timestamp=timestamp,
                         signal_type='buy',
                         price=current_price,
-                        strength=buy_signal.get('strength') or 0.0,  # 缺失不补中性0.5
-                        confidence=buy_signal.get('confidence') or 0.0,
+                        strength=self._valid_unit(buy_signal.get('strength')),
+                        confidence=self._valid_unit(buy_signal.get('confidence')),
                         metadata=__import__('copy').deepcopy(buy_signal.get('metadata', {})),
                         reason=buy_signal.get('reason', '')
                     ))
                 
                 # 评估卖出信号
                 sell_signal = self._check_sell_signal(data, indicators, i)
-                if sell_signal:
+                if sell_signal and self._valid_unit(sell_signal.get('strength')) is not None \
+                        and self._valid_unit(sell_signal.get('confidence')) is not None:
                     signals.append(Signal(
                         symbol=symbol,
                         timestamp=timestamp,
                         signal_type='sell',
                         price=current_price,
-                        strength=sell_signal.get('strength') or 0.0,  # 缺失不补中性0.5
-                        confidence=sell_signal.get('confidence') or 0.0,
+                        strength=self._valid_unit(sell_signal.get('strength')),
+                        confidence=self._valid_unit(sell_signal.get('confidence')),
                         metadata=__import__('copy').deepcopy(sell_signal.get('metadata', {})),
                         reason=sell_signal.get('reason', '')
                     ))
@@ -240,6 +297,13 @@ class BaseSignal:
 
         return signals
 
+    def _valid_unit(self, v):
+        import math as _m
+        if isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(float(v)) or not (0.0<=float(v)<=1.0):
+            self.degraded=True; self.partial=True; self.last_error='invalid_signal_strength_or_confidence'
+            return None  # 无效强度不发零强度信号冒充可交易
+        return float(v)
+
     def _check_buy_signal(self, data: pd.DataFrame, indicators: Dict[str, pd.DataFrame], i: int) -> Optional[Dict[str, Any]]:
         """检查买入信号条件 - 默认返回空，子类可重写"""
         return None
@@ -251,15 +315,40 @@ class BaseSignal:
     def _record_signals(self, signals: List[Signal]):
         """记录信号到内部存储"""
         for signal in signals:
-            if signal.signal_type == 'buy':
-                self._buy_signals.append(signal)
-            elif signal.signal_type == 'sell':
-                self._sell_signals.append(signal)
+            # 深拷贝记录:与返回对象共享活引用会被调用方改写历史
+            _rec = __import__('copy').deepcopy(signal)
+            if _rec.signal_type == 'buy':
+                self._buy_signals.append(_rec)
+            elif _rec.signal_type == 'sell':
+                self._sell_signals.append(_rec)
 
     # 参数管理方法
     def set_param(self, name: str, value: Any):
-        """设置参数"""
-        self._params[name] = value
+        """设置参数:只许已有键且类型与现值一致,拼写/坏值不假应用"""
+        if name not in self._params:
+            if name in getattr(self, '_ALLOWED_PARAMS', ()):
+                self._params[name] = __import__('copy').deepcopy(value)  # 子类白名单参数首次注册,不留活引用
+                return
+            raise ValueError(f"未知参数拒绝假应用: {name}")
+        _cur = self._params[name]
+        import math as _m
+        if isinstance(_cur, bool):
+            from core.bool_parsing import strict_bool as _sb
+            value = _sb(value)
+        elif isinstance(_cur, int):
+            if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 10000):
+                raise ValueError(f"参数{name}须∈[1,10000]整数: {value!r}")
+            _merged = dict(self._params); _merged[name] = value
+            if 'n_fast' in _merged and 'n_slow' in _merged and _merged['n_fast'] >= _merged['n_slow']:
+                raise ValueError("n_fast须<n_slow")
+        elif isinstance(_cur, float):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m.isfinite(value):
+                raise ValueError(f"参数{name}须有限数值: {value!r}")
+            value = float(value)
+        elif isinstance(_cur, str):
+            if not isinstance(value, str):
+                raise ValueError(f"参数{name}须字符串: {value!r}")
+        self._params[name] = __import__('copy').deepcopy(value)  # list/dict 参数不留活引用
 
     def get_param(self, name: str, default: Any = None) -> Any:
         """获取参数(深拷贝防活引用毒化)"""
@@ -283,11 +372,26 @@ class BaseSignal:
         return __import__('copy').deepcopy(self._buy_signals + self._sell_signals)
 
     # 兼容性方法 - 为了向下兼容
+    def _add_signal_record(self, when, kind):
+        # 真记录不假记录:Signal 入信号表,时间戳入时间表,其它类型抛错
+        from datetime import date as _date
+        _times_attr = f'_{kind}_signal_times'
+        if not hasattr(self, _times_attr):
+            setattr(self, _times_attr, [])
+        if isinstance(when, Signal):
+            if when.signal_type != kind:
+                raise ValueError(f"add_{kind}_signal 收到 {when.signal_type} 信号,方向冲突拒绝记录")
+            getattr(self, f'_{kind}_signals').append(__import__('copy').deepcopy(when))
+        elif isinstance(when, _date):
+            getattr(self, _times_attr).append(when)
+        else:
+            raise TypeError(f"add_{kind}_signal 须 Signal 或日期时间,收到: {when!r}")
+
     def add_buy_signal(self, datetime):
-        """添加买入信号 - 兼容性方法"""
-        logger.warning("add_buy_signal方法已废弃，请使用新的信号系统")
+        """添加买入信号 - 兼容性方法(真记录)"""
+        self._add_signal_record(datetime, 'buy')
 
     def add_sell_signal(self, datetime):
-        """添加卖出信号 - 兼容性方法"""
-        logger.warning("add_sell_signal方法已废弃，请使用新的信号系统")
+        """添加卖出信号 - 兼容性方法(真记录)"""
+        self._add_signal_record(datetime, 'sell')
     

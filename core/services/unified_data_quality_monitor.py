@@ -19,6 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from enum import Enum
 from loguru import logger
+from core.bool_parsing import strict_bool
 
 # 导入相关模块
 from ..data.unified_quality_models import (
@@ -132,17 +133,25 @@ class UnifiedDataQualityMonitor:
             enable_persistence: 是否启用持久化
             enable_real_time_monitoring: 是否启用实时监控
         """
-        # 数据库配置
+        # 数据库配置(enable_*="false"不得真值强转启用)
         self.db_path = Path(db_path or "data/unified_quality_monitor.sqlite")
-        self.enable_persistence = enable_persistence
+        self.enable_persistence = strict_bool(enable_persistence)
+        self._persistence_requested = self.enable_persistence
+        self._persistence_init_failed = False
+        self._disposed = False
         self._db_lock = threading.Lock()
 
         # 质量规则引擎
         self.rule_engine = QualityRuleEngine()
 
         # 监控配置
-        self.enable_real_time_monitoring = enable_real_time_monitoring
+        self.enable_real_time_monitoring = strict_bool(enable_real_time_monitoring)
         self._monitoring_active = False
+        self._monitoring_status = 'idle'  # idle/running/degraded_no_targets/degraded_error/disposed
+        self._monitoring_targets: Dict[str, Dict[str, Any]] = {}
+        self._monitoring_targets_lock = threading.Lock()
+        self._last_monitoring_check = None
+        self._last_monitoring_error = None
         self._monitoring_thread = None
         self._monitoring_lock = threading.Lock()
 
@@ -258,6 +267,7 @@ class UnifiedDataQualityMonitor:
         except Exception as e:
             logger.error(f"初始化质量监控数据库失败: {e}")
             self.enable_persistence = False
+            self._persistence_init_failed = True
 
     def check_data_quality(self, data: pd.DataFrame, data_source: str,
                            table_name: str, data_type: str = "kline",
@@ -276,7 +286,15 @@ class UnifiedDataQualityMonitor:
             UnifiedQualityReport: 统一质量报告
         """
         start_time = time.time()
-
+        if getattr(self, '_disposed', False):
+            _err = UnifiedDataQualityMetrics(
+                data_source=data_source, table_name=table_name,
+                check_timestamp=datetime.now(),
+                total_records=len(data) if data is not None else 0)
+            _err.quality_level = DataQuality.ERROR
+            _err.degraded = True
+            _err.recommendations = ["monitor_disposed: 监控器已关闭,拒绝复活检查"]
+            return _err
         try:
             logger.info(f"开始数据质量检查: {data_source}.{table_name} ({len(data)} 条记录)")
 
@@ -323,20 +341,42 @@ class UnifiedDataQualityMonitor:
                     report.check_results[check_type] = error_result
                     report.add_issue(error_issue)
 
-            # 添加维度评分到报告
+            # 添加维度评分:未知(details.unknown)记SKIPPED不进分母,
+            # 综合分按coverage封顶(对齐enhanced:未知=None/coverage封顶)
+            _total_w = sum(self._DIMENSION_WEIGHTS.get(ct, 0.1)
+                           for ct in report.check_results) or 1.0
+            _known_w = 0.0
             for check_type, result in report.check_results.items():
                 weight = self._DIMENSION_WEIGHTS.get(check_type, 0.1)
+                _unknown = bool((result.details or {}).get('unknown')) or \
+                    result.score is None or isinstance(result.score, bool) or \
+                    result.score != result.score or abs(result.score) == float('inf')
+                if not _unknown:
+                    _known_w += weight
                 report.add_dimension_score(
                     dimension=check_type,
-                    score=result.score,
+                    score=0.0 if _unknown else result.score,
                     weight=weight,
-                    message=f"{check_type.value}检查完成",
-                    details=result.details
+                    message=f"{check_type.value}未评估" if _unknown else f"{check_type.value}检查完成",
+                    details=result.details,
+                    status=QualityCheckStatus.SKIPPED if _unknown else QualityCheckStatus.COMPLETED
                 )
+            report.coverage = _known_w / _total_w if _total_w else 0.0
+            if report.coverage < 0.6:
+                report.overall_score = Decimal('0.0')
+                report.quality_level = DataQuality.UNKNOWN
+                report.degraded = True
+            else:
+                report.overall_score = Decimal(str(max(0.0, min(1.0,
+                    float(report.overall_score) * report.coverage))))
+                report.quality_level = DataQuality.from_score(float(report.overall_score))
+                if report.coverage < 1.0:
+                    report.degraded = True
 
             # 统计基础信息
-            report.null_records = data.isnull().sum().sum()
-            report.duplicate_records = data.duplicated().sum()
+            report.total_fields = int(len(data.columns)) if hasattr(data, 'columns') else 0
+            report.null_records = int(data.isnull().sum().sum())
+            report.duplicate_records = int(data.duplicated().sum())
 
             # 生成建议
             report.recommendations = self._generate_recommendations(report)
@@ -344,9 +384,17 @@ class UnifiedDataQualityMonitor:
             # 更新统计
             self._update_stats(report)
 
-            # 保存报告
-            if self.enable_persistence:
-                self._save_quality_report(report)
+            # 保存报告:落库失败标persistence_failed/degraded不静默
+            if self._persistence_init_failed:
+                report.persistence_failed = True
+                report.degraded = True
+                report.recommendations.append("persistence_failed: 质量库初始化失败,报告未落库")
+            elif self.enable_persistence:
+                if not self._save_quality_report(report):
+                    report.persistence_failed = True
+                    report.degraded = True
+                    if not any('persistence_failed' in r for r in report.recommendations):
+                        report.recommendations.append("persistence_failed: 质量报告落库失败")
 
             # 缓存报告
             import hashlib as _hl, json as _json, uuid as _uuid
@@ -383,456 +431,359 @@ class UnifiedDataQualityMonitor:
                 total_records=len(data) if data is not None else 0
             )
             error_report.recommendations = [f"质量检查过程出错: {str(e)}"]
+            error_report.quality_level = DataQuality.ERROR
+            error_report.degraded = True
             return error_report
 
     # ==================== 质量检查器实现 ====================
 
+    # ---------- 维度检查共用工具 ----------
+    @staticmethod
+    def _time_series_map(data):
+        """全部时间列+DatetimeIndex逐列解析;RangeIndex不得1970冒充。"""
+        out = {}
+        for col in data.columns:
+            _lc = str(col).lower()
+            if ('time' in _lc or 'date' in _lc or 'timestamp' in _lc
+                    or pd.api.types.is_datetime64_any_dtype(data[col])):
+                out[str(col)] = pd.to_datetime(data[col], errors='coerce')
+        if isinstance(data.index, pd.DatetimeIndex):
+            out['__index__'] = pd.Series(data.index, index=data.index)
+        return out
+
+    @staticmethod
+    def _bool_mask(series):
+        return series.map(lambda x: isinstance(x, (bool, np.bool_)))
+
+    @staticmethod
+    def _numeric_invalid_mask(series):
+        """元素级invalid:bool/NaN/Inf/非数值字符串全计。"""
+        _num = pd.to_numeric(series, errors='coerce')
+        _finite = _num.map(lambda x: x == x and abs(x) != float('inf'))
+        return (~_finite) | UnifiedDataQualityMonitor._bool_mask(series), _num
+
     def _check_completeness(self, data: pd.DataFrame, rules: Dict[str, Any],
                             data_type: str) -> QualityCheckResult:
-        """检查数据完整性"""
-        if data is None or len(data) == 0:
+        """检查数据完整性:非有限计不完整,缺必需列进分母封顶。"""
+        if data is None or len(data) == 0 or data.size == 0:
             return QualityCheckResult(check_type=QualityCheckType.COMPLETENESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-
-        if data.empty:
-            return QualityCheckResult(
-                check_type=QualityCheckType.COMPLETENESS,
-                score=0.0,
-                passed=False,
-                issues=[QualityIssue(
-                    issue_id=f"empty_data_{int(time.time())}",
-                    dimension=QualityCheckType.COMPLETENESS,
-                    level=QualityIssueLevel.CRITICAL,
-                    title="数据集为空",
-                    description="数据集为空，无法进行完整性检查"
-                )]
-            )
-
-        total_cells = data.size
-        null_cells = data.isnull().sum().sum()
-        completeness_score = (total_cells - null_cells) / total_cells
-
-        details['total_cells'] = total_cells
-        details['null_cells'] = null_cells
-        details['completeness_rate'] = completeness_score
-
-        # 检查必需列
-        required_columns = rules.get('required_columns', [])
-        missing_columns = [col for col in required_columns if col not in data.columns]
-
+        issues = []; details = {}
+        total_cells = int(data.size)
+        incomplete = 0; nonfinite_cells = 0
+        for column in data.columns:
+            _s = data[column]
+            _null = _s.isnull()
+            _inf = pd.Series(False, index=data.index)
+            _num = pd.to_numeric(_s, errors='coerce')
+            # 原值非空但数值化为Inf(数值列或'inf'字符串)计非有限不完整
+            _inf = (~_null) & _num.map(lambda x: x == x and abs(x) == float('inf'))
+            nonfinite_cells += int(_inf.sum())
+            incomplete += int((_null | _inf).sum())
+        required_columns = rules.get('required_columns', []) or []
+        missing_columns = [c for c in required_columns if c not in data.columns]
+        # 缺列的整列单元格进分母封顶,不再缺列仍1.0
+        effective_total = total_cells + len(missing_columns) * len(data)
+        score = max(0.0, (effective_total - incomplete - len(missing_columns) * len(data)) / effective_total) if effective_total else 0.0
+        details.update({'total_cells': total_cells, 'null_cells': int(data.isnull().sum().sum()),
+                        'nonfinite_cells': nonfinite_cells, 'incomplete_cells': incomplete,
+                        'missing_columns': missing_columns, 'completeness_rate': score,
+                        'coverage': (len(required_columns) - len(missing_columns)) / len(required_columns) if required_columns else None})
         if missing_columns:
             issues.append(QualityIssue(
-                issue_id=f"missing_cols_{int(time.time())}",
-                dimension=QualityCheckType.COMPLETENESS,
-                level=QualityIssueLevel.CRITICAL,
-                title="缺少必需列",
-                description=f"缺少必需列: {', '.join(missing_columns)}",
-                recommendation="检查数据源配置和字段映射"
-            ))
-
-        # 检查列完整性
+                issue_id=f"missing_cols_{int(time.time())}", dimension=QualityCheckType.COMPLETENESS,
+                level=QualityIssueLevel.CRITICAL, title="缺少必需列",
+                description=f"缺少必需列: {', '.join(map(str, missing_columns))}",
+                recommendation="检查数据源配置和字段映射"))
+        if nonfinite_cells:
+            issues.append(QualityIssue(
+                issue_id=f"nonfinite_cells_{int(time.time())}", dimension=QualityCheckType.COMPLETENESS,
+                level=QualityIssueLevel.HIGH, title=f"非有限值计不完整: {nonfinite_cells} 格",
+                description="Inf/-Inf不是完整数据", record_count=nonfinite_cells,
+                recommendation="处理非有限值后重检"))
         threshold = rules.get('completeness_threshold', 0.95)
         for column in data.columns:
-            null_count = data[column].isnull().sum()
-            null_rate = null_count / len(data)
-
+            null_rate = data[column].isnull().sum() / len(data)
             if null_rate > (1 - threshold):
-                level = QualityIssueLevel.CRITICAL if null_rate > 0.5 else QualityIssueLevel.HIGH
                 issues.append(QualityIssue(
-                    issue_id=f"null_rate_{column}_{int(time.time())}",
-                    dimension=QualityCheckType.COMPLETENESS,
-                    level=level,
-                    title="空值率过高",
-                    description=f"列 '{column}' 空值率过高: {null_rate:.2%}",
-                    field_name=column,
-                    record_count=null_count,
-                    percentage=null_rate * 100,
-                    recommendation=f"检查 '{column}' 列的数据采集和处理逻辑"
-                ))
-
-        passed = completeness_score >= threshold and not missing_columns
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.COMPLETENESS,
-            score=completeness_score,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
+                    issue_id=f"null_rate_{column}_{int(time.time())}", dimension=QualityCheckType.COMPLETENESS,
+                    level=QualityIssueLevel.CRITICAL if null_rate > 0.5 else QualityIssueLevel.HIGH,
+                    title="空值率过高", description=f"列 '{column}' 空值率过高: {null_rate:.2%}",
+                    field_name=str(column), record_count=int(data[column].isnull().sum()),
+                    percentage=float(null_rate * 100), recommendation=f"检查 '{column}' 列的数据采集和处理逻辑"))
+        return QualityCheckResult(check_type=QualityCheckType.COMPLETENESS, score=float(score),
+                                  passed=bool(score >= threshold and not missing_columns),
+                                  issues=issues, details=details)
 
     def _check_accuracy(self, data: pd.DataFrame, rules: Dict[str, Any],
                         data_type: str) -> QualityCheckResult:
-        """检查数据准确性"""
+        """检查数据准确性:NaN/Inf/bool元素级计invalid,全NaN OHLC不得满分。"""
         if data is None or len(data) == 0:
             return QualityCheckResult(check_type=QualityCheckType.ACCURACY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-        accuracy_scores = []
-
-        # 数值范围检查
-        numeric_columns = rules.get('numeric_columns', [])
+        issues = []; details = {}; accuracy_scores = []
+        numeric_columns = rules.get('numeric_columns', []) or []
+        present = [c for c in numeric_columns if c in data.columns]
+        if not present:
+            return QualityCheckResult(check_type=QualityCheckType.ACCURACY, score=0.0, passed=False,
+                                      issues=[], details={'message': '无可查数值列,准确性未评估', 'unknown': True, 'coverage': 0.0})
         for column in numeric_columns:
-            out_of_range = 0  # 每列重置,防跨列残留上一列的值
             if column not in data.columns:
-                continue
-
-            numeric_data = pd.to_numeric(data[column], errors='coerce')
-            invalid_count = numeric_data.isnull().sum() - data[column].isnull().sum()
-
-            if invalid_count > 0:
-                invalid_rate = invalid_count / len(data)
+                if column not in (rules.get('required_columns') or []):
+                    continue  # 可选列缺失不罚,coverage披露
+                accuracy_scores.append(0.0)  # 缺必需数值列封顶,不跳过冒充满分
                 issues.append(QualityIssue(
-                    issue_id=f"non_numeric_{column}_{int(time.time())}",
-                    dimension=QualityCheckType.ACCURACY,
-                    level=QualityIssueLevel.HIGH,
-                    title=f"列 '{column}' 包含非数值数据: {invalid_count} 条",
-                    description=f"列 '{column}' 存在 {invalid_count} 条非数值数据，占比 {invalid_rate:.2%}",
-                    field_name=column,
-                    record_count=invalid_count,
-                    percentage=invalid_rate * 100,
-                    recommendation=f"检查 '{column}' 列的数据格式和转换逻辑"
-                ))
-
-            # 范围检查
+                    issue_id=f"accuracy_missing_{column}_{int(time.time())}", dimension=QualityCheckType.ACCURACY,
+                    level=QualityIssueLevel.HIGH, title=f"数值列缺失无法核准确性: {column}",
+                    description=f"列 '{column}' 缺失", field_name=str(column),
+                    recommendation="补齐数值列后重检"))
+                continue
+            invalid_mask, numeric_data = self._numeric_invalid_mask(data[column])
             if data_type == 'kline' and column in ['open', 'high', 'low', 'close']:
-                price_range = rules.get('price_range', {})
-                min_price = price_range.get('min', 0.01)
-                max_price = price_range.get('max', 10000)
-
-                out_of_range = ((numeric_data < min_price) | (numeric_data > max_price)).sum()
-                if out_of_range > 0:
+                _pr = rules.get('price_range', {}) or {}
+                invalid_mask = invalid_mask | (numeric_data < _pr.get('min', 0.01)) | (numeric_data > _pr.get('max', 10000))
+            elif column in ('volume', 'amount'):
+                invalid_mask = invalid_mask | (numeric_data < 0)
+            invalid_count = int(invalid_mask.sum())
+            if invalid_count:
+                issues.append(QualityIssue(
+                    issue_id=f"accuracy_invalid_{column}_{int(time.time())}", dimension=QualityCheckType.ACCURACY,
+                    level=QualityIssueLevel.HIGH, title=f"列 '{column}' 无效元素: {invalid_count} 条",
+                    description=f"列 '{column}' 含NaN/Inf/bool/非数值/越界共 {invalid_count} 条",
+                    field_name=str(column), record_count=invalid_count,
+                    percentage=invalid_count / len(data) * 100,
+                    recommendation=f"检查 '{column}' 列的数据格式和范围"))
+            accuracy_scores.append(max(0.0, 1.0 - invalid_count / len(data)))
+        if data_type == 'kline' and strict_bool(rules.get('ohlc_logic', False), default=False) or (data_type == 'kline' and rules.get('ohlc_logic') is True):
+            ohlc = ['open', 'high', 'low', 'close']
+            if all(c in data.columns for c in ohlc):
+                _nums = {c: pd.to_numeric(data[c], errors='coerce') for c in ohlc}
+                _bad = pd.Series(False, index=data.index)
+                for c in ohlc:
+                    _m, _ = self._numeric_invalid_mask(data[c]); _bad = _bad | _m
+                _finite_rows = ~_bad
+                _logic = pd.Series(False, index=data.index)
+                _logic.loc[_finite_rows] = (
+                    (_nums['high'] < _nums['low']) | (_nums['high'] < _nums['open']) |
+                    (_nums['high'] < _nums['close']) | (_nums['low'] > _nums['open']) |
+                    (_nums['low'] > _nums['close']))[_finite_rows]
+                _bad_rows = int((_bad | _logic).sum())
+                if _bad_rows:
                     issues.append(QualityIssue(
-                        issue_id=f"price_range_{column}_{int(time.time())}",
-                        dimension=QualityCheckType.ACCURACY,
-                        level=QualityIssueLevel.MEDIUM,
-                        title=f"列 '{column}' 价格超出合理范围: {out_of_range} 条",
-                        description=f"列 '{column}' 有 {out_of_range} 条记录的价格超出 [{min_price}, {max_price}] 范围",
-                        field_name=column,
-                        record_count=out_of_range,
-                        recommendation="检查价格数据的单位和精度"
-                    ))
-
-            # 计算准确性得分
-            valid_rate = max(0.0, (len(data) - invalid_count - out_of_range) / len(data)) if len(data) else 0.0
-            accuracy_scores.append(valid_rate)
-
-        # OHLC逻辑检查（针对K线数据）
-        if data_type == 'kline' and rules.get('ohlc_logic', False):
-            ohlc_columns = ['open', 'high', 'low', 'close']
-            if all(col in data.columns for col in ohlc_columns):
-                # 检查 high >= max(open, close) 和 low <= min(open, close)
-                invalid_high = (data['high'] < data[['open', 'close']].max(axis=1)).sum()
-                invalid_low = (data['low'] > data[['open', 'close']].min(axis=1)).sum()
-
-                if invalid_high > 0:
-                    issues.append(QualityIssue(
-                        issue_id=f"invalid_high_{int(time.time())}",
-                        dimension=QualityCheckType.ACCURACY,
-                        level=QualityIssueLevel.HIGH,
-                        title=f"最高价逻辑错误: {invalid_high} 条记录",
-                        description=f"发现 {invalid_high} 条记录的最高价低于开盘价或收盘价",
-                        recommendation="检查OHLC数据的逻辑一致性"
-                    ))
-
-                if invalid_high > 0 or invalid_low > 0:
-                    accuracy_scores.append(max(0.0, 1.0 - (invalid_high + invalid_low) / max(1, len(data))))
-                if invalid_low > 0:
-                    issues.append(QualityIssue(
-                        issue_id=f"invalid_low_{int(time.time())}",
-                        dimension=QualityCheckType.ACCURACY,
-                        level=QualityIssueLevel.HIGH,
-                        title=f"最低价逻辑错误: {invalid_low} 条记录",
-                        description=f"发现 {invalid_low} 条记录的最低价高于开盘价或收盘价",
-                        recommendation="检查OHLC数据的逻辑一致性"
-                    ))
-
-        # 计算总体准确性得分
-        overall_accuracy = float(np.mean(accuracy_scores)) if accuracy_scores else 0.0  # 无可查列记0未知,不冒充满分
-        threshold = rules.get('accuracy_threshold', 0.90)
-        passed = overall_accuracy >= threshold
-
-        details['accuracy_scores'] = accuracy_scores
-        details['overall_accuracy'] = overall_accuracy
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.ACCURACY,
-            score=overall_accuracy,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
+                        issue_id=f"ohlc_invalid_{int(time.time())}", dimension=QualityCheckType.ACCURACY,
+                        level=QualityIssueLevel.HIGH, title=f"OHLC无效/逻辑错误: {_bad_rows} 条",
+                        description="含NaN/Inf/bool或high/low逻辑冲突的行计invalid",
+                        record_count=_bad_rows, recommendation="检查OHLC数据的逻辑一致性"))
+                accuracy_scores.append(max(0.0, 1.0 - _bad_rows / len(data)))
+        overall = float(np.mean(accuracy_scores)) if accuracy_scores else 0.0
+        details.update({'accuracy_scores': accuracy_scores, 'overall_accuracy': overall,
+                        'coverage': len(present) / len(numeric_columns) if numeric_columns else 0.0})
+        return QualityCheckResult(check_type=QualityCheckType.ACCURACY, score=overall,
+                                  passed=bool(overall >= rules.get('accuracy_threshold', 0.90)),
+                                  issues=issues, details=details)
 
     def _check_consistency(self, data: pd.DataFrame, rules: Dict[str, Any],
                            data_type: str) -> QualityCheckResult:
-        """检查数据一致性"""
+        """一致性:无时间列记unknown/0披露;全时间列逐列+互核。"""
         if data is None or len(data) == 0:
             return QualityCheckResult(check_type=QualityCheckType.CONSISTENCY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-        consistency_score = 1.0
-
-        # 检查数据类型一致性
-        for column in data.columns:
-            if data[column].dtype == 'object':
-                # 检查字符串列的格式一致性
-                unique_patterns = data[column].dropna().astype(str).str.len().nunique()
-                if unique_patterns > len(data) * 0.1:  # 如果长度变化太大
-                    issues.append(QualityIssue(
-                        issue_id=f"format_inconsistent_{column}_{int(time.time())}",
-                        dimension=QualityCheckType.CONSISTENCY,
-                        level=QualityIssueLevel.LOW,
-                        title=f"列 '{column}' 格式不一致",
-                        description=f"列 '{column}' 的数据格式存在不一致，建议标准化",
-                        field_name=column,
-                        recommendation=f"标准化 '{column}' 列的数据格式"
-                    ))
-
-        # 时间序列一致性检查
-        if 'date' in data.columns or 'timestamp' in data.columns:
-            date_column = 'date' if 'date' in data.columns else 'timestamp'
-            try:
-                dates = pd.to_datetime(data[date_column])
-                # 检查时间序列是否有序
-                if not dates.is_monotonic_increasing:
-                    issues.append(QualityIssue(
-                        issue_id=f"time_not_monotonic_{int(time.time())}",
-                        dimension=QualityCheckType.CONSISTENCY,
-                        level=QualityIssueLevel.MEDIUM,
-                        title="时间序列不是单调递增的",
-                        description="时间序列不是单调递增的，可能存在乱序数据",
-                        field_name=date_column,
-                        recommendation="对数据按时间排序"
-                    ))
-
-                # 检查时间间隔一致性
-                if len(dates) > 1:
-                    intervals = dates.diff().dropna()
-                    if intervals.nunique() > len(intervals) * 0.1:
-                        issues.append(QualityIssue(
-                            issue_id=f"time_interval_inconsistent_{int(time.time())}",
-                            dimension=QualityCheckType.CONSISTENCY,
-                            level=QualityIssueLevel.LOW,
-                            title="时间间隔不一致",
-                            description="数据的时间间隔不一致，可能影响时间序列分析",
-                            field_name=date_column,
-                            recommendation="检查数据采集频率的一致性"
-                        ))
-            except Exception as e:
-                logger.debug(f"日期一致性检查失败: {e}")
-                issues.append(QualityIssue(
-                    issue_id=f"date_unparseable_{int(time.time())}",
-                    dimension=QualityCheckType.CONSISTENCY,
-                    level=QualityIssueLevel.HIGH,
-                    title="日期列不可解析",
-                    description=f"日期列 '{date_column}' 解析失败,一致性未评估不给满分",
-                    field_name=date_column,
-                    recommendation="修复日期格式后重检"))
-                details['date_unparseable'] = True
-
-        # 计算一致性得分
-        if issues:
-            consistency_score = max(0.0, 1.0 - len(issues) * 0.1)
-        if details.get('date_unparseable'):
-            consistency_score = 0.0
-        passed = consistency_score >= 0.8
-        details['consistency_score'] = consistency_score
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.CONSISTENCY,
-            score=consistency_score,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
+        issues = []; details = {}
+        tmap = self._time_series_map(data)
+        if not tmap:
+            return QualityCheckResult(
+                check_type=QualityCheckType.CONSISTENCY, score=0.0, passed=False,
+                issues=[QualityIssue(issue_id=f"consistency_no_time_{int(time.time())}",
+                                     dimension=QualityCheckType.CONSISTENCY, level=QualityIssueLevel.MEDIUM,
+                                     title="无时间列一致性未评估", description="无date/timestamp列且索引非DatetimeIndex,不给满分",
+                                     recommendation="补时间列后重检")],
+                details={'message': '无时间列,一致性未知', 'unknown': True, 'coverage': 0.0})
+        bad = pd.Series(False, index=data.index); per_col = {}
+        for name, ts in tmap.items():
+            ts = pd.Series(ts.values, index=data.index)
+            nat = ts.isna()
+            desc_steps = pd.Series(False, index=data.index)
+            if len(ts) > 1:
+                _d = ts.diff()
+                desc_steps.iloc[1:] = (_d.iloc[1:] < pd.Timedelta(0)).values
+            per_col[name] = {'nat': int(nat.sum()), 'descending_steps': int(desc_steps.sum())}
+            if nat.any():
+                issues.append(QualityIssue(issue_id=f"consistency_nat_{name}_{int(time.time())}",
+                    dimension=QualityCheckType.CONSISTENCY, level=QualityIssueLevel.HIGH,
+                    title=f"时间列不可解析/NaT: {name}", description=f"{name} 有 {int(nat.sum())} 条NaT",
+                    field_name=name, record_count=int(nat.sum()), recommendation="修复日期格式后重检"))
+            if desc_steps.any():
+                issues.append(QualityIssue(issue_id=f"consistency_desc_{name}_{int(time.time())}",
+                    dimension=QualityCheckType.CONSISTENCY, level=QualityIssueLevel.MEDIUM,
+                    title=f"时间序列降序: {name}", description=f"{name} 有 {int(desc_steps.sum())} 处降序",
+                    field_name=name, record_count=int(desc_steps.sum()), recommendation="对数据按时间排序并核来源"))
+            bad = bad | nat | desc_steps
+        # 全时间列互核:同行日期不一致计bad(日期粒度归一,容忍date午夜 vs timestamp日内)
+        names = list(tmap)
+        mismatch = pd.Series(False, index=data.index)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                a = pd.Series(tmap[names[i]].values, index=data.index)
+                b = pd.Series(tmap[names[j]].values, index=data.index)
+                both = a.notna() & b.notna()
+                mismatch = mismatch | (both & (a.dt.normalize() != b.dt.normalize()))
+        if mismatch.any():
+            issues.append(QualityIssue(issue_id=f"consistency_cross_{int(time.time())}",
+                dimension=QualityCheckType.CONSISTENCY, level=QualityIssueLevel.HIGH,
+                title="时间列互核不一致", description=f"多时间列同行日期冲突 {int(mismatch.sum())} 行",
+                record_count=int(mismatch.sum()), recommendation="核对各时间列来源与口径"))
+            bad = bad | mismatch
+        details.update({'per_time_column': per_col, 'cross_mismatch_rows': int(mismatch.sum()),
+                        'bad_rows': int(bad.sum()), 'coverage': 1.0})
+        if all(pd.Series(v.values).isna().all() for v in tmap.values()):
+            details['unknown'] = True
+            return QualityCheckResult(check_type=QualityCheckType.CONSISTENCY, score=0.0, passed=False, issues=issues, details=details)
+        score = max(0.0, 1.0 - int(bad.sum()) / len(data))
+        details['consistency_score'] = score
+        return QualityCheckResult(check_type=QualityCheckType.CONSISTENCY, score=float(score),
+                                  passed=bool(score >= 0.8), issues=issues, details=details)
 
     def _check_timeliness(self, data: pd.DataFrame, rules: Dict[str, Any],
                           data_type: str) -> QualityCheckResult:
-        """检查数据及时性"""
+        """及时性:全时间列取最差,按行年龄分布,NaT/未来计0行。"""
         if data is None or len(data) == 0:
             return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-        timeliness_score = 1.0
-
-        # 查找时间列
-        time_columns = [col for col in data.columns
-                        if 'time' in col.lower() or 'date' in col.lower()]
-
-        if not time_columns:
-            return QualityCheckResult(
-                check_type=QualityCheckType.TIMELINESS,
-                score=0.0,
-                passed=False,
-                issues=[],
-                details={'message': '未找到时间列，及时性未知', 'unknown': True}
-            )
-
-        time_column = time_columns[0]
-
+        issues = []; details = {}
+        tmap = self._time_series_map(data)
+        if not tmap:
+            return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=0.0, passed=False, issues=[],
+                                      details={'message': '未找到时间列，及时性未知', 'unknown': True, 'coverage': 0.0})
+        threshold = rules.get('timeliness_threshold', 1440)
         try:
-            timestamps = pd.to_datetime(data[time_column])
-            latest_time = timestamps.max()
-            current_time = datetime.now()
-
-            if pd.isna(latest_time):
-                return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=0.0, passed=False, issues=[], details={'message': '时间全NaT及时性未知', 'unknown': True})
-            # 计算数据延迟
-            if pd.notna(latest_time):
-                delay_minutes = (current_time - latest_time).total_seconds() / 60
-                threshold_minutes = rules.get('timeliness_threshold', 1440)  # 默认24小时
-
-                details['latest_data_time'] = latest_time.isoformat()
-                details['delay_minutes'] = delay_minutes
-                details['threshold_minutes'] = threshold_minutes
-
-                if delay_minutes < -1:
-                    details['unknown'] = True
-                    timeliness_score = 0.0  # 未来时间戳不给满分
-                elif delay_minutes > threshold_minutes:
-                    level = QualityIssueLevel.HIGH if delay_minutes > threshold_minutes * 2 else QualityIssueLevel.MEDIUM
-                    issues.append(QualityIssue(
-                        issue_id=f"data_delay_{int(time.time())}",
-                        dimension=QualityCheckType.TIMELINESS,
-                        level=level,
-                        title=f"数据延迟 {delay_minutes:.1f} 分钟",
-                        description=f"最新数据延迟 {delay_minutes:.1f} 分钟，超过阈值 {threshold_minutes} 分钟",
-                        field_name=time_column,
-                        recommendation="检查数据更新频率和采集流程"
-                    ))
-
-                    timeliness_score = max(0.0, 1.0 - (delay_minutes - threshold_minutes) / threshold_minutes)
-
-        except Exception as e:
-            issues.append(QualityIssue(
-                issue_id=f"time_format_error_{int(time.time())}",
-                dimension=QualityCheckType.TIMELINESS,
-                level=QualityIssueLevel.MEDIUM,
-                title=f"时间格式解析失败: {str(e)}",
-                description=f"时间列 '{time_column}' 格式解析失败: {str(e)}",
-                field_name=time_column,
-                recommendation="检查时间格式的标准化"
-            ))
-            timeliness_score = 0.0  # 解析失败记0,不编造0.5
-
-        passed = timeliness_score >= 0.8
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.TIMELINESS,
-            score=timeliness_score,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
+            threshold = float(threshold)
+            if not (threshold > 0) or threshold == float('inf'):
+                raise ValueError
+        except Exception:
+            threshold = 1440.0; details['threshold_invalid_defaulted'] = True
+        now = pd.Timestamp.now()
+        per_col = {}; scores = []
+        for name, ts0 in tmap.items():
+            ts = pd.Series(ts0.values, index=data.index)
+            _tz = getattr(ts.dtype, 'tz', None)
+            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else now
+            nat = ts.isna(); future = ts.notna() & (ts > _now + pd.Timedelta(minutes=1))
+            delay_min = (_now - ts).dt.total_seconds() / 60.0
+            per_row = (1.0 - delay_min / threshold).clip(lower=0.0, upper=1.0)
+            per_row[nat | future] = 0.0
+            col_score = float(per_row.mean()) if len(per_row) else 0.0
+            scores.append(col_score)
+            _valid_delay = delay_min[ts.notna() & ~future]
+            per_col[name] = {'score': col_score, 'nat': int(nat.sum()), 'future': int(future.sum()),
+                             'stale_rows': int((delay_min > threshold).sum()),
+                             'median_age_minutes': float(_valid_delay.median()) if len(_valid_delay) else None,
+                             'p90_age_minutes': float(_valid_delay.quantile(0.9)) if len(_valid_delay) else None,
+                             'latest': ts.max().isoformat() if ts.notna().any() else None}
+            if future.any() or nat.any():
+                issues.append(QualityIssue(issue_id=f"timeliness_bad_{name}_{int(time.time())}",
+                    dimension=QualityCheckType.TIMELINESS, level=QualityIssueLevel.HIGH,
+                    title=f"时间列含未来/NaT: {name}",
+                    description=f"{name} 未来 {int(future.sum())} 条、NaT {int(nat.sum())} 条,计入时效分母",
+                    field_name=name, record_count=int((future | nat).sum()),
+                    recommendation="核对时间来源"))
+        score = min(scores) if scores else 0.0  # 全列取最差,不被首列掩盖
+        details.update({'per_time_column': per_col, 'threshold_minutes': threshold,
+                        'timeliness_score': score, 'coverage': 1.0})
+        if all(v['nat'] == len(data) for v in per_col.values()):
+            details['unknown'] = True; score = 0.0
+        elif score < 0.8:
+            issues.append(QualityIssue(issue_id=f"data_stale_{int(time.time())}",
+                dimension=QualityCheckType.TIMELINESS, level=QualityIssueLevel.MEDIUM,
+                title="数据时效不足(按行年龄)", description=f"最差时间列按行时效分 {score:.2f},阈值 {threshold} 分钟",
+                recommendation="检查数据更新频率和采集流程"))
+        return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=float(score),
+                                  passed=bool(score >= 0.8 and not details.get('unknown')),
+                                  issues=issues, details=details)
 
     def _check_validity(self, data: pd.DataFrame, rules: Dict[str, Any],
                         data_type: str) -> QualityCheckResult:
-        """检查数据有效性"""
-        if data is None or len(data) == 0:
+        """有效性:统一isfinite(不限int64/float64)+价格域+object bool拒。"""
+        if data is None or len(data) == 0 or len(data.columns) == 0:
             return QualityCheckResult(check_type=QualityCheckType.VALIDITY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-        validity_scores = []
-
-        # 检查每列的有效性
+        issues = []; details = {}; scores = []
+        price_cols = {'open', 'high', 'low', 'close', 'price'}
         for column in data.columns:
-            column_data = data[column]
-            valid_count = len(column_data) - column_data.isnull().sum()
-
-            # 基本有效性检查
-            if column_data.dtype in ['int64', 'float64']:
-                # 检查无穷大和NaN
-                inf_count = np.isinf(column_data).sum()
-                if inf_count > 0:
-                    issues.append(QualityIssue(
-                        issue_id=f"inf_value_{column}_{int(time.time())}",
-                        dimension=QualityCheckType.VALIDITY,
-                        level=QualityIssueLevel.HIGH,
-                        title=f"列 '{column}' 包含无穷大值: {inf_count} 条",
-                        description=f"列 '{column}' 包含 {inf_count} 条无穷大值，数据不可用",
-                        field_name=column,
-                        record_count=inf_count,
-                        recommendation=f"处理 '{column}' 列的无穷大值"
-                    ))
-                    valid_count -= inf_count
-
-            # 计算列有效性得分
-            validity_rate = valid_count / len(column_data) if len(column_data) > 0 else 0
-            validity_scores.append(validity_rate)
-
-        # 计算总体有效性得分
-        overall_validity = np.mean(validity_scores) if validity_scores else 0.0
-        passed = overall_validity >= 0.9
-
-        details['validity_scores'] = validity_scores
-        details['overall_validity'] = overall_validity
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.VALIDITY,
-            score=overall_validity,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
+            s = data[column]; invalid = s.isnull().copy()
+            _lc = str(column).lower()
+            if _lc in price_cols or _lc in ('volume', 'amount') or pd.api.types.is_numeric_dtype(s) or _lc in (rules.get('numeric_columns') or []):
+                _m, _num = self._numeric_invalid_mask(s)
+                invalid = invalid | _m
+                if _lc in price_cols:
+                    _pr = rules.get('price_range', {}) or {}
+                    invalid = invalid | (_num <= 0) | (_num > _pr.get('max', 10000))
+                if _lc in ('volume', 'amount'):
+                    invalid = invalid | (_num < 0)
+            elif s.dtype == object:
+                invalid = invalid | s.map(lambda x: isinstance(x, (bool, np.bool_)) or (isinstance(x, str) and not x.strip()))
+            elif pd.api.types.is_datetime64_any_dtype(s):
+                invalid = invalid | s.isna()
+            inv = int(invalid.sum())
+            if inv:
+                issues.append(QualityIssue(issue_id=f"validity_invalid_{column}_{int(time.time())}",
+                    dimension=QualityCheckType.VALIDITY, level=QualityIssueLevel.HIGH,
+                    title=f"列 '{column}' 无效值: {inv} 条",
+                    description=f"列 '{column}' 含空/NaN/Inf/bool/价格域外共 {inv} 条",
+                    field_name=str(column), record_count=inv,
+                    percentage=inv / len(data) * 100, recommendation=f"处理 '{column}' 列无效值"))
+            scores.append(max(0.0, 1.0 - inv / len(data)))
+        overall = float(np.mean(scores)) if scores else 0.0
+        details.update({'validity_scores': scores, 'overall_validity': overall, 'coverage': 1.0})
+        return QualityCheckResult(check_type=QualityCheckType.VALIDITY, score=overall,
+                                  passed=bool(overall >= 0.9), issues=issues, details=details)
 
     def _check_uniqueness(self, data: pd.DataFrame, rules: Dict[str, Any],
                           data_type: str) -> QualityCheckResult:
-        """检查数据唯一性"""
+        """唯一性:业务键(symbol+时间)冲突计入score,不只整行重复。"""
         if data is None or len(data) == 0:
             return QualityCheckResult(check_type=QualityCheckType.UNIQUENESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
-        issues = []
-        details = {}
-
-        # 检查重复记录
-        duplicate_count = data.duplicated().sum()
-        duplicate_rate = duplicate_count / len(data) if len(data) > 0 else 0
-
-        details['duplicate_count'] = duplicate_count
-        details['duplicate_rate'] = duplicate_rate
-
-        if duplicate_count > 0:
-            level = QualityIssueLevel.HIGH if duplicate_rate > 0.05 else QualityIssueLevel.MEDIUM
-            issues.append(QualityIssue(
-                issue_id=f"duplicate_records_{int(time.time())}",
-                dimension=QualityCheckType.UNIQUENESS,
-                level=level,
-                title=f"发现重复记录: {duplicate_count} 条 ({duplicate_rate:.2%})",
-                description=f"数据中存在 {duplicate_count} 条重复记录，比例 {duplicate_rate:.2%}",
-                record_count=duplicate_count,
-                percentage=duplicate_rate * 100,
-                recommendation="去除或合并重复记录"
-            ))
-
-        # 检查关键字段唯一性
-        key_columns = rules.get('unique_columns', [])
-        for column in key_columns:
+        issues = []; details = {}
+        full_dup = int(data.duplicated().sum())
+        dup_counts = {'full_row': full_dup}
+        # 业务键:身份列+全部时间列(+索引时间)+频率/复权等
+        id_cols = [c for c in ('symbol', 'code', 'stock_code', 'ts_code') if c in data.columns]
+        time_cols = [c for c in data.columns if 'time' in str(c).lower() or 'date' in str(c).lower()
+                     or pd.api.types.is_datetime64_any_dtype(data[c])]
+        extra = [c for c in ('frequency', 'period', 'adj_type', 'data_source') if c in data.columns]
+        key_cols = id_cols + time_cols + extra
+        if key_cols and (id_cols or time_cols):
+            _df = data.copy()
+            if isinstance(data.index, pd.DatetimeIndex) and not time_cols:
+                _df['__index_time__'] = data.index; key_cols = key_cols + ['__index_time__']
+            biz_dup = int(_df.duplicated(subset=key_cols).sum())
+            dup_counts['business_key'] = biz_dup
+            details['business_key_columns'] = key_cols
+            if biz_dup:
+                issues.append(QualityIssue(issue_id=f"business_key_dup_{int(time.time())}",
+                    dimension=QualityCheckType.UNIQUENESS, level=QualityIssueLevel.HIGH,
+                    title=f"业务键冲突重复: {biz_dup} 条",
+                    description=f"业务键 {key_cols} 重复 {biz_dup} 条(同标的同时间多行)",
+                    record_count=biz_dup, percentage=biz_dup / len(data) * 100,
+                    recommendation="按业务键去重或核冲突来源"))
+        for column in (rules.get('unique_columns') or []):
             if column in data.columns:
-                unique_count = data[column].nunique()
-                total_count = len(data) - data[column].isnull().sum()
+                d = int(data.duplicated(subset=[column]).sum())
+                dup_counts[f'unique:{column}'] = d
+                if d:
+                    issues.append(QualityIssue(issue_id=f"key_duplicate_{column}_{int(time.time())}",
+                        dimension=QualityCheckType.UNIQUENESS, level=QualityIssueLevel.HIGH,
+                        title=f"关键字段 '{column}' 存在重复: {d} 条",
+                        description=f"关键字段 '{column}' 应唯一", field_name=str(column),
+                        record_count=d, recommendation=f"确保 '{column}' 字段的唯一性"))
+        worst = max(dup_counts.values()) if dup_counts else 0
+        if full_dup and worst == full_dup:
+            issues.append(QualityIssue(issue_id=f"duplicate_records_{int(time.time())}",
+                dimension=QualityCheckType.UNIQUENESS,
+                level=QualityIssueLevel.HIGH if full_dup / len(data) > 0.05 else QualityIssueLevel.MEDIUM,
+                title=f"发现重复记录: {full_dup} 条", description="整行重复",
+                record_count=full_dup, percentage=full_dup / len(data) * 100,
+                recommendation="去除或合并重复记录"))
+        score = max(0.0, 1.0 - worst / len(data))
+        details.update({'duplicate_count': worst, 'duplicate_counts': dup_counts,
+                        'duplicate_rate': worst / len(data), 'coverage': 1.0})
+        return QualityCheckResult(check_type=QualityCheckType.UNIQUENESS, score=float(score),
+                                  passed=bool(score >= 0.95), issues=issues, details=details)
 
-                if unique_count < total_count:
-                    duplicate_keys = total_count - unique_count
-                    issues.append(QualityIssue(
-                        issue_id=f"key_duplicate_{column}_{int(time.time())}",
-                        dimension=QualityCheckType.UNIQUENESS,
-                        level=QualityIssueLevel.HIGH,
-                        title=f"关键字段 '{column}' 存在重复: {duplicate_keys} 条",
-                        description=f"关键字段 '{column}' 应有唯一值，但发现 {duplicate_keys} 条重复",
-                        field_name=column,
-                        record_count=duplicate_keys,
-                        recommendation=f"确保 '{column}' 字段的唯一性"
-                    ))
-
-        uniqueness_score = 1.0 - duplicate_rate
-        passed = uniqueness_score >= 0.95
-
-        return QualityCheckResult(
-            check_type=QualityCheckType.UNIQUENESS,
-            score=uniqueness_score,
-            passed=passed,
-            issues=issues,
-            details=details
-        )
 
     def _check_integrity(self, data: pd.DataFrame, rules: Dict[str, Any],
                          data_type: str) -> QualityCheckResult:
@@ -859,10 +810,8 @@ class UnifiedDataQualityMonitor:
                     description=f"缺少必需字段: {', '.join(missing)}",
                     recommendation="检查数据源字段映射配置"
                 ))
-        else:
-            integrity_checks.append(1.0)
-
-        foreign_keys = rules.get('foreign_keys', {})
+        # 无required_columns规则:未查不进分母,不append(1.0)冒充满分
+        foreign_keys = rules.get('foreign_keys', {}) or {}
         fk_checks = []
         for fk_column, reference_info in foreign_keys.items():
             if fk_column in data.columns:
@@ -891,7 +840,7 @@ class UnifiedDataQualityMonitor:
             integrity_checks.append(np.mean(fk_checks))
         details['foreign_key_checks'] = fk_checks
 
-        business_rules = rules.get('business_rules', [])
+        business_rules = rules.get('business_rules', []) or []
         rule_checks = []
         for rule in business_rules:
             rule_name = rule.get('name', 'unknown_rule')
@@ -929,8 +878,9 @@ class UnifiedDataQualityMonitor:
             integrity_checks.append(np.mean(rule_checks))
         details['business_rule_checks'] = rule_checks
 
-        numeric_columns = rules.get('numeric_columns', [])
+        numeric_columns = rules.get('numeric_columns', []) or []
         structural_valid = True
+        _structural_checked = any(c in data.columns for c in numeric_columns)
         for col in numeric_columns:
             if col in data.columns:
                 if not np.issubdtype(data[col].dtype, np.number):
@@ -944,16 +894,29 @@ class UnifiedDataQualityMonitor:
                         field_name=col,
                         recommendation=f"确保 '{col}' 列为正确的数值类型"
                     ))
-        integrity_checks.append(1.0 if structural_valid else 0.0)
-
-        integrity_score = np.mean(integrity_checks) if integrity_checks else 0.0
+        if _structural_checked:
+            integrity_checks.append(1.0 if structural_valid else 0.0)
+        # coverage:适用类别中真查了几类;未查不进分母,低coverage记未评估
+        _applicable = sum([bool(required_columns), bool(foreign_keys),
+                           bool(business_rules), bool(numeric_columns)])
+        _checked = len(integrity_checks)
+        _coverage = (_checked / _applicable) if _applicable else 0.0
+        details['coverage'] = _coverage
+        details['checked_categories'] = _checked
+        details['applicable_categories'] = _applicable
+        if not integrity_checks or _coverage < 0.5:
+            details['unknown'] = True
+            details['message'] = 'integrity规则覆盖不足,未评估不给满分'
+            return QualityCheckResult(check_type=QualityCheckType.INTEGRITY, score=0.0,
+                                      passed=False, issues=issues, details=details)
+        integrity_score = float(np.mean(integrity_checks)) * _coverage  # coverage封顶
         passed = integrity_score >= 0.9
         details['integrity_score'] = integrity_score
         details['checks_composition'] = {
-            'column_integrity': integrity_checks[0] if len(integrity_checks) > 0 else 0,
-            'foreign_keys': float(np.mean(fk_checks)) if fk_checks else None,  # 未查记None
+            'column_integrity': details.get('column_integrity'),
+            'foreign_keys': float(np.mean(fk_checks)) if fk_checks else None,
             'business_rules': float(np.mean(rule_checks)) if rule_checks else None,
-            'structural_valid': 1.0 if structural_valid else 0.0
+            'structural_valid': (1.0 if structural_valid else 0.0) if _structural_checked else None
         }
 
         return QualityCheckResult(
@@ -1020,11 +983,14 @@ class UnifiedDataQualityMonitor:
                     ))
 
         # 计算总体符合性得分
-        overall_conformity = float(np.mean(conformity_scores)) if conformity_scores else 0.0  # 无规则可查记0未知
-        passed = overall_conformity >= 0.9
-
+        overall_conformity = float(np.mean(conformity_scores)) if conformity_scores else 0.0
+        passed = overall_conformity >= 0.9 and bool(conformity_scores)
         details['conformity_scores'] = conformity_scores
         details['overall_conformity'] = overall_conformity
+        details['coverage'] = 1.0 if conformity_scores else 0.0
+        if not conformity_scores:
+            details['unknown'] = True
+            details['message'] = '无符合性规则可查,未评估'
 
         return QualityCheckResult(
             check_type=QualityCheckType.CONFORMITY,
@@ -1095,7 +1061,7 @@ class UnifiedDataQualityMonitor:
         """更新统计信息"""
         self._stats['total_checks'] += 1
 
-        if report.overall_score >= 0.8:
+        if float(report.overall_score) >= 0.8:
             self._stats['passed_checks'] += 1
         else:
             self._stats['failed_checks'] += 1
@@ -1105,18 +1071,31 @@ class UnifiedDataQualityMonitor:
         # 更新平均分
         total_checks = self._stats['total_checks']
         current_avg = self._stats['average_score']
-        self._stats['average_score'] = (current_avg * (total_checks - 1) + report.overall_score) / total_checks
+        self._stats['average_score'] = (current_avg * (total_checks - 1) + float(report.overall_score)) / total_checks
 
-    def _save_quality_report(self, report: UnifiedQualityReport):
-        """保存质量报告到数据库"""
+    def _save_quality_report(self, report: UnifiedQualityReport) -> bool:
+        """保存质量报告;字段dimension/title,序列化default,失败返False标degraded。"""
         if not self.enable_persistence:
-            return
-
+            return True
         try:
+            def _ser(v):
+                if hasattr(v, 'value'):
+                    return v.value
+                if isinstance(v, Decimal):
+                    return float(v)
+                if isinstance(v, (datetime, date)):
+                    return v.isoformat()
+                return str(v)
+            _check_json = json.dumps({
+                getattr(k, 'value', str(k)): {
+                    'score': getattr(v, 'score', None), 'passed': getattr(v, 'passed', None),
+                    'details': getattr(v, 'details', {}),
+                    'issues': [i.to_dict() for i in getattr(v, 'issues', [])],
+                } for k, v in (report.check_results or {}).items()
+            }, ensure_ascii=False, default=_ser)
             with self._db_lock:
                 db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
                 with db.get_connection() as conn:
-                    # 保存主报告
                     cursor = conn.execute("""
                         INSERT INTO quality_reports (
                             data_source, table_name, check_timestamp, total_records,
@@ -1125,25 +1104,32 @@ class UnifiedDataQualityMonitor:
                             low_issues, check_results, recommendations
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, [
-                        report.data_source, report.table_name, report.check_timestamp,
-                        report.total_records, report.overall_score, report.quality_level.value,
-                        report.null_records, report.duplicate_records, report.invalid_records,
-                        report.critical_issues, report.high_issues, report.medium_issues,
-                        report.low_issues, json.dumps({k.value: asdict(v) for k, v in report.check_results.items()}),
-                        json.dumps(report.recommendations)
+                        report.data_source, report.table_name,
+                        report.check_timestamp.isoformat() if isinstance(report.check_timestamp, datetime) else str(report.check_timestamp),
+                        int(report.total_records), float(report.overall_score), report.quality_level.value,
+                        int(report.null_records), int(report.duplicate_records), int(report.invalid_records),
+                        int(report.critical_issues), int(report.high_issues), int(report.medium_issues),
+                        int(report.low_issues), _check_json,
+                        json.dumps(report.recommendations, ensure_ascii=False, default=_ser)
                     ])
-
                     report_id = cursor.lastrowid
-
-                    # 批量收集质量问题
                     issue_params = []
-                    for check_result in report.check_results.values():
-                        for issue in check_result.issues:
-                            issue_params.append([
-                                report_id, issue.check_type.value, issue.level.value,
-                                issue.message, issue.field_name, issue.record_count,
-                                issue.percentage, issue.recommendation
-                            ])
+                    _seen = set()
+                    _all_issues = list(report.issues or [])
+                    for _cr in (report.check_results or {}).values():
+                        _all_issues.extend(getattr(_cr, 'issues', []) or [])
+                    for issue in _all_issues:
+                        if id(issue) in _seen:
+                            continue
+                        _seen.add(id(issue))
+                        issue_params.append([
+                            report_id,
+                            getattr(getattr(issue, 'dimension', None), 'value', str(getattr(issue, 'dimension', ''))),
+                            getattr(getattr(issue, 'level', None), 'value', str(getattr(issue, 'level', ''))),
+                            f"{getattr(issue, 'title', '')}: {getattr(issue, 'description', '')}",
+                            getattr(issue, 'field_name', None), int(getattr(issue, 'record_count', 0) or 0),
+                            float(getattr(issue, 'percentage', 0.0) or 0.0),
+                            getattr(issue, 'recommendation', None)])
                     if issue_params:
                         conn.executemany("""
                             INSERT INTO quality_issues (
@@ -1151,9 +1137,12 @@ class UnifiedDataQualityMonitor:
                                 field_name, record_count, percentage, recommendation
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """, issue_params)
-
+            return True
         except Exception as e:
             logger.error(f"保存质量报告失败: {e}")
+            report.persistence_failed = True
+            report.degraded = True
+            return False
 
     def _notify_quality_listeners(self, report: UnifiedQualityReport):
         """通知质量监听器"""
@@ -1167,9 +1156,12 @@ class UnifiedDataQualityMonitor:
     # ==================== 公共API方法 ====================
 
     def add_quality_listener(self, listener: Callable[[UnifiedQualityReport], None]):
-        """添加质量监听器"""
+        """添加质量监听器;shutdown后拒绝复活"""
+        if getattr(self, '_disposed', False):
+            return False
         with self._listener_lock:
             self._quality_listeners.append(listener)
+        return True
 
     def remove_quality_listener(self, listener: Callable[[UnifiedQualityReport], None]):
         """移除质量监听器"""
@@ -1180,18 +1172,19 @@ class UnifiedDataQualityMonitor:
     def get_quality_history(self, data_source: str, table_name: str,
                             days: int = 30) -> List[Dict[str, Any]]:
         """获取质量历史记录"""
+        if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650):
+            raise ValueError(f'days须整数[1,3650]: {days!r}')
         if not self.enable_persistence:
             return []
-
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.execute("""
                     SELECT * FROM quality_reports 
                     WHERE data_source = ? AND table_name = ?
-                    AND check_timestamp >= datetime('now', '-{} days')
-                    ORDER BY check_timestamp DESC
-                """.format(days), [data_source, table_name])
+                    AND check_timestamp >= datetime('now', ?)
+                    ORDER BY check_timestamp DESC LIMIT 10000
+                """, [data_source, table_name, f'-{days} days'])
 
                 return [dict(row) for row in cursor.fetchall()]
 
@@ -1260,27 +1253,51 @@ class UnifiedDataQualityMonitor:
             out[d] = sum(vals) / len(vals) if vals else None
         return out
 
-    def start_real_time_monitoring(self, interval_seconds: int = 300):
-        """启动实时质量监控"""
-        if not self.enable_real_time_monitoring:
-            logger.warning("实时监控未启用")
+    def register_monitoring_target(self, name: str, data_or_callable,
+                                   data_source: str = "monitor", table_name: str = "target",
+                                   data_type: str = "kline") -> bool:
+        """注册实时监控目标:DataFrame或返回DataFrame的callable,loop真跑检查。"""
+        if getattr(self, '_disposed', False) or not name:
             return False
+        with self._monitoring_targets_lock:
+            self._monitoring_targets[str(name)] = {
+                'data': data_or_callable, 'data_source': data_source,
+                'table_name': table_name, 'data_type': data_type}
+        return True
 
+    def get_monitoring_status(self) -> Dict[str, Any]:
+        with self._monitoring_targets_lock:
+            _n = len(self._monitoring_targets)
+        return {'active': self._monitoring_active, 'status': self._monitoring_status,
+                'disposed': getattr(self, '_disposed', False), 'targets': _n,
+                'degraded': self._monitoring_status.startswith('degraded'),
+                'last_check': self._last_monitoring_check,
+                'last_error': self._last_monitoring_error}
+
+    def start_real_time_monitoring(self, interval_seconds: int = 300):
+        """启动实时监控;interval域[1,86400],无目标标degraded不假报实时。"""
+        if getattr(self, '_disposed', False):
+            self._monitoring_status = 'disposed'; return False
+        if not self.enable_real_time_monitoring:
+            logger.warning("实时监控未启用"); return False
+        if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, (int, float)) \
+                or interval_seconds != interval_seconds or abs(interval_seconds) == float('inf') \
+                or not (1 <= interval_seconds <= 86400):
+            self._monitoring_status = 'degraded_invalid_interval'
+            self._last_monitoring_error = f'interval须[1,86400]: {interval_seconds!r}'
+            logger.warning(self._last_monitoring_error); return False
         with self._monitoring_lock:
             if self._monitoring_active:
-                logger.warning("实时监控已在运行")
-                return False
-
+                logger.warning("实时监控已在运行"); return False
             self._monitoring_active = True
+            with self._monitoring_targets_lock:
+                _has = bool(self._monitoring_targets)
+            self._monitoring_status = 'running' if _has else 'degraded_no_targets'
             self._monitoring_thread = threading.Thread(
-                target=self._monitoring_loop,
-                args=(interval_seconds,),
-                daemon=True,
-                name="QualityMonitor"
-            )
+                target=self._monitoring_loop, args=(float(interval_seconds),),
+                daemon=True, name="QualityMonitor")
             self._monitoring_thread.start()
-
-        logger.info(f"实时质量监控已启动，检查间隔: {interval_seconds}秒")
+        logger.info(f"实时质量监控已启动，检查间隔: {interval_seconds}秒, 状态:{self._monitoring_status}")
         return True
 
     def stop_real_time_monitoring(self):
@@ -1288,41 +1305,61 @@ class UnifiedDataQualityMonitor:
         with self._monitoring_lock:
             if not self._monitoring_active:
                 return False
-
             self._monitoring_active = False
-            if self._monitoring_thread and self._monitoring_thread.is_alive():
-                self._monitoring_thread.join(timeout=5)
-            if self._monitoring_thread and self._monitoring_thread.is_alive():
-                logger.error("实时质量监控线程未真停"); return False
+            _t = self._monitoring_thread
+        # 锁外join:loop可能正跑检查回调,持锁join易死锁/假停
+        if _t and _t.is_alive() and _t is not threading.current_thread():
+            _t.join(timeout=5)
+        if _t and _t.is_alive():
+            logger.error("实时质量监控线程未真停")
+            self._monitoring_active = True
+            return False
+        self._monitoring_status = 'idle'
         logger.info("实时质量监控已停止")
         return True
 
     def _monitoring_loop(self, interval_seconds: int):
-        """监控循环"""
-        while self._monitoring_active:
+        """监控循环:真对注册目标跑check_data_quality;无目标degraded披露。"""
+        while self._monitoring_active and not getattr(self, '_disposed', False):
             try:
-                # 这里可以添加自动质量检查逻辑
-                # 例如：检查最近更新的数据表
-                time.sleep(interval_seconds)
-
+                with self._monitoring_targets_lock:
+                    targets = dict(self._monitoring_targets)
+                if not targets:
+                    self._monitoring_status = 'degraded_no_targets'
+                else:
+                    self._monitoring_status = 'running'
+                    for _name, _t in targets.items():
+                        if not self._monitoring_active:
+                            break
+                        _data = _t['data']() if callable(_t['data']) else _t['data']
+                        if _data is not None:
+                            self.check_data_quality(_data, _t['data_source'],
+                                                    _t['table_name'], _t['data_type'])
+                    self._last_monitoring_check = datetime.now().isoformat()
+                    self._last_monitoring_error = None
+                # 分片sleep使stop及时生效,不忙循环
+                _waited = 0.0
+                while self._monitoring_active and _waited < interval_seconds:
+                    time.sleep(min(0.5, interval_seconds - _waited)); _waited += 0.5
             except Exception as e:
                 logger.error(f"质量监控循环出错: {e}")
-                time.sleep(60)  # 出错后等待1分钟再继续
+                self._monitoring_status = 'degraded_error'
+                self._last_monitoring_error = str(e)
+                time.sleep(min(60, max(1, interval_seconds)))
 
     def shutdown(self) -> bool:
-        """关闭监控器;未真停返False保留监听器/缓存。"""
+        """关闭监控器:_disposed终态闸,未真停返False不置disposed。"""
         try:
             if self._monitoring_active and self.stop_real_time_monitoring() is False:
                 return False
-
-            # 清理监听器
+            self._disposed = True
+            self._monitoring_status = 'disposed'
             with self._listener_lock:
                 self._quality_listeners.clear()
-
-            # 清理缓存
             with self._cache_lock:
                 self._quality_cache.clear()
-
+            with self._monitoring_targets_lock:
+                self._monitoring_targets.clear()
             logger.info("统一数据质量监控器已关闭"); return True
         except Exception as e:
             logger.error(f"关闭质量监控器失败: {e}"); return False
@@ -1335,9 +1372,9 @@ def get_unified_quality_monitor() -> UnifiedDataQualityMonitor:
     """获取全局统一质量监控器实例"""
     global _unified_quality_monitor
 
-    if _unified_quality_monitor is None:
+    if _unified_quality_monitor is None or getattr(_unified_quality_monitor, '_disposed', False):
         with _monitor_lock:
-            if _unified_quality_monitor is None:
+            if _unified_quality_monitor is None or getattr(_unified_quality_monitor, '_disposed', False):
                 _unified_quality_monitor = UnifiedDataQualityMonitor()
 
     return _unified_quality_monitor

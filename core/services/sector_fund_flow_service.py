@@ -612,13 +612,19 @@ class SectorFundFlowService(QObject):
             if hasattr(router, 'get_source_metrics'):
                 metrics = router.get_source_metrics(source_id)
                 if metrics:
-                    return metrics.health_score
+                    import math as _m
+                    _hs = getattr(metrics,'health_score',None)
+                    if isinstance(_hs,bool) or not isinstance(_hs,(int,float)) or not _m.isfinite(float(_hs)):
+                        return 0.0
+                    return float(_hs)
 
             # 尝试简单的健康检查
             source_instance = router.get_data_source(source_id)
             if source_instance and hasattr(source_instance, 'health_check'):
                 result = source_instance.health_check()
-                if hasattr(result, 'is_healthy') and result.is_healthy:
+                from core.bool_parsing import strict_bool as _sb_health
+                if hasattr(result, 'is_healthy') and _sb_health(result.is_healthy) \
+                        and not _sb_health(getattr(result, 'degraded', None)):
                     return 1.0
                 else:
                     return 0.0  # 探活不健康记 0,不编造 0.3 中等分
@@ -634,7 +640,8 @@ class SectorFundFlowService(QObject):
         try:
             # 尝试连接测试(实测)
             if hasattr(source_instance, 'test_connection'):
-                return 1.0 if source_instance.test_connection() else 0.0
+                from core.bool_parsing import receipt_ok as _receipt_ok
+                return 1.0 if _receipt_ok(source_instance.test_connection()) else 0.0
             # 迭代121: 实例存在未探活=未实测,不编造 0.6/0.1 健康分
             return 0.0
 
@@ -654,7 +661,9 @@ class SectorFundFlowService(QObject):
             # 按照优先级排序：健康度 + 数据源类型权重
             def get_priority_score(item):
                 source_id, info = item
-                health_score = info.get('health_score') or 0.0  # None=未实测
+                import math as _m
+                _hs = info.get('health_score')
+                health_score = float(_hs) if isinstance(_hs,(int,float)) and not isinstance(_hs,bool) and _m.isfinite(float(_hs)) else 0.0
                 type_weight = 1.0 if info['type'] == 'tet_plugin' else 0.8  # TET插件优先
 
                 # 特殊加权
@@ -668,6 +677,7 @@ class SectorFundFlowService(QObject):
             self._optimal_sources = [source_id for source_id, _ in sorted_sources]
 
         except Exception as e:
+            self._optimal_sources = []  # 排序失败不保留陈旧排序冒充当前
             logger.error(f"[ERROR] 数据源排序失败: {e}")
 
     def _log_detection_results(self) -> None:

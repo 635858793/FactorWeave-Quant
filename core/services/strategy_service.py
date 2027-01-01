@@ -818,7 +818,7 @@ class StrategyService(BaseService):
                 # 重注册清旧信息缓存+旧实例池,旧工厂产物不得冒充新版
                 self._plugin_info_cache.pop(plugin_type, None)
                 for _inst in self._plugin_instance_pool.pop(plugin_type, []):
-                    if hasattr(_inst, 'destroy') and _inst.destroy() is False:
+                    if hasattr(_inst, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_inst.destroy(), none_ok=True):
                         self.last_unregister_error = f'{plugin_type}: old pool destroy unconfirmed'
                     self._instance_last_used.pop(id(_inst), None)
             logger.info(f"策略插件工厂已注册: {plugin_type}")
@@ -839,14 +839,14 @@ class StrategyService(BaseService):
                                  if pid.startswith(f"{plugin_type}_")]
             for plugin_id in plugins_to_remove:
                 _pi = self._strategy_plugins[plugin_id]
-                if hasattr(_pi.plugin, 'destroy') and _pi.plugin.destroy() is False:
+                if hasattr(_pi.plugin, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_pi.plugin.destroy(), none_ok=True):
                     _tomb.add(plugin_type)
                     self.last_unregister_error = f'{plugin_id}: destroy unconfirmed'
                     logger.error(f"插件销毁未确认,保留工厂与实例可重试: {plugin_id}")
                     return False
                 del self._strategy_plugins[plugin_id]
             for _inst in list(self._plugin_instance_pool.get(plugin_type, [])):
-                if hasattr(_inst, 'destroy') and _inst.destroy() is False:
+                if hasattr(_inst, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_inst.destroy(), none_ok=True):
                     _tomb.add(plugin_type)
                     self.last_unregister_error = f'{plugin_type}: pool destroy unconfirmed'
                     return False
@@ -936,7 +936,9 @@ class StrategyService(BaseService):
             finally:
                 # 释放临时插件资源
                 if plugin and hasattr(plugin, 'destroy'):
-                    plugin.destroy()
+                    if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin.destroy(), none_ok=True):
+                        logger.warning(f"临时插件destroy未确认: {plugin_type}")
+                        self.last_unregister_error = f'{plugin_type}: temp destroy unconfirmed'
 
         except Exception as e:
             logger.error(f"获取策略插件信息失败: {e}")
@@ -974,8 +976,9 @@ class StrategyService(BaseService):
                 idle_time = current_time - self._instance_last_used[instance_id]
                 if idle_time > self._instance_pool_timeout:
                     # 实例已过期，销毁
-                    if hasattr(instance, 'destroy'):
-                        instance.destroy()
+                    if hasattr(instance, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(instance.destroy(), none_ok=True):
+                        logger.warning(f"过期实例destroy未确认: {plugin_type}_{instance_id}")
+                        self.last_unregister_error = f'{plugin_type}: expired destroy unconfirmed'
                     if instance_id in self._instance_last_used:
                         del self._instance_last_used[instance_id]
                     logger.debug(f"插件实例已过期，销毁: {plugin_type}_{instance_id}")
@@ -988,8 +991,9 @@ class StrategyService(BaseService):
             # 检查实例池是否已满
             if len(self._plugin_instance_pool[plugin_type]) >= self._instance_pool_max_size:
                 # 实例池已满，销毁实例
-                if hasattr(instance, 'destroy'):
-                    instance.destroy()
+                if hasattr(instance, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(instance.destroy(), none_ok=True):
+                    logger.warning(f"池满实例destroy未确认: {plugin_type}_{instance_id}")
+                    self.last_unregister_error = f'{plugin_type}: pool-full destroy unconfirmed'
                 if instance_id in self._instance_last_used:
                     del self._instance_last_used[instance_id]
                 logger.debug(f"实例池已满，销毁插件实例: {plugin_type}_{instance_id}")
@@ -1014,9 +1018,11 @@ class StrategyService(BaseService):
                         idle_time = current_time - self._instance_last_used[instance_id]
                         if idle_time > self._instance_pool_timeout:
                             # 实例已过期，销毁
+                            if hasattr(instance, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(instance.destroy(), none_ok=True):
+                                logger.warning(f"清理过期实例destroy未确认保留待重试: {plugin_type}_{instance_id}")
+                                self.last_unregister_error = f'{plugin_type}: cleanup destroy unconfirmed'
+                                continue
                             instances.remove(instance)
-                            if hasattr(instance, 'destroy'):
-                                instance.destroy()
                             del self._instance_last_used[instance_id]
                             logger.debug(f"清理实例池中的过期实例: {plugin_type}_{instance_id}")
             
@@ -1423,7 +1429,7 @@ class StrategyService(BaseService):
             
             # 初始化策略
             logger.debug(f"初始化策略: {strategy_id}, 参数: {updated_parameters}")
-            if not plugin.initialize_strategy(backtest_task.context, updated_parameters):
+            if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin.initialize_strategy(backtest_task.context, updated_parameters)):
                 error_msg = f"策略初始化失败: {strategy_id}, 插件: {plugin_type}"
                 logger.error(f"回测任务 {task_id} 失败: {error_msg}")
                 raise ValueError(error_msg)
@@ -1563,10 +1569,17 @@ class StrategyService(BaseService):
         if 'code' not in df.columns:
             df['code'] = market_data.symbol
         sig = pd.Series(0.0, index=df.index, dtype=float)
+        if df.index.duplicated().any():
+            raise RuntimeError('市场数据时间戳重复,绩效不可用不覆盖')
         if isinstance(signals, (pd.Series, pd.DataFrame)):
             _raw = signals if isinstance(signals, pd.Series) else signals.get('signal')
             if _raw is None:
                 raise RuntimeError('信号DataFrame缺signal列,绩效不可用')
+            if _raw.index.duplicated().any():
+                raise RuntimeError('信号时间戳重复,绩效不可用不覆盖')
+            # bool信号不得to_numeric成1.0冒充买入
+            if str(_raw.dtype) == 'bool' or _raw.map(lambda v: isinstance(v, bool)).any():
+                raise RuntimeError('信号含bool,绩效不可用')
             _vals = pd.to_numeric(_raw, errors='coerce')
             if _vals.isna().any() or not _vals.map(lambda x: x == x and abs(x) != float('inf')).all():
                 raise RuntimeError('信号含NaN/Inf,故障不得填0冒充无交易')
@@ -1578,22 +1591,44 @@ class StrategyService(BaseService):
         else:
             _items = list(signals or [])
             _dropped = 0
+            _seen_ts = set()
             for item in _items:
                 ts = item.get('timestamp') if isinstance(item, dict) else getattr(item, 'timestamp', None)
                 st = item.get('signal_type') if isinstance(item, dict) else getattr(item, 'signal_type', None)
                 if ts is None or ts not in sig.index:
                     _dropped += 1
                     continue
-                name = str(getattr(st, 'name', st)).lower()
-                if 'buy' in name or name in ('1', '1.0', 'long'):
+                if ts in _seen_ts:
+                    raise RuntimeError(f'列表信号时间戳重复拒绝覆盖: {ts!r}')
+                _seen_ts.add(ts)
+                # 精确方向匹配:buyback等子串/未知/bool计dropped降级,不当buy
+                if isinstance(st, bool):
+                    _dropped += 1; continue
+                if isinstance(st, (int, float)):
+                    if st == 1: sig.loc[ts] = 1.0
+                    elif st == -1: sig.loc[ts] = -1.0
+                    elif st == 0: sig.loc[ts] = 0.0
+                    else: _dropped += 1
+                    continue
+                name = str(getattr(st, 'name', getattr(st, 'value', st))).strip().lower()
+                if name in ('buy', 'strong_buy', 'long', '1', '1.0'):
                     sig.loc[ts] = 1.0
-                elif 'sell' in name or name in ('-1', '-1.0', 'short'):
+                elif name in ('sell', 'strong_sell', 'short', '-1', '-1.0'):
                     sig.loc[ts] = -1.0
+                elif name in ('hold', 'neutral', 'flat', '0', '0.0'):
+                    sig.loc[ts] = 0.0
+                else:
+                    _dropped += 1
             if _items and _dropped / len(_items) > 0.5:
                 raise RuntimeError(f'列表信号时间戳丢弃 {_dropped}/{len(_items)},错位不得填0')
             _coverage = (1.0 - _dropped / len(_items)) if _items else 1.0
         df['signal'] = sig.values
-        capital = float(getattr(context, 'initial_capital', 100000) or 100000)
+        # initial_capital=0/None/bool/NaN不得变100000冒充;缺属性才用默认
+        _cap_raw = getattr(context, 'initial_capital', 100000)
+        if isinstance(_cap_raw, bool) or not isinstance(_cap_raw, (int, float)) \
+                or _cap_raw != _cap_raw or abs(_cap_raw) == float('inf') or _cap_raw <= 0:
+            raise RuntimeError(f'initial_capital非法拒绝编造100000: {_cap_raw!r}')
+        capital = float(_cap_raw)
         result = UnifiedBacktestEngine(
             use_vectorized_engine=True, auto_select_engine=True).run_backtest(
             data=df, signal_col='signal', price_col='close',
@@ -1607,23 +1642,44 @@ class StrategyService(BaseService):
             raise RuntimeError('净值/初始资金含NaN/Inf,绩效不可用不落COMPLETED')
         drawdown = equity / equity.cummax() - 1.0
         trades = result.get('trades') or []
+        if not isinstance(trades, (list, tuple)):
+            raise RuntimeError('引擎trades非list,绩效不可用')
         pnls = []
         for t in trades:
             v = t.get('pnl', t.get('profit')) if isinstance(t, dict) else getattr(t, 'pnl', None)
             if v is not None:
-                try: pnls.append(float(v))
-                except (TypeError, ValueError): pass
+                # bool/NaN/Inf/字符串pnl不得直入胜率/盈亏比
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or v != v or abs(v) == float('inf'):
+                    raise RuntimeError(f'trade pnl非法拒绝入绩效: {v!r}')
+                pnls.append(float(v))
+        # 引擎指标有限门:NaN/Inf/bool不得直入PerformanceMetrics;
+        # 非有限置None未评估+degraded(全胜profit_factor=inf不误杀整场)
+        _metric_bad = []
+        _clean_metric = {}
+        for _mk in ('annualized_return', 'sharpe_ratio', 'win_rate', 'profit_factor'):
+            _mv = result.get(_mk)
+            if _mv is None:
+                _clean_metric[_mk] = None
+            elif isinstance(_mv, bool) or not isinstance(_mv, (int, float)) \
+                    or _mv != _mv or abs(_mv) == float('inf'):
+                _clean_metric[_mk] = None; _metric_bad.append(_mk)
+            else:
+                _clean_metric[_mk] = float(_mv)
+        _tt = result.get('total_trades', len(trades))
+        if isinstance(_tt, bool) or not isinstance(_tt, int) or _tt < 0:
+            raise RuntimeError(f'引擎total_trades非法: {_tt!r}')
         wins = [x for x in pnls if x > 0]; losses = [x for x in pnls if x < 0]
         gross_win = sum(wins); gross_loss = abs(sum(losses))
         dates = list(df.index)
         return PerformanceMetrics(
             total_return=float(equity.iloc[-1] / capital - 1.0),
-            annual_return=(float(result['annualized_return']) if result.get('annualized_return') is not None else None),
-            sharpe_ratio=(float(result['sharpe_ratio']) if result.get('sharpe_ratio') is not None else None),
+            annual_return=_clean_metric['annualized_return'],
+            sharpe_ratio=_clean_metric['sharpe_ratio'],
             max_drawdown=float(abs(drawdown.min())),
-            win_rate=(float(len(wins) / len(pnls)) if pnls else (float(result['win_rate']) if result.get('win_rate') is not None else None)),
-            profit_factor=(float(gross_win / gross_loss) if gross_loss > 0 else (float(result['profit_factor']) if result.get('profit_factor') is not None else None)),
-            total_trades=int(result.get('total_trades', len(trades)) or 0),
+            win_rate=(float(len(wins) / len(pnls)) if pnls else _clean_metric['win_rate']),
+            profit_factor=(float(gross_win / gross_loss) if gross_loss > 0 else _clean_metric['profit_factor']),
+            total_trades=int(_tt),
             winning_trades=len(wins), losing_trades=len(losses),
             avg_win=float(gross_win / len(wins)) if wins else 0.0,
             avg_loss=float(sum(losses) / len(losses)) if losses else 0.0,
@@ -1632,7 +1688,8 @@ class StrategyService(BaseService):
             equity_curve=equity, drawdown_curve=drawdown,
             metadata={'source': 'unified_engine_signals',
                       'signal_coverage': _coverage,
-                      'degraded': _coverage < 1.0,
+                      'degraded': _coverage < 1.0 or bool(_metric_bad),
+                      'nonfinite_metrics': _metric_bad,
                       'warnings': list(result.get('warnings', []) or []) + (
                           [f'信号覆盖率{_coverage:.1%},缺口段按HOLD填充,绩效降级']
                           if _coverage < 1.0 else [])})
@@ -1763,6 +1820,7 @@ class StrategyService(BaseService):
 
     def cancel_batch_backtest(self, task_ids: List[str]) -> bool:
         """取消批量回测"""
+        if not task_ids: return False
         try:
             success_count = 0
             for task_id in task_ids:
@@ -1972,7 +2030,7 @@ class StrategyService(BaseService):
 
                 # 运行回测
                 plugin = self.create_strategy_plugin(optimization_task.strategy_config.plugin_type)
-                if plugin and plugin.initialize_strategy(optimization_task.context, test_params):
+                if plugin and __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin.initialize_strategy(optimization_task.context, test_params)):
                     market_data_df = optimization_task.market_data.to_dataframe()
                     
                     # 设置当前symbol属性，供插件使用
@@ -2044,7 +2102,7 @@ class StrategyService(BaseService):
 
                 # 运行回测
                 plugin = self.create_strategy_plugin(optimization_task.strategy_config.plugin_type)
-                if plugin and plugin.initialize_strategy(optimization_task.context, test_params):
+                if plugin and __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin.initialize_strategy(optimization_task.context, test_params)):
                     market_data_df = optimization_task.market_data.to_dataframe()
                     
                     # 设置当前symbol属性，供插件使用
@@ -2133,7 +2191,7 @@ class StrategyService(BaseService):
             test_params.update(kwargs)
 
             plugin = self.create_strategy_plugin(optimization_task.strategy_config.plugin_type)
-            if plugin and plugin.initialize_strategy(optimization_task.context, test_params):
+            if plugin and __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin.initialize_strategy(optimization_task.context, test_params)):
                 if hasattr(plugin, '_current_symbol'):
                     plugin._current_symbol = optimization_task.market_data.symbol
                 market_data_df = optimization_task.market_data.to_dataframe()
@@ -2345,21 +2403,29 @@ class StrategyService(BaseService):
         return [dict(zip(keys, c)) for c in itertools.product(*values)] if keys else [{}]
 
     def _generate_random_parameters(self, param_ranges: Dict[str, Any]) -> Dict[str, Any]:
-        """生成随机参数"""
-        import random
-
+        """生成随机参数(校验同组合生成器,step网格采样,未知类型报错不静默丢)"""
+        import random, math
+        if not isinstance(param_ranges, dict) or len(param_ranges) > 32:
+            raise ValueError('参数维度过多或类型无效')
         params = {}
         for param_name, param_range in param_ranges.items():
             if isinstance(param_range, dict):
-                min_val = param_range.get('min', 1)
-                max_val = param_range.get('max', 10)
-                if isinstance(min_val, int) and isinstance(max_val, int):
-                    params[param_name] = random.randint(min_val, max_val)
-                else:
-                    params[param_name] = random.uniform(min_val, max_val)
+                min_val = param_range.get('min', 1); max_val = param_range.get('max', 10); step = param_range.get('step', 1)
+                for _v in (min_val, max_val, step):
+                    if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not math.isfinite(float(_v)):
+                        raise ValueError(f'参数{param_name}范围须有限数值')
+                if step <= 0 or max_val < min_val:
+                    raise ValueError(f'参数{param_name}步长须正且max>=min')
+                _count = int(math.floor((float(max_val)-float(min_val))/float(step) + 1e-9)) + 1
+                _i = random.randrange(_count)
+                _val = min_val + _i * step
+                params[param_name] = int(_val) if isinstance(min_val,int) and isinstance(max_val,int) and isinstance(step,int) else float(_val)
             elif isinstance(param_range, list):
+                if not param_range:
+                    raise ValueError(f'参数{param_name}候选为空')
                 params[param_name] = random.choice(param_range)
-
+            else:
+                raise ValueError(f'参数{param_name}范围类型无效')
         return params
 
     def _evaluate_performance(self, performance: PerformanceMetrics, target_metric: str) -> Optional[float]:
@@ -2543,7 +2609,7 @@ class StrategyService(BaseService):
 
             total_returns = _valid('total_return')
             sharpe_ratios = _valid('sharpe_ratio')
-            max_drawdowns = _valid('max_drawdown')
+            max_drawdowns = [abs(v) for v in _valid('max_drawdown')]  # 幅度口径,负号不翻转风险调整收益
             win_rates = _valid('win_rate')
             _n = len(performances)
             valid_counts = {'total_return': len(total_returns),
@@ -2944,8 +3010,11 @@ class StrategyService(BaseService):
             cpu_usage = system_metrics.get('cpu_usage')
             mem_usage = system_metrics.get('memory_usage')
             available_mem = system_metrics.get('available_memory_gb')
-            if cpu_usage is None or mem_usage is None or available_mem is None:
-                return None  # R5: 缺失不默认50/8GB
+            import math as _m
+            if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) for v in (cpu_usage,mem_usage,available_mem)):
+                return None
+            if not (0<=cpu_usage<=100 and 0<=mem_usage<=100 and available_mem>=0):
+                return None
             
             # CPU评分（使用率越低越好）
             cpu_score = max(0, 100 - cpu_usage)
@@ -2970,13 +3039,16 @@ class StrategyService(BaseService):
             
             backtest_success_rate = backtest_stats.get('success_rate')
             optimization_success_rate = optimization_stats.get('success_rate')
-            if backtest_success_rate is None or optimization_success_rate is None:
-                return None  # R5: 无任务统计不默认0.9
+            import math as _m
+            if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) or not (0<=v<=1) for v in (backtest_success_rate,optimization_success_rate)):
+                return None
             success_score = (backtest_success_rate + optimization_success_rate) / 2 * 100
             
             # 待处理任务评分（越少越好）
             pending_backtests = backtest_stats.get('by_status', {}).get('pending', 0)
             pending_optimizations = optimization_stats.get('by_status', {}).get('pending', 0)
+            if any(isinstance(v,bool) or not isinstance(v,int) or v<0 for v in (pending_backtests,pending_optimizations)):
+                return None
             pending_penalty = min(30, (pending_backtests + pending_optimizations) * 3)
             
             return max(0, success_score - pending_penalty)
@@ -2990,8 +3062,11 @@ class StrategyService(BaseService):
             plugin_metrics = metrics.get('plugin_metrics', {})
             total_errors = plugin_metrics.get('total_error_count')
             total_usage = plugin_metrics.get('total_usage_count')
-            if total_errors is None or not total_usage:
-                return None  # R5: 零用量不得满分
+            if isinstance(total_errors,bool) or isinstance(total_usage,bool) or not isinstance(total_errors,(int,float)) or not isinstance(total_usage,(int,float)) or total_errors<0 or not total_usage or total_usage<0:
+                return None
+            import math as _m
+            if not (_m.isfinite(total_errors) and _m.isfinite(total_usage)):
+                return None
             
             # 错误率评分（错误率越低越好）
             error_rate = total_errors / total_usage if total_usage > 0 else 0
@@ -3004,6 +3079,9 @@ class StrategyService(BaseService):
 
     def _get_performance_grade(self, score: float) -> str:
         """获取性能等级"""
+        import math as _m
+        if isinstance(score,bool) or not isinstance(score,(int,float)) or not _m.isfinite(score):
+            return 'unknown'
         if score >= 90:
             return 'A+ (优秀)'
         elif score >= 80:
@@ -3970,8 +4048,8 @@ class StrategyService(BaseService):
             _destroy_failed=[]
             for plugin_id, plugin_info in list(self._strategy_plugins.items()):
                 try:
-                    if hasattr(plugin_info.plugin, 'destroy') and plugin_info.plugin.destroy() is False:
-                        raise RuntimeError('destroy False')
+                    if hasattr(plugin_info.plugin, 'destroy') and not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin_info.plugin.destroy(), none_ok=True):
+                        raise RuntimeError('destroy receipt not ok')
                 except Exception as e:
                     _destroy_failed.append(plugin_id); logger.error(f"调用插件销毁方法失败 {plugin_id}: {e}"); continue
                 plugin_info.status = PluginStatus.DESTROYED
@@ -4059,7 +4137,7 @@ class StrategyService(BaseService):
                 _destroyed = True
                 if hasattr(plugin_info.plugin, 'destroy'):
                     try:
-                        _destroyed = plugin_info.plugin.destroy() is not False
+                        _destroyed = __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(plugin_info.plugin.destroy(), none_ok=True)
                     except Exception as e:
                         _destroyed = False
                         logger.error(f"调用插件销毁方法失败 {plugin_id}: {e}")

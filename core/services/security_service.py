@@ -81,6 +81,7 @@ class SecurityCredentials:
     last_login: Optional[datetime] = None
     failed_attempts: int = 0
     is_locked: bool = False
+    locked_at: Optional[datetime] = None  # 锁定时刻,解锁计时依据(非last_login)
     permissions: Set[str] = field(default_factory=set)
     roles: Set[str] = field(default_factory=set)
 
@@ -215,6 +216,9 @@ class SecurityService(BaseService):
 
         # 服务指标 - 区分BaseService的基础指标和SecurityService的业务指标
         self._security_metrics = SecurityMetrics()
+        self._security_disposed = False
+        self._bg_thread = None
+        self._bg_stop = threading.Event()
 
         # 配置参数
         self._config = {
@@ -243,6 +247,7 @@ class SecurityService(BaseService):
 
     def _do_initialize(self) -> None:
         """执行具体的初始化逻辑"""
+        self._security_disposed = False
         try:
             logger.info("Initializing SecurityService core components...")
 
@@ -377,16 +382,24 @@ class SecurityService(BaseService):
             logger.error(f"Failed to create default admin: {e}")
 
     def _start_background_tasks(self) -> None:
-        """启动后台任务"""
-        try:
-            # 启动后台任务（简化版，不依赖executor）
-            # 在真实环境中可以启动后台线程
-            logger.info("Background tasks would be started here in production")
-
-            logger.info("✓ Security background tasks started")
-
-        except Exception as e:
-            logger.error(f"Failed to start background tasks: {e}")
+        """启动后台清理/威胁检测线程(此前只打日志假启动,锁号/IP封禁永不清理)"""
+        if getattr(self, '_bg_thread', None) is not None and self._bg_thread.is_alive():
+            return
+        self._bg_stop.clear()
+        _interval = max(60, int(self._config.get("cleanup_interval_minutes", 60)) * 60)
+        def _loop():
+            while not self._bg_stop.wait(_interval):
+                if self._security_disposed:
+                    break
+                try:
+                    self._cleanup_loop()
+                    self._threat_detection_loop()
+                except Exception as e:
+                    logger.error(f"Security background loop error: {e}")
+        self._bg_thread = threading.Thread(
+            target=_loop, name='security-service-bg', daemon=True)
+        self._bg_thread.start()
+        logger.info("✓ Security background tasks started")
 
     def _load_or_create_jwt_secret(self) -> str:
         """加载或创建JWT密钥，确保重启后保持一致"""
@@ -478,6 +491,30 @@ class SecurityService(BaseService):
             是否创建成功
         """
         try:
+            if self._security_disposed:
+                logger.error("SecurityService已dispose,拒绝创建用户")
+                return False
+            if not isinstance(username, str) or not username.strip():
+                return False
+            for _name, _vals in (('roles', roles), ('permissions', permissions)):
+                if _vals is not None and (isinstance(_vals, (str, bytes))
+                        or not isinstance(_vals, (set, list, tuple))
+                        or any(not isinstance(x, str) or not x.strip() for x in _vals)):
+                    logger.error(f"{_name}须为非字符串集合,拒绝逐字拆分: {_vals!r}")
+                    return False
+            if roles:
+                _unknown_roles = set(roles) - set(self._roles)
+                if _unknown_roles:
+                    logger.error(f"未知角色拒绝建半成品用户: {sorted(_unknown_roles)}")
+                    return False
+            if permissions:
+                # 自定义权限可存在,但须为合法标识符(单字/垃圾权限拒绝)
+                import re as _re
+                _bad_perms = [x for x in permissions
+                              if not _re.fullmatch(r'[a-z][a-z0-9_]{2,63}', x)]
+                if _bad_perms:
+                    logger.error(f"权限标识非法拒绝建用户: {_bad_perms}")
+                    return False
             if not self._validate_password(password):
                 logger.error(f"Password validation failed for user: {username}")
                 return False
@@ -542,6 +579,20 @@ class SecurityService(BaseService):
             认证状态和令牌
         """
         try:
+            if self._security_disposed:
+                return AuthenticationStatus.BLOCKED, None
+            if ip_address:
+                with self._threat_lock:
+                    _until = self._blocked_ips.get(ip_address)
+                    if _until is not None and datetime.now() < _until:
+                        self._record_security_event(
+                            EventType.LOGIN_FAILURE, user_id=username,
+                            ip_address=ip_address, user_agent=user_agent,
+                            threat_level=ThreatLevel.HIGH,
+                            description=f"Login from blocked IP: {ip_address}")
+                        return AuthenticationStatus.BLOCKED, None
+                    if _until is not None:
+                        del self._blocked_ips[ip_address]
             with self._credentials_lock:
                 self._security_metrics.total_authentications += 1
 
@@ -607,6 +658,7 @@ class SecurityService(BaseService):
                     # 检查是否需要锁定用户
                     if credentials.failed_attempts >= self._config["max_failed_attempts"]:
                         credentials.is_locked = True
+                        credentials.locked_at = datetime.now()
                         logger.warning(f"User locked due to failed attempts: {username}")
 
                     self._record_failed_attempt(username, ip_address)
@@ -638,6 +690,8 @@ class SecurityService(BaseService):
             (是否有效, 用户ID, 权限集合)
         """
         try:
+            if self._security_disposed:
+                return False, None, set()
             # 解码JWT令牌
             payload = jwt.decode(token, self._jwt_secret, algorithms=[self._config["jwt_algorithm"]])
 
@@ -701,11 +755,15 @@ class SecurityService(BaseService):
             是否有权限
         """
         try:
+            if self._security_disposed:
+                return False
             with self._credentials_lock:
                 if user_id not in self._credentials:
                     return False
 
                 credentials = self._credentials[user_id]
+                if credentials.is_locked:
+                    return False  # 锁号后权限一律拒绝(与verify_token同门)
 
                 # 检查直接权限
                 if permission in credentials.permissions:
@@ -755,11 +813,14 @@ class SecurityService(BaseService):
                     del self._tokens[token_id]
 
                 # 移除活跃会话
-                if user_id in self._active_sessions:
+                _had_session = user_id in self._active_sessions
+                if _had_session:
                     del self._active_sessions[user_id]
 
                 self._security_metrics.active_sessions = len(self._active_sessions)
 
+                if not tokens_to_revoke and not _had_session:
+                    return False  # 不存在用户/无会话不假报登出成功
                 logger.info(f"User logged out: {user_id}")
                 return True
 
@@ -1006,9 +1067,12 @@ class SecurityService(BaseService):
                 unlocked_users = []
 
                 for username, credentials in self._credentials.items():
-                    if (credentials.is_locked and credentials.last_login and
-                            current_time - credentials.last_login > lockout_duration):
+                    if credentials.is_locked and credentials.locked_at is None:
+                        credentials.locked_at = current_time  # 存量锁号从现在计时,不永锁不秒解
+                    if (credentials.is_locked and credentials.locked_at and
+                            current_time - credentials.locked_at > lockout_duration):
                         credentials.is_locked = False
+                        credentials.locked_at = None
                         credentials.failed_attempts = 0
                         unlocked_users.append(username)
 
@@ -1178,8 +1242,13 @@ class SecurityService(BaseService):
 
     def _do_dispose(self) -> None:
         """清理资源"""
+        self._security_disposed = True  # 终态闸:dispose后认证/权限/建用户一律拒绝
         try:
             logger.info("Disposing SecurityService resources...")
+            self._bg_stop.set()
+            _t = getattr(self, '_bg_thread', None)
+            if _t is not None and _t.is_alive() and _t is not threading.current_thread():
+                _t.join(timeout=5)
 
             # 清理会话和令牌
             with self._token_lock:
@@ -1209,14 +1278,13 @@ def require_permission(permission: str):
     """权限检查装饰器"""
     def decorator(func):
         def wrapper(*args, **kwargs):
-            # 在实际应用中，这里需要从请求上下文获取用户信息
-            # 这里简化为示例
+            # 无身份一律拒绝(fail-closed),不得因缺user_id绕过权限检查
             user_id = kwargs.get('user_id')
-            if user_id:
-                security_service = get_service_container().resolve(SecurityService)
-                if not security_service.check_permission(user_id, permission):
-                    raise PermissionError(f"Permission denied: {permission}")
-
+            if not isinstance(user_id, str) or not user_id.strip():
+                raise PermissionError(f"Permission denied (no identity): {permission}")
+            security_service = get_service_container().resolve(SecurityService)
+            if not security_service.check_permission(user_id, permission):
+                raise PermissionError(f"Permission denied: {permission}")
             return func(*args, **kwargs)
         return wrapper
     return decorator

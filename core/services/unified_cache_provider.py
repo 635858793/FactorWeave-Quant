@@ -38,14 +38,13 @@ class UnifiedCacheProvider:
         return cls._instance
     
     def __init__(self):
-        if self._initialized:
-            return
-            
-        self._cache_service: Optional[CacheService] = None
-        self._adapters: Dict[str, Any] = {}
-        self._initialized = True
-        
-        logger.info("UnifiedCacheProvider initialized")
+        with type(self)._lock:
+            if getattr(self,'_initialized',False):
+                return
+            self._cache_service: Optional[CacheService] = None
+            self._adapters: Dict[str, Any] = {}
+            self._initialized = True
+            logger.info("UnifiedCacheProvider initialized")
     
     def initialize(self, cache_service: CacheService = None) -> None:
         """
@@ -54,17 +53,20 @@ class UnifiedCacheProvider:
         Args:
             cache_service: 缓存服务实例（可选，如果不提供则从服务容器获取）
         """
-        if cache_service:
-            self._cache_service = cache_service
-        else:
+        _new_service = cache_service
+        if not _new_service:
             try:
                 from core.containers import get_service_container
                 service_container = get_service_container()
-                self._cache_service = service_container.resolve(CacheService)
+                _new_service = service_container.resolve(CacheService)
             except Exception as e:
                 logger.warning(f"无法从服务容器获取CacheService: {e}")
-                self._cache_service = CacheService()
-                self._cache_service.initialize()
+                _new_service = CacheService()
+                _new_service.initialize()
+        with type(self)._lock:
+            if self._cache_service is not _new_service:
+                self._adapters.clear()
+            self._cache_service = _new_service
         
         logger.info("UnifiedCacheProvider initialized with CacheService")
     
@@ -153,13 +155,22 @@ class UnifiedCacheProvider:
         """获取统一缓存统计信息"""
         return self.get_cache_service().get_unified_stats()
     
-    def clear_all_namespaces(self) -> None:
-        """清空所有命名空间"""
+    def clear_all_namespaces(self) -> bool:
+        """清空所有命名空间,返回是否全清(失败不报全成功)"""
         cache_service = self.get_cache_service()
+        _ok = True
         for namespace in cache_service.list_namespaces():
-            cache_service.clear_namespace(namespace)
-        
-        logger.info("All namespaces cleared")
+            try:
+                _r = cache_service.clear_namespace(namespace)
+                if _r is False or (isinstance(_r,(int,float)) and _r < 0):
+                    _ok = False
+            except Exception:
+                _ok = False
+        if _ok:
+            logger.info("All namespaces cleared")
+        else:
+            logger.error("命名空间未全部清空")
+        return _ok
 
 
 # 全局单例

@@ -30,15 +30,37 @@ class StopLossStrategy(ABC):
         """获取参数"""
         return getattr(self, f"_{key}", default)
     
+    _ALLOWED_PARAMS = frozenset({
+        'atr_period', 'atr_multiplier', 'atr_method', 'ma_period',
+        'volatility_period', 'trailing_stop', 'trailing_profit',
+        'profit_lock', 'volatility_factor', 'trend_factor', 'market_factor',
+        'min_stop_loss', 'max_stop_loss', 'min_take_profit', 'max_take_profit'})
+
     def set_param(self, key: str, value: Any) -> None:
+        # 白名单:内部属性(_indicator_service等)不得经set_param覆写
+        if key not in self._ALLOWED_PARAMS or not hasattr(self, f"_{key}"):
+            raise ValueError(f'未知参数拒绝假应用: {key}')
+        # bool/字符串不得绕过数值校验(止损价曾算出0.0);字符串键仅方法类白名单
+        if key.endswith('_method') or key in ('method','mode'):
+            if not isinstance(value,str) or value not in ('sma','wilder','ema'): raise ValueError(f'{key}须sma/wilder/ema')
+        elif isinstance(value,bool) or not isinstance(value,(int,float)):
+            raise ValueError(f'{key}须有限数值')
         if isinstance(value,(int,float)) and not isinstance(value,bool):
             import math
             if not math.isfinite(value): raise ValueError(f'{key}须有限')
-            if ('multiplier' in key or key.endswith('_period')) and float(value) <= 0:
-                raise ValueError(f'{key}须为正')
-            if any(s in key for s in ('pct','ratio','loss','profit','lock','trailing','factor')) and not (0 <= float(value) < 1):
-                raise ValueError(f'{key}比例须[0,1)')
+            if key.endswith('_period') and (not float(value).is_integer()
+                    or not (1 <= float(value) <= 5000)):
+                raise ValueError(f'{key}须1..5000整数')
+            if 'multiplier' in key and not (0 < float(value) <= 100):
+                raise ValueError(f'{key}须(0,100]')
+            if any(s in key for s in ('pct','ratio','loss','profit','lock','trailing','factor')) and not (0 < float(value) < 1):
+                raise ValueError(f'{key}比例须(0,1)')
+        _old = getattr(self, f"_{key}")
         setattr(self, f"_{key}", value)
+        _mn, _mx = getattr(self,'_min_stop_loss',None), getattr(self,'_max_stop_loss',None)
+        if _mn is not None and _mx is not None and _mn > _mx:
+            setattr(self, f"_{key}", _old)
+            raise ValueError('min_stop_loss不得大于max_stop_loss')
 
 class AdaptiveStopLoss(StopLossStrategy):
     """
@@ -63,6 +85,7 @@ class AdaptiveStopLoss(StopLossStrategy):
         self._trend_factor = 0.3      # 趋势因子
         self._market_factor = 0.2     # 市场因子
 
+        if params is not None and not isinstance(params, dict): raise ValueError('params须dict或None')
         if params is not None and isinstance(params, dict):
             for key, value in params.items():
                 self.set_param(key, value)
@@ -77,11 +100,12 @@ class AdaptiveStopLoss(StopLossStrategy):
         """计算止损价格; 无有效组件返回 None(调用方降级固定比例)"""
         try:
             # 1. 检查数据有效性
-            if data is None or data.empty or not math.isfinite(current_price) or current_price <= 0:
+            if data is None or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
                 return None
 
-            # 2. 获取或初始化持仓信息
-            position = position_info or {}
+            # 2. 获取或初始化持仓信息(深拷贝,不改写调用方dict防跨账户串最高价)
+            import copy as _cp
+            position = _cp.deepcopy(position_info) if isinstance(position_info, dict) else {}
 
             # 3. 计算技术指标
             atr = self._calculate_atr(data)
@@ -103,13 +127,18 @@ class AdaptiveStopLoss(StopLossStrategy):
 
             # 组件可用性披露: trailing 现价自填最高价属合成, 数据驱动组件
             # (atr/ma/volatility) 全失败时不得冒充自适应融合
-            _valid=[k for k in ('atr','ma','trailing','volatility')
+            def _right_side(v):
+                return v is not None and math.isfinite(v) and v>0 and ((trend>0 and v<current_price) or (trend<0 and v>current_price))
+            _all=[k for k in ('atr','ma','trailing','volatility')
                     if stops.get(k) is not None and math.isfinite(stops[k]) and stops[k]>0]
+            _valid=[k for k in _all if _right_side(stops[k])]
+            _wrong=[k for k in _all if k not in _valid]
             _data_driven=[k for k in _valid if k!='trailing']
             _synthetic_trailing = not _had_real_extreme
             self.last_components=_valid
-            self.last_degraded=(None if _data_driven else
-                ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only'))
+            self.last_degraded=(('wrong_side_component_dropped:'+','.join(_wrong)) if _wrong else
+                (None if _data_driven else
+                ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only')))
             # 5. 选择最终的止损价格
             stop_price = self._select_stop_price(current_price, stops, position, trend)
             if stop_price is None:
@@ -303,7 +332,8 @@ class AdaptiveStopLoss(StopLossStrategy):
         不再以 0 参与 min 后被钳成最宽止损冒充自适应结果"""
         try:
             valid = [float(v) for k in ('atr', 'ma', 'trailing', 'volatility')
-                     if (v := stops.get(k)) is not None and math.isfinite(v) and v > 0]
+                     if (v := stops.get(k)) is not None and math.isfinite(v) and v > 0
+                     and ((trend > 0 and v < price) or (trend < 0 and v > price))]
             if not valid:
                 return None
             stop_price = min(valid) if trend > 0 else max(valid)
@@ -324,7 +354,7 @@ class AdaptiveStopLoss(StopLossStrategy):
                     profit_ratio = (entry_price - price) / entry_price
                     if profit_ratio > self.get_param("profit_lock"):
                         lock_price = entry_price * (1 - self.get_param("profit_lock"))
-                        stop_price = max(stop_price, lock_price)
+                        stop_price = min(stop_price, lock_price)  # 空头收紧取min
             else:
                 if price > entry_price:
                     profit_ratio = (price - entry_price) / entry_price

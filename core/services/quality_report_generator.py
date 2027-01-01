@@ -80,6 +80,24 @@ class ReportConfig:
     figure_size: Tuple[int, int] = (12, 8)
     dpi: int = 300
 
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        for _f in ('include_charts', 'include_trends', 'include_anomalies',
+                   'include_recommendations'):
+            _v = getattr(self, _f)
+            if not _ivb(_v):
+                raise ValueError(f"{_f}须布尔: {_v!r}")
+            setattr(self, _f, _sb(_v))
+        if (isinstance(self.time_range_days, bool)
+                or not isinstance(self.time_range_days, int)
+                or not (1 <= self.time_range_days <= 3650)):
+            raise ValueError(f"time_range_days须1..3650整数: {self.time_range_days!r}")
+        _ms = self.min_quality_score
+        if (isinstance(_ms, bool) or not isinstance(_ms, (int, float))
+                or _ms != _ms or _ms in (float('inf'), float('-inf'))
+                or not (0.0 <= _ms <= 1.0)):
+            raise ValueError(f"min_quality_score须有限0..1: {_ms!r}")
+
 
 @dataclass
 class QualityTrend:
@@ -181,22 +199,24 @@ class QualityReportGenerator:
                     empty['saved_to'] = config.output_path
                 return empty
 
-            # 分析质量趋势
-            quality_trends = await self._analyze_quality_trends(quality_metrics, config)
+            # 分析质量趋势:include_trends真消费,关闭时不算趋势不进报告
+            from core.bool_parsing import strict_bool as _sb
+            quality_trends = (await self._analyze_quality_trends(quality_metrics, config)
+                              if _sb(config.include_trends) else [])
 
             # 生成可视化图表
             charts = {}
-            if config.include_charts:
+            if _sb(config.include_charts):
                 charts = await self._generate_charts(quality_metrics, quality_trends, config)
 
             # 检测异常
             anomalies = []
-            if config.include_anomalies:
+            if _sb(config.include_anomalies):
                 anomalies = await self._detect_quality_anomalies(quality_metrics, config)
 
             # 生成建议
             recommendations = []
-            if config.include_recommendations:
+            if _sb(config.include_recommendations):
                 recommendations = await self._generate_recommendations(quality_metrics, quality_trends, anomalies)
 
             # 构建报告数据

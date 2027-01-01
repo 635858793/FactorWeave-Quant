@@ -9,6 +9,7 @@
 日期: 2025
 """
 
+import numpy as np
 import pandas as pd
 from typing import Dict, Any, Optional, List, Union
 from datetime import datetime, timedelta
@@ -99,6 +100,7 @@ class SectorDataService:
         try:
             # 确保必要的表结构已创建
             self._ensure_sector_tables()
+            self._disposed = False
             self._initialized = True
             logger.info("SectorDataService 初始化成功")
             return True
@@ -113,14 +115,12 @@ class SectorDataService:
             # 检查板块日度表
             daily_schema = self.table_manager.get_schema(TableType.SECTOR_FUND_FLOW_DAILY)
             if daily_schema is None:
-                logger.warning("板块日度资金流表结构未注册")
-                return
+                raise RuntimeError("板块日度资金流表结构未注册,拒绝假初始化")
 
             # 检查板块分时表
             intraday_schema = self.table_manager.get_schema(TableType.SECTOR_FUND_FLOW_INTRADAY)
             if intraday_schema is None:
-                logger.warning("板块分时资金流表结构未注册")
-                return
+                raise RuntimeError("板块分时资金流表结构未注册,拒绝假初始化")
 
             logger.info("板块资金流表结构验证通过")
         except Exception as e:
@@ -293,7 +293,8 @@ class SectorDataService:
             result = None
             if self.tet_pipeline:
                 result = self._import_via_tet_pipeline(source, start_date, end_date)
-                if not result.get('success', False):
+                from core.bool_parsing import strict_bool as _sbs
+                if not isinstance(result, dict) or not _sbs(result.get('success'), default=False):
                     logger.warning(f"TET管道导入失败: {result.get('error', 'Unknown error')}, 回退到直接数据源")
                     result = self._import_via_direct_source(source, start_date, end_date)
             else:
@@ -333,6 +334,8 @@ class SectorDataService:
             return (today - timedelta(days=7)).strftime("%Y-%m-%d")
         elif date_range.lower() in ["5d"]:
             return (today - timedelta(days=5)).strftime("%Y-%m-%d")
+        elif date_range.lower() in ["10d"]:
+            return (today - timedelta(days=10)).strftime("%Y-%m-%d")
         elif date_range.lower() in ["1m", "30d"]:
             return (today - timedelta(days=30)).strftime("%Y-%m-%d")
         else:
@@ -352,10 +355,17 @@ class SectorDataService:
         """
         try:
             from core.quant_rules import validate_sql_identifier
+            # API口径映射到表真实列;无对应列的口径不映射冒充
+            sort_by = {'change_pct': 'avg_change_pct',
+                       'large_inflow': 'large_order_net_inflow',
+                       'medium_inflow': 'medium_order_net_inflow',
+                       'small_inflow': 'small_order_net_inflow'}.get(sort_by, sort_by)
             sort_by = validate_sql_identifier(sort_by, allowlist={
                 'main_net_inflow','retail_net_inflow','total_turnover','stock_count',
                 'rise_count','fall_count','avg_change_pct','rank_by_amount',
-                'rank_by_ratio','data_quality_score','trade_date'})
+                'rank_by_ratio','data_quality_score','trade_date',
+                'large_order_net_inflow','medium_order_net_inflow',
+                'small_order_net_inflow'})
             # 构造SQL查询（值走绑定参数，排序列走白名单）
             sql = f"""
             SELECT 
@@ -365,6 +375,10 @@ class SectorDataService:
                 trade_date,
                 main_net_inflow,
                 retail_net_inflow,
+                large_order_net_inflow AS large_inflow,
+                medium_order_net_inflow AS medium_inflow,
+                small_order_net_inflow AS small_inflow,
+                avg_change_pct AS change_pct,
                 total_turnover,
                 stock_count,
                 rise_count,
@@ -686,6 +700,11 @@ class SectorDataService:
             pd.DataFrame: 标准化后的数据
         """
         try:
+            if end_date:
+                _ed = pd.to_datetime(end_date, errors='coerce')
+                if pd.isna(_ed) or _ed > pd.Timestamp.now() + pd.Timedelta(days=1):
+                    logger.error(f'板块数据end_date非法/未来拒绝落库: {end_date!r}')
+                    return pd.DataFrame()
             # 创建标准化数据框
             # 数据日期用请求 end_date(聚合区间终点),不用抓取当天冒充
             result = {}
@@ -698,8 +717,11 @@ class SectorDataService:
             if _name_col is None:
                 logger.error('板块数据缺名称列,拒绝落库空壳')
                 return pd.DataFrame()
-            result['sector_name'] = df[_name_col].fillna('')
-            result['sector_code'] = df[_code_col].fillna('') if _code_col else pd.Series('', index=df.index)
+            result['sector_name'] = df[_name_col].fillna('').astype(str).str.strip()
+            _codes = (df[_code_col].fillna('').astype(str).str.strip()
+                      if _code_col else pd.Series('', index=df.index))
+            # 无代码板块以名称为稳定身份,不得全塌缩成空code只剩1行
+            result['sector_code'] = _codes.where(_codes != '', result['sector_name'])
             if 'data_source' in df.columns:
                 result['data_source'] = df['data_source'].fillna('unknown')
 
@@ -719,11 +741,19 @@ class SectorDataService:
             for src_col, dst_col in float_field_map.items():
                 _src = src_col if src_col in df.columns else (dst_col if dst_col in df.columns else _en_alias.get(dst_col))
                 if _src and _src in df.columns:
-                    result[dst_col] = pd.to_numeric(df[_src], errors='coerce')
+                    _raw = df[_src]
+                    if _raw.dtype == bool:
+                        _raw = _raw.astype(object).where(~_raw.isna(), None)
+                        _raw = pd.Series([None if isinstance(v, bool) else v for v in _raw],
+                                         index=df.index)
+                    _num = pd.to_numeric(_raw, errors='coerce')
+                    result[dst_col] = _num.where(np.isfinite(_num.astype(float)))
                 else:
                     result[dst_col] = pd.Series(float('nan'), index=df.index)
             _out = pd.DataFrame(result)
             _out = _out[_out['sector_name'].astype(str).str.strip() != '']
+            _out = _out[_out['main_net_inflow'].notna()]
+            _out = _out.drop_duplicates(subset=['sector_code'], keep='last')
             if _out.empty or _out['main_net_inflow'].isna().all():
                 logger.error('板块数据名称为空或主力净流入全NaN,拒绝落库')
                 return pd.DataFrame()
@@ -734,23 +764,28 @@ class SectorDataService:
             return pd.DataFrame()
 
     def _safe_float_convert(self, value) -> float:
-        """安全转换为浮点数"""
+        """安全转换为浮点数:缺失/非法/bool/Inf返NaN不编造0资金流"""
         try:
-            if pd.isna(value) or value is None:
-                return 0.0
+            if isinstance(value,bool) or value is None or pd.isna(value):
+                return float('nan')
             if isinstance(value, str):
                 # 处理百分比符号
                 value = value.replace('%', '').replace(',', '')
                 # 处理中文数字单位
                 if '万' in value:
                     value = value.replace('万', '')
-                    return float(value) * 10000
+                    _r=float(value) * 10000
                 elif '亿' in value:
                     value = value.replace('亿', '')
-                    return float(value) * 100000000
-            return float(value)
+                    _r=float(value) * 100000000
+                else:
+                    _r=float(value)
+            else:
+                _r=float(value)
+            import math as _m
+            return _r if _m.isfinite(_r) else float('nan')
         except (ValueError, TypeError):
-            return 0.0
+            return float('nan')
 
     def _batch_insert_sector_data(self, data: pd.DataFrame) -> int:
         """
@@ -793,10 +828,17 @@ class SectorDataService:
                 data = data.rename(columns={'amount': 'total_turnover'})
 
             if 'sector_id' not in data.columns:
-                if 'sector_code' in data.columns:
-                    data['sector_id'] = data['sector_code'].fillna('')
-                else:
-                    data['sector_id'] = ''
+                data['sector_id'] = ''
+            _sid = data['sector_id'].fillna('').astype(str).str.strip()
+            _fallback = (data['sector_code'].fillna('').astype(str).str.strip()
+                         if 'sector_code' in data.columns else _sid)
+            _name_fb = (data['sector_name'].fillna('').astype(str).str.strip()
+                        if 'sector_name' in data.columns else _sid)
+            data['sector_id'] = _sid.where(_sid != '', _fallback).where(
+                lambda s: s != '', _name_fb)
+            if (data['sector_id'].astype(str).str.strip() == '').any():
+                logger.error('板块数据sector_id身份为空拒绝整批落库')
+                return 0
             if 'data_source' not in data.columns:
                 data['data_source'] = 'unknown'  # 来源未知不冒充 akshare
 
@@ -812,7 +854,7 @@ class SectorDataService:
             column_names = ', '.join(columns)
 
             insert_sql = f"""
-                INSERT INTO {table_name} ({column_names})
+                INSERT OR REPLACE INTO {table_name} ({column_names})
                 VALUES ({placeholders})
             """
 
@@ -886,8 +928,10 @@ class SectorDataService:
         }
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源:置终态,清理后状态如实未初始化"""
         try:
+            self._initialized = False
+            self._disposed = True
             logger.info("SectorDataService 资源清理完成")
         except Exception as e:
             logger.error(f"SectorDataService 资源清理失败: {e}")
@@ -911,8 +955,12 @@ def get_sector_data_service(cache_manager: Optional[MultiLevelCacheManager] = No
     """
     global _sector_data_service
 
-    if _sector_data_service is None:
-        _sector_data_service = SectorDataService(cache_manager, tet_pipeline)
-        _sector_data_service.initialize()
-
+    if _sector_data_service is not None:
+        if cache_manager is not None and _sector_data_service.cache_manager is not cache_manager:
+            raise RuntimeError('SectorDataService单例已绑其他cache_manager,拒绝静默串绑')
+        if tet_pipeline is not None and _sector_data_service.tet_pipeline is not tet_pipeline:
+            raise RuntimeError('SectorDataService单例已绑其他tet_pipeline,拒绝静默串绑')
+        return _sector_data_service
+    _sector_data_service = SectorDataService(cache_manager, tet_pipeline)
+    _sector_data_service.initialize()
     return _sector_data_service

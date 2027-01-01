@@ -128,21 +128,15 @@ class TdxServerDiscoveryService:
 
         for source_url in self.online_sources:
             try:
-                from core.security.url_validator import assert_safe_url
-                assert_safe_url(source_url, dns_resolve=True, mode="strict")
+                from core.security.url_validator import safe_http_request
                 logger.debug(f"正在从在线源获取服务器列表: {source_url}")
-
-                # 使用异步HTTP请求
-                loop = asyncio.get_event_loop()
-                response = await loop.run_in_executor(
-                    None,
-                    lambda: requests.get(source_url, timeout=10, allow_redirects=False)
-                )
-
-                if response.status_code == 200:
-                    if len(response.content or b'') > 2_000_000:
-                        logger.warning(f"在线源响应过大拒绝 {source_url}"); continue
-                    servers = self._parse_online_source(response.text, source_url)
+                # 钉IP抓取+限读2MB(校验后二次解析=DNS重绑定面,全量下载后查上限=物化面)
+                _status, _body = await asyncio.to_thread(
+                    safe_http_request, source_url, timeout=10,
+                    mode="strict", max_bytes=2_000_000)
+                if _status == 200:
+                    servers = self._parse_online_source(
+                        _body.decode('utf-8', errors='replace'), source_url)
                     online_servers.extend(servers)
                     logger.debug(f"从 {source_url} 获取到 {len(servers)} 个服务器")
 

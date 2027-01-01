@@ -107,7 +107,9 @@ class ScheduledTask:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'ScheduledTask':
-        """从字典创建"""
+        """从字典创建(深拷贝入参,不篡改调用方 dict)"""
+        import copy as _copy
+        data = _copy.deepcopy(data)
         executions_data = data.pop('executions', [])
         task_type = TaskType(data.pop('task_type'))
         status = TaskStatus(data.pop('status'))
@@ -558,23 +560,38 @@ class TaskScheduler(QObject):
 
             executor = self.task_executors[task.task_function]
             result = executor(task.task_data)
-            # 内层失败传播: False/{success:False}/{status:failed} 不得翻COMPLETED
+            # 生成器/协程未真消费不算完成:拒绝并关闭防悬挂
+            import inspect as _inspect
+            if _inspect.isgenerator(result) or _inspect.iscoroutine(result) \
+                    or _inspect.isasyncgen(result):
+                try:
+                    result.close()
+                except Exception:
+                    pass
+                return False, None, "任务执行返回生成器/协程未消费,拒绝假完成"
+            # 内层失败传播: False/{success|ok:False}/{status:failed} 不得翻COMPLETED
             if result is False:
                 return False, result, "任务执行返回False"
-            if result is None or result == 0 and not isinstance(result, bool) or result == "":
+            if result is None or (isinstance(result, (int, float))
+                    and not isinstance(result, bool) and result == 0) or result == "":
                 return False, result, "任务执行返回空/零无回执"
             if isinstance(result, (list, dict)) and len(result) == 0:
                 return False, result, "任务执行返回空容器无回执"
-            if isinstance(result, str) and result.strip().lower() in ('false','failed','error'):
+            if isinstance(result, str) and result.strip().lower() in ('false','failed','error','0'):
                 return False, result, "任务执行返回失败字符串"
             from core.bool_parsing import strict_bool as _sb
-            if isinstance(result, dict) and ('success' in result
-                    and not _sb(result.get('success'), default=False)
-                    or str(result.get('status','')).lower() in ('failed','error','not_implemented','partial','degraded','cancelled','unknown','pending','running')):
-                return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
-            if isinstance(result, dict) and (result.get('success') is False
-                    or str(result.get('status','')).lower() in ('failed','error','not_implemented','partial','degraded','cancelled','unknown','pending','running')):
-                return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
+            if isinstance(result, dict):
+                for _k in ('success', 'ok'):
+                    if _k in result and not _sb(result.get(_k), default=False):
+                        return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
+                if str(result.get('status', '')).strip().lower() in (
+                        'failed', 'error', 'not_implemented', 'partial',
+                        'degraded', 'cancelled', 'unknown', 'pending', 'running'):
+                    return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
+                if result.get('error'):
+                    return False, result, str(result.get('error'))
+                if 'degraded' in result and _sb(result.get('degraded')):
+                    return False, result, '任务内层 degraded'
             return True, result, ""
 
         except Exception as e:

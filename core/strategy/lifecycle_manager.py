@@ -69,6 +69,8 @@ class StrategyInstance:
         """添加生命周期事件"""
         from core.bool_parsing import strict_bool as _sb
         success = _sb(success)
+        if not isinstance(stage, LifecycleStage):
+            stage = LifecycleStage(str(stage).strip().lower())
         event = StrategyLifecycleEvent(
             timestamp=datetime.now(),
             stage=stage,
@@ -84,6 +86,8 @@ class StrategyInstance:
         self.last_updated = datetime.now()
 
         if success:
+            if self.current_stage in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
+                return  # 终态实例不被add_event复活
             self.current_stage = stage
 
 class StrategyLifecycleManager:
@@ -153,9 +157,14 @@ class StrategyLifecycleManager:
         Returns:
             是否注册成功
         """
+        _name = getattr(strategy, 'name', None)
+        if isinstance(_name, str): _name = _name.strip()
+        if strategy is None or not isinstance(_name, str) or not _name:
+            self.logger.error(f"注册策略实例失败: strategy/name无效 {strategy!r}")
+            return False
         try:
             with self._lock:
-                if strategy.name in self._strategy_instances or strategy.name in getattr(self,'_terminal_tombstones',set()):
+                if _name in self._strategy_instances or _name in getattr(self,'_terminal_tombstones',set()):
                     self.logger.warning(f"策略实例已存在/终态墓碑,拒绝复活: {strategy.name}")
                     return False
                 if len(self._strategy_instances)>=512:
@@ -169,12 +178,12 @@ class StrategyLifecycleManager:
                     for _k in _evict:
                         del self._strategy_instances[_k]; self._terminal_tombstones[_k]=True
                 instance = StrategyInstance(
-                    name=strategy.name,
+                    name=_name,
                     strategy_class_name=type(strategy).__name__,
                     current_stage=LifecycleStage.CREATED,
                     created_at=datetime.now(),
                     last_updated=datetime.now(),
-                    configuration=strategy.get_parameters_dict(),
+                    configuration=__import__('copy').deepcopy(strategy.get_parameters_dict()),
                     metadata=__import__('copy').deepcopy(strategy.metadata)
                 )
 
@@ -185,7 +194,7 @@ class StrategyLifecycleManager:
                     success=True
                 )
 
-                self._strategy_instances[strategy.name] = instance
+                self._strategy_instances[_name] = instance
                 self._lifecycle_stats['total_instances'] += 1
                 self._lifecycle_stats['active_instances'] += 1
 
@@ -193,7 +202,7 @@ class StrategyLifecycleManager:
                 return True
 
         except Exception as e:
-            self.logger.error(f"注册策略实例失败 {strategy.name}: {e}")
+            self.logger.error(f"注册策略实例失败 {_name}: {e}")
             return False
 
     def update_strategy_stage(self, strategy_name: str, stage: LifecycleStage,
@@ -276,6 +285,8 @@ class StrategyLifecycleManager:
         Returns:
             是否移除成功
         """
+        if getattr(self,'_shutdown',False):
+            return False
         try:
             with self._lock:
                 if strategy_name in self._strategy_instances:
@@ -354,8 +365,15 @@ def get_lifecycle_manager() -> StrategyLifecycleManager:
         if _lifecycle_manager is None:
             _lifecycle_manager = StrategyLifecycleManager()
         elif getattr(_lifecycle_manager, '_shutdown', False):
+            _mt = getattr(_lifecycle_manager, '_monitoring_thread', None)
+            if _mt is not None and _mt.is_alive():
+                raise RuntimeError('旧生命周期管理器监控线程仍活,关闭未完成拒绝换新(防双管理器)')
             _old=_lifecycle_manager; _new=StrategyLifecycleManager()
-            from collections import OrderedDict as _OD2; _new._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)]); _new._strategy_instances={k:v for k,v in _old._strategy_instances.items() if v.current_stage not in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)}; _new._lifecycle_stats=dict(getattr(_old,'_lifecycle_stats',{})) or _new._lifecycle_stats
+            from collections import OrderedDict as _OD2; _new._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)]); _new._strategy_instances={k:v for k,v in _old._strategy_instances.items() if v.current_stage not in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)}
+            for _v in _new._strategy_instances.values():
+                if _v.current_stage in (LifecycleStage.RUNNING,LifecycleStage.DEPLOYED,LifecycleStage.OPTIMIZING,LifecycleStage.MONITORING):
+                    _v.current_stage=LifecycleStage.PAUSED  # shutdown后不假运行复活,须显式重启
+            _new._lifecycle_stats=dict(getattr(_old,'_lifecycle_stats',{})) or _new._lifecycle_stats
             _lifecycle_manager=_new
 
         return _lifecycle_manager
@@ -373,5 +391,8 @@ def initialize_lifecycle_manager() -> StrategyLifecycleManager:
             raise RuntimeError('旧生命周期管理器关闭未完成,拒绝替换')
         _old=_lifecycle_manager; _lifecycle_manager = StrategyLifecycleManager()
         if _old is not None:
-            from collections import OrderedDict as _OD2; _lifecycle_manager._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)])
+            from collections import OrderedDict as _OD2; _lifecycle_manager._terminal_tombstones=_OD2((k,True) for k in list(getattr(_old,'_terminal_tombstones',{}))+[k for k,v in _old._strategy_instances.items() if v.current_stage in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)]); _lifecycle_manager._strategy_instances={k:v for k,v in _old._strategy_instances.items() if v.current_stage not in (LifecycleStage.TERMINATED,LifecycleStage.ARCHIVED)}; _lifecycle_manager._lifecycle_stats=dict(getattr(_old,'_lifecycle_stats',{})) or _lifecycle_manager._lifecycle_stats
+            for _v in _lifecycle_manager._strategy_instances.values():
+                if _v.current_stage in (LifecycleStage.RUNNING,LifecycleStage.DEPLOYED,LifecycleStage.OPTIMIZING,LifecycleStage.MONITORING):
+                    _v.current_stage=LifecycleStage.PAUSED
         return _lifecycle_manager
