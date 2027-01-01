@@ -644,10 +644,12 @@ class IncrementalUpdateRecorder:
             'total_failed': 0,
             'total_skipped': 0,
             'total_records': 0,
-            'avg_execution_time': 0.0,
+            'avg_execution_time': None,  # 无样本未知,不假零
             'by_type': {}
         }
 
+        _avg_sum = 0.0
+        _avg_weight = 0
         for row in results:
             type_stats = {
                 'task_count': row[1],
@@ -665,9 +667,11 @@ class IncrementalUpdateRecorder:
             stats['total_skipped'] += row[4] or 0
             stats['total_records'] += row[5] or 0
             if row[6] is not None and row[1]:
-                stats['avg_execution_time'] += float(row[6]) * row[1]
-        if stats['total_tasks']:
-            stats['avg_execution_time'] /= stats['total_tasks']  # 加权平均非最后一组覆盖
+                _avg_sum += float(row[6]) * row[1]
+                _avg_weight += row[1]
+        # 分母只算有 execution_time 样本的任务;无样本保持 None
+        if _avg_weight:
+            stats['avg_execution_time'] = _avg_sum / _avg_weight
         return stats
 
     def get_active_task_by_status(self, status: UpdateStatus) -> List[UpdateTask]:
@@ -709,6 +713,8 @@ class IncrementalUpdateRecorder:
         Returns:
             Number of tasks cleaned
         """
+        if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 3650):
+            raise ValueError(f'days须整数[1,3650],非法拒绝删除: {days!r}')
         cutoff_date = datetime.now() - timedelta(days=days)
         query = """
         DELETE FROM incremental_update_tasks

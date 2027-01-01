@@ -634,6 +634,8 @@ class NotificationService(BaseService):
     def pause_notification_service(self) -> bool:
         """暂停通知服务，停止发送所有通知（防止信息爆炸和费用爆炸）"""
         try:
+            if getattr(self, '_disposed', False):
+                return False
             self._pause_processing.clear()
             logger.info("Notification service paused - all notifications suspended")
             return True
@@ -642,8 +644,15 @@ class NotificationService(BaseService):
             return False
 
     def resume_notification_service(self) -> bool:
-        """恢复通知服务，继续发送通知"""
+        """恢复通知服务;dispose后/未初始化/处理线程已死返False不报成功。"""
         try:
+            if getattr(self, '_disposed', False) or not getattr(self, '_initialized', False):
+                logger.error("Notification service disposed/not initialized, resume refused")
+                return False
+            _thread = getattr(self, '_processing_thread', None)
+            if _thread is None or not _thread.is_alive():
+                logger.error("Notification processing thread not alive, resume refused")
+                return False
             self._pause_processing.set()
             logger.info("Notification service resumed - all notifications enabled")
             return True
@@ -1153,7 +1162,10 @@ class NotificationService(BaseService):
                         'status': 'skipped', 'error': 'rate_limited',
                         'ts': datetime.now().isoformat()}
                     continue
-                if self._send_to_channel(message, channel):
+                # 回执判定:渠道返 'false'/失败dict 不得记 success
+                from core.bool_parsing import receipt_ok as _rok_send
+                _send_receipt = self._send_to_channel(message, channel)
+                if _rok_send(_send_receipt):
                     success_channels += 1
                     succeeded_types.append(channel.notification_type)
                     channel.send_count += 1
@@ -1163,8 +1175,10 @@ class NotificationService(BaseService):
                         'ts': datetime.now().isoformat()}
                 else:
                     message.channel_results[channel_id] = {
-                        'status': 'failed', 'error': '渠道发送返回失败',
+                        'status': 'failed',
+                        'error': f'渠道发送返回失败: {_send_receipt!r}'[:200],
                         'ts': datetime.now().isoformat()}
+                    self.last_error = f'notification_send_failed:{channel_id}'
 
             failed_channels = len(message.channels) - success_channels
             with self._service_lock:
@@ -1345,8 +1359,18 @@ class NotificationService(BaseService):
             
             # 发送邮件
             if smtp_server and username and password:
-                with smtplib.SMTP(smtp_server, smtp_port) as server:
-                    server.starttls()
+                from core.bool_parsing import strict_bool as _sb
+                from .smtp_tls import (starttls_verified, plaintext_login_allowed,
+                                       bounded_timeout)
+                _use_tls = _sb(config.get('use_tls', True), default=True)
+                if not plaintext_login_allowed(
+                        _use_tls, _sb(config.get('allow_plaintext_smtp', False),
+                                      default=False), username, password):
+                    return False
+                with smtplib.SMTP(smtp_server, smtp_port,
+                                  timeout=bounded_timeout(config.get('smtp_timeout', 10))) as server:
+                    if _use_tls:
+                        starttls_verified(server)
                     server.login(username, password)
                     refused = server.send_message(msg)
                     server.quit()
@@ -1514,11 +1538,15 @@ class NotificationService(BaseService):
             from core.security.url_validator import safe_urlopen
             with safe_urlopen(req, timeout=10) as response:
                 response_code = response.getcode()
-                response_data = response.read().decode('utf-8')
-                
+                _raw = response.read(1024 * 1024 + 1)
+                if len(_raw) > 1024 * 1024:
+                    logger.error("DingTalk response too large")
+                    return False
+                response_data = _raw.decode('utf-8')
                 if 200 <= response_code < 300:
                     result = json.loads(response_data)
-                    if result.get('errcode') == 0:
+                    _ec = result.get('errcode') if isinstance(result, dict) else None
+                    if type(_ec) is int and _ec == 0:
                         logger.info(f"DingTalk notification sent: {message.title}")
                         return True
                     else:

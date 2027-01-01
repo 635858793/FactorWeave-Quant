@@ -530,8 +530,11 @@ class LLMConfigService(ConfigurableService):
             是否成功
         """
         try:
-            return self._config_manager.export_config(
+            _r = self._config_manager.export_config(
                 file_path, include_secrets=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(include_secrets))
+            if isinstance(_r, dict) and _r.get('error_message'):
+                return False
+            return __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_r) is True
         except Exception as e:
             logger.error(f"导出配置失败: {e}")
             return False
@@ -547,10 +550,13 @@ class LLMConfigService(ConfigurableService):
             是否成功
         """
         try:
-            success = self._config_manager.import_config(file_path)
+            _r = self._config_manager.import_config(file_path)
+            # 失败/降级回执裸真值不误报成功、不reload旧配置冒充新配置
+            success = (not (isinstance(_r, dict) and _r.get('error_message'))
+                       and __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(_r) is True)
             if success:
-                return self._load_configs()  # 重载失败不报全成功,内存仍旧配置
-            return success
+                return self._load_configs() is True  # 重载失败不报全成功,内存仍旧配置
+            return False
         except Exception as e:
             logger.error(f"导入配置失败: {e}")
             return False

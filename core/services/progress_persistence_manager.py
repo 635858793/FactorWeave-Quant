@@ -178,10 +178,21 @@ class ProgressDatabase:
                     logger.error("checkpoint task_id mismatch, refuse save")
                     return False
                 with db.get_connection() as conn:
+                    # 未来updated_at拒绝落盘,防压住后续正常写入
+                    try:
+                        _upd = datetime.fromisoformat(str(progress.updated_at).replace('Z', '+00:00'))
+                    except Exception:
+                        logger.error(f"updated_at不可解析拒绝: {progress.updated_at!r}")
+                        return False
+                    _now = datetime.now(_upd.tzinfo) if _upd.tzinfo else datetime.now()
+                    if (_upd - _now).total_seconds() > 300:
+                        logger.error(f"updated_at未来拒绝: {progress.updated_at!r}")
+                        return False
                     _ex = conn.execute("SELECT status, updated_at FROM task_progress WHERE task_id=?", (progress.task_id,)).fetchone()
                     if _ex is not None:
                         _term = ('completed','failed','cancelled')
-                        if _ex[0] in _term and progress.status.value not in _term:
+                        # 已存终态拒绝变更为另一终态/非终态;同终态幂等除外
+                        if _ex[0] in _term and progress.status.value != _ex[0]:
                             return False
                         if str(progress.updated_at) < str(_ex[1]):
                             return False

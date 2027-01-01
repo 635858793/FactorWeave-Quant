@@ -349,9 +349,18 @@ class MacroEconomicDataManager:
             result = self.duckdb_manager.query(query, params)
 
             indicators = []
+            self.last_query_dropped = 0
             for row in result.itertuples(index=False):
+                if str(row[1]).strip().lower() != str(country).strip().lower() \
+                        or str(row[0]).strip().lower() != indicator_type.value.lower():
+                    self.last_query_dropped += 1
+                    continue  # 身份不一致不盖章返回
                 period_end = self._period_end(row[3])
-                if period_end is not None and not (start_date.date() <= period_end <= end_date.date()):
+                if period_end is None:
+                    self.last_query_dropped += 1
+                    self.last_period_error = f'unparseable_period:{row[3]!r}'
+                    continue  # 不可解析不绕过区间过滤
+                if not (start_date.date() <= period_end <= end_date.date()):
                     continue
                 indicators.append(EconomicIndicator(
                     indicator_type=EconomicIndicatorType(row[0]),
@@ -375,17 +384,34 @@ class MacroEconomicDataManager:
 
     @staticmethod
     def _period_end(period: str):
-        """'2026-11' -> 2026-11-30；'2026-Q3' -> 2026-09-30；无法解析返回 None"""
+        """'2026-11'->月末;'2026-Q3'->季末;'2026'->年末;'2026-11-15'->当日;无法解析None"""
         import calendar as _cal
         from datetime import date as _date
         try:
-            if "-Q" in period:
-                year, quarter = period.split("-Q")
-                month = int(quarter) * 3
+            if period is None:
+                return None
+            _p = str(period).strip().replace('/', '-')
+            if not _p:
+                return None
+            if "-Q" in _p.upper():
+                year, quarter = _p.upper().split("-Q")
+                _q = int(quarter)
+                if not (1 <= _q <= 4):
+                    return None
+                month = _q * 3
                 return _date(int(year), month, _cal.monthrange(int(year), month)[1])
-            year, month = period.split("-")[:2]
-            return _date(int(year), int(month), _cal.monthrange(int(year), int(month))[1])
-        except (ValueError, IndexError):
+            _parts = _p.split("-")
+            if len(_parts) == 1:
+                return _date(int(_parts[0]), 12, 31)
+            if len(_parts) == 2:
+                year, month = int(_parts[0]), int(_parts[1])
+                if not (1 <= month <= 12):
+                    return None
+                return _date(year, month, _cal.monthrange(year, month)[1])
+            if len(_parts) == 3:
+                return _date(int(_parts[0]), int(_parts[1]), int(_parts[2][:2]))
+            return None
+        except (ValueError, IndexError, OverflowError):
             return None
 
     async def _fetch_indicators_from_sources(self, indicator_type: EconomicIndicatorType, country: str,
@@ -412,9 +438,17 @@ class MacroEconomicDataManager:
                     continue
             validated = []
             for item in raw_data:
-                if self._validate_via_model_converters(item):
+                if isinstance(item, dict) and self._validate_via_model_converters(item):
                     validated.append(item)
-            indicators.extend(self._convert_to_indicators(validated, indicator_type, country))
+            _converted = self._convert_to_indicators(validated, indicator_type, country)
+            for _ind in _converted:
+                _pe = self._period_end(_ind.period)
+                if _pe is None or not (start_date.date() <= _pe <= end_date.date()):
+                    self.last_convert_stats = getattr(self, 'last_convert_stats', {})
+                    self.last_convert_stats['dropped_period_range'] = \
+                        self.last_convert_stats.get('dropped_period_range', 0) + 1
+                    continue
+                indicators.append(_ind)
         return indicators
 
     @staticmethod
@@ -433,10 +467,49 @@ class MacroEconomicDataManager:
             return False
 
     def _convert_to_indicators(self, data: List[Dict], indicator_type: EconomicIndicatorType, country: str) -> List[EconomicIndicator]:
-        """将原始数据转换为EconomicIndicator对象（坏行逐条跳过，不整批丢弃）"""
+        """转换并互核身份:country/indicator_code与请求不一致丢弃计数,不盖章。"""
         indicators = []
+        _stats = {'dropped_identity': 0, 'dropped_period': 0, 'dropped_invalid': 0}
+        self.last_convert_stats = _stats
+        _country_alias = {'cn': 'cn', 'china': 'cn', '中国': 'cn', 'us': 'us',
+                          'usa': 'us', 'united states': 'us', '美国': 'us'}
+        def _norm_country(v):
+            _s = str(v).strip().lower()
+            return _country_alias.get(_s, _s)
+        _code_alias = {'unemployment_rate': 'unemployment', 'unemployment': 'unemployment'}
         for item in data:
             try:
+                if not isinstance(item, dict):
+                    _stats['dropped_invalid'] += 1
+                    continue
+                _item_country = item.get('country')
+                if _item_country not in (None, '') and \
+                        _norm_country(_item_country) != _norm_country(country):
+                    _stats['dropped_identity'] += 1
+                    logger.warning(f"宏观身份不一致丢弃 country={_item_country!r} 请求={country!r}")
+                    continue
+                _code = item.get('indicator_code') or item.get('indicator_type') or item.get('indicator')
+                if _code not in (None, ''):
+                    _c = str(_code).strip().lower().replace('-', '_').replace(' ', '_')
+                    _want = indicator_type.value.lower()
+                    _name = indicator_type.name.lower()
+                    _tokens = [t for t in _c.split('_') if t]
+                    _ok = (_c in (_want, _name) or _code_alias.get(_c) == _want
+                           or _want in _tokens or _name in _tokens
+                           or _c.startswith(_want + '_') or _c.endswith('_' + _want))
+                    if not _ok:
+                        _stats['dropped_identity'] += 1
+                        logger.warning(f"宏观身份不一致丢弃 indicator_code={_code!r} 请求={_want!r}")
+                        continue
+                _period = item.get('period')
+                if _period in (None, ''):
+                    _dd = item.get('data_date') or item.get('date')
+                    _period = str(_dd)[:10] if _dd not in (None, '') else None
+                if self._period_end(_period) is None:
+                    _stats['dropped_period'] += 1
+                    logger.warning(f"宏观period不可解析丢弃 period={_period!r}")
+                    continue
+                item = {**item, 'period': str(_period)}
                 release_date = item.get('release_date')
                 if isinstance(release_date, str):
                     release_date = datetime.fromisoformat(release_date)
@@ -463,7 +536,8 @@ class MacroEconomicDataManager:
                     confidence_level=_conf,
                 ))
             except Exception as e:
-                logger.warning(f"跳过无法转换的宏观记录 {item.get('period')}: {e}")
+                _stats['dropped_invalid'] += 1
+                logger.warning(f"跳过无法转换的宏观记录 {item.get('period') if isinstance(item, dict) else item!r}: {e}")
         return indicators
 
     async def _save_indicators_to_db(self, indicators: List[EconomicIndicator]):

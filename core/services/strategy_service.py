@@ -1154,22 +1154,23 @@ class StrategyService(BaseService):
             import copy as _copy
             _old = (_copy.deepcopy(config.parameters), config.enabled,
                     _copy.deepcopy(config.metadata), config.updated_at)
-            if parameters is not None:
-                config.parameters.update(__import__('copy').deepcopy(parameters))
-            if enabled is not None:
-                if not is_valid_bool_value(enabled):
-                    return False  # 歧义enabled拒绝,不真值强转
-                config.enabled = strict_bool(enabled)
+            # 先全校验enabled/tags再改任何字段:失败不得已毒化parameters
+            if enabled is not None and not is_valid_bool_value(enabled):
+                return False  # 歧义enabled拒绝,不真值强转
+            _meta = None
             if metadata is not None:
                 _meta = __import__('copy').deepcopy(metadata)
                 _meta.pop('owner_id', None)  # owner 由复合键定, 不可经 metadata 改
                 if 'tags' in _meta:
                     _tags = self._clean_tags(_meta['tags'])
                     if _tags is None:
-                        (config.parameters, config.enabled,
-                         config.metadata, config.updated_at) = _old
                         return False
                     _meta['tags'] = _tags
+            if parameters is not None:
+                config.parameters.update(__import__('copy').deepcopy(parameters))
+            if enabled is not None:
+                config.enabled = strict_bool(enabled)
+            if _meta is not None:
                 config.metadata.update(_meta)
                 if _k[0]:
                     config.metadata['owner_id'] = _k[0]
@@ -1179,6 +1180,7 @@ class StrategyService(BaseService):
                 (config.parameters, config.enabled,
                  config.metadata, config.updated_at) = _old  # 回滚内存
                 return False
+            _persisted = True
             from ..events import StrategyConfigUpdatedEvent
             from ..events.event_bus import get_event_bus
             try:
@@ -1191,6 +1193,13 @@ class StrategyService(BaseService):
             logger.info(f"策略配置已更新: {strategy_id}")
             return True
         except Exception as e:
+            # 异常路径同样回滚未落盘的内存改动
+            try:
+                if '_old' in locals() and 'config' in locals() and not locals().get('_persisted'):
+                    (config.parameters, config.enabled,
+                     config.metadata, config.updated_at) = _old
+            except Exception:
+                pass
             logger.error(f"更新策略配置失败: {e}")
             return False
 

@@ -696,6 +696,14 @@ class SmartRecommendationEngine:
             import time
             start_time = time.time()
 
+            # 双参同时传入不得静默忽略asset_type:报错披露并拒绝
+            if recommendation_type is not None and asset_type is not None:
+                self.last_recommendation_status = 'conflicting_asset_type'
+                self.last_recommendation_error = (
+                    f'recommendation_type与asset_type同时传入冲突: '
+                    f'{recommendation_type!r} vs {asset_type!r}')
+                logger.warning(self.last_recommendation_error)
+                return []
             # 如果没有指定推荐类型，但指定了资产类型，则转换
             if recommendation_type is None and asset_type is not None:
                 recommendation_type = asset_type_to_recommendation_type(asset_type)
@@ -713,21 +721,28 @@ class SmartRecommendationEngine:
             self.recommendation_stats['cache_misses'] += 1
 
             # 确保模型已训练
+            _train_failed=False
             if not self._model_trained:
                 await self._train_models()
+                _train_failed=not self._model_trained
 
             # 生成推荐
             recommendations = await self._generate_recommendations(user_id, recommendation_type, count)
 
-            # 只缓存完整ok: partial/degraded命中不得洗成ok(迭代72)
-            if recommendations and not self._subroute_errors:
+            # 只缓存完整ok:训练失败/partial/degraded不入缓存不报ok
+            if _train_failed:
+                self.last_recommendation_status='degraded_train_failed'
+                self.last_recommendation_error=getattr(self,'last_train_error',None) or 'train_failed'
+            if recommendations and not self._subroute_errors and not _train_failed:
                 self._cache_recommendations(cache_key, recommendations)
 
             # 更新统计
             recommendation_time = time.time() - start_time
             self._update_recommendation_stats(recommendation_time)
 
-            if self.last_recommendation_status is None:
+            if _train_failed:
+                pass
+            elif self.last_recommendation_status is None:
                 if self._subroute_errors and recommendations:
                     self.last_recommendation_status = 'partial'
                     self.last_recommendation_error = ';'.join(self._subroute_errors)
@@ -1146,6 +1161,8 @@ class SmartRecommendationEngine:
 
         except Exception as e:
             logger.error(f"训练推荐模型失败: {e}")
+            self._model_trained=False
+            self.last_train_error=str(e)
             self._training_active = False
 
     async def _build_user_item_matrix(self):
@@ -1491,6 +1508,41 @@ class SmartRecommendationEngine:
                 if _v is not None and tuple(getattr(_v, 'shape', ())) != _exp:
                     logger.error(f"模型{_k}形状不一致拒绝标记已训练")
                     self._model_trained = False; return False
+            # NaN/Inf矩阵与错身份标签不标已训练
+            import math as _mm
+            def _matrix_ok(_v,_idx,_cols):
+                try:
+                    import pandas as _pd
+                    if not isinstance(_v,_pd.DataFrame):
+                        return False
+                    if list(map(str,_v.index))!=list(map(str,_idx)) or list(map(str,_v.columns))!=list(map(str,_cols)):
+                        return False
+                    if _v.index.has_duplicates or _v.columns.has_duplicates:
+                        return False
+                    if any(not isinstance(x,str) or not x.strip() for x in list(_v.index)+list(_v.columns)):
+                        return False
+                    _num=_v.apply(_pd.to_numeric,errors='coerce')
+                    return bool(_num.notna().all().all() and np.isfinite(_num.to_numpy(dtype=float)).all())
+                except Exception:
+                    return False
+            if not _matrix_ok(_m,_m.index,_m.columns):
+                logger.error("模型矩阵NaN/Inf/身份标签非法拒绝标记已训练"); self._model_trained=False; return False
+            for _k,_lab in (('user_similarity_matrix',_m.index),('content_similarity_matrix',_m.columns)):
+                _v=model_data.get(_k)
+                if _v is not None and not _matrix_ok(_v,_lab,_lab):
+                    logger.error(f"模型{_k}NaN/身份不一致拒绝"); self._model_trained=False; return False
+            _meta=model_data.get('_meta')
+            if _meta is not None:
+                if not isinstance(_meta,dict):
+                    self._model_trained=False; return False
+                _ta=_meta.get('trained_at')
+                if _ta is not None:
+                    try:
+                        _t=pd.to_datetime(_ta)
+                        if pd.isna(_t) or _t>pd.Timestamp.now()+pd.Timedelta(days=1):
+                            self._model_trained=False; return False
+                    except Exception:
+                        self._model_trained=False; return False
             self.user_item_matrix = _m
             self.user_similarity_matrix = model_data.get('user_similarity_matrix')
             self.content_similarity_matrix = model_data.get('content_similarity_matrix')
@@ -1504,6 +1556,7 @@ class SmartRecommendationEngine:
             return True
         except Exception as e:
             logger.error(f"加载推荐模型失败: {e}")
+            self._model_trained = False
             return False
 
     def cleanup(self):

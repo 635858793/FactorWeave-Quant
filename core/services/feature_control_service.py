@@ -6,6 +6,9 @@
 
 import asyncio
 import json
+import math
+import tempfile
+import threading
 from loguru import logger
 import time
 from typing import Dict, Any, List, Optional
@@ -58,6 +61,9 @@ class FeatureControlService:
         self.status_change_listeners = []
         self._listener_tasks = set()  # 异步监听器 task 强引用,防 GC 丢弃
         self.last_listener_error = None
+        self.config_load_error = None
+        self.config_degraded = False
+        self._save_lock = threading.RLock()
         self.last_notify_receipt = None
         
         # 配置文件目录
@@ -183,8 +189,12 @@ class FeatureControlService:
                         if not isinstance(_cfg, dict):
                             _cfg = {}
                         _lu = saved_config_data.get("last_updated", time.time())
-                        if isinstance(_lu, bool) or not isinstance(_lu, (int, float)):
+                        if isinstance(_lu, bool) or not isinstance(_lu, (int, float)) \
+                                or not math.isfinite(float(_lu)) or float(_lu) < 0 \
+                                or float(_lu) > time.time() + 300:
+                            # NaN/Inf/未来时间戳不入内存,防写回非法JSON/冒充新鲜
                             _lu = time.time()
+                            self.config_degraded = True
                         self.features[feature_name] = _dc_replace(
                             default_config,
                             status=FeatureStatus(saved_config_data.get("status", default_config.status.value)),
@@ -198,30 +208,61 @@ class FeatureControlService:
                 # 配置损坏 fail-closed:非核心功能禁用,不让禁用状态复活
                 self.logger.error(f"Failed to load feature config: {e}")
                 self.config_load_error = str(e)
+                self.config_degraded = True
                 self.features = default_features
+                # fail-closed:含CORE全禁用,不让已保存的禁用/维护状态被默认启用复活;
+                # 披露经 config_load_error/config_degraded,人工 enable 可恢复
                 for _f in self.features.values():
-                    if _f.level != FeatureLevel.CORE:
-                        _f.status = FeatureStatus.DISABLED
+                    _f.status = FeatureStatus.DISABLED
         else:
             self.features = default_features
         
         # 检查依赖和可用性
         self._check_feature_availability()
     
+    def _get_save_lock(self):
+        return self.__dict__.setdefault('_save_lock', threading.RLock())
+
     def _save_feature_configs(self):
-        """保存功能配置"""
+        """保存功能配置:保存锁串行+唯一临时名+allow_nan=False原子写"""
+        with self._get_save_lock():
+            return self._save_feature_configs_locked()
+
+    def _save_feature_configs_locked(self):
+        _tmp = None
         try:
+            _now = time.time()
+            for _name, _f in self.features.items():
+                _lu = _f.last_updated
+                if isinstance(_lu, bool) or not isinstance(_lu, (int, float)) \
+                        or not math.isfinite(float(_lu)) or float(_lu) < 0 \
+                        or float(_lu) > _now + 300:
+                    self.logger.error(
+                        f"Feature {_name} last_updated非法拒绝落盘: {_lu!r}")
+                    return False
             config_data = {}
             for name, feature in self.features.items():
                 _d = asdict(feature)
                 _d['level'] = feature.level.value
                 _d['status'] = feature.status.value
                 config_data[name] = _d
-            # 原子写:序列化失败不得截断原配置
-            _tmp = f"{self.config_path}.{os.getpid()}.tmp"
-            with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(config_data, f, indent=2, ensure_ascii=False)
-            os.replace(_tmp, self.config_path)
+            _dir = os.path.dirname(os.path.abspath(self.config_path))
+            os.makedirs(_dir, exist_ok=True)
+            _fd, _tmp = tempfile.mkstemp(dir=_dir, prefix='.feature-', suffix='.tmp')
+            try:
+                with os.fdopen(_fd, 'w', encoding='utf-8') as f:
+                    json.dump(config_data, f, indent=2, ensure_ascii=False,
+                              allow_nan=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(_tmp, self.config_path)
+                _tmp = None
+            finally:
+                if _tmp is not None:
+                    try:
+                        os.unlink(_tmp)
+                    except OSError:
+                        pass
             return True
 
         except Exception as e:
@@ -256,9 +297,7 @@ class FeatureControlService:
         
         feature = self.features[feature_name]
         
-        if feature.level == FeatureLevel.CORE:
-            return feature.status != FeatureStatus.UNAVAILABLE and self._check_dependencies(feature.dependencies)
-        
+        # CORE 同样须 status==ENABLED:DISABLED/MAINTENANCE/UNAVAILABLE 一律不启用
         # 检查状态
         if feature.status != FeatureStatus.ENABLED:
             return False
@@ -270,6 +309,10 @@ class FeatureControlService:
         return True
     
     def enable_feature(self, feature_name: str, user_id: str = None) -> bool:
+        with self._get_save_lock():
+            return self._enable_feature_impl(feature_name, user_id)
+
+    def _enable_feature_impl(self, feature_name: str, user_id: str = None) -> bool:
         """启用功能"""
         if feature_name not in self.features:
             self.logger.warning(f"Unknown feature: {feature_name}")
@@ -301,6 +344,10 @@ class FeatureControlService:
         return True
     
     def disable_feature(self, feature_name: str, user_id: str = None) -> bool:
+        with self._get_save_lock():
+            return self._disable_feature_impl(feature_name, user_id)
+
+    def _disable_feature_impl(self, feature_name: str, user_id: str = None) -> bool:
         """禁用功能"""
         if feature_name not in self.features:
             self.logger.warning(f"Unknown feature: {feature_name}")
@@ -380,16 +427,21 @@ class FeatureControlService:
         
         return summary
     
-    def update_feature_config(self, feature_name: str, config_updates: Dict[str, Any], 
+    def update_feature_config(self, feature_name: str, config_updates: Dict[str, Any],
+                            user_id: str = None) -> bool:
+        with self._get_save_lock():
+            return self._update_feature_config_impl(feature_name, config_updates, user_id)
+
+    def _update_feature_config_impl(self, feature_name: str, config_updates: Dict[str, Any],
                             user_id: str = None) -> bool:
         """更新功能配置"""
         if feature_name not in self.features:
             return False
         
         feature = self.features[feature_name]
-        old_config = feature.config.copy()
+        old_config = __import__('copy').deepcopy(feature.config)
         old_updated = feature.last_updated
-        feature.config.update(config_updates)
+        feature.config.update(__import__('copy').deepcopy(config_updates))
         feature.last_updated = time.time()
         if not self._save_feature_configs():
             # 迭代71: 保存失败回滚内存,不假生效重启回退
@@ -428,17 +480,24 @@ class FeatureControlService:
         if not hasattr(self, '_listener_tasks'):
             self._listener_tasks = set()
         receipt = {'delivered': 0, 'failed': 0, 'async_pending': 0, 'errors': []}
+        from core.bool_parsing import receipt_ok as _receipt_ok
         for listener in list(self.status_change_listeners):
             try:
-                _result = listener(change_event)
+                # 每监听器独立事件副本:一监听器篡改不毒化后续/内部事件
+                _result = listener(__import__('copy').deepcopy(change_event))
                 if _inspect.iscoroutine(_result):
                     try:
                         _loop = asyncio.get_running_loop()
                     except RuntimeError:
                         _loop = None
                     if _loop is None:
-                        asyncio.run(_result)  # 同步上下文真跑完,不假报已通知
-                        receipt['delivered'] += 1
+                        _async_result = asyncio.run(_result)  # 同步上下文真跑完
+                        if _receipt_ok(_async_result, none_ok=True, payload_ok=True):
+                            receipt['delivered'] += 1
+                        else:
+                            receipt['failed'] += 1
+                            receipt['errors'].append(f'listener receipt not ok: {_async_result!r}')
+                            self.last_listener_error = receipt['errors'][-1]
                     else:
                         _task = _loop.create_task(_result)
                         self._listener_tasks.add(_task)
@@ -450,6 +509,9 @@ class FeatureControlService:
                                 _err = 'listener task cancelled'
                             elif _t.exception() is not None:
                                 _err = str(_t.exception())
+                            elif not __import__('core.bool_parsing', fromlist=['receipt_ok']).receipt_ok(
+                                    _t.result(), none_ok=True, payload_ok=True):
+                                _err = f'listener receipt not ok: {_t.result()!r}'
                             else:
                                 _receipt['delivered'] += 1
                                 _receipt['async_pending'] -= 1
@@ -466,8 +528,12 @@ class FeatureControlService:
                     except Exception:
                         pass
                     raise TypeError('listener returned generator, not consumed')
-                else:
+                elif _receipt_ok(_result, none_ok=True, payload_ok=True):
                     receipt['delivered'] += 1
+                else:
+                    receipt['failed'] += 1
+                    receipt['errors'].append(f'listener receipt not ok: {_result!r}')
+                    self.last_listener_error = receipt['errors'][-1]
             except Exception as e:
                 receipt['failed'] += 1
                 receipt['errors'].append(str(e))
@@ -475,11 +541,17 @@ class FeatureControlService:
                 self.logger.error(f"Status change listener failed: {e}")
         if receipt['failed'] == 0 and receipt['async_pending'] == 0:
             self.last_listener_error = None
-        self.last_notify_receipt = receipt
-        return receipt
+        self.last_notify_receipt = __import__('copy').deepcopy(receipt)
+        return __import__('copy').deepcopy(receipt)
     
     def reset_to_defaults(self, feature_name: str = None, user_id: str = None):
+        with self._get_save_lock():
+            return self._reset_to_defaults_impl(feature_name, user_id)
+
+    def _reset_to_defaults_impl(self, feature_name: str = None, user_id: str = None):
         """重置为默认配置"""
+        if feature_name and feature_name not in self.features:
+            return False  # 未知功能不报重置成功
         _snapshot = {n: (f.status, f.last_updated) for n, f in self.features.items()}
         if feature_name:
             if feature_name in self.features:
@@ -544,8 +616,8 @@ class FeatureControlService:
                 "enabled": self.is_feature_enabled(name),
                 "level": feature.level.value,
                 "require_restart": feature.require_restart,
-                "dependencies": feature.dependencies,
-                "config": feature.config
+                "dependencies": __import__('copy').deepcopy(feature.dependencies),
+                "config": __import__('copy').deepcopy(feature.config)
             }
             
             # 根据级别添加到不同section

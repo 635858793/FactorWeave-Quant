@@ -54,7 +54,8 @@ class PerformanceComparison:
     current_id: str
     improvements: List[str]
     regressions: List[str]
-    metric_changes: Dict[str, Dict[str, float]]  # metric_name -> {old_value, new_value, change_percent}
+    metric_changes: Dict[str, Dict[str, float]]
+    unevaluated: List[str] = field(default_factory=list)
 
 
 class PerformanceBaselineService(BaseService):
@@ -605,20 +606,32 @@ class PerformanceBaselineService(BaseService):
         improvements = []
         regressions = []
         metric_changes = {}
+        unevaluated = []
 
-        # 创建指标映射
-        baseline_metrics = {m.name: m.value for m in self._baseline_benchmark.metrics}
-        current_metrics = {m.name: m.value for m in current_benchmark.metrics}
+        def _metric_map(metrics, label):
+            out = {}
+            for m in metrics:
+                if m.name in out:
+                    raise ValueError(f"{label}重复指标拒绝取后值: {m.name}")
+                out[m.name] = m.value
+            return out
+        baseline_metrics = _metric_map(self._baseline_benchmark.metrics, 'baseline')
+        current_metrics = _metric_map(current_benchmark.metrics, 'current')
 
         # 比较共同指标
         for metric_name in set(baseline_metrics.keys()) & set(current_metrics.keys()):
             baseline_value = baseline_metrics[metric_name]
             current_value = current_metrics[metric_name]
 
-            if baseline_value != 0:
-                change_percent = ((current_value - baseline_value) / baseline_value) * 100
+            import math as _m
+            _valid = all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                         and _m.isfinite(float(v)) for v in (baseline_value, current_value))
+            if not _valid or baseline_value == 0:
+                change_percent = None
+                unevaluated.append(metric_name)
+                regressions.append(f"{metric_name}: unevaluated (bool/NaN/Inf/zero-baseline)")
             else:
-                change_percent = None  # 基线0变化率未评估,不假无变化
+                change_percent = ((current_value - baseline_value) / baseline_value) * 100
 
             metric_changes[metric_name] = {
                 'baseline_value': baseline_value,
@@ -655,7 +668,8 @@ class PerformanceBaselineService(BaseService):
             current_id=current_benchmark.id,
             improvements=improvements,
             regressions=regressions,
-            metric_changes=metric_changes
+            metric_changes=metric_changes,
+            unevaluated=unevaluated
         )
 
     def compare_with_local_baseline_file(
@@ -667,7 +681,19 @@ class PerformanceBaselineService(BaseService):
         """
         from core.performance_baseline_compare import (
             compare_metrics, load_metrics)
-        current = {m.name: m.value for m in current_benchmark.metrics}
+        current = {}
+        for m in current_benchmark.metrics:
+            if m.name in current:
+                return PerformanceComparison(
+                    baseline_id=f"file:{baseline_path}", current_id=current_benchmark.id,
+                    improvements=[], regressions=[f"duplicate metric: {m.name}"],
+                    metric_changes={}, unevaluated=[m.name])
+            if isinstance(m.value, bool) or not isinstance(m.value, (int, float)) or m.value != m.value or abs(m.value) == float('inf'):
+                return PerformanceComparison(
+                    baseline_id=f"file:{baseline_path}", current_id=current_benchmark.id,
+                    improvements=[], regressions=[f"{m.name}: unevaluated (bool/NaN/Inf)"],
+                    metric_changes={}, unevaluated=[m.name])
+            current[m.name] = m.value
         try:
             baseline = load_metrics(baseline_path)
         except Exception as e:

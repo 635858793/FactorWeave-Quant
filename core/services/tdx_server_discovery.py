@@ -442,7 +442,10 @@ class TdxServerDiscoveryService:
                     location=server['location'],
                     last_tested=server['last_tested']
                 )
-                if success:
+                # 失败/降级回执裸真值不计入更新数
+                from core.bool_parsing import receipt_ok as _receipt_ok
+                if not (isinstance(success, dict) and success.get('error_message')) \
+                        and _receipt_ok(success):
                     updated_count += 1
 
             logger.info(f"数据库更新完成，共更新 {updated_count} 个服务器")

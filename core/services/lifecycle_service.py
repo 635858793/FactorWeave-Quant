@@ -50,7 +50,15 @@ def _inner_result_status(result):
         return 'failed' if (result == 0 or result != result or abs(result) == float('inf')) else None
     if isinstance(result, str):
         return 'failed' if result.strip().lower() in ('', 'false', '0', 'failed', 'error', 'degraded', 'partial', 'cancelled') else None
-    if isinstance(result, (list, tuple, set, frozenset, bytes)):
+    if isinstance(result, (list, tuple)):
+        if len(result) == 0:
+            return 'failed'
+        # 逐项receipt判定:[False]/[{'success':False}]不得判完成
+        for _item in result:
+            if _inner_result_status(_item) is not None:
+                return 'failed'
+        return None
+    if isinstance(result, (set, frozenset, bytes)):
         return 'failed' if len(result) == 0 else None
     if isinstance(result, dict):
         if not result:
@@ -62,6 +70,12 @@ def _inner_result_status(result):
             return 'failed'
         if _sb(result.get('degraded')) or _sb(result.get('partial')):
             return 'failed'
+        # 失败计数:须非负真int,>0判失败;坏类型/负数不冒充0失败
+        for _ck in ('failed_count', 'error_count', 'failure_count'):
+            if _ck in result and result.get(_ck) is not None:
+                _cv = result.get(_ck)
+                if isinstance(_cv, bool) or not isinstance(_cv, int) or _cv < 0 or _cv > 0:
+                    return 'failed'
         _st = str(result.get('status', '')).strip().lower()
         if _st in ('failed', 'error', 'partial', 'degraded', 'not_implemented',
                    'unknown', 'pending', 'running', 'false'):
@@ -77,6 +91,11 @@ def _inner_result_status(result):
         return 'failed'
     if _sb(getattr(result, 'degraded', False)):
         return 'failed'
+    for _ck in ('failed_count', 'error_count', 'failure_count'):
+        _cv = getattr(result, _ck, None)
+        if _cv is not None and (isinstance(_cv, bool) or not isinstance(_cv, int)
+                                or _cv < 0 or _cv > 0):
+            return 'failed'
     _st = str(getattr(result, 'status', '') or '').strip().lower()
     if _st in ('failed', 'error', 'partial', 'degraded', 'unknown', 'pending', 'running'):
         return 'failed'
@@ -84,6 +103,32 @@ def _inner_result_status(result):
         return 'cancelled'
     return None
 
+
+
+def _lifecycle_call(instance, method_name):
+    """调用单个生命周期方法并核回执,返回(bool,error)。
+
+    None仅BaseService的initialize/dispose契约(void)算成功;
+    其余一律receipt_ok({"success":False}/"false"/协程未执行均失败)。
+    """
+    from core.bool_parsing import receipt_ok
+    fn = getattr(instance, method_name, None)
+    if not callable(fn):
+        return False, f"no_{method_name}_method"
+    result = fn()
+    import inspect as _inspect
+    if _inspect.isawaitable(result):
+        _close = getattr(result, 'close', None)
+        if callable(_close):
+            try:
+                _close()
+            except Exception:
+                pass
+        return False, f"{method_name}_returned_awaitable_unexecuted"
+    _none_ok = isinstance(instance, BaseService) and method_name in ('initialize', 'dispose')
+    if receipt_ok(result, none_ok=_none_ok):
+        return True, ""
+    return False, f"{method_name}_receipt_rejected:{type(result).__name__}"
 
 class ServiceLifecycleState(Enum):
     """服务生命周期状态"""
@@ -610,7 +655,8 @@ class LifecycleService(BaseService):
                     if managed_service.state == ServiceLifecycleState.RUNNING:
                         # 检查服务是否仍然健康
                         if managed_service.instance and hasattr(managed_service.instance, 'initialized'):
-                            if not managed_service.instance.initialized:
+                            from core.bool_parsing import strict_bool as _sb3
+                            if not _sb3(managed_service.instance.initialized, default=False):
                                 self._handle_service_failure(service_name, "Service lost initialization state")
 
                 except Exception as e:
@@ -624,9 +670,20 @@ class LifecycleService(BaseService):
                     if managed_service.state == ServiceLifecycleState.RUNNING:
                         if managed_service.instance and hasattr(managed_service.instance, 'perform_health_check'):
                             health_result = managed_service.instance.perform_health_check()
+                            # 先校验再盖戳:垃圾结果不刷last_health_check冒充刚查过
+                            from core.bool_parsing import strict_bool as _sb4
+                            _valid = isinstance(health_result, dict) and isinstance(
+                                health_result.get('status'), str) and bool(
+                                health_result.get('status').strip())
+                            if not _valid:
+                                self._handle_service_failure(
+                                    service_name, f"Health check garbage result: {type(health_result).__name__}")
+                                continue
                             managed_service.last_health_check = datetime.now()
-
-                            if health_result.get('status') != 'healthy':
+                            _st = health_result.get('status').strip().lower()
+                            if _st != 'healthy' or _sb4(health_result.get('degraded')) \
+                                    or _sb4(health_result.get('partial')) \
+                                    or health_result.get('error') or health_result.get('errors'):
                                 self._handle_service_failure(service_name, f"Health check failed: {health_result}")
 
                 except Exception as e:
@@ -719,7 +776,7 @@ class LifecycleService(BaseService):
         service_name = service_type.__name__
         from core.bool_parsing import strict_bool as _sb
         auto_restart = _sb(auto_restart, default=False)
-        if getattr(self,'_disposed',False) or self._shutdown_event.is_set():
+        if getattr(self,'_disposed',False) or getattr(getattr(self,'_shutdown_event',None),'is_set',lambda: False)():
             logger.error('LifecycleService已dispose,拒绝注册复活')
             return False
 
@@ -748,7 +805,8 @@ class LifecycleService(BaseService):
                 previous_state=ServiceLifecycleState.UNREGISTERED,
                 new_state=ServiceLifecycleState.REGISTERED,
                 event_type="service_registered",
-                details={"dependencies": dependencies, "priority": startup_priority}
+                details={"dependencies": dependencies, "priority": startup_priority},
+                success=True
             )
             managed_service.lifecycle_events.append(event)
             managed_service.state = ServiceLifecycleState.REGISTERED
@@ -762,7 +820,7 @@ class LifecycleService(BaseService):
 
     def _start_service(self, service_name: str) -> bool:
         """内部启动服务方法"""
-        if getattr(self,'_disposed',False) or self._shutdown_event.is_set():
+        if getattr(self,'_disposed',False) or getattr(getattr(self,'_shutdown_event',None),'is_set',lambda: False)():
             logger.error(f'LifecycleService已dispose,拒绝启动复活: {service_name}')
             return False
         managed_service = self._managed_services.get(service_name)
@@ -789,12 +847,21 @@ class LifecycleService(BaseService):
             if not managed_service.instance:
                 managed_service.instance = managed_service.service_type()
 
-            # 初始化服务(迭代71: initialize返False置ERROR不标RUNNING)
-            if hasattr(managed_service.instance, 'initialize'):
-                if managed_service.instance.initialize() is False:
-                    managed_service.state = ServiceLifecycleState.ERROR
-                    logger.error(f"Service initialize failed: {service_name}")
-                    return False
+            # 按initialize→start优先级真调用并核回执;无任一方法拒绝假RUNNING
+            _inst = managed_service.instance
+            _called = []
+            for _m in ('initialize', 'start'):
+                if callable(getattr(_inst, _m, None)):
+                    _ok, _err = _lifecycle_call(_inst, _m)
+                    _called.append(_m)
+                    if not _ok:
+                        managed_service.state = ServiceLifecycleState.ERROR
+                        logger.error(f"Service {_m} failed ({_err}): {service_name}")
+                        return False
+            if not _called:
+                managed_service.state = ServiceLifecycleState.ERROR
+                logger.error(f"Service无initialize/start方法,拒绝假RUNNING: {service_name}")
+                return False
 
             # 更新状态
             managed_service.state = ServiceLifecycleState.RUNNING
@@ -805,7 +872,8 @@ class LifecycleService(BaseService):
                 service_name=service_name,
                 previous_state=ServiceLifecycleState.STARTING,
                 new_state=ServiceLifecycleState.RUNNING,
-                event_type="service_started"
+                event_type="service_started",
+                success=True
             )
             managed_service.lifecycle_events.append(event)
 
@@ -848,11 +916,29 @@ class LifecycleService(BaseService):
         try:
             managed_service.state = ServiceLifecycleState.STOPPING
 
-            # 停止服务
-            if managed_service.instance and hasattr(managed_service.instance, 'dispose'):
-                if managed_service.instance.dispose() is False:
+            # 按stop/shutdown→dispose优先级真调用并核回执;有实例无方法拒绝假STOPPED
+            _inst = managed_service.instance
+            if _inst is not None:
+                _called = []
+                for _m in ('stop', 'shutdown'):
+                    if callable(getattr(_inst, _m, None)):
+                        _ok, _err = _lifecycle_call(_inst, _m)
+                        _called.append(_m)
+                        if not _ok:
+                            managed_service.state = ServiceLifecycleState.ERROR
+                            logger.error(f"Service {_m} unconfirmed ({_err}): {service_name}")
+                            return False
+                        break
+                if callable(getattr(_inst, 'dispose', None)):
+                    _ok, _err = _lifecycle_call(_inst, 'dispose')
+                    _called.append('dispose')
+                    if not _ok:
+                        managed_service.state = ServiceLifecycleState.ERROR
+                        logger.error(f"Service dispose unconfirmed ({_err}): {service_name}")
+                        return False
+                if not _called:
                     managed_service.state = ServiceLifecycleState.ERROR
-                    logger.error(f"Service dispose unconfirmed: {service_name}")
+                    logger.error(f"Service无stop/shutdown/dispose方法,拒绝假STOPPED: {service_name}")
                     return False
 
             managed_service.state = ServiceLifecycleState.STOPPED
@@ -863,7 +949,8 @@ class LifecycleService(BaseService):
                 service_name=service_name,
                 previous_state=ServiceLifecycleState.STOPPING,
                 new_state=ServiceLifecycleState.STOPPED,
-                event_type="service_stopped"
+                event_type="service_stopped",
+                success=True
             )
             managed_service.lifecycle_events.append(event)
 

@@ -13,6 +13,7 @@ from loguru import logger
 
 import os
 import time
+import threading
 import json
 from typing import Dict, Any, Optional, List, Callable, Union
 from datetime import datetime, timedelta
@@ -22,6 +23,60 @@ from pathlib import Path
 import re
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 from core.services import cron_match
+
+_MAX_INTERVAL_SECONDS = 365 * 86400
+
+def _normalize_dt(value, field="time"):
+    """aware datetime转本地naive(保留时刻语义);非datetime拒绝。
+
+    全调度链以本地naive now比较,aware原样落盘会比较抛错被吞假成功。
+    """
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field}必须datetime, got {type(value).__name__}")
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        return value.astimezone().replace(tzinfo=None)
+    return value
+
+def _parse_dt(value, field="time"):
+    return _normalize_dt(datetime.fromisoformat(value), field)
+
+def _validate_task_data(task_data):
+    """task_data须JSON dict:深拷贝隔离活引用,非有限/非str键/不可序列化拒绝。"""
+    if not isinstance(task_data, dict):
+        raise ValueError(f"task_data必须dict, got {type(task_data).__name__}")
+    import copy as _copy
+    data = _copy.deepcopy(task_data)
+    def _walk(v):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if not isinstance(k, str):
+                    raise ValueError("task_data键必须str(JSON落盘防静默变型)")
+                _walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                _walk(x)
+    _walk(data)
+    json.dumps(data, allow_nan=False)  # NaN/Inf/不可序列化在此拒绝
+    return data
+
+def _validate_interval(interval_seconds):
+    """有限正整数秒(bool/NaN/Inf/非整数拒绝),上限365天。"""
+    import math as _m
+    if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, (int, float)):
+        raise ValueError(f"interval_seconds必须正整数秒, got {interval_seconds!r}")
+    if not _m.isfinite(float(interval_seconds)) or interval_seconds <= 0 \
+            or float(interval_seconds) != int(float(interval_seconds)) \
+            or interval_seconds > _MAX_INTERVAL_SECONDS:
+        raise ValueError(f"interval_seconds非法(须1..{_MAX_INTERVAL_SECONDS}整数秒): {interval_seconds!r}")
+    return int(interval_seconds)
+
+def _validate_max_executions(max_executions):
+    if max_executions is None:
+        return None
+    if isinstance(max_executions, bool) or not isinstance(max_executions, int) \
+            or not (1 <= max_executions <= 1000000):
+        raise ValueError(f"max_executions必须正整数: {max_executions!r}")
+    return max_executions
 
 class TaskType(Enum):
     """任务类型"""
@@ -90,6 +145,9 @@ class ScheduledTask:
         # 迭代121: 落盘 "false" 不得真值把任务当已取消跳过
         from core.bool_parsing import strict_bool
         self.cancel_requested = strict_bool(self.cancel_requested, default=False)
+        if isinstance(self.task_data, dict):
+            import copy as _copy
+            self.task_data = _copy.deepcopy(self.task_data)  # 隔离生产者活引用
         if self.created_at is None:
             self.created_at = datetime.now().isoformat()
         if self.executions is None:
@@ -167,6 +225,7 @@ class TaskScheduler(QObject):
         self.task_executors: Dict[str, Callable] = {}
         self._load_incomplete = False
         self.last_save_error = None
+        self._save_lock = threading.RLock()  # 快照->落盘与变更->保存全程串行
 
         # 主调度定时器 - 延迟初始化
         self.scheduler_timer = None
@@ -197,6 +256,9 @@ class TaskScheduler(QObject):
             self.save_timer.timeout.connect(self._save_tasks)
             self.save_timer.start(300000)  # 每5分钟保存一次
 
+    def _get_save_lock(self):
+        return self.__dict__.setdefault('_save_lock', threading.RLock())
+
     def register_task_executor(self, function_name: str, executor: Callable):
         self.task_executors[function_name] = executor
         if getattr(self,'_pending_resume',False):
@@ -207,12 +269,13 @@ class TaskScheduler(QObject):
                                task_data: dict, execution_time: datetime) -> bool:
         """调度一次性任务"""
         try:
+            execution_time = _normalize_dt(execution_time, "execution_time")
             task = ScheduledTask(
                 task_id=task_id,
                 name=name,
                 task_type=TaskType.ONE_TIME,
                 task_function=function_name,
-                task_data=task_data,
+                task_data=_validate_task_data(task_data),
                 start_time=execution_time.isoformat(),
                 next_execution_at=execution_time.isoformat(),
                 max_executions=1
@@ -230,18 +293,23 @@ class TaskScheduler(QObject):
                                 max_executions: int = None) -> bool:
         """调度重复任务"""
         try:
-            if not interval_seconds or interval_seconds <= 0:
-                logger.error(f"调度重复任务失败: interval_seconds必须>0, got {interval_seconds}")
-                return False
+            interval_seconds = _validate_interval(interval_seconds)
+            max_executions = _validate_max_executions(max_executions)
             if start_time is None:
                 start_time = datetime.now()
+            start_time = _normalize_dt(start_time, "start_time")
+            if end_time is not None:
+                end_time = _normalize_dt(end_time, "end_time")
+                if end_time <= start_time:
+                    logger.error("调度重复任务失败: end_time须晚于start_time")
+                    return False
 
             task = ScheduledTask(
                 task_id=task_id,
                 name=name,
                 task_type=TaskType.INTERVAL,
                 task_function=function_name,
-                task_data=task_data,
+                task_data=_validate_task_data(task_data),
                 interval_seconds=interval_seconds,
                 start_time=start_time.isoformat(),
                 end_time=end_time.isoformat() if end_time else None,
@@ -262,6 +330,12 @@ class TaskScheduler(QObject):
         try:
             if start_time is None:
                 start_time = datetime.now()
+            start_time = _normalize_dt(start_time, "start_time")
+            if end_time is not None:
+                end_time = _normalize_dt(end_time, "end_time")
+                if end_time <= start_time:
+                    logger.error("调度Cron任务失败: end_time须晚于start_time")
+                    return False
 
             # 计算下次执行时间
             next_execution = CronParser.get_next_execution_time(cron_expression, start_time)
@@ -271,7 +345,7 @@ class TaskScheduler(QObject):
                 name=name,
                 task_type=TaskType.CRON,
                 task_function=function_name,
-                task_data=task_data,
+                task_data=_validate_task_data(task_data),
                 schedule_expression=cron_expression,
                 start_time=start_time.isoformat(),
                 end_time=end_time.isoformat() if end_time else None,
@@ -285,6 +359,10 @@ class TaskScheduler(QObject):
             return False
 
     def cancel_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._cancel_task_impl(task_id)
+
+    def _cancel_task_impl(self, task_id: str) -> bool:
         """取消任务"""
         try:
             if task_id not in self.tasks:
@@ -320,6 +398,10 @@ class TaskScheduler(QObject):
             return False
 
     def pause_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._pause_task_impl(task_id)
+
+    def _pause_task_impl(self, task_id: str) -> bool:
         """暂停任务"""
         try:
             if task_id not in self.tasks:
@@ -347,6 +429,10 @@ class TaskScheduler(QObject):
             return False
 
     def resume_task(self, task_id: str) -> bool:
+        with self._get_save_lock():
+            return self._resume_task_impl(task_id)
+
+    def _resume_task_impl(self, task_id: str) -> bool:
         """恢复任务"""
         try:
             if task_id not in self.tasks:
@@ -358,7 +444,10 @@ class TaskScheduler(QObject):
                 if not self._save_tasks():
                     task.status = TaskStatus.PAUSED
                     return False
-                self._schedule_next_execution(task)
+                from core.bool_parsing import receipt_ok as _rok
+                if not _rok(self._schedule_next_execution(task)):
+                    logger.error(f"恢复调度失败,不报恢复成功: {task_id} status={task.status}")
+                    return False
 
                 logger.info(f"恢复任务: {task_id}")
                 return True
@@ -388,6 +477,10 @@ class TaskScheduler(QObject):
         ]
 
     def _add_task(self, task: ScheduledTask) -> bool:
+        with self._get_save_lock():
+            return self.__add_task_impl(task)
+
+    def __add_task_impl(self, task: ScheduledTask) -> bool:
         """添加任务"""
         try:
             if task.task_id in self.tasks:
@@ -401,8 +494,10 @@ class TaskScheduler(QObject):
                 return False
             self.task_added.emit(task.task_id)
 
-            # 调度下次执行
-            self._schedule_next_execution(task)
+            # 调度下次执行:失败不得返True假成功
+            if not self._schedule_next_execution(task):
+                logger.error(f"添加任务调度失败: {task.task_id}")
+                return False
 
             logger.info(f"添加任务: {task.task_id}")
             return True
@@ -411,16 +506,17 @@ class TaskScheduler(QObject):
             logger.error(f"添加任务失败: {e}")
             return False
 
-    def _schedule_next_execution(self, task: ScheduledTask):
-        """调度下次执行"""
+    def _schedule_next_execution(self, task: ScheduledTask) -> bool:
+        """调度下次执行;失败标FAILED返False,不吞错假成功。"""
         try:
             if task.status not in [TaskStatus.PENDING]:
-                return
+                return task.status in (TaskStatus.COMPLETED, TaskStatus.RUNNING)
 
             if not task.next_execution_at:
-                return
+                raise ValueError("next_execution_at缺失")
 
-            next_time = datetime.fromisoformat(task.next_execution_at)
+            next_time = _parse_dt(task.next_execution_at, "next_execution_at")
+            task.next_execution_at = next_time.isoformat()
             now = datetime.now()
 
             if next_time <= now:
@@ -443,9 +539,16 @@ class TaskScheduler(QObject):
                 self.task_timers[task.task_id] = timer
 
                 logger.info(f"调度任务 {task.task_id}，执行时间: {next_time}")
+            return True
 
         except Exception as e:
             logger.error(f"调度任务执行失败: {e}")
+            task.status = TaskStatus.FAILED
+            task.next_execution_at = None
+            self.last_save_error = f"schedule_failed:{task.task_id}:{e}"
+            if not self._save_tasks():
+                task.cancel_requested = True
+            return False
 
     def _on_timer_due(self, task_id: str):
         task = self.tasks.get(task_id)
@@ -457,7 +560,15 @@ class TaskScheduler(QObject):
             self._save_tasks()
             return
         self.task_timers.pop(task_id, None)
-        if task.next_execution_at and datetime.fromisoformat(task.next_execution_at) > datetime.now():
+        try:
+            _next = _parse_dt(task.next_execution_at) if task.next_execution_at else None
+        except Exception as e:
+            logger.error(f"任务时间解析失败标FAILED: {task_id}: {e}")
+            task.status = TaskStatus.FAILED; task.next_execution_at = None
+            self._save_tasks()
+            return
+        if _next and _next > datetime.now():
+            task.next_execution_at = _next.isoformat()
             self._schedule_next_execution(task)  # 分段唤醒未到期,继续等
             return
         self._execute_task(task_id)
@@ -559,43 +670,66 @@ class TaskScheduler(QObject):
                 return False, None, f"未找到任务执行器: {task.task_function}"
 
             executor = self.task_executors[task.task_function]
-            result = executor(task.task_data)
-            # 生成器/协程未真消费不算完成:拒绝并关闭防悬挂
-            import inspect as _inspect
-            if _inspect.isgenerator(result) or _inspect.iscoroutine(result) \
-                    or _inspect.isasyncgen(result):
-                try:
-                    result.close()
-                except Exception:
-                    pass
-                return False, None, "任务执行返回生成器/协程未消费,拒绝假完成"
-            # 内层失败传播: False/{success|ok:False}/{status:failed} 不得翻COMPLETED
-            if result is False:
-                return False, result, "任务执行返回False"
-            if result is None or (isinstance(result, (int, float))
-                    and not isinstance(result, bool) and result == 0) or result == "":
-                return False, result, "任务执行返回空/零无回执"
-            if isinstance(result, (list, dict)) and len(result) == 0:
-                return False, result, "任务执行返回空容器无回执"
-            if isinstance(result, str) and result.strip().lower() in ('false','failed','error','0'):
-                return False, result, "任务执行返回失败字符串"
-            from core.bool_parsing import strict_bool as _sb
-            if isinstance(result, dict):
-                for _k in ('success', 'ok'):
-                    if _k in result and not _sb(result.get(_k), default=False):
-                        return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
-                if str(result.get('status', '')).strip().lower() in (
-                        'failed', 'error', 'not_implemented', 'partial',
-                        'degraded', 'cancelled', 'unknown', 'pending', 'running'):
-                    return False, result, str(result.get('error') or result.get('message') or '任务内层失败')
-                if result.get('error'):
-                    return False, result, str(result.get('error'))
-                if 'degraded' in result and _sb(result.get('degraded')):
-                    return False, result, '任务内层 degraded'
-            return True, result, ""
-
+            import copy as _copy
+            result = executor(_copy.deepcopy(task.task_data))
+            return self._receipt_verdict(result)
         except Exception as e:
             return False, None, str(e)
+
+    @staticmethod
+    def _receipt_verdict(result):
+        """执行回执核验:(success,result,error)。矛盾标记/Future未完成/
+        负数NaN/[False]等一律失败;数值回执须有限正数;数据载荷dict
+        无标记可成功但带标记全互核(receipt_ok)。"""
+        import concurrent.futures as _cf
+        import inspect as _inspect
+        import math as _m
+        # Future:已完成核内层结果,未完成/取消/异常拒绝(不阻塞调度线程等待)
+        if isinstance(result, _cf.Future) or _inspect.isawaitable(result) \
+                and hasattr(result, 'done') and hasattr(result, 'result'):
+            if result.cancelled():
+                return False, None, "任务执行Future已取消"
+            if not result.done():
+                return False, None, "任务执行返回未完成Future,拒绝假完成"
+            _exc = result.exception()
+            if _exc is not None:
+                return False, None, f"任务执行Future异常: {_exc}"
+            return TaskScheduler._receipt_verdict(result.result())
+        if _inspect.isgenerator(result) or _inspect.iscoroutine(result) \
+                or _inspect.isasyncgen(result):
+            try:
+                result.close()
+            except Exception:
+                pass
+            return False, None, "任务执行返回生成器/协程未消费,拒绝假完成"
+        if result is None:
+            return False, result, "任务执行返回None无回执"
+        if isinstance(result, bool):
+            return (True, result, "") if result else (False, result, "任务执行返回False")
+        # 数值回执:有限正数才成功(计数/金额),负数/零/NaN/Inf失败
+        from decimal import Decimal as _Dec
+        _num = None
+        if isinstance(result, (int, float)):
+            _num = float(result)
+        elif isinstance(result, _Dec):
+            _num = float(result) if result.is_finite() else float('nan')
+        elif type(result).__module__.startswith('numpy') and hasattr(result, 'item'):
+            try:
+                _num = float(result)
+            except (TypeError, ValueError, OverflowError):
+                _num = float('nan')
+        if _num is not None:
+            if _m.isfinite(_num) and _num > 0:
+                return True, result, ""
+            return False, result, f"任务执行数值回执非有限正数: {result!r}"
+        from core.bool_parsing import receipt_ok
+        if receipt_ok(result, payload_ok=True):
+            return True, result, ""
+        _err = ""
+        if isinstance(result, dict):
+            _err = str(result.get('error') or result.get('error_message')
+                       or result.get('message') or '')
+        return False, result, _err or f"任务执行回执未通过核验: {type(result).__name__}"
 
     def _calculate_next_execution(self, task: ScheduledTask, success: bool = True):
         """计算下次执行时间"""
@@ -616,7 +750,7 @@ class TaskScheduler(QObject):
 
             # 检查结束时间
             if task.end_time:
-                end_time = datetime.fromisoformat(task.end_time)
+                end_time = _parse_dt(task.end_time, "end_time")
                 if now >= end_time:
                     task.status = TaskStatus.COMPLETED if success else TaskStatus.FAILED
                     task.next_execution_at = None
@@ -628,7 +762,11 @@ class TaskScheduler(QObject):
                 task.next_execution_at = None
 
             elif task.task_type == TaskType.INTERVAL:
-                if task.interval_seconds and task.interval_seconds > 0:
+                try:
+                    task.interval_seconds = _validate_interval(task.interval_seconds)
+                except ValueError:
+                    task.interval_seconds = None
+                if task.interval_seconds:
                     next_time = now + timedelta(seconds=task.interval_seconds)
                     task.next_execution_at = next_time.isoformat()
                     task.status = TaskStatus.PENDING
@@ -671,23 +809,26 @@ class TaskScheduler(QObject):
             return False
 
     def _check_scheduled_tasks(self):
-        """检查调度任务"""
-        try:
-            now = datetime.now()
-
-            for task in self.tasks.values():
-                if (task.status == TaskStatus.PENDING and
-                    task.next_execution_at and
-                        task.task_id not in self.task_timers):
-
-                    if getattr(task, 'cancel_requested', False):
-                        continue
-                    next_time = datetime.fromisoformat(task.next_execution_at)
-                    if next_time <= now:
-                        self._execute_task(task.task_id)
-
-        except Exception as e:
-            logger.error(f"检查调度任务失败: {e}")
+        """检查调度任务;逐任务隔离,aware归一,坏时间标FAILED不吞整轮。"""
+        now = datetime.now()
+        for task in list(self.tasks.values()):
+            try:
+                if not (task.status == TaskStatus.PENDING and task.next_execution_at
+                        and task.task_id not in self.task_timers):
+                    continue
+                if getattr(task, 'cancel_requested', False):
+                    continue
+                next_time = _parse_dt(task.next_execution_at, "next_execution_at")
+                task.next_execution_at = next_time.isoformat()
+                if next_time <= now:
+                    self._execute_task(task.task_id)
+            except Exception as e:
+                logger.error(f"检查调度任务失败标FAILED {task.task_id}: {e}")
+                task.status = TaskStatus.FAILED
+                task.next_execution_at = None
+                if not self._save_tasks():
+                    task.cancel_requested = True
+                    self.last_save_error = task.task_id
 
     def _load_tasks(self):
         """加载持久化任务"""
@@ -696,10 +837,16 @@ class TaskScheduler(QObject):
                 with open(self.storage_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 
+                if not isinstance(data, dict) or not isinstance(data.get('tasks', []), list):
+                    raise ValueError("调度任务文件顶层结构非法")
                 bad = 0
                 for task_data in data.get('tasks', []):
                     try:
                         task = ScheduledTask.from_dict(dict(task_data))
+                        if task.task_id in self.tasks:
+                            bad += 1
+                            logger.error(f"调度任务重复task_id拒绝覆盖: {task.task_id}")
+                            continue
                         self.tasks[task.task_id] = task
                     except Exception as e:
                         bad += 1
@@ -762,6 +909,10 @@ class TaskScheduler(QObject):
                 if e.status == TaskStatus.RUNNING or id(e) in keep]
 
     def _save_tasks(self) -> bool:
+        with self._get_save_lock():
+            return self._save_tasks_locked()
+
+    def _save_tasks_locked(self) -> bool:
         """保存任务到文件,返回是否真落盘"""
         try:
             self._trim_executions()
@@ -778,7 +929,7 @@ class TaskScheduler(QObject):
                 dir=directory, prefix='.tasks-', suffix='.tmp')
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
                     f.flush()
                     os.fsync(f.fileno())
                 if self._load_incomplete and self.storage_path.exists():

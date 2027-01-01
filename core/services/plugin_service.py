@@ -606,7 +606,7 @@ class PluginService(BaseService):
             for plugin_id in self._plugins:
                 for dep in self._dependency_graph.get(plugin_id, []):
                     if dep in in_degree:
-                        in_degree[dep] += 1
+                        in_degree[plugin_id] += 1  # 入度=未满足依赖数,依赖先加载
 
             # 按优先级和入度排序
             queue = []
@@ -809,10 +809,14 @@ class PluginService(BaseService):
             # 创建插件实例
             plugin_instance = plugin_class()
 
-            # 调用初始化方法（使用统一的 config 参数）
-            if hasattr(plugin_instance, 'initialize'):
-                if plugin_instance.initialize(config=None) is False:
-                    raise RuntimeError('initialize返回失败')
+            if metadata.state not in (PluginLifecycle.LOADED, PluginLifecycle.INITIALIZING):
+                raise RuntimeError(f'状态{metadata.state.value}不可初始化(FAILED须reset/reload)')
+            _init = getattr(plugin_instance, 'initialize', None)
+            if not callable(_init):
+                raise RuntimeError('插件缺initialize方法,拒绝假初始化')
+            from core.bool_parsing import receipt_ok as _rok
+            if not _rok(_init(config=None)):
+                raise RuntimeError('initialize回执非成功("false"/失败dict/生成器/None不算成功)')
 
             # 保存实例
             self._plugin_instances[plugin_id] = plugin_instance
@@ -855,10 +859,14 @@ class PluginService(BaseService):
             metadata = self._plugins[plugin_id]
             plugin_instance = self._plugin_instances[plugin_id]
 
-            # 调用激活方法
-            if hasattr(plugin_instance, 'activate'):
-                if plugin_instance.activate() is False:
-                    raise RuntimeError('activate返回失败')
+            if metadata.state not in (PluginLifecycle.INITIALIZED, PluginLifecycle.CONNECTED):
+                raise RuntimeError(f'状态{metadata.state.value}不可激活(FAILED须reset/reload,未初始化不可激活)')
+            _act = getattr(plugin_instance, 'activate', None)
+            if not callable(_act):
+                raise RuntimeError('插件缺activate方法,拒绝假激活')
+            from core.bool_parsing import receipt_ok as _rok
+            if not _rok(_act()):
+                raise RuntimeError('activate回执非成功("false"/失败dict/生成器/None不算成功)')
 
             metadata.activation_time = datetime.now()
 
@@ -875,6 +883,30 @@ class PluginService(BaseService):
             self._set_plugin_state(plugin_id, PluginLifecycle.FAILED, str(e))
             self._record_event(plugin_id, PluginLifecycleStage.ACTIVATE, False, error_message=str(e))
             return False
+
+    def reset_plugin(self, plugin_id: str) -> bool:
+        """FAILED/ERROR 唯一恢复路径:清实例回LOADED待重新初始化。"""
+        try:
+            metadata = self._plugins[plugin_id]
+            if metadata.state not in (PluginLifecycle.FAILED, PluginLifecycle.ERROR,
+                                      PluginLifecycle.DEACTIVATED, PluginLifecycle.INACTIVE):
+                return False
+            self._plugin_instances.pop(plugin_id, None)
+            metadata.plugin_instance = None
+            metadata.activation_time = None
+            metadata.initialization_time = None
+            self._set_plugin_state(plugin_id, PluginLifecycle.LOADING)
+            self._set_plugin_state(plugin_id, PluginLifecycle.LOADED)
+            return True
+        except Exception as e:
+            logger.error(f"reset plugin {plugin_id} failed: {e}")
+            return False
+
+    def reload_plugin(self, plugin_id: str) -> bool:
+        """reset后重新初始化;任一步失败保持FAILED不假激活。"""
+        if not self.reset_plugin(plugin_id):
+            return False
+        return self._initialize_plugin(plugin_id)
 
     def _start_background_tasks(self) -> None:
         """启动后台任务"""
@@ -918,7 +950,18 @@ class PluginService(BaseService):
             if plugin_id in self._plugins:
                 metadata = self._plugins[plugin_id]
                 old_state = metadata.state
-
+                _allowed = {
+                    PluginLifecycle.ACTIVATED: (PluginLifecycle.INITIALIZED, PluginLifecycle.CONNECTED, PluginLifecycle.ACTIVATED),
+                    PluginLifecycle.ACTIVE: (PluginLifecycle.ACTIVATED, PluginLifecycle.PAUSED, PluginLifecycle.ACTIVE),
+                    PluginLifecycle.INITIALIZED: (PluginLifecycle.LOADED, PluginLifecycle.INITIALIZING, PluginLifecycle.INITIALIZED),
+                }
+                if state in _allowed and old_state not in _allowed[state]:
+                    raise ValueError(f'非法插件状态迁移 {old_state.value}->{state.value}(FAILED只能reset/reload)')
+                if old_state in (PluginLifecycle.FAILED, PluginLifecycle.ERROR) and state not in (
+                        PluginLifecycle.LOADING, PluginLifecycle.LOADED, PluginLifecycle.UNLOADED,
+                        PluginLifecycle.REMOVED, PluginLifecycle.DESTROYED,
+                        PluginLifecycle.FAILED, PluginLifecycle.ERROR):
+                    raise ValueError(f'FAILED插件不可直接迁移到{state.value},须reset/reload')
                 # 更新状态
                 metadata.state = state
                 metadata.error_message = error_message
@@ -932,7 +975,7 @@ class PluginService(BaseService):
                     self._plugins_by_state[state].append(plugin_id)
 
                 # 更新指标
-                if state == PluginLifecycle.FAILED:
+                if state == PluginLifecycle.FAILED and old_state != PluginLifecycle.FAILED:
                     self._metrics.failed_plugins += 1
 
     def _record_event(self, plugin_id: str, stage: PluginLifecycleStage, success: bool,
@@ -1071,7 +1114,14 @@ class PluginService(BaseService):
             return False
 
         metadata = self._plugins[plugin_id]
-        if metadata.state in (PluginLifecycle.INITIALIZED, PluginLifecycle.DEACTIVATED):
+        if metadata.state == PluginLifecycle.DEACTIVATED:
+            # 停用后激活:回INITIALIZED再激活,不进FAILED终态
+            self._set_plugin_state(plugin_id, PluginLifecycle.INITIALIZED)
+            if self._activate_plugin(plugin_id):
+                return True
+            # 激活失败已置FAILED为真失败;框架停用无deactivate时披露
+            return False
+        if metadata.state == PluginLifecycle.INITIALIZED:
             return self._activate_plugin(plugin_id)
         return False
 
@@ -1086,9 +1136,15 @@ class PluginService(BaseService):
                 return False
 
             plugin_instance = self._plugin_instances.get(plugin_id)
+            self.last_deactivate_framework_only=False
             if plugin_instance and hasattr(plugin_instance, 'deactivate'):
-                if plugin_instance.deactivate() is False:
+                from core.bool_parsing import receipt_ok as _rok
+                if not _rok(plugin_instance.deactivate(), none_ok=True):
                     return False
+            else:
+                # 无deactivate:框架停用(状态门控)但披露非插件自停
+                self.last_deactivate_framework_only=True
+                logger.warning(f"插件{plugin_id}无deactivate,框架停用")
 
             self._set_plugin_state(plugin_id, PluginLifecycle.DEACTIVATED)
             self._record_event(plugin_id, PluginLifecycleStage.DEACTIVATE, True)

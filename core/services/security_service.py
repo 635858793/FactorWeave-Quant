@@ -207,6 +207,8 @@ class SecurityService(BaseService):
         self._failed_attempts: Dict[str, List[datetime]] = defaultdict(list)
         self._blocked_ips: Dict[str, datetime] = {}
         self._suspicious_activities: Dict[str, int] = defaultdict(int)
+        self._suspicious_last: Dict[str, datetime] = {}
+        self._dummy_hash_cache = None
         self._threat_lock = threading.RLock()
 
         # 加密管理
@@ -598,6 +600,14 @@ class SecurityService(BaseService):
 
                 # 检查用户是否存在
                 if username not in self._credentials:
+                    # dummy hash 等时:不存在用户也跑一轮 PBKDF2,防时序枚举用户名
+                    if self._dummy_hash_cache is None:
+                        _ds = secrets.token_hex(16)
+                        self._dummy_hash_cache = (_ds, self._hash_password(
+                            secrets.token_hex(16), _ds))
+                    self._verify_password(password or '',
+                                          self._dummy_hash_cache[1],
+                                          self._dummy_hash_cache[0])
                     self._record_failed_attempt(username, ip_address)
                     self._record_security_event(
                         EventType.LOGIN_FAILURE,
@@ -714,6 +724,9 @@ class SecurityService(BaseService):
                 if datetime.now() > auth_token.expires_at:
                     self._revoked_tokens.add(token_id)
                     del self._tokens[token_id]
+                    _sess = self._active_sessions.get(user_id)
+                    if _sess is not None and _sess.token_id == token_id:
+                        del self._active_sessions[user_id]
 
                     self._record_security_event(
                         EventType.TOKEN_EXPIRED,
@@ -956,11 +969,20 @@ class SecurityService(BaseService):
                     if attempt > cutoff
                 ]
 
-                # 检查是否为暴力破解
+                # 单用户记录封顶(防单键无界增长),只留最近100条
+                if len(self._failed_attempts[username]) > 100:
+                    self._failed_attempts[username] = \
+                        self._failed_attempts[username][-100:]
+                # 检查是否为暴力破解;字典硬顶:过期先清,仍超限淘汰最旧
                 if len(self._failed_attempts) > 10000:
                     for _u in [u for u, ts in self._failed_attempts.items()
                                if not ts or max(ts) <= cutoff]:
                         self._failed_attempts.pop(_u, None)
+                    while len(self._failed_attempts) > 10000:
+                        _oldest = min(self._failed_attempts,
+                                      key=lambda u: max(self._failed_attempts[u])
+                                      if self._failed_attempts[u] else cutoff)
+                        self._failed_attempts.pop(_oldest, None)
                 if len(self._failed_attempts[username]) >= self._config["max_failed_attempts"]:
                     self._record_security_event(
                         EventType.BRUTE_FORCE_DETECTED,
@@ -970,9 +992,24 @@ class SecurityService(BaseService):
                         description=f"Brute force attack detected for user: {username}"
                     )
 
-                # 记录IP失败尝试
+                # 记录IP失败尝试:计数按小时衰减(旧失败不永久累积误封),
+                # 字典封顶防 IP churn 无界增长
                 if ip_address:
+                    _last = self._suspicious_last.get(ip_address)
+                    if _last is not None:
+                        _hours = max(0.0, (now - _last).total_seconds() / 3600)
+                        if _hours >= 1:
+                            self._suspicious_activities[ip_address] = int(
+                                self._suspicious_activities[ip_address]
+                                * (0.5 ** _hours))
+                    self._suspicious_last[ip_address] = now
                     self._suspicious_activities[ip_address] += 1
+                    if len(self._suspicious_activities) > 10000:
+                        for _ip in sorted(self._suspicious_last,
+                                          key=lambda k: self._suspicious_last[k]
+                                          )[:len(self._suspicious_activities) - 10000]:
+                            self._suspicious_activities.pop(_ip, None)
+                            self._suspicious_last.pop(_ip, None)
 
                     if self._suspicious_activities[ip_address] > 20:  # 20次失败尝试
                         self._blocked_ips[ip_address] = now + timedelta(hours=1)
@@ -1198,8 +1235,9 @@ class SecurityService(BaseService):
                     self._revoked_tokens.add(token_id)
                     del self._tokens[token_id]
 
-                    # 移除活跃会话
-                    if token.user_id in self._active_sessions:
+                    # 只删对应会话:活跃会话是更新的令牌时不得连带踢掉
+                    _sess = self._active_sessions.get(token.user_id)
+                    if _sess is not None and _sess.token_id == token_id:
                         del self._active_sessions[token.user_id]
 
                     logger.info(f"Token revoked: {token_id}")

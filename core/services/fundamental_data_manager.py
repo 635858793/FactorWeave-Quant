@@ -36,6 +36,26 @@ from core.services.announcement_parser import AnnouncementParser
 
 logger = logger.bind(module=__name__)
 
+_IDENTITY_KEYS = ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+
+def _identity_ok(item, symbol) -> bool:
+    """全身份键互核:无身份键拒绝(不贴请求身份冒充溯源),任一键空/冲突/
+    两两不一致/与请求不一致拒绝。"""
+    if not isinstance(item, dict) or not symbol:
+        return False
+    _present = [k for k in _IDENTITY_KEYS if k in item]
+    if not _present:
+        return False
+    _vals = [item[k] for k in _present]
+    if any(v is None or isinstance(v, bool)
+           or str(v).strip().lower() in ('', 'nan', 'none', '<na>') for v in _vals):
+        return False
+    from core.symbol_identity import symbols_match
+    if any(not symbols_match(str(v), str(symbol)) for v in _vals):
+        return False
+    return all(symbols_match(str(a), str(b))
+               for i, a in enumerate(_vals) for b in _vals[i + 1:])
+
 class FundamentalDataManager:
     """
     基本面数据管理器
@@ -139,9 +159,47 @@ class FundamentalDataManager:
 
     @staticmethod
     def _validate_fundamental(item, data_type) -> bool:
+        """验证须在覆写 symbol 前调用:身份键齐全互核、至少一个真实数据字段、
+        数值有限非bool、日期可解析且不未来。仅有身份的空壳不通过。"""
         if not isinstance(item, dict) or not item:
             return False
-        return bool(item.get('symbol'))
+        _ids = [item[k] for k in _IDENTITY_KEYS if k in item]
+        if not _ids or any(v is None or isinstance(v, bool)
+                           or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                           for v in _ids):
+            return False
+        from core.symbol_identity import symbols_match
+        if any(not symbols_match(str(a), str(b))
+               for i, a in enumerate(_ids) for b in _ids[i + 1:]):
+            return False
+        _meta = set(_IDENTITY_KEYS) | {'source', 'report_type', 'data_type'}
+        _data = {k: v for k, v in item.items()
+                 if k not in _meta and v is not None and str(v).strip() != ''}
+        if not _data:
+            return False
+        import math
+        from datetime import date as _date
+        _flag_keys = {'degraded', 'partial', 'success', 'ok', 'is_mock',
+                      'pit_known', 'stale', 'complete', 'available'}
+        _date_keys = {'report_date', 'announcement_date', 'notice_date',
+                      'publish_date', 'rating_date', 'date', 'REPORT_DATE',
+                      'NOTICE_DATE', 'announce_date', 'end_date'}
+        for _k, _v in item.items():
+            if isinstance(_v, bool) and _k not in _flag_keys:
+                return False
+            if isinstance(_v, (int, float)) and not isinstance(_v, bool) \
+                    and not math.isfinite(float(_v)):
+                return False
+            if isinstance(_v, str) and _v.strip().lower() in ('nan', 'inf', '-inf', '+inf', 'infinity'):
+                return False
+            if _k in _date_keys and _v is not None and str(_v).strip():
+                try:
+                    _d = _date.fromisoformat(str(_v).strip()[:10])
+                except ValueError:
+                    return False
+                if _d > _date.today():
+                    return False
+        return True
 
     async def _process_financial_data(self, raw_data: Union[Dict, List[Dict]], plugin_id: str, symbol: str, report_type: str) -> Optional[pd.DataFrame]:
         """处理财务数据"""
@@ -155,36 +213,33 @@ class FundamentalDataManager:
                 logger.error(f"不支持的财务数据格式: {type(raw_data)}")
                 return None
 
+            self.last_fundamental_degraded = False
             # 数据标准化和验证
             standard_data_list = []
             for item in data_list:
                 try:
                     # 逐行身份校验:插件返回错symbol不改写成请求身份冒充溯源
                     import copy as _cp2; item=_cp2.deepcopy(item)
-                    _rs = item.get('symbol') or item.get('code')
-                    # 迭代129: 裸代码错票也比对主体+市场,禁止改写身份冒充请求标的
-                    def _norm(_x):
-                        _p=str(_x).strip().upper().split('.')
-                        return (_p[0], _p[1] if len(_p)>1 else '')
-                    if _rs and (_norm(_rs)[0]!=_norm(symbol)[0] or (_norm(_rs)[1] and _norm(symbol)[1] and _norm(_rs)[1]!=_norm(symbol)[1])):
-                        logger.warning(f"财务数据symbol不符丢弃: {_rs} != {symbol}")
+                    if not _identity_ok(item, symbol):
+                        self.last_identity_dropped = getattr(self, 'last_identity_dropped', 0) + 1
+                        self.last_fundamental_degraded = True
+                        logger.warning(f"财务数据身份列冲突/不符/无身份丢弃: "
+                                       f"{ {k: item.get(k) for k in _IDENTITY_KEYS if isinstance(item,dict) and k in item} } != {symbol}")
                         continue
-                    item['symbol'] = symbol
-                    item['report_type'] = report_type
-                    item.setdefault('source', plugin_id)
                     # R4 PIT: 公告日映射, 无源字段不编造 (pit_fundamental_ok fail-closed)
                     if not item.get('announcement_date'):
                         for _k in ('NOTICE_DATE','notice_date','公告日期','announce_date'):
                             if item.get(_k):
                                 item['announcement_date'] = str(item[_k])[:10]; break
-
-                    # 数据标准化
+                    # 标准化+验证都在覆写 symbol 前:无身份/坏数值/未来日期不得被贴标洗白
                     standard_item = self._standardize_fundamental(item, DataType.FINANCIAL_STATEMENT, plugin_id)
-
-                    # 数据验证
                     if self._validate_fundamental(standard_item, DataType.FINANCIAL_STATEMENT):
+                        standard_item['symbol'] = symbol
+                        standard_item['report_type'] = report_type
+                        standard_item.setdefault('source', plugin_id)
                         standard_data_list.append(standard_item)
                     else:
+                        self.last_fundamental_degraded = True
                         logger.warning(f"财务数据项验证失败，跳过: {item.get('period', 'unknown')}")
 
                 except Exception as e:
@@ -193,6 +248,8 @@ class FundamentalDataManager:
 
             if standard_data_list:
                 df = pd.DataFrame(standard_data_list)
+                if getattr(self, 'last_fundamental_degraded', False):
+                    df.attrs['degraded'] = True
                 # 按报告期排序
                 if 'report_date' in df.columns:
                     df = df.sort_values('report_date', ascending=False)
@@ -257,22 +314,20 @@ class FundamentalDataManager:
     async def _process_announcement_data(self, raw_announcements: List[Dict], plugin_id: str, symbol: str) -> List[Dict]:
         """处理公告数据"""
         processed_announcements = []
+        self.last_fundamental_degraded = False
 
         for raw_anno in raw_announcements:
             try:
                 import copy as _cp3; raw_anno=_cp3.deepcopy(raw_anno)  # 迭代129: 不改写插件缓存活引用
-                _rs = raw_anno.get('symbol') or raw_anno.get('code')
-                from core.symbol_identity import symbols_match as _sm
-                if _rs and not _sm(_rs, symbol):
-                    logger.warning(f"公告symbol不符丢弃: {_rs} != {symbol}"); continue
-                raw_anno['symbol'] = symbol
-                raw_anno['source'] = plugin_id
-
-                # 数据标准化
+                if not _identity_ok(raw_anno, symbol):
+                    self.last_identity_dropped = getattr(self, 'last_identity_dropped', 0) + 1
+                    self.last_fundamental_degraded = True
+                    logger.warning(f"公告身份列冲突/不符/无身份丢弃: "
+                                   f"{ {k: raw_anno.get(k) for k in _IDENTITY_KEYS if isinstance(raw_anno,dict) and k in raw_anno} } != {symbol}"); continue
                 standard_anno = self._standardize_fundamental(raw_anno, DataType.ANNOUNCEMENT, plugin_id)
-
-                # 数据验证
                 if self._validate_fundamental(standard_anno, DataType.ANNOUNCEMENT):
+                    standard_anno['symbol'] = symbol
+                    standard_anno['source'] = plugin_id
                     # 使用公告解析引擎进行智能解析
                     from dataclasses import asdict, is_dataclass
                     _parsed = self.announcement_parser.parse_announcement(
@@ -373,18 +428,15 @@ class FundamentalDataManager:
         for raw_rating in ratings_list:
             try:
                 import copy as _cp4; raw_rating=_cp4.deepcopy(raw_rating)  # 迭代129: 不改写插件缓存活引用
-                _rs = raw_rating.get('symbol') or raw_rating.get('code')
-                from core.symbol_identity import symbols_match as _sm
-                if _rs and not _sm(_rs, symbol):
-                    logger.warning(f"评级symbol不符丢弃: {_rs} != {symbol}"); continue
-                raw_rating['symbol'] = symbol
-                raw_rating['source'] = plugin_id
-
-                # 数据标准化
+                if not _identity_ok(raw_rating, symbol):
+                    self.last_identity_dropped = getattr(self, 'last_identity_dropped', 0) + 1
+                    self.last_fundamental_degraded = True
+                    logger.warning(f"评级身份列冲突/不符/无身份丢弃: "
+                                   f"{ {k: raw_rating.get(k) for k in _IDENTITY_KEYS if isinstance(raw_rating,dict) and k in raw_rating} } != {symbol}"); continue
                 standard_rating = self._standardize_fundamental(raw_rating, DataType.ANALYST_RATING, plugin_id)
-
-                # 数据验证
                 if self._validate_fundamental(standard_rating, DataType.ANALYST_RATING):
+                    standard_rating['symbol'] = symbol
+                    standard_rating['source'] = plugin_id
                     processed_ratings.append(standard_rating)
                 else:
                     logger.warning(f"分析师评级数据验证失败，跳过: {raw_rating.get('institution', 'unknown')}")
@@ -460,7 +512,8 @@ class FundamentalDataManager:
                     _report_stale = True
             comprehensive_data['report_stale'] = _report_stale
             comprehensive_data['degraded'] = bool(
-                _missing or not announcements or _report_stale
+                getattr(self, 'last_fundamental_degraded', False)
+                or _missing or not announcements or _report_stale
                 or comprehensive_data['analyst_ratings'] is None)
             comprehensive_data['missing_sections'] = _missing
             # 生成摘要

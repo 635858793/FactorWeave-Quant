@@ -194,6 +194,23 @@ class IncrementalTrainingModel:
 class ModelTrainingService(BaseService):
     """模型训练服务"""
 
+    @staticmethod
+    def _safe_name(value, field="name") -> str:
+        """task_id/model_type白名单:防路径穿越写任意.json/.pkl。"""
+        import re as _re
+        text = str(value) if value is not None else ""
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", text) or ".." in text:
+            raise ValueError(f"{field}非法(防路径穿越): {value!r}")
+        return text
+
+    @staticmethod
+    def _inside(base: Path, target: Path) -> Path:
+        base_r = Path(base).resolve()
+        target_r = Path(target).resolve()
+        if target_r != base_r and base_r not in target_r.parents:
+            raise ValueError(f"路径逃逸存储目录: {target}")
+        return target_r
+
     def __init__(self, service_container: Optional[ServiceContainer] = None,
                  event_bus: Optional[EventBus] = None):
         """
@@ -353,7 +370,9 @@ class ModelTrainingService(BaseService):
             raise
 
     def _get_metadata_file(self, task_id: str) -> Path:
-        return self._metadata_storage_path / f"{task_id}.json"
+        name = self._safe_name(task_id, "task_id")
+        return self._inside(self._metadata_storage_path,
+                            Path(self._metadata_storage_path) / f"{name}.json")
 
     def _persist_training_metadata(self, task_id: str, metadata: Dict[str, Any]) -> bool:
         try:
@@ -361,7 +380,7 @@ class ModelTrainingService(BaseService):
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             _tmp = metadata_path.with_name(metadata_path.name+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp')
             with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, ensure_ascii=False, indent=2)
+                json.dump(__import__('copy').deepcopy(metadata), f, ensure_ascii=False, indent=2)
             _tmp.replace(metadata_path)
             return True
         except Exception as e:
@@ -440,16 +459,16 @@ class ModelTrainingService(BaseService):
             任务ID
         """
         try:
-            import uuid
+            import uuid, copy as _copy
+            self._safe_name(model_type, "model_type")
             task_id = str(uuid.uuid4())
-
             task_data = {
                 'task_id': task_id,
                 'task_name': task_name,
                 'task_description': task_description,
                 'model_type': model_type,
                 'status': TrainingTaskStatus.PENDING.value,
-                'config': config,
+                'config': _copy.deepcopy(config) if isinstance(config, dict) else config,
                 'progress': 0.0,
                 'error_message': None,
                 'created_at': datetime.now().isoformat(),
@@ -563,9 +582,16 @@ class ModelTrainingService(BaseService):
 
                 task = self._training_tasks[task_id]
                 _snapshot = dict(task)
+                if not isinstance(status, TrainingTaskStatus):
+                    raise ValueError(f"status非法: {status!r}")
+                if progress is not None:
+                    if isinstance(progress, bool) or not isinstance(progress, (int, float)) \
+                            or not math.isfinite(float(progress)) or not (0 <= float(progress) <= 100):
+                        raise ValueError(f"progress非法(须有限0-100): {progress!r}")
+                    progress = float(progress)
                 _terminal = {TrainingTaskStatus.COMPLETED.value, TrainingTaskStatus.FAILED.value, TrainingTaskStatus.CANCELLED.value}
-                if task.get('status') in _terminal and status.value != task.get('status'):
-                    logger.warning(f"终态不可覆盖: {task_id} {task.get('status')} -> {status.value} 已拒绝")
+                if task.get('status') in _terminal:
+                    logger.warning(f"终态不可覆盖(含同终态): {task_id} {task.get('status')} -> {status.value} 已拒绝")
                     return
                 if task.get('cancel_requested') and status != TrainingTaskStatus.CANCELLED:
                     # 取消请求优先: 进度/完成回写不得复活已请求取消的任务
@@ -625,13 +651,14 @@ class ModelTrainingService(BaseService):
             版本ID
         """
         try:
-            import uuid
+            import uuid, copy as _copy
+            self._safe_name(model_type, "model_type")
             version_id = str(uuid.uuid4())
-
-            metrics_payload = performance_metrics or {}
-            if training_metadata:
-                metrics_payload.setdefault('training_metadata', training_metadata)
-                metrics_payload.setdefault('validation_curve', training_metadata.get('val_history', []))
+            metrics_payload = _copy.deepcopy(performance_metrics) if performance_metrics else {}
+            _tm = _copy.deepcopy(training_metadata) if training_metadata else {}
+            if _tm:
+                metrics_payload.setdefault('training_metadata', _copy.deepcopy(_tm))
+                metrics_payload.setdefault('validation_curve', _copy.deepcopy(_tm.get('val_history', [])))
 
             version_data = {
                 'version_id': version_id,
@@ -640,12 +667,12 @@ class ModelTrainingService(BaseService):
                 'model_file_path': str(model_file_path),
                 'training_task_id': training_task_id,
                 'performance_metrics': metrics_payload,
-                'config': config or {},
+                'config': _copy.deepcopy(config) if config else {},
                 'is_current': False,
                 'created_at': datetime.now().isoformat(),
                 'created_by': None,  # 可以后续添加用户信息
                 'description': description,
-                'training_metadata': training_metadata or {}
+                'training_metadata': _tm
             }
 
             with self._version_lock:
@@ -740,22 +767,23 @@ class ModelTrainingService(BaseService):
             return versions
 
     def set_current_version(self, version_id: str) -> None:
-        """
-        设置当前版本
-
-        Args:
-            version_id: 版本ID
-        """
+        """设置当前版本;DB落标记失败回滚active文件,不留文件/标记不一致。"""
         try:
             with self._version_lock:
                 if version_id not in self._model_versions:
                     raise ValueError(f"版本不存在: {version_id}")
-
-                # 先激活模型文件，失败则不改当前标记，避免标记与文件不一致
+                try:
+                    _mt = self._safe_name(self._model_versions[version_id].get('model_type'), "model_type")
+                    _active = self._inside(self._model_storage_path / "active",
+                                           Path(self._model_storage_path) / "active" / f"{_mt}.pkl")
+                except Exception:
+                    _mt = self._model_versions[version_id].get('model_type')
+                    _active = None  # _activate将拒绝非法model_type
+                _had_active = bool(_active and _active.exists())
+                _old_bytes = _active.read_bytes() if _had_active else None
                 if not self._activate_model_file(version_id):
                     raise RuntimeError(f"模型文件激活失败，未切换当前版本: {version_id}")
                 _prev = {k: v.get('is_current') for k, v in self._model_versions.items()}
-                _mt = self._model_versions[version_id].get('model_type')
                 for v in self._model_versions.values():
                     if v.get('model_type') == _mt:
                         v['is_current'] = False
@@ -765,12 +793,21 @@ class ModelTrainingService(BaseService):
                 except Exception:
                     for k, val in _prev.items():
                         self._model_versions[k]['is_current'] = val
+                    # 回滚active文件(原子)
+                    try:
+                        if _active is None:
+                            pass
+                        elif _had_active:
+                            _tmp = _active.with_name(_active.name + ".rollback.tmp")
+                            _tmp.write_bytes(_old_bytes)
+                            _tmp.replace(_active)
+                        elif _active.exists():
+                            _active.unlink()
+                    except Exception as _rb:
+                        logger.error(f"active文件回滚失败: {_rb}")
                     raise
-
-            self._event_bus.publish("model.version.current_changed",
-                                    version_id=version_id)
+            self._event_bus.publish("model.version.current_changed", version_id=version_id)
             logger.info(f"设置当前版本: {version_id}")
-
         except Exception as e:
             logger.error(f"设置当前版本失败: {e}")
             raise
@@ -798,19 +835,23 @@ class ModelTrainingService(BaseService):
             raise
 
     def _activate_model_file(self, version_id: str) -> bool:
-        """将指定版本的模型文件激活到统一加载路径，成功返回True"""
+        """激活模型文件:model_type白名单+目录内断言+原子替换。"""
         try:
             version = self._model_versions.get(version_id)
             if not version:
                 return False
+            model_type = self._safe_name(version.get('model_type'), "model_type")
             source_path = Path(version['model_file_path'])
-            if not source_path.exists():
+            if not source_path.exists() or not source_path.is_file():
                 logger.warning(f"激活模型失败，文件不存在: {source_path}")
                 return False
-            active_dir = self._model_storage_path / "active"
+            active_dir = Path(self._model_storage_path) / "active"
             active_dir.mkdir(parents=True, exist_ok=True)
-            dest_path = active_dir / f"{version['model_type']}.pkl"
-            shutil.copy2(source_path, dest_path)
+            dest_path = self._inside(active_dir, active_dir / f"{model_type}.pkl")
+            import os as _os, uuid as _uuid
+            _tmp = dest_path.with_name(f".{dest_path.name}.{_os.getpid()}.{_uuid.uuid4().hex}.tmp")
+            shutil.copy2(source_path, _tmp)
+            _tmp.replace(dest_path)
             logger.info(f"已激活模型文件: {dest_path}")
             return True
         except Exception as e:
@@ -836,15 +877,11 @@ class ModelTrainingService(BaseService):
                 if not v1 or not v2:
                     raise ValueError("版本不存在")
 
-            comparison = {
-                'version1': v1,
-                'version2': v2,
-                'differences': {}
-            }
-
-            # 对比性能指标
-            metrics1 = v1.get('performance_metrics', {})
-            metrics2 = v2.get('performance_metrics', {})
+            import copy as _copy
+            v1, v2 = _copy.deepcopy(v1), _copy.deepcopy(v2)
+            comparison = {'version1': v1, 'version2': v2, 'differences': {}}
+            metrics1 = _copy.deepcopy(v1.get('performance_metrics', {}))
+            metrics2 = _copy.deepcopy(v2.get('performance_metrics', {}))
 
             comparison['differences']['performance'] = {
                 'version1': metrics1,
@@ -852,8 +889,8 @@ class ModelTrainingService(BaseService):
             }
 
             # 对比配置
-            config1 = v1.get('config', {})
-            config2 = v2.get('config', {})
+            config1 = _copy.deepcopy(v1.get('config', {}))
+            config2 = _copy.deepcopy(v2.get('config', {}))
 
             comparison['differences']['config'] = {
                 'version1': config1,
@@ -908,7 +945,7 @@ class ModelTrainingService(BaseService):
                 'training_task_id': task_id,
                 'log_level': log_level,
                 'log_message': log_message,
-                'log_data': log_data
+                'log_data': __import__('copy').deepcopy(log_data)
             }
             with self._training_lock:
                 self._training_logs.append(log_entry)
@@ -962,8 +999,17 @@ class ModelTrainingService(BaseService):
 
         except Exception as e:
             logger.error(f"启动训练任务失败: {e}")
-            self.update_task_status(task_id, TrainingTaskStatus.FAILED,
-                                    error_message=str(e))
+            try:
+                with self._task_lock:
+                    _exists = task_id in self._training_tasks
+                    _st = self._training_tasks.get(task_id, {}).get('status')
+                if _exists and _st not in (TrainingTaskStatus.COMPLETED.value,
+                                           TrainingTaskStatus.FAILED.value,
+                                           TrainingTaskStatus.CANCELLED.value):
+                    self.update_task_status(task_id, TrainingTaskStatus.FAILED,
+                                            error_message=str(e))
+            except Exception:
+                pass
             return False
 
     def _execute_training(self, task_id: str) -> None:
@@ -1116,11 +1162,20 @@ class ModelTrainingService(BaseService):
                     self.log_training_event(task_id, "INFO", f"加载最佳模型状态(验证Loss={best_val_loss:.6f})")
                 except Exception as restore_err:
                     logger.warning(f"恢复最佳模型失败: {restore_err}")
+            # 终态落盘用活对象:task_metadata是启动时深拷贝,覆盖会丢epoch中追加的val_history
+            with self._task_lock:
+                _live = self._training_tasks.get(task_id, {})
+                _live_meta = _live.setdefault('training_metadata', {})
+                if best_val_loss < float('inf'):
+                    _live_meta['best_val_loss'] = best_val_loss
+                    _live_meta['best_epoch'] = best_epoch
+                task_metadata = __import__('copy').deepcopy(_live_meta)
+            training_data['training_metadata'] = task_metadata
             if best_val_loss < float('inf'):
-                task_metadata['best_val_loss'] = best_val_loss
-                task_metadata['best_epoch'] = best_epoch
                 if not self._persist_training_metadata(task_id, task_metadata):
-                    task_metadata['metadata_persisted'] = False
+                    with self._task_lock:
+                        self._training_tasks.get(task_id, {}).setdefault(
+                            'training_metadata', {})['metadata_persisted'] = False
                     self.log_training_event(task_id, "WARNING", "训练元数据终态落盘失败")
 
             metrics = self.evaluate_model(task_id, model, training_data, config)
@@ -1204,6 +1259,20 @@ class ModelTrainingService(BaseService):
                 except Exception as data_err:
                     logger.error(f"从数据管理器获取数据失败: {data_err}", exc_info=True)
 
+            if df is not None and symbol:
+                for _idcol in ('symbol', 'code', 'stock_code'):
+                    if _idcol in df.columns:
+                        _vals = {str(v).strip() for v in df[_idcol].dropna().unique()}
+                        _norm = {v.upper().removesuffix('.SH').removesuffix('.SZ').removesuffix('.BJ')
+                                 for v in _vals}
+                        _want = str(symbol).strip().upper().removesuffix('.SH').removesuffix('.SZ').removesuffix('.BJ')
+                        if _norm and _norm != {_want}:
+                            logger.error(f"训练数据身份不符: 请求{symbol} 实际{_vals},拒绝训练")
+                            return {'kdata': None, 'symbol': symbol,
+                                    'features': np.empty((0, 0)), 'targets': np.array([]),
+                                    'future_returns': np.array([]),
+                                    'source': 'identity_mismatch'}
+                        break
             if df is None or len(df.index) < min_samples:
                 if symbol:
                     logger.warning(
@@ -1317,6 +1386,9 @@ class ModelTrainingService(BaseService):
         if np is None:
             raise RuntimeError("NumPy不可用，无法划分训练/验证集")
 
+        if targets is None or future_returns is None \
+                or len(targets) != len(features) or len(future_returns) != len(features):
+            raise ValueError("训练特征/标签/收益长度不一致,身份错位拒绝划分")
         total = len(features)
         if total == 0:
             return {
@@ -1328,8 +1400,10 @@ class ModelTrainingService(BaseService):
                 'val_future_returns': np.array([])
             }
 
-        validation_ratio = float(config.get('validation_ratio', 0.2))
-        validation_ratio = min(max(validation_ratio, 0.05), 0.4)
+        _vr = config.get('validation_ratio', 0.2)
+        if isinstance(_vr, bool) or not isinstance(_vr, (int, float)) or not math.isfinite(float(_vr)):
+            raise ValueError(f"validation_ratio非法: {_vr!r}")
+        validation_ratio = min(max(float(_vr), 0.05), 0.4)
         val_size = max(1, int(total * validation_ratio))
         train_size = max(1, total - val_size)
         # Q17: purge the label horizon at the boundary. Entry is t+1 and
@@ -1404,13 +1478,23 @@ class ModelTrainingService(BaseService):
             return {}
 
         try:
+            if 'cost_per_trade' in config:
+                _c = config['cost_per_trade']
+                if isinstance(_c, bool) or not isinstance(_c, (int, float)) \
+                        or not math.isfinite(float(_c)) or float(_c) < 0:
+                    raise ValueError(f"cost_per_trade须有限且>=0,负成本造利润拒绝: {_c!r}")
+            _hz = config.get('prediction_horizon', config.get('horizon', 1))
+            if isinstance(_hz, bool) or not isinstance(_hz, (int, float)) \
+                    or not math.isfinite(float(_hz)) or int(_hz) != float(_hz) or int(_hz) < 1:
+                raise ValueError(f"prediction_horizon非法: {_hz!r}")
             predictions = model.predict(features)
             returns_array = np.asarray(future_returns, dtype=np.float64)
             signals = self._long_only_signals(predictions, config)
-            n = min(len(signals), len(returns_array))
-            signals, returns_array = signals[:n], returns_array[:n]
-            horizon = int(config.get('prediction_horizon',
-                                     config.get('horizon', 1)) or 1)
+            if len(signals) != len(returns_array) or len(signals) != len(features):
+                raise ValueError("预测/收益/特征长度不一致,身份错位拒绝评估")
+            if not np.isfinite(returns_array).all() or not np.isfinite(np.asarray(predictions, dtype=np.float64)).all():
+                raise ValueError("预测/收益含非有限值,拒绝评估")
+            horizon = int(_hz)
             if horizon > 1:
                 # Non-overlapping: overlapping horizon returns each
                 # assume full capital for `horizon` bars, double-
@@ -1460,6 +1544,8 @@ class ModelTrainingService(BaseService):
                 'non_overlapping_horizon': horizon,
                 'validation_trades_sampled': int(len(signals)),
             }
+        except ValueError:
+            raise
         except Exception as e:
             logger.warning(f"成本模型评估失败: {e}")
             return {}
@@ -1937,6 +2023,11 @@ class ModelTrainingService(BaseService):
                 if features is None or targets is None or len(features) == 0:
                     raise ValueError("训练数据为空，无法执行增量训练")
 
+                if len(features) != len(targets):
+                    raise ValueError("训练特征/标签长度不一致,拒绝训练")
+                if not getattr(model, 'is_incremental', True):
+                    # 非增量整集fit一次:逐batch refit只学最后一批
+                    return float(model.fit(features, targets))
                 losses: List[float] = []
                 for batch_features, batch_targets in self._iterate_batches(features, targets, batch_size):
                     batch_loss = model.partial_fit(batch_features, batch_targets)
@@ -2008,8 +2099,17 @@ class ModelTrainingService(BaseService):
                 'evaluation_scope': evaluation_scope,
             }
 
-            if isinstance(model, IncrementalTrainingModel) and evaluation_features is not None:
+            if evaluation_features is not None and evaluation_targets is not None \
+                    and len(evaluation_features) != len(evaluation_targets):
+                raise ValueError("评估特征/标签长度不一致")
+            if evaluation_returns is not None and evaluation_features is not None \
+                    and len(evaluation_returns) != len(evaluation_features):
+                raise ValueError("评估特征/收益长度不一致")
+            if isinstance(model, IncrementalTrainingModel) and evaluation_features is not None \
+                    and len(evaluation_features) > 0:
                 predictions = model.predict(evaluation_features)
+                if len(predictions) != len(evaluation_features):
+                    raise ValueError("预测长度与评估样本不一致")
 
                 if model.is_classifier and sklearn_metrics:
                     accuracy_fn = getattr(sklearn_metrics, 'accuracy_score', None)
@@ -2048,12 +2148,13 @@ class ModelTrainingService(BaseService):
                         walk_metrics = {**walk_metrics, 'basis': 'gross', 'costs_included': False}
                         metrics['walk_forward'] = walk_metrics
             else:
-                metrics.update({
-                    'accuracy': 0.0,
-                    'precision': 0.0,
-                    'recall': 0.0
-                })
+                metrics['error'] = 'model_not_incremental_or_no_evaluation_data'
+                metrics['degraded'] = True
 
+            _metric_keys = {'accuracy', 'precision', 'recall', 'f1_score', 'mse', 'mae'}
+            if not (_metric_keys & set(metrics)) and 'error' not in metrics:
+                metrics['error'] = 'no_evaluation_metrics_computed'
+                metrics['degraded'] = True
             metadata = training_data.get('training_metadata') or {}
             if metadata:
                 metrics['validation_curve'] = metadata.get('val_history', [])
@@ -2065,8 +2166,8 @@ class ModelTrainingService(BaseService):
         except Exception as e:
             logger.error(f"评估模型失败: {e}")
             return {
-                'accuracy': 0.0,
                 'error': str(e),
+                'degraded': True,
                 'evaluated_at': datetime.now().isoformat()
             }
 
@@ -2087,12 +2188,16 @@ class ModelTrainingService(BaseService):
         """
         try:
             # 生成模型文件名
-            import re as _re, uuid as _uuid
-            if not _re.fullmatch(r'[A-Za-z0-9_.-]+', str(model_type)) or not _re.fullmatch(r'[A-Za-z0-9_.-]+', str(task_id)) or '..' in str(model_type)+str(task_id):
-                raise ValueError('model_type/task_id非法防路径穿越')
+            import uuid as _uuid, copy as _copy
+            model_type = self._safe_name(model_type, "model_type")
+            task_id = self._safe_name(task_id, "task_id")
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             model_filename = f"{model_type}_{task_id}_{timestamp}_{_uuid.uuid4().hex[:8]}.pkl"
-            model_path = self._model_storage_path / model_filename
+            Path(self._model_storage_path).mkdir(parents=True, exist_ok=True)
+            model_path = self._inside(self._model_storage_path,
+                                      Path(self._model_storage_path) / model_filename)
+            metrics = _copy.deepcopy(metrics)
+            config = _copy.deepcopy(config)
 
             # 这里应该保存实际的模型
             # 目前只保存元数据

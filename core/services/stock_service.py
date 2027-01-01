@@ -32,6 +32,13 @@ class StockService(CacheableService, ConfigurableService):
     """
     CONFIG_KEYS = {'favorites'}  # iter178 update_config白名单
 
+    @staticmethod
+    def _cache_key(*parts) -> str:
+        """结构化缓存键:JSON区分None/''/数字与字符串,下划线拼接不碰撞。"""
+        return 'stock:' + json.dumps(
+            [getattr(p, 'value', p) if not isinstance(p, (str, int, float, bool, type(None))) else p
+             for p in parts], ensure_ascii=False, default=str, separators=(',', ':'))
+
     def __init__(self, config: Optional[Dict[str, Any]] = None, cache_size: int = 100,
                  service_container=None, **kwargs):
         """
@@ -178,7 +185,7 @@ class StockService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        cache_key = f"stock_list_{market}_{industry}"
+        cache_key = self._cache_key('stock_list', market, industry)
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return [dict(x) if isinstance(x,dict) else x for x in cached_result]
@@ -227,18 +234,18 @@ class StockService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        _neg_key = f"{stock_code}|{period}|{count}|{asset_type}"
+        _neg_key = self._cache_key('neg', stock_code, period, count, asset_type)
         if _neg_key in self._no_data_cache:
             self.last_error = self._no_data_cache.reason(_neg_key) or f"negative_cache:{stock_code}"
             return None
 
-        cache_key = f"stock_data_{stock_code}_{period}_{count}_{asset_type}"
+        cache_key = self._cache_key('stock_data', stock_code, period, count, asset_type)
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return cached_result
 
         current_time = time.time()
-        last_query_key = f"{stock_code}_{period}_{count}_{asset_type}"
+        last_query_key = self._cache_key('last_query', stock_code, period, count, asset_type)
         if last_query_key in self._last_query_time:
             time_diff = current_time - self._last_query_time[last_query_key]
             if 0 <= time_diff < 0.1:  # 未来戳重置,不永久throttled
@@ -476,7 +483,7 @@ class StockService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        cache_key = f"search_{keyword}"
+        cache_key = self._cache_key('search', keyword)
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             # 收藏态现算(迭代102: 缓存烘焙False收藏后300s仍显未收藏)
@@ -534,7 +541,7 @@ class StockService(CacheableService, ConfigurableService):
                 f"Stock {stock_code} is in no-info cache, returning None")
             return None
 
-        cache_key = f"stock_info_{stock_code}"
+        cache_key = self._cache_key('stock_info', stock_code)
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return cached_result
@@ -987,30 +994,58 @@ class StockService(CacheableService, ConfigurableService):
         """
         try:
             # 优先从数据库缓存获取
-            cache_key = f"shares_data_{stock_code}"
+            def _shares_ok(_d):
+                import math as _m
+                if not isinstance(_d,dict) or _d.get('error'):
+                    return False
+                _ts=_d.get('total_shares'); _cs=_d.get('circulating_shares')
+                if isinstance(_ts,bool) or not isinstance(_ts,(int,float)) or not _m.isfinite(float(_ts)) or _ts<=0:
+                    return False
+                if _cs is not None and (isinstance(_cs,bool) or not isinstance(_cs,(int,float)) or not _m.isfinite(float(_cs)) or _cs<0 or _cs>_ts):
+                    return False
+                # 身份全键互核:无身份不默认通过,任一键冲突/与请求不一致拒绝
+                _ids=[_d.get(k) for k in ('stock_code','code','symbol','ts_code') if k in _d]
+                if not _ids or any(v is None or isinstance(v,bool) or str(v).strip().lower() in ('','nan','none','<na>') for v in _ids):
+                    return False
+                from core.symbol_identity import symbols_match as _sm
+                if any(not _sm(str(v),str(stock_code)) for v in _ids):
+                    return False
+                if any(not _sm(str(a),str(b)) for i,a in enumerate(_ids) for b in _ids[i+1:]):
+                    return False
+                return True
+            cache_key = self._cache_key('shares_data', stock_code)
             cached_data = self.get_from_cache(cache_key)
-            if cached_data:
-                return cached_data
+            if cached_data and _shares_ok(cached_data):
+                return dict(cached_data)
+            # 坏股本缓存不交付不续命
             
             shares_data = {}
             
             # 尝试从数据访问层获取基本面数据
             if self._data_access and hasattr(self._data_access, 'get_fundamental_data'):
                 fundamental_data = self._data_access.get_fundamental_data(stock_code)
-                if fundamental_data:
-                    shares_data.update({k:v for k,v in (('total_shares',fundamental_data.get('total_shares')),('circulating_shares',fundamental_data.get('circulating_shares'))) if v})
+                if isinstance(fundamental_data,dict) and fundamental_data:
+                    _fids=[fundamental_data.get(k) for k in ('stock_code','code','symbol','ts_code') if k in fundamental_data]
+                    from core.symbol_identity import symbols_match as _sm2
+                    if _fids and all(v is not None and not isinstance(v,bool) and str(v).strip().lower() not in ('','nan','none','<na>') and _sm2(str(v),str(stock_code)) for v in _fids) and all(_sm2(str(a),str(b)) for i,a in enumerate(_fids) for b in _fids[i+1:]):
+                        shares_data.update({k:fundamental_data.get(k) for k in ('total_shares','circulating_shares') if fundamental_data.get(k) is not None})
             
             # 如果没有数据，尝试从股票信息获取
             if not shares_data.get('total_shares'):
                 stock_info = self._stock_manager.get_stock_info(stock_code) if self._stock_manager else None
                 if stock_info and hasattr(stock_info, 'total_shares'):
-                    _ts=getattr(stock_info,'total_shares',None); _cs=getattr(stock_info,'circulating_shares',None)
-                    if _ts: shares_data['total_shares']=_ts
-                    if _cs: shares_data['circulating_shares']=_cs
+                    _oids=[getattr(stock_info,k) for k in ('stock_code','code','symbol','ts_code') if getattr(stock_info,k,None) is not None]
+                    from core.symbol_identity import symbols_match as _sm3
+                    if not _oids or any(isinstance(v,bool) or not _sm3(str(v),str(stock_code)) for v in _oids) or any(not _sm3(str(a),str(b)) for i,a in enumerate(_oids) for b in _oids[i+1:]):
+                        stock_info=None
+                    _ts=getattr(stock_info,'total_shares',None) if stock_info else None; _cs=getattr(stock_info,'circulating_shares',None) if stock_info else None
+                    if _ts is not None: shares_data['total_shares']=_ts
+                    if _cs is not None: shares_data['circulating_shares']=_cs
             
-            if shares_data.get('total_shares'):
-                self.put_to_cache(cache_key, shares_data)
-            
+            if not _shares_ok(shares_data):
+                return {'error': f'invalid_shares:{stock_code}', 'degraded': True}
+            shares_data=dict(shares_data); shares_data['stock_code']=stock_code
+            self.put_to_cache(cache_key, dict(shares_data))
             return shares_data
             
         except Exception as e:
@@ -1039,6 +1074,19 @@ class StockService(CacheableService, ConfigurableService):
                 'failed_stocks': []
             }
             
+            if isinstance(stock_codes,(str,bytes)) or not isinstance(stock_codes,(list,tuple)):
+                result['error'] = 'stock_codes须列表,字符串不拆字符批量'
+                self.last_error = result['error']
+                return result
+            _seen=set(); _dedup=[]
+            for _c in stock_codes:
+                if not isinstance(_c,str) or not _c.strip():
+                    result['failed_count']+=1; result['failed_stocks'].append(_c); continue
+                _k=_c.strip().upper()
+                if _k in _seen:
+                    continue  # 重复不重复计数/落盘
+                _seen.add(_k); _dedup.append(_c.strip())
+            stock_codes=_dedup
             if not stock_codes:
                 result['error'] = '股票代码列表为空'
                 self.last_error = result['error']
@@ -1052,7 +1100,9 @@ class StockService(CacheableService, ConfigurableService):
                 try:
                     shares_data = self._get_stock_shares_data(stock_code)
                     
-                    if shares_data and shares_data.get('total_shares'):
+                    import math as _m2
+                    _tsv=shares_data.get('total_shares') if isinstance(shares_data,dict) else None
+                    if isinstance(_tsv,(int,float)) and not isinstance(_tsv,bool) and _m2.isfinite(float(_tsv)) and _tsv>0 and not shares_data.get('error'):
                         records.append((stock_code, shares_data))
                         result['updated_stocks'].append(stock_code)
                         
@@ -1164,7 +1214,7 @@ class StockService(CacheableService, ConfigurableService):
             包含total_supply和circulating_supply的字典
         """
         try:
-            cache_key = f"crypto_supply_{crypto_code}"
+            cache_key = self._cache_key('crypto_supply', crypto_code)
             cached_data = self.get_from_cache(cache_key)
             if cached_data:
                 return cached_data
@@ -1198,7 +1248,7 @@ class StockService(CacheableService, ConfigurableService):
             包含total_units的字典
         """
         try:
-            cache_key = f"fund_units_{fund_code}"
+            cache_key = self._cache_key('fund_units', fund_code)
             cached_data = self.get_from_cache(cache_key)
             if cached_data:
                 return cached_data
@@ -1232,7 +1282,7 @@ class StockService(CacheableService, ConfigurableService):
             包含open_interest的字典
         """
         try:
-            cache_key = f"futures_oi_{futures_code}"
+            cache_key = self._cache_key('futures_oi', futures_code)
             cached_data = self.get_from_cache(cache_key)
             if cached_data:
                 return cached_data
@@ -1267,7 +1317,7 @@ class StockService(CacheableService, ConfigurableService):
             包含total_market_cap的字典
         """
         try:
-            cache_key = f"index_mc_{index_code}"
+            cache_key = self._cache_key('index_mc', index_code)
             cached_data = self.get_from_cache(cache_key)
             if cached_data:
                 return cached_data

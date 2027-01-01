@@ -97,6 +97,8 @@ class ExtensionMetrics:
     active_hooks: int = 0
     hook_executions: int = 0
     failed_executions: int = 0
+    attempted_executions: int = 0
+    succeeded_executions: int = 0
     last_execution_time_ms: float = 0.0
 
 
@@ -204,6 +206,17 @@ class ExtensionService(BaseService):
             是否注册成功
         """
         if getattr(self,'_disposed',False): return False
+        if not isinstance(name, str) or not name.strip() or not callable(handler):
+            return False
+        if dependencies is not None:
+            if isinstance(dependencies, (str, bytes)) or not isinstance(
+                    dependencies, (list, tuple)) or any(
+                    not isinstance(d, str) or not d.strip() for d in dependencies):
+                return False
+            dependencies = list(dict.fromkeys(d.strip() for d in dependencies))
+            if name.strip() in dependencies:
+                return False  # 自依赖永不可满足
+        name = name.strip()
         try:
             with self._lock:
                 _old=[e for e in self._extensions[extension_point] if e.name==name]
@@ -290,6 +303,34 @@ class ExtensionService(BaseService):
             logger.error(f"Failed to register hook {name}: {e}")
             return False
 
+    def _dependency_status(self, ext):
+        """依赖须存在且启用(其扩展点也启用);环依赖拒绝。返回(ok,缺失/禁用列表)。"""
+        _by_name = {}
+        for _point, _exts in self._extensions.items():
+            for _e in _exts:
+                _by_name.setdefault(_e.name, (_point, _e))
+        _bad = []
+        _seen = set()
+        _stack = list(ext.dependencies or [])
+        while _stack:
+            _dep = _stack.pop()
+            if _dep == ext.name:
+                _bad.append(f"cycle:{_dep}")
+                continue
+            if _dep in _seen:
+                continue
+            _seen.add(_dep)
+            _found = _by_name.get(_dep)
+            if _found is None:
+                _bad.append(f"missing:{_dep}")
+                continue
+            _point, _dep_ext = _found
+            if _dep_ext.enabled is not True or not self._extension_point_enabled.get(_point, True):
+                _bad.append(f"disabled:{_dep}")
+                continue
+            _stack.extend(_dep_ext.dependencies or [])
+        return (not _bad), _bad
+
     def execute_extension_point(
         self,
         extension_point: ExtensionPoint,
@@ -318,23 +359,53 @@ class ExtensionService(BaseService):
             # 执行前置钩子
             self._execute_hooks(extension_point, HookType.BEFORE, *args, **kwargs)
 
-            # 执行扩展
-            extensions = self._extensions.get(extension_point, [])
+            # 执行扩展(快照迭代;每扩展执行前复查,中途禁用/注销/disposed即停)
+            extensions = list(self._extensions.get(extension_point, []))
+            self.last_extension_degraded = []
             for ext in extensions:
+                if getattr(self, '_disposed', False):
+                    break
+                if not self._extension_point_enabled.get(extension_point, True):
+                    logger.debug(f"Extension point {extension_point.value} disabled mid-execution")
+                    break
+                if ext not in self._extensions.get(extension_point, []):
+                    continue  # 已注销/被替换,不执行旧对象
                 if ext.enabled is not True:
                     continue
+                _dep_ok, _dep_bad = self._dependency_status(ext)
+                if not _dep_ok:
+                    self.last_extension_degraded.append(
+                        {'extension': ext.name, 'dependencies': _dep_bad})
+                    self.__dict__['skipped_executions'] = \
+                        self.__dict__.get('skipped_executions', 0) + 1
+                    logger.warning(
+                        f"Extension {ext.name} skipped, dependencies unmet: {_dep_bad}")
+                    continue
 
+                self._extension_metrics.attempted_executions += 1
                 try:
                     start_time = datetime.now()
                     result = ext.handler(*args, **kwargs)
+                    # 同步扩展点:生成器消费核结果,协程未await拒绝,失败dict/"false"计失败
+                    import inspect as _ins
+                    from core.bool_parsing import receipt_ok as _rok
+                    if _ins.iscoroutine(result) or _ins.isasyncgen(result):
+                        try: result.close()
+                        except Exception: pass
+                        raise RuntimeError('同步扩展点返回未执行协程,拒绝计成功')
+                    if _ins.isgenerator(result):
+                        _vals = list(result)
+                        if not _vals or any(isinstance(v, (bool, dict, str)) and not _rok(v) for v in _vals):
+                            raise RuntimeError('生成器扩展执行结果非成功')
+                        result = _vals[-1]
+                    elif isinstance(result, (bool, dict, str)) and not _rok(result, payload_ok=True):
+                        raise RuntimeError(f'扩展回执非成功: {result!r}')
                     elapsed = (datetime.now() - start_time).total_seconds() * 1000
-
                     results.append(result)
                     self._extension_metrics.hook_executions += 1
+                    self._extension_metrics.succeeded_executions += 1
                     self._extension_metrics.last_execution_time_ms = elapsed
-
                     logger.debug(f"Extension executed: {ext.name} ({elapsed:.2f}ms)")
-
                 except Exception as e:
                     logger.error(f"Extension execution failed: {ext.name} - {e}")
                     self._extension_metrics.failed_executions += 1
@@ -369,14 +440,35 @@ class ExtensionService(BaseService):
     ):
         """执行指定类型的钩子"""
         hooks = [
-            h for h in self._hooks.get(extension_point, [])
+            h for h in list(self._hooks.get(extension_point, []))
             if h.hook_type == hook_type and h.enabled is True
         ]
 
         for hook in hooks:
+            if getattr(self, '_disposed', False):
+                break
+            if hook not in self._hooks.get(extension_point, []) \
+                    or hook.enabled is not True:
+                continue  # 中途禁用/注销的钩子不执行
+            self._extension_metrics.attempted_executions += 1
             try:
-                hook.callback(*args, **kwargs)
+                _r = hook.callback(*args, **kwargs)
+                import inspect as _ins
+                from core.bool_parsing import receipt_ok as _rok
+                if _ins.iscoroutine(_r) or _ins.isasyncgen(_r):
+                    try: _r.close()
+                    except Exception: pass
+                    raise RuntimeError('同步钩子返回未执行协程')
+                if _ins.isgenerator(_r):
+                    _vals = list(_r)
+                    if not _vals or any(isinstance(v, (bool, dict, str)) and not _rok(v) for v in _vals):
+                        raise RuntimeError('生成器钩子结果非成功')
+                elif isinstance(_r, (bool, dict, str)) and not _rok(_r, payload_ok=True):
+                    raise RuntimeError(f'钩子回执非成功: {_r!r}')
+                self._extension_metrics.succeeded_executions += 1
+                self._extension_metrics.hook_executions += 1
             except Exception as e:
+                self._extension_metrics.failed_executions += 1
                 logger.error(f"Hook execution failed: {hook.name} - {e}")
 
     def enable_extension_point(self, extension_point: ExtensionPoint):
@@ -447,6 +539,8 @@ class ExtensionService(BaseService):
                 'active_hooks': self._extension_metrics.active_hooks,
                 'hook_executions': self._extension_metrics.hook_executions,
                 'failed_executions': self._extension_metrics.failed_executions,
+                'skipped_executions': self.__dict__.get('skipped_executions', 0),
+                'degraded_extensions': list(getattr(self, 'last_extension_degraded', [])),
                 'last_execution_time_ms': self._extension_metrics.last_execution_time_ms,
             }
 

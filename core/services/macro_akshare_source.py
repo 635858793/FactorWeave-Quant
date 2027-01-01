@@ -42,22 +42,35 @@ SUPPORTED_INDICATORS = tuple(INDICATOR_SPECS.keys())
 
 
 def _parse_period(raw: str, frequency: str):
-    """'2026年11月份' -> ('2026-11', date(2026,11,30))；
-    '2026年第1-3季度'/'2026年第1季度' -> ('2026-Q3', date(2026,9,30))"""
+    """周期格式须与spec频率一致:monthly只认月份串,quarterly只认季度串,
+    串台/越界月份季度抛错,不猜。"""
     raw = str(raw).strip()
-    m = re.match(r"(\d{4})年(\d{1,2})月份", raw)
-    if m:
+    if frequency == "monthly":
+        m = re.fullmatch(r"(\d{4})年(\d{1,2})月份", raw)
+        if not m:
+            raise ValueError(f"月度指标周期格式不符: {raw!r}")
         year, month = int(m.group(1)), int(m.group(2))
+        if not 1 <= month <= 12:
+            raise ValueError(f"月份越界: {raw!r}")
         last_day = calendar.monthrange(year, month)[1]
         return f"{year:04d}-{month:02d}", date(year, month, last_day)
-    m = re.match(r"(\d{4})年第(?:\d+-)?(\d)季度", raw)
-    if m:
-        year, quarter = int(m.group(1)), int(m.group(2))
+    if frequency == "quarterly":
+        m = re.fullmatch(r"(\d{4})年第(?:(\d+)-)?(\d)季度", raw)
+        if not m:
+            raise ValueError(f"季度指标周期格式不符: {raw!r}")
+        year, quarter = int(m.group(1)), int(m.group(3))
+        if m.group(2) and int(m.group(2)) != 1:
+            raise ValueError(f"累计季度起始须为1: {raw!r}")
+        if not 1 <= quarter <= 4:
+            raise ValueError(f"季度越界: {raw!r}")
         month = quarter * 3
         last_day = calendar.monthrange(year, month)[1]
         return f"{year:04d}-Q{quarter}", date(year, month, last_day)
-    raise ValueError(f"无法解析宏观数据周期: {raw!r}")
+    raise ValueError(f"未知宏观频率: {frequency!r}")
 
+_VALUE_RANGES = {"pmi": (0.0, 100.0), "cpi": (-50.0, 100.0),
+                 "ppi": (-50.0, 100.0), "gdp": (-50.0, 100.0),
+                 "money_supply": (-50.0, 100.0)}
 
 def fetch_macro_records(indicator_type: str, country: str = "CN") -> List[Dict[str, Any]]:
     """抓取单个指标的全部历史记录（升序）。源不可用时抛 RuntimeError，不编数据。"""
@@ -86,23 +99,33 @@ def fetch_macro_records(indicator_type: str, country: str = "CN") -> List[Dict[s
             f"AkShare 宏观接口 {spec['func']} 列结构变化，缺 {spec['column']}，现有 {list(df.columns)}")
 
     records: List[Dict[str, Any]] = []
-    _by_period={}
+    _by_period = {}
+    _bad = []
+    _lo, _hi = _VALUE_RANGES.get(indicator_type, (-1e9, 1e9))
     for _, row in df.iterrows():
         value = row[spec["column"]]
-        if value is None or isinstance(value,bool):
+        if value is None or isinstance(value, bool):
+            _bad.append(f"{row[period_col]!r}:值缺失/bool")
             continue
         try:
             period, period_end = _parse_period(row[period_col], spec["frequency"])
             numeric = float(value)
             import math as _m
-            if not _m.isfinite(numeric) or period_end > date.today():
-                continue
+            if not _m.isfinite(numeric):
+                raise ValueError("值非有限")
+            if not _lo <= numeric <= _hi:
+                raise ValueError(f"值超指标值域[{_lo},{_hi}]: {numeric}")
         except (ValueError, TypeError) as e:
-            logger.warning(f"跳过无法解析的宏观记录 {row[period_col]!r}: {e}")
+            _bad.append(f"{row[period_col]!r}:{e}")
             continue
+        if period_end > date.today():
+            continue  # 未结束周期不入(非坏数据)
+        if period in _by_period:
+            if _by_period[period]["value"] != numeric:
+                _bad.append(f"{period}:同周期冲突值 {_by_period[period]['value']} vs {numeric}")
+            continue  # 完全重复去重,冲突已记incomplete不keep-last静默
         release_date = period_end + timedelta(days=spec["release_lag_days"])
         _by_period[period] = {
-            # 管理器字段
             "indicator_type": indicator_type,
             "country": country,
             "value": numeric,
@@ -116,14 +139,17 @@ def fetch_macro_records(indicator_type: str, country: str = "CN") -> List[Dict[s
             "revision": 0,
             "is_preliminary": False,
             "is_revised": False,
-            "confidence_level": 0.9,  # 发布日为保守估计，非官方发布日
-            # model_converters 校验字段
+            "confidence_level": 0.9,
             "indicator_code": f"CN_{indicator_type.upper()}",
             "indicator_name": spec["name"],
             "data_date": period_end.isoformat(),
             "category": spec["category"],
             "data_source": "akshare:eastmoney",
         }
+    if _bad:
+        raise RuntimeError(
+            f"AkShare 宏观 {indicator_type} 数据incomplete拒绝部分冒充完整: "
+            f"{len(_bad)}行坏/冲突 { _bad[:5] }")
     records=list(_by_period.values())
     records.sort(key=lambda r: r["period_end"])
     logger.info(f"AkShare 宏观 {indicator_type} 抓取 {len(records)} 条"

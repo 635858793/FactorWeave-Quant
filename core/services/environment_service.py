@@ -186,14 +186,14 @@ class EnvironmentService(BaseService):
             self._load_configuration_files()
 
             # 验证系统要求
-            if self._options["validate_requirements_on_init"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._options.get("validate_requirements_on_init"), default=True):
                 self._validate_system_requirements()
 
             # 初始化系统集成
             self._initialize_system_integration()
 
             # 启动监控
-            if self._options["enable_monitoring"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._options.get("enable_monitoring"), default=True):
                 self._start_monitoring()
 
             logger.info("EnvironmentService initialized successfully with full functionality")
@@ -239,7 +239,7 @@ class EnvironmentService(BaseService):
         """检测环境信息"""
         try:
             # 检测环境类型
-            if self._options["auto_detect_environment"]:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._options.get("auto_detect_environment"), default=True):
                 self._current_environment = self._auto_detect_environment_type()
 
             # 收集系统信息 - 添加Windows兼容性
@@ -298,9 +298,11 @@ class EnvironmentService(BaseService):
             )
 
     def _auto_detect_environment_type(self) -> EnvironmentType:
-        """自动检测环境类型"""
+        """自动检测环境类型(env "false" 不得误判 Docker/Cloud)。"""
+        from core.bool_parsing import strict_bool as _sb_env
+        import re as _re_env
         # 检查环境变量
-        env_indicator = os.getenv('ENVIRONMENT', '').lower()
+        env_indicator = os.getenv('ENVIRONMENT', '').strip().lower()
         if env_indicator in ['prod', 'production']:
             return EnvironmentType.PRODUCTION
         elif env_indicator in ['test', 'testing']:
@@ -310,15 +312,20 @@ class EnvironmentService(BaseService):
         elif env_indicator in ['dev', 'development']:
             return EnvironmentType.DEVELOPMENT
 
-        # 检查Docker环境
-        if os.path.exists('/.dockerenv') or os.getenv('DOCKER_CONTAINER'):
+        # 检查Docker环境:DOCKER_CONTAINER 须 strict 真(true/1);
+        # "false"/"0"/任意非空字符串不算容器证据
+        if os.path.exists('/.dockerenv') or _sb_env(os.getenv('DOCKER_CONTAINER')):
             return EnvironmentType.DOCKER
 
-        # 检查云环境
-        cloud_indicators = [
-            'AWS_REGION', 'GOOGLE_CLOUD_PROJECT', 'AZURE_SUBSCRIPTION_ID'
-        ]
-        if any(os.getenv(indicator) for indicator in cloud_indicators):
+        # 检查云环境:值须过格式校验,"false"/占位符不算云证据
+        _aws = (os.getenv('AWS_REGION') or '').strip()
+        _gcp = (os.getenv('GOOGLE_CLOUD_PROJECT') or '').strip()
+        _azure = (os.getenv('AZURE_SUBSCRIPTION_ID') or '').strip()
+        if (_re_env.fullmatch(r'[a-z]{2}(?:-gov)?-[a-z]+-\d', _aws)
+                or _re_env.fullmatch(r'[a-z][a-z0-9-]{4,28}[a-z0-9]', _gcp)
+                or _re_env.fullmatch(
+                    r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                    r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', _azure)):
             return EnvironmentType.CLOUD
 
         # 默认为本地环境
@@ -726,7 +733,7 @@ class EnvironmentService(BaseService):
 
     def install_missing_dependencies(self) -> Dict[str, bool]:
         """安装缺失的依赖"""
-        if not self._options["auto_install_missing"]:
+        if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._options.get("auto_install_missing")):
             logger.warning("Auto-install is disabled")
             return {}
 

@@ -80,6 +80,9 @@ class SectorFundFlowService(QObject):
         from core.utils.data_standardizer import DataStandardizer
         self.data_standardizer = DataStandardizer  # 直接使用类，而不是实例
         self.config = config or SectorFlowConfig()
+        from core.bool_parsing import strict_bool as _sbc
+        self.config.enable_cache=_sbc(getattr(self.config,'enable_cache',True))
+        self.config.enable_auto_refresh=_sbc(getattr(self.config,'enable_auto_refresh',True))
         # 纯Loguru架构，移除log_manager依赖
 
         # 缓存管理 - 强制使用统一缓存服务
@@ -163,25 +166,28 @@ class SectorFundFlowService(QObject):
             return False
 
     def cleanup(self) -> None:
-        """清理服务资源"""
+        """清理服务资源:各步独立,一步失败不阻断其余清理。"""
+        _errs=[]
         try:
-            logger.info("清理板块资金流服务...")
-
-            # 停止自动刷新
-            self._refresh_timer.stop()
-
-            # 关闭执行器
+            if self._refresh_timer is not None:
+                self._refresh_timer.stop()
+        except Exception as e: _errs.append(str(e))
+        try:
             self._executor.shutdown(wait=True)
-
-            # 清理缓存
+        except Exception as e: _errs.append(str(e))
+        try:
             with self._cache_lock:
-                self._cache.clear()
-                self._cache_timestamps.clear()
-
-            logger.info("板块资金流服务清理完成")
-
-        except Exception as e:
-            logger.error(f" 清理板块资金流服务失败: {e}")
+                self._cache.clear(); self._cache_timestamps.clear()
+        except Exception as e: _errs.append(str(e))
+        try:
+            if self._unified_cache is not None:
+                _r=self._unified_cache.clear_namespace(self._cache_namespace)
+                if isinstance(_r,(int,float)) and _r<0: _errs.append('clear_namespace_failed')
+        except Exception as e: _errs.append(str(e))
+        self._is_initialized=False
+        self.last_cleanup_error=';'.join(_errs) if _errs else None
+        if _errs: logger.error(f"板块资金流清理部分失败: {_errs}")
+        else: logger.info("板块资金流服务清理完成")
 
     def get_sector_flow_rank(self, indicator: str = "今日", force_refresh: bool = False) -> pd.DataFrame:
         """获取板块资金流排行
@@ -193,13 +199,27 @@ class SectorFundFlowService(QObject):
         Returns:
             pd.DataFrame: 板块资金流排行数据
         """
+        if indicator not in ("今日", "3日", "5日", "10日", "20日"):
+            self.last_flow_error = f"unsupported_indicator:{indicator!r}"
+            return _empty_flow_df('degraded', self.last_flow_error)
         cache_key = f"sector_flow_rank_{indicator}"
 
         try:
             # 检查缓存(一次取用, 不对DataFrame求真值)
             if not force_refresh:
                 _cached = self._get_from_cache(cache_key)
-                if _cached is not None and not _cached.empty:
+                _ca=getattr(_cached,'attrs',{}) or {} if _cached is not None else {}
+                from core.bool_parsing import strict_bool as _sbf
+                _poison=_sbf(_ca.get('degraded')) or _sbf(_ca.get('partial')) or _sbf(_ca.get('stale')) or bool(_ca.get('error')) or str(_ca.get('status','')).lower() in ('degraded','error','partial','stale')
+                if _ca.get('indicator') is not None and str(_ca['indicator'])!=indicator:
+                    _poison=True
+                if _cached is not None and hasattr(_cached,'empty') and not _cached.empty and {'sector_name','main_net_inflow'} <= set(_cached.columns):
+                    _vv=pd.to_numeric(_cached['main_net_inflow'],errors='coerce')
+                    import math as _mf
+                    if _vv.isna().any() or not _vv.map(_mf.isfinite).all() or _cached['sector_name'].astype(str).str.strip().duplicated().any():
+                        _poison=True
+                if not _poison and _cached is not None and hasattr(_cached, 'empty') and not _cached.empty \
+                        and {'sector_name', 'main_net_inflow'} <= set(_cached.columns):
                     logger.info(f"📦 使用缓存的板块资金流排行数据: {indicator}")
                     _cached = _cached.copy()
                     _cached.attrs.setdefault('status','ok'); _cached.attrs['source']='cache'
@@ -210,11 +230,14 @@ class SectorFundFlowService(QObject):
             # 使用智能数据源选择获取数据
             df = self._get_data_with_smart_routing(indicator)
 
-            if not df.empty:
-                # 数据标准化处理
-                df = self._standardize_sector_flow_data(df)
+            if df is not None and hasattr(df, 'empty') and not df.empty:
+                # 数据标准化处理(按indicator列映射,错位周期列不冒充)
+                df = self._standardize_sector_flow_data(df, indicator=indicator)
 
-                if df.attrs.get('status') not in ('degraded','error') and not df.attrs.get('partial'):
+                if df.empty or df.attrs.get('status') in ('degraded', 'error'):
+                    self.last_flow_error = df.attrs.get('error') or 'sector_flow_standardize_degraded'
+                    return df  # degraded空表不入缓存不报成功
+                if not df.attrs.get('partial'):
                     self._update_cache(cache_key, df)
 
                 logger.info(f"板块资金流排行数据获取成功: {len(df)} 条记录")
@@ -245,15 +268,22 @@ class SectorFundFlowService(QObject):
         try:
             # 使用AkShare获取板块资金流数据
             import akshare as ak
+            if indicator not in ("今日", "3日", "5日", "10日", "20日"):
+                self.last_flow_error = f"unsupported_indicator:{indicator!r}"
+                return _empty_flow_df('degraded', self.last_flow_error)
             df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator=indicator)
-            
-            if not df.empty and symbol:
-                # 过滤指定板块
-                df = df[df['板块名称'] == symbol]
-            
+            if df is None or not hasattr(df, 'empty') or df.empty:
+                return _empty_flow_df('empty')
+            df = self._standardize_sector_flow_data(df, indicator=indicator)
+            if df.empty or df.attrs.get('status') in ('degraded', 'error'):
+                self.last_flow_error = df.attrs.get('error') or 'sector_flow_standardize_degraded'
+                return df
+            if symbol:
+                df = df[df['sector_name'] == symbol]
             if df.empty:
                 return _empty_flow_df('empty')
-            df.attrs['status'] = 'ok'
+            if not df.attrs.get('partial'):
+                df.attrs['status'] = 'ok'
             logger.info(f" 板块资金流汇总获取成功: {symbol}, {len(df)} 条记录")
             return df
 
@@ -331,36 +361,55 @@ class SectorFundFlowService(QObject):
             self.error_occurred.emit(f"数据源切换失败: {str(e)}")
             return False
 
-    def _standardize_sector_flow_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """标准化板块资金流数据格式"""
+    def _standardize_sector_flow_data(self, df: pd.DataFrame, indicator: str = "今日") -> pd.DataFrame:
+        """标准化板块资金流数据格式;列映射按indicator生成,缺关键列degraded空表。"""
+        def _degraded(msg):
+            _out = pd.DataFrame()
+            _out.attrs['status'] = 'degraded'
+            _out.attrs['error'] = msg
+            return _out
         try:
-            # 验证输入数据
+            if indicator not in ("今日", "3日", "5日", "10日", "20日"):
+                return _degraded(f'unsupported_indicator:{indicator!r}')
             if df is None or not isinstance(df, pd.DataFrame):
                 logger.warning(f"无效的输入数据类型: {type(df)}")
-                return pd.DataFrame()
-
+                return _degraded('invalid_input_type')
             if df.empty:
                 logger.warning("输入数据为空")
-                return df
-
-            # 标准化列名
+                return _degraded('empty_input')
+            df = df.copy()
+            _p = indicator
             column_mapping = {
-                '板块': 'sector_name',
-                '今日主力净流入-净额': 'main_net_inflow',
-                '今日主力净流入-净占比': 'main_net_inflow_ratio',
-                '今日散户净流入-净额': 'retail_net_inflow',
-                '今日散户净流入-净占比': 'retail_net_inflow_ratio',
-                '今日涨跌幅': 'change_pct'
+                '板块': 'sector_name', '板块名称': 'sector_name', '名称': 'sector_name',
+                f'{_p}主力净流入-净额': 'main_net_inflow',
+                f'{_p}主力净流入-净占比': 'main_net_inflow_ratio',
+                f'{_p}散户净流入-净额': 'retail_net_inflow',
+                f'{_p}散户净流入-净占比': 'retail_net_inflow_ratio',
+                f'{_p}涨跌幅': 'change_pct',
             }
 
-            # 重命名列
+            # 重复/别名列互核:同目标列值不一致拒绝(标degraded),一致才去重
+            _targets = {}
+            for _c in df.columns:
+                _targets.setdefault(column_mapping.get(_c, _c), []).append(_c)
+            for _target, _cols in _targets.items():
+                if len(_cols) > 1 or df.columns.tolist().count(_cols[0]) > 1:
+                    _sub = df.loc[:, [_c for _c in df.columns if column_mapping.get(_c, _c) == _target]]
+                    _first = _sub.iloc[:, 0].astype(object)
+                    for _i in range(1, _sub.shape[1]):
+                        _other = _sub.iloc[:, _i].astype(object)
+                        _both_nan = _first.isna() & _other.isna()
+                        if not ((_first == _other) | _both_nan).all():
+                            logger.warning(f"板块资金流重复列冲突 {_target}: {_cols},拒绝keep-first丢弃")
+                            _out = pd.DataFrame()
+                            _out.attrs['status'] = 'degraded'
+                            _out.attrs['error'] = f'duplicate_column_conflict:{_target}'
+                            return _out
+                    df.attrs['duplicate_columns_identical'] = _target
             for old_col, new_col in column_mapping.items():
                 if old_col in df.columns:
                     df = df.rename(columns={old_col: new_col})
-
-            # 处理重复列（如果存在）
             if df.columns.duplicated().any():
-                logger.warning(f"检测到重复列，移除重复: {df.columns[df.columns.duplicated()].tolist()}")
                 df = df.loc[:, ~df.columns.duplicated(keep='first')]
 
             # 数据类型转换
@@ -381,13 +430,31 @@ class SectorFundFlowService(QObject):
                     except Exception as conv_err:
                         logger.warning(f"列 {col} 转换失败: {conv_err}")
 
+            # 强制关键列:垃圾/错位列(如5日请求只有今日列)不得按成功返回/缓存
+            _missing = [c for c in ('sector_name', 'main_net_inflow') if c not in df.columns]
+            if _missing:
+                return _degraded(f'missing_required_columns:{_missing}:indicator={indicator}')
+            _name_ok = df['sector_name'].astype(str).str.strip().isin(
+                ['', 'nan', 'None', 'NaT', '-']) == False
+            _flow = pd.to_numeric(df['main_net_inflow'], errors='coerce')
+            _flow_ok = _flow.notna() & (_flow.abs() != float('inf'))
+            _valid = _name_ok & _flow_ok
+            _dropped = int((~_valid).sum())
+            if not _valid.any():
+                return _degraded('no_valid_sector_flow_rows')
+            df = df.loc[_valid].copy()
+            df['main_net_inflow'] = _flow.loc[_valid]
+            df.attrs['status'] = 'ok'
+            df.attrs['indicator'] = indicator
+            if _dropped:
+                df.attrs['partial'] = True
+                df.attrs['degraded'] = True
+                df.attrs['dropped_rows'] = _dropped
             return df
 
         except Exception as e:
             logger.warning(f"数据标准化失败: {e}")
-            df.attrs['status'] = 'degraded'
-            df.attrs['error'] = f"standardize_failed:{e}"
-            return df
+            return _degraded(f"standardize_failed:{e}")
 
     def _get_from_cache(self, cache_key: str):
         if not self.config.enable_cache or self._unified_cache is None:
@@ -411,9 +478,16 @@ class SectorFundFlowService(QObject):
         if self._unified_cache is None:
             return
 
+        _da=getattr(data,'attrs',{}) or {}
+        from core.bool_parsing import strict_bool as _sbu
+        if _sbu(_da.get('degraded')) or _sbu(_da.get('partial')) or _da.get('error'):
+            return  # degraded不入正缓存
         from datetime import timedelta
-        ttl = timedelta(minutes=self.config.cache_duration_minutes)
-        self._unified_cache.set(cache_key, data, ttl=ttl, namespace=self._cache_namespace)
+        _mins=self.config.cache_duration_minutes
+        if isinstance(_mins,bool) or not isinstance(_mins,(int,float)) or not (0<_mins<=10080):
+            return
+        ttl = timedelta(minutes=float(_mins))
+        self._unified_cache.set(cache_key, data.copy() if hasattr(data,'copy') else data, ttl=ttl, namespace=self._cache_namespace)
 
     def _clear_cache(self) -> None:
         """清理缓存"""
@@ -464,8 +538,8 @@ class SectorFundFlowService(QObject):
             # 设置AkShare为默认和最优数据源
             try:
                 import akshare as _ak
-                _supports = bool(getattr(_ak, 'stock_sector_fund_flow_rank', None)
-                                 or getattr(_ak, 'stock_fund_flow_sector_rank_em', None))
+                _supports = any(callable(getattr(_ak, _n, None)) for _n in
+                                ('stock_sector_fund_flow_rank', 'stock_fund_flow_sector_rank_em'))
                 _probe_error = None if _supports else 'akshare_fund_flow_api_missing'
             except Exception as _e:
                 _supports = False
@@ -545,14 +619,11 @@ class SectorFundFlowService(QObject):
                     except Exception as e:
                         logger.debug(f"通过适配器获取插件信息失败: {e}")
 
-            # 检查插件信息中的支持数据类型
-            if plugin_info:
-                if hasattr(plugin_info, 'supported_data_types'):
-                    supports_fund_flow = DataType.SECTOR_FUND_FLOW in plugin_info.supported_data_types
-                    logger.debug(f"数据源 {source_id} 支持数据类型: {plugin_info.supported_data_types}")
-                    logger.debug(f"数据源 {source_id} 是否支持板块资金流: {supports_fund_flow}")
-                    if supports_fund_flow:
-                        return True
+            _declared = False
+            if plugin_info is not None:
+                _types = plugin_info.get('supported_data_types') if isinstance(plugin_info, dict) else getattr(plugin_info, 'supported_data_types', None)
+                if _types is not None:
+                    _declared = any(t == DataType.SECTOR_FUND_FLOW or str(getattr(t, 'value', t)).lower() == 'sector_fund_flow' for t in _types)
 
             # 回退方案：检查插件实例是否有相关方法
             # 首先获取真正的插件实例（处理适配器包装）
@@ -561,10 +632,21 @@ class SectorFundFlowService(QObject):
                 plugin = source_instance.plugin
 
             method_names = ['get_sector_fund_flow_data', 'get_fund_flow', 'get_sector_flow']
-            for method_name in method_names:
-                if hasattr(plugin, method_name):
-                    logger.debug(f"数据源 {source_id} 有方法 {method_name}，认为支持板块资金流")
-                    return True
+            _callable = any(self._is_callable_method(plugin, m) for m in method_names)
+            if not (_declared and _callable):
+                return False
+            # 探针:有health/test方法须真过;无探针仅声明+callable不算实测支持
+            for _probe_name in ('health_check', 'test_connection'):
+                if self._is_callable_method(plugin, _probe_name):
+                    from core.bool_parsing import receipt_ok, strict_bool
+                    _r = getattr(plugin, _probe_name)()
+                    if isinstance(_r, dict) and ('is_healthy' in _r or 'healthy' in _r):
+                        return strict_bool(_r.get('is_healthy', _r.get('healthy'))) and not strict_bool(_r.get('degraded'))
+                    if hasattr(_r, 'is_healthy'):
+                        return strict_bool(_r.is_healthy) and not strict_bool(getattr(_r, 'degraded', None))
+                    return receipt_ok(_r)
+            logger.debug(f"数据源 {source_id} 无健康探针,支持未实测")
+            return False
 
             logger.debug(f"🔶 数据源 {source_id} 不支持板块资金流")
             return False
@@ -575,32 +657,30 @@ class SectorFundFlowService(QObject):
             logger.debug(traceback.format_exc())
             return False
 
-    def _check_legacy_source_supports_fund_flow(self, source_id: str, source_instance) -> bool:
-        """检查传统数据源是否支持板块资金流"""
-        try:
-            # AkShare 相关检查
-            if 'akshare' in source_id.lower():
-                return True
-
-            # 东方财富相关检查
-            if 'eastmoney' in source_id.lower():
-                return True
-
-            # 检查是否有板块资金流相关方法
-            fund_flow_methods = [
-                'get_sector_fund_flow',
-                'get_fund_flow',
-                'stock_fund_flow_sector_rank_em',
-                'stock_sector_fund_flow_rank',
-                'sector_fund_flow'
-            ]
-
-            for method_name in fund_flow_methods:
-                if hasattr(source_instance, method_name):
-                    return True
-
+    @staticmethod
+    def _is_callable_method(obj, name) -> bool:
+        _fn = getattr(obj, name, None)
+        if not callable(_fn):
             return False
+        try:
+            import inspect as _ins
+            _ins.signature(_fn)
+        except (TypeError, ValueError):
+            return False
+        return True
 
+    def _check_legacy_source_supports_fund_flow(self, source_id: str, source_instance) -> bool:
+        """传统源支持判定:source_id精确匹配且有callable资金流方法,名字子串不算。"""
+        try:
+            if source_instance is None:
+                return False
+            _exact = {'akshare': ('stock_fund_flow_sector_rank_em', 'stock_sector_fund_flow_rank'),
+                      'eastmoney': ('get_sector_fund_flow', 'get_fund_flow', 'sector_fund_flow')}
+            _sid = str(source_id or '').strip().lower()
+            if _sid in _exact:
+                return any(self._is_callable_method(source_instance, m) for m in _exact[_sid])
+            return any(self._is_callable_method(source_instance, m) for m in
+                       ('get_sector_fund_flow', 'get_fund_flow', 'sector_fund_flow'))
         except Exception as e:
             logger.debug(f"检查传统数据源 {source_id} 支持情况时出错: {e}")
             return False

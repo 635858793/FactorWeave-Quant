@@ -835,6 +835,10 @@ class RealtimeComputeEngine:
                     for _side in (_n.left, _n.right):
                         if isinstance(_side, _ast.Constant) and isinstance(_side.value, (str, bytes)):
                             return None
+                        # 列表/元组字面量重复可嵌套绕结果上限OOM:[[0]*1000]*1000
+                        if isinstance(_side, (_ast.List, _ast.Tuple, _ast.Set)):
+                            logger.warning("公式禁用容器字面量参与乘法重复")
+                            return None
                 if isinstance(_n, _ast.Constant) and isinstance(_n.value, (str, bytes)) and len(_n.value) > 64:
                     return None
                 if isinstance(_n, _ast.Constant) and isinstance(_n.value, (int, float)) and not isinstance(_n.value, bool) and abs(_n.value) > 10**7:
@@ -876,8 +880,24 @@ class RealtimeComputeEngine:
                 result = eval(compiled_code, {"__builtins__": {}}, namespace)
                 if isinstance(result, (str, bytes)) and len(result) > 1024:
                     raise ValueError('公式结果字符串超上限')
-                if isinstance(result, (list, tuple, dict, set)) and len(result) > 10000:
-                    raise ValueError('公式结果容器超上限')
+                # 递归总元素计数(嵌套容器外层长度小也可藏百万元素)
+                _total = 0
+                _stack = [result]
+                while _stack:
+                    _v = _stack.pop()
+                    if isinstance(_v, dict):
+                        _total += len(_v)
+                        _stack.extend(_v.keys()); _stack.extend(_v.values())
+                    elif isinstance(_v, (list, tuple, set, frozenset)):
+                        _total += len(_v)
+                        _stack.extend(_v)
+                    elif isinstance(_v, (str, bytes)):
+                        _total += len(_v)
+                    if _total > 10000:
+                        raise ValueError('公式结果递归元素总数超上限')
+                _size = getattr(result, 'size', None)
+                if isinstance(_size, int) and _size > 1000000:
+                    raise ValueError('公式结果数组规模超上限')
                 return result
 
             return formula_func

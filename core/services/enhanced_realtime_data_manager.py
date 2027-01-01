@@ -700,10 +700,17 @@ class EnhancedRealtimeDataManager:
 
                 if not standard_tick:
                     continue
-                # 迭代127: tick自带symbol不一致丢弃;源时间门;指纹去重防60s窗口重复发布
-                _tsym = standard_tick.get('symbol') or standard_tick.get('stock_code')
-                if _tsym and str(_tsym) != str(symbol):
-                    continue
+                # tick全身份键互核(symbols_match):第二身份键冲突/空值丢弃并计数
+                _id_present = [k for k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')
+                               if k in standard_tick]
+                if _id_present:
+                    from core.symbol_identity import identity_conflict as _ic_tick
+                    _id_vals = [standard_tick[k] for k in _id_present]
+                    if any(v is None or str(v).strip().lower() in ('', 'nan', 'none', '<na>')
+                           for v in _id_vals) or _ic_tick(_id_vals + [symbol]):
+                        self._tick_identity_dropped = getattr(self, '_tick_identity_dropped', 0) + 1
+                        logger.warning(f"tick身份列冲突丢弃: {_id_vals} != {symbol}")
+                        continue
                 _raw_ts = standard_tick.get('timestamp') or standard_tick.get('time') or standard_tick.get('datetime')
                 if _raw_ts is None:
                     continue  # 无源时间不冒充实时发布
