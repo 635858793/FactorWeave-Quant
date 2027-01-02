@@ -296,11 +296,13 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
                 json=data,
                 headers=request_headers,
                 timeout=self.config.get('timeout', 30), stream=True
-            )
+            , allow_redirects=False)
 
             response_time = time.time() - start_time
 
             # 检查响应状态
+            if 300 <= response.status_code < 400:
+                raise Exception(f'重定向拒绝(不跟随3xx): HTTP {response.status_code}')
             response.raise_for_status()
 
             # 解析响应

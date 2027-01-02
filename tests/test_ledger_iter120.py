@@ -26,7 +26,8 @@ def test_query_unbooked_delta_blocks_terminal_and_unfreeze():
         bound_account_id='a1',
         query_order_status=lambda oid, exchange_order_id=None: ExecutionResult(
             order_id=oid, status=ExecutionStatus.SUCCESS,
-            details={'order_status': 'cancelled', 'filled_quantity': 60,
+            details={'operation': 'query',  # iter214:裸SUCCESS降UNKNOWN
+                     'order_status': 'cancelled', 'filled_quantity': 60,
                      'avg_price': None, 'source': 'broker'}))
     e._resolve_account_for_order = lambda o: SimpleNamespace(account_id='a1')
     e._get_trading_interface_for_account = lambda a: e.trading_interface

@@ -44,6 +44,12 @@ def _read_text_bounded(path, max_bytes):
     return _raw.decode('utf-8')
 
 
+def _strict_json_loads(text):
+    """strict_json:重复键/NaN/Infinity/溢出浮点拒绝,不后值覆盖。"""
+    from core.strict_json import strict_json_loads
+    return strict_json_loads(text)
+
+
 def _walk_regular(root, skip_names, max_entries=_MAX_PLUGIN_ENTRIES):
     """逐项 lstat 遍历:拒 symlink/非常规,resolved 须在 root 内,条目数上限。
     返回 [(path, rel_path, size)] 仅普通文件;目录本身也逐项核。"""
@@ -634,7 +640,7 @@ class PluginSDK:
         plugin_json_path = project_path / "plugin.json"
         if plugin_json_path.exists():
             try:
-                plugin_config = json.loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
+                plugin_config = _strict_json_loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
 
                 if not isinstance(plugin_config, dict):
                     result['valid'] = False
@@ -670,7 +676,7 @@ class PluginSDK:
 
         # 主类存在性(AST, 不执行插件代码)
         try:
-            cfg=json.loads(_read_text_bounded(project_path/'plugin.json', _MAX_PLUGIN_JSON_BYTES))
+            cfg=_strict_json_loads(_read_text_bounded(project_path/'plugin.json', _MAX_PLUGIN_JSON_BYTES))
             if not isinstance(cfg, dict):
                 raise ValueError('plugin.json须为JSON对象')
             _mm2 = cfg.get('main_module','')
@@ -722,7 +728,7 @@ class PluginSDK:
             raise ValueError(f"项目验证失败: {validation_result['errors']}")
 
         # 读取插件配置(大小上限)
-        plugin_config = json.loads(_read_text_bounded(project_path / "plugin.json", _MAX_PLUGIN_JSON_BYTES))
+        plugin_config = _strict_json_loads(_read_text_bounded(project_path / "plugin.json", _MAX_PLUGIN_JSON_BYTES))
         if not isinstance(plugin_config, dict):
             raise ValueError('plugin.json须为JSON对象')
 
@@ -782,14 +788,43 @@ class PluginSDK:
         result = {
             'passed': True,
             'tests': [],
-            'errors': []
+            'errors': [],
+            'degraded': False,
+            'truncated': False,
         }
 
-        # 查找测试文件
-        test_files = list(project_path.glob("tests/test_*.py"))
+        # 查找测试文件(封顶:文件数/单文件大小,超限标degraded不无界跑)
+        _MAX_TEST_FILES = self._MAX_TEST_FILES
+        _MAX_TEST_OUTPUT_CHARS = self._MAX_TEST_OUTPUT_CHARS
+        test_files = []
+        _tests_dir = project_path / "tests"
+        if _tests_dir.is_dir():
+            for _entry in sorted(_tests_dir.iterdir(), key=lambda p: p.name):
+                if _entry.name.startswith('test_') and _entry.suffix == '.py':
+                    if len(test_files) >= _MAX_TEST_FILES:
+                        result['degraded'] = True
+                        result['truncated'] = True
+                        result['errors'].append(
+                            f'测试文件数超过上限{_MAX_TEST_FILES},未全跑')
+                        result['passed'] = False
+                        break
+                    try:
+                        _st = _entry.lstat()
+                    except OSError:
+                        continue
+                    if _stat.S_ISLNK(_st.st_mode) or not _stat.S_ISREG(_st.st_mode) \
+                            or _st.st_size > _MAX_PLUGIN_PY_BYTES:
+                        result['degraded'] = True
+                        result['errors'].append(
+                            f'测试文件symlink/非常规/超限拒绝: {_entry.name}')
+                        result['passed'] = False
+                        continue
+                    test_files.append(_entry)
 
         if not test_files:
-            result['passed']=False;result['errors'].append('没有找到测试文件')
+            result['passed'] = False
+            if not result['errors']:
+                result['errors'].append('没有找到测试文件')
             result['warnings'] = ["没有找到测试文件"]
             return result
 
@@ -801,11 +836,17 @@ class PluginSDK:
                 process = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                                          cwd=str(project_path))
 
+                _out = process.stdout or ''
+                _err = process.stderr or ''
+                if len(_out) > _MAX_TEST_OUTPUT_CHARS or len(_err) > _MAX_TEST_OUTPUT_CHARS:
+                    result['truncated'] = True
                 test_result = {
                     'file': test_file.name,
                     'passed': process.returncode == 0,
-                    'output': process.stdout,
-                    'errors': process.stderr
+                    'output': _out[:_MAX_TEST_OUTPUT_CHARS],
+                    'errors': _err[:_MAX_TEST_OUTPUT_CHARS],
+                    'output_truncated': len(_out) > _MAX_TEST_OUTPUT_CHARS
+                    or len(_err) > _MAX_TEST_OUTPUT_CHARS,
                 }
 
                 result['tests'].append(test_result)
@@ -820,14 +861,29 @@ class PluginSDK:
 
         return result
 
+    _MAX_LIST_PROJECTS = 500
+    _MAX_TEST_FILES = 50
+    _MAX_TEST_OUTPUT_CHARS = 20000
+
     def list_projects(self) -> List[Dict[str, Any]]:
-        """列出所有项目:非dict/坏JSON逐项隔离跳过并计数,不整表崩。"""
+        """列出项目(封顶):坏JSON/重复身份逐项隔离计bad置degraded;
+        缺失字段记None不编造name/version默认值。"""
         projects = []
         skipped = 0
+        bad = 0
+        _seen_names = set()
+        self.last_list_projects_degraded = False
         try:
-            _dirs = list(self.projects_dir.iterdir())
+            _dirs = []
+            for _entry in self.projects_dir.iterdir():
+                if len(_dirs) >= self._MAX_LIST_PROJECTS:
+                    bad += 1
+                    self.last_list_projects_degraded = True
+                    break
+                _dirs.append(_entry)
         except Exception:
             self.last_list_projects_skipped = 0
+            self.last_list_projects_bad = 0
             return []
         for project_dir in _dirs:
             try:
@@ -836,24 +892,52 @@ class PluginSDK:
                 plugin_json_path = project_dir / "plugin.json"
                 if not plugin_json_path.exists():
                     continue
-                plugin_config = json.loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
+                plugin_config = _strict_json_loads(_read_text_bounded(plugin_json_path, _MAX_PLUGIN_JSON_BYTES))
                 if not isinstance(plugin_config, dict):
                     skipped += 1
+                    bad += 1
                     continue
+                _name = plugin_config.get('name')
+                if isinstance(_name, str) and _name.strip():
+                    if _name.strip() in _seen_names:
+                        skipped += 1
+                        bad += 1
+                        self.last_list_projects_degraded = True
+                        continue
+                    _seen_names.add(_name.strip())
+                _missing = [k for k in ('name', 'version', 'description',
+                                        'author', 'plugin_type')
+                            if not isinstance(plugin_config.get(k), str)
+                            or not plugin_config.get(k).strip()]
+                if _missing:
+                    bad += 1
+                    self.last_list_projects_degraded = True
                 projects.append({
-                    'name': plugin_config.get('name', project_dir.name),
-                    'version': plugin_config.get('version', '1.0.0'),
-                    'description': plugin_config.get('description', ''),
-                    'author': plugin_config.get('author', ''),
-                    'plugin_type': plugin_config.get('plugin_type', ''),
+                    'name': _name if isinstance(_name, str) and _name.strip() else None,
+                    'version': plugin_config.get('version')
+                    if isinstance(plugin_config.get('version'), str)
+                    and plugin_config.get('version').strip() else None,
+                    'description': plugin_config.get('description')
+                    if isinstance(plugin_config.get('description'), str) else None,
+                    'author': plugin_config.get('author')
+                    if isinstance(plugin_config.get('author'), str) else None,
+                    'plugin_type': plugin_config.get('plugin_type')
+                    if isinstance(plugin_config.get('plugin_type'), str) else None,
+                    'missing_fields': _missing,
+                    'degraded': bool(_missing),
                     'path': str(project_dir),
                     'last_modified': datetime.fromtimestamp(
                         plugin_json_path.stat().st_mtime).isoformat()
                 })
             except Exception:
                 skipped += 1
+                bad += 1
+                self.last_list_projects_degraded = True
                 continue
         self.last_list_projects_skipped = skipped
+        self.last_list_projects_bad = bad
+        if bad:
+            self.last_list_projects_degraded = True
         return sorted(projects, key=lambda x: str(x['last_modified']), reverse=True)
 
     def _generate_class_name(self, name: str, plugin_type: PluginType) -> str:

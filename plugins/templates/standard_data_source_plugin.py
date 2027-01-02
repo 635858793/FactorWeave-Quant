@@ -592,16 +592,12 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             _o, _h, _l, _c = (_num[k] for k in ('open', 'high', 'low', 'close'))
             if ((_h < _l) | (_h < _o) | (_h < _c) | (_l > _o) | (_l > _c)).any():
                 return True
-        # 日期列可解析且不未来(>1天)
+        # 日期列可解析且不未来(now+5分钟/纯日期>今天)
         for _k in ('date', 'datetime', 'timestamp', 'trade_date'):
             if _k in _cols:
                 _ts = pd.to_datetime(df[_cols[_k]], errors='coerce')
-                if getattr(_ts.dtype, 'tz', None) is not None:
-                    _ts = _ts.dt.tz_convert('UTC').dt.tz_localize(None)
-                    _now = pd.Timestamp.now(tz='UTC').tz_localize(None)
-                else:
-                    _now = pd.Timestamp.now()
-                if _ts.isna().any() or (_ts > _now + pd.Timedelta(days=1)).any():
+                from core.future_gate import axis_has_future as _ahf221
+                if _ts.isna().any() or _ahf221(_ts, date_only=_k in ('date','trade_date')):
                     return True
         return False
 
@@ -666,8 +662,10 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 if _k not in row:
                     continue
                 _v = row.get(_k)
+                # 带时刻按 now+5分钟、纯日期按>今天判未来,不截断时刻放行
+                _date_only = str(_k).lower() in ('date','trade_date','report_date')
                 if isinstance(_v, datetime):
-                    _d = _v.date()
+                    _d = _v
                 elif isinstance(_v, _date):
                     _d = _v
                 elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
@@ -677,25 +675,27 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                         return False
                     try:
                         _d = datetime.fromtimestamp(
-                            _f / 1000 if _f > 1e11 else _f).date()
+                            _f / 1000 if _f > 1e11 else _f)
                     except (OverflowError, OSError, ValueError):
                         return False
                 elif isinstance(_v, str) and _v.strip():
                     _s = _v.strip()
                     _d = None
-                    for _fmt in ('%Y-%m-%d', '%Y/%m/%d', '%Y%m%d',
-                                 '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
+                    for _fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S',
+                                 '%Y-%m-%d', '%Y/%m/%d', '%Y%m%d'):
                         try:
-                            _d = datetime.strptime(_s[:19], _fmt).date()
+                            _d = datetime.strptime(_s[:19], _fmt)
                             break
                         except ValueError:
                             continue
                     if _d is None:
                         return False
+                    if len(_s) <= 10:
+                        _d = _d.date()  # 纯日期字符串按日期口径
                 else:
                     return False
-                # 未来日期(>1天)为坏数据;历史K线旧日期合法不扣分
-                return _d <= datetime.now().date() + timedelta(days=1)
+                from core.future_gate import moment_is_future as _mif221
+                return not _mif221(_d, date_only=_date_only)
             return False
 
         def _row_score(row):

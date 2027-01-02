@@ -149,12 +149,12 @@ class AKSharePlugin(IDataSourcePlugin):
         }
 
     def get_priority(self) -> int:
-        """获取插件优先级"""
-        return 20  # 中等优先级
+        """获取插件优先级(配置 priority 真应用)"""
+        return getattr(self, '_priority_override', 20)
 
     def get_weight(self) -> float:
-        """获取插件权重"""
-        return 0.8  # 较高权重，数据质量好
+        """获取插件权重(配置 weight 真应用)"""
+        return getattr(self, '_weight_override', 0.8)
 
     def get_plugin_info(self) -> PluginInfo:
         """获取插件信息"""
@@ -187,8 +187,18 @@ class AKSharePlugin(IDataSourcePlugin):
         'enabled', 'cache_duration', 'timeout', 'max_retries',
         'priority', 'weight'})
 
+    # 键 -> (下限, 上限, 下限开区间, 须整数)
+    _CONFIG_RANGES = {
+        'cache_duration': (0, 86400, False, False),
+        'timeout': (0, 300, True, False),
+        'max_retries': (1, 10, False, True),
+        'priority': (0, 1000, False, True),
+        'weight': (0, 10, False, False),
+    }
+
     def initialize(self, config: Dict[str, Any] = None) -> bool:
-        """同步初始化:未知键拒绝,enabled strict_bool,无参不复活显式禁用。"""
+        """同步初始化:白名单+逐项校验整批通过才原子应用;
+        enabled strict_bool,无参不复活显式禁用,失败不半应用。"""
         try:
             if config is None:
                 config = {}
@@ -202,6 +212,22 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.plugin_state = PluginLifecycle.FAILED
                 self.logger.error(f"AkShare插件初始化失败: 未知配置键 {_unknown}")
                 return False
+            # 整批逐项校验(改任何状态前完成)
+            import math as _m
+            _vals = {}
+            for _k, (_lo, _hi, _open, _int_only) in self._CONFIG_RANGES.items():
+                if _k not in config:
+                    continue
+                _v = config[_k]
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) \
+                        or (_int_only and not isinstance(_v, int)) \
+                        or (float(_v) <= _lo if _open else float(_v) < _lo) \
+                        or float(_v) > _hi:
+                    self.last_error = f"config_{_k}_invalid"
+                    self.plugin_state = PluginLifecycle.FAILED
+                    return False
+                _vals[_k] = _v
             from core.bool_parsing import strict_bool, is_valid_bool_value
             if 'enabled' in config:
                 if not is_valid_bool_value(config['enabled']):
@@ -223,27 +249,32 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.initialized = False
                 self.last_error = "config_disabled"
                 self.plugin_state = PluginLifecycle.DEACTIVATED
-                self.config = {**getattr(self, 'config', {}), **config, 'enabled': False}
+                self.config = {**getattr(self, 'config', {}), 'enabled': False}
                 self.logger.warning("AkShare插件配置enabled=false,不初始化")
                 return False
-            self.plugin_state = PluginLifecycle.INITIALIZING
             if not AKSHARE_AVAILABLE:
                 self.last_error = "akshare库未安装"
                 self.plugin_state = PluginLifecycle.FAILED
                 self.logger.error("AkShare插件初始化失败: akshare库未安装")
                 return False
-            if 'cache_duration' in config:
-                _v = config['cache_duration']
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
-                        or not (0 <= float(_v) <= 86400):
-                    self.last_error = "config_cache_duration_invalid"
-                    self.plugin_state = PluginLifecycle.FAILED
-                    return False
-                self.cache_duration = float(_v)
-            self.config.update(config)
+            # 原子应用:校验全过后才改状态/属性/config
+            self.plugin_state = PluginLifecycle.INITIALIZING
+            if 'cache_duration' in _vals:
+                self.cache_duration = float(_vals['cache_duration'])
+            if 'timeout' in _vals:
+                self._config_timeout = float(_vals['timeout'])
+            if 'max_retries' in _vals:
+                self._config_max_retries = int(_vals['max_retries'])
+            if 'priority' in _vals:
+                self._priority_override = int(_vals['priority'])
+            if 'weight' in _vals:
+                self._weight_override = float(_vals['weight'])
+            self.config = {**getattr(self, 'config', {}), **_vals,
+                           'enabled': True}
             self._enabled = True
             self.enabled = True
             self.initialized = True
+            self.last_error = None
             self.plugin_state = PluginLifecycle.INITIALIZED
             self.logger.info("AkShare插件同步初始化完成（<10ms）")
             return True
@@ -263,7 +294,21 @@ class AKSharePlugin(IDataSourcePlugin):
 
             # 简单测试：获取一条数据
             self.logger.info("AkShare插件测试连接...")
-            test_df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)()
+            # 配置 timeout 真应用为探活期限(SDK 无 timeout 参数)
+            import concurrent.futures as _cf
+            _probe = (getattr(ak, "stock_fund_flow_sector_rank_em", None)
+                      or ak.stock_sector_fund_flow_rank)
+            _ex = _cf.ThreadPoolExecutor(max_workers=1)
+            try:
+                test_df = _ex.submit(_probe).result(
+                    timeout=getattr(self, '_config_timeout', 30.0))
+            except _cf.TimeoutError:
+                self.last_error = "akshare_probe_timeout"
+                self.plugin_state = PluginLifecycle.FAILED
+                self.logger.error("AkShare插件探活超时")
+                return False
+            finally:
+                _ex.shutdown(wait=False)
 
             if test_df is not None and not test_df.empty:
                 self.logger.info("AkShare插件连接测试成功")
@@ -684,7 +729,7 @@ class AKSharePlugin(IDataSourcePlugin):
 
             # 使用重试装饰器包装API调用
             @retry_on_connection_error(
-                max_retries=3,
+                max_retries=getattr(self, '_config_max_retries', 3),
                 initial_delay=2.0,
                 backoff_factor=1.5,
                 default_return=pd.DataFrame(),

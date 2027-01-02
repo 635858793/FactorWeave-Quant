@@ -146,7 +146,8 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
                 raise ValueError(f"context.symbol无效拒绝错票标注: {context.symbol!r}")
             if _idx is None or len(_idx) == 0 or _idx.has_duplicates or not _idx.is_monotonic_increasing:
                 raise ValueError("TA-Lib K线索引空/重复/非单调拒绝计算")
-            if isinstance(_idx, _pd.DatetimeIndex) and _idx.max() > _pd.Timestamp.now(tz=_idx.tz) + _pd.Timedelta(hours=1):
+            from core.future_gate import axis_has_future as _ahf221
+            if isinstance(_idx, _pd.DatetimeIndex) and _ahf221(_idx):
                 raise ValueError("TA-Lib K线含未来时间戳拒绝计算")
             for _n, _s in (('open', kline_data.open), ('high', kline_data.high),
                            ('low', kline_data.low), ('close', kline_data.close),

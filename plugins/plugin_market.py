@@ -170,8 +170,15 @@ def _response_json_capped(response, cap=5*1024*1024):
     _content=getattr(response,'content',None)
     if isinstance(_content,(bytes,bytearray)):
         if len(_content)>cap: raise Exception('插件市场响应过大')
-        return json.loads(bytes(_content).decode('utf-8'))
-    return response.json()
+        from core.strict_json import strict_json_loads as _sj214
+        return _sj214(bytes(_content).decode('utf-8'))
+    _text=getattr(response,'text',None)
+    if isinstance(_text,str) and _text:
+        from core.strict_json import strict_json_loads as _sj214
+        return _sj214(_text)
+    _parsed=response.json()
+    from core.strict_json import reject_nonfinite_values as _rnf214
+    return _rnf214(_parsed)
 
 def _sha256_file(path):
     h=hashlib.sha256()
@@ -259,8 +266,8 @@ class PluginMarketAPI:
             json_body, 15, 'strict', 5*1024*1024)
         if _status >= 400:
             raise Exception(f'插件市场HTTP {_status}')
-        import json as _json
-        return _json.loads(_body.decode('utf-8'))
+        from core.strict_json import strict_json_loads as _sj214
+        return _sj214(_body.decode('utf-8'))
 
     def search_plugins(self,
                        query: str = "",
@@ -650,8 +657,8 @@ class PluginInstaller:
                 raise Exception('暂存验证失败: 缺 plugin.json')
             if not any(f.endswith('.py') for _,_,fs in os.walk(staging) for f in fs):
                 raise Exception('暂存验证失败: 缺 .py')
-            with open(os.path.join(staging,'plugin.json'), encoding='utf-8') as _fh:
-                _staged = json.load(_fh)
+            from core.strict_json import strict_json_load_file as _sjf221
+            _staged = _sjf221(os.path.join(staging, 'plugin.json'), 1024 * 1024)
             if not isinstance(_staged, dict) or str(_staged.get('name')) != str(metadata.name) \
                     or str(_staged.get('version')) != str(metadata.version):
                 raise Exception('暂存验证失败: 解压后plugin.json身份与包内元数据不一致')
@@ -767,7 +774,8 @@ class PluginInstaller:
             with zip_ref.open('plugin.json') as f:
                 _raw=f.read(1024*1024+1)
                 if len(_raw)>1024*1024: raise Exception('plugin.json 过大,拒绝解析')
-                data = json.loads(_raw.decode('utf-8'))
+                from core.strict_json import strict_json_loads as _sj214
+                data = _sj214(_raw.decode('utf-8'))
                 if not isinstance(data,dict): raise Exception('plugin.json 非对象')
                 return _metadata_from_dict(data)
 
@@ -792,10 +800,40 @@ class PluginMarket:
         from collections import OrderedDict as _OD
         import threading as _th
         self.cache = _OD(); self._cache_lock=_th.RLock()
+        # degraded 披露镜像(iter221B):缓存命中回放,不丢失
+        self.last_search_degraded = False
+        self.last_search_dropped = 0
+        self.last_featured_degraded = False
+        self.last_featured_dropped = 0
+        self.last_cache_hit_degraded = False
 
         # 创建必要目录
         os.makedirs(plugins_dir, exist_ok=True)
         os.makedirs(cache_dir, exist_ok=True)
+
+    def _disclosure_snapshot(self, prefix):
+        """从 API 层快照 degraded/计数披露,随缓存一并存取。"""
+        _api = self.api
+        return {
+            'degraded': bool(getattr(_api, f'last_{prefix}_degraded', False)),
+            'dropped': int(getattr(_api, f'last_{prefix}_dropped', 0) or 0),
+            'mismatch': int(getattr(_api, f'last_{prefix}_mismatch', 0) or 0),
+            'duplicates': int(getattr(_api, f'last_{prefix}_duplicates', 0) or 0),
+            'excess': int(getattr(_api, f'last_{prefix}_excess', 0) or 0),
+        }
+
+    def _disclosure_restore(self, prefix, snap):
+        """回放披露到市场层与 API 层(缓存命中不洗成干净)。"""
+        snap = snap or {}
+        _degraded = bool(snap.get('degraded'))
+        setattr(self, f'last_{prefix}_degraded', _degraded)
+        setattr(self, f'last_{prefix}_dropped', int(snap.get('dropped', 0) or 0))
+        self.last_cache_hit_degraded = _degraded
+        for _k in ('degraded', 'dropped', 'mismatch', 'duplicates', 'excess'):
+            if _k in snap:
+                setattr(self.api, f'last_{prefix}_{_k}', snap[_k])
+        if _degraded:
+            logger.warning(f"插件市场{prefix}缓存命中degraded回放: {snap}")
 
     def search_plugins(self, **kwargs) -> Tuple[List[PluginInfo], int]:
         """
@@ -814,17 +852,24 @@ class PluginMarket:
             if cache_data is not None: self.cache.move_to_end(cache_key)
         if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
+                self._disclosure_restore(
+                    'search', cache_data.get('disclosure'))
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
         plugins, total = self.api.search_plugins(**kwargs)
+        _snap = self._disclosure_snapshot('search')
+        self._disclosure_restore('search', _snap)
+        self.last_cache_hit_degraded = False
 
         # 空结果不入正缓存,防上游瞬时空响应毒化5分钟
         if not plugins:
             return plugins, total
         import copy as _c
         with self._cache_lock:
-            self.cache[cache_key] = {'data': _c.deepcopy((plugins, total)),'timestamp': datetime.now()}
+            self.cache[cache_key] = {'data': _c.deepcopy((plugins, total)),
+                                     'timestamp': datetime.now(),
+                                     'disclosure': _snap}
             while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins, total
@@ -846,6 +891,8 @@ class PluginMarket:
             if cache_data is not None: self.cache.move_to_end(cache_key)
         if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
+                self.last_cache_hit_degraded = bool(
+                    (cache_data.get('disclosure') or {}).get('degraded'))
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
@@ -855,7 +902,10 @@ class PluginMarket:
             return None
         import copy as _c
         with self._cache_lock:
-            self.cache[cache_key] = {'data': _c.deepcopy(plugin_info),'timestamp': datetime.now()}
+            self.cache[cache_key] = {'data': _c.deepcopy(plugin_info),
+                                     'timestamp': datetime.now(),
+                                     'disclosure': {'degraded': False,
+                                                    'dropped': 0}}
             while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugin_info
@@ -874,16 +924,23 @@ class PluginMarket:
             if cache_data is not None: self.cache.move_to_end(cache_key)
         if cache_data is not None:
             if self._is_cache_valid(cache_data['timestamp']):
+                self._disclosure_restore(
+                    'featured', cache_data.get('disclosure'))
                 import copy as _c; return _c.deepcopy(cache_data['data'])
 
         # 从API获取数据
         plugins = self.api.get_featured_plugins()
+        _snap = self._disclosure_snapshot('featured')
+        self._disclosure_restore('featured', _snap)
+        self.last_cache_hit_degraded = False
         if not plugins:
             return plugins
-        # 缓存结果
+        # 缓存结果(连同degraded/计数)
         import copy as _c
         with self._cache_lock:
-            self.cache[cache_key] = {'data': _c.deepcopy(plugins),'timestamp': datetime.now()}
+            self.cache[cache_key] = {'data': _c.deepcopy(plugins),
+                                     'timestamp': datetime.now(),
+                                     'disclosure': _snap}
             while len(self.cache) > 256: self.cache.popitem(last=False)
 
         return plugins
@@ -943,8 +1000,8 @@ class PluginMarket:
                     if not os.path.exists(plugin_json):
                         continue
                     try:
-                        if os.path.getsize(plugin_json)>1024*1024: raise ValueError('plugin.json过大')
-                        with open(plugin_json) as _fh: _meta=json.load(_fh)
+                        from core.strict_json import strict_json_load_file as _sjf221
+                        _meta = _sjf221(plugin_json, 1024 * 1024)
                         _md=_metadata_from_dict(_meta)
                         if _md.name!=item:
                             raise ValueError(f'metadata身份不符:{_md.name}!={item}')

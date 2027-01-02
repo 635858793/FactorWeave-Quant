@@ -79,7 +79,8 @@ def test_modify_deducts_filled_during_cancel():
     svc.repository = MagicMock()
     svc.repository.get_order.side_effect = [order, fresh]
     svc.cancel_order = lambda oid: ExecutionResult(
-        order_id=oid, status=ExecutionStatus.SUCCESS, message='ok', details={})
+        order_id=oid, status=ExecutionStatus.SUCCESS, message='ok',
+        details={'operation': 'cancel', 'cancel_confirmed': True})  # iter214
     captured = {}
 
     def fake_create(req):
@@ -87,7 +88,8 @@ def test_modify_deducts_filled_during_cancel():
         return SimpleNamespace(order_id='o2')
     svc.create_order = fake_create
     svc.submit_order = lambda oid: ExecutionResult(
-        order_id=oid, status=ExecutionStatus.SUCCESS, message='ok')
+        order_id=oid, status=ExecutionStatus.SUCCESS, message='ok',
+        exchange_order_id='EX2', details={'operation': 'submit'})  # iter214
     r = svc.modify_order_detailed('o1', new_quantity=1000)
     assert r['success'] is True
     assert captured['qty'] == 600  # 扣撤单期间成交400,不全量重报
@@ -115,9 +117,17 @@ def test_update_account_preserves_frozen():
     stale.frozen_balance = 0.0
     stale.metadata = {}
     stale.user_id = 'system'
-    assert mgr.update_account(stale) is True
-    assert saved['acc'].frozen_balance == 500.0
-    assert saved['acc'].available_balance == 500.0
+    # iter210:余额与现值不同显式拒绝(不再静默忽略返True假成功),不落库
+    assert mgr.update_account(stale) is False
+    assert 'acc' not in saved
+    assert mgr._accounts['a'].frozen_balance == 500.0
+    assert mgr._accounts['a'].available_balance == 500.0
+    # 同余额只改配置字段放行,metadata/user_id仍保留现值
+    ok = copy.deepcopy(cur)
+    ok.account_name = 'new'
+    ok.metadata = {}
+    ok.user_id = 'system'
+    assert mgr.update_account(ok) is True
     assert saved['acc'].metadata == {'is_simulated': True}
     assert saved['acc'].user_id == 'owner'
     assert saved['acc'].account_name == 'new'

@@ -8,7 +8,8 @@
 - SentimentData: 单个情绪数据点的数据结构
 - SentimentResponse: 情绪数据查询响应的数据结构
 - ISentimentDataSource: 情绪数据源插件的抽象接口
-- BaseSentimentPlugin: 提供通用功能的基础插件类
+- InterfaceBaseSentimentPlugin: 接口层基础类(旧名 BaseSentimentPlugin 为兼容别名;
+  插件实现请用 plugins.sentiment_data_sources.base_sentiment_plugin.BaseSentimentPlugin,两者签名/语义不同勿串用)
 """
 
 from abc import ABC, abstractmethod
@@ -46,7 +47,7 @@ class SentimentData:
     indicator_name: str  # 指标名称
     value: float  # 数值
     status: str  # 状态描述
-    change: float  # 变化量
+    change: Optional[float]  # 变化量;None=未评估(无前期数据),禁填0冒充无变化
     signal: str  # 交易信号
     suggestion: str  # 投资建议
     timestamp: datetime  # 时间戳
@@ -59,10 +60,14 @@ class SentimentData:
 
     def __post_init__(self):
         import math as _m
-        for _f in ('value','change','score'):
+        for _f in ('value','score'):
             _v=getattr(self,_f)
             if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(float(_v)):
                 raise ValueError(f'SentimentData.{_f}须有限非bool数值')
+        if self.change is not None and (isinstance(self.change,bool)
+                or not isinstance(self.change,(int,float))
+                or not _m.isfinite(float(self.change))):
+            raise ValueError('SentimentData.change须有限非bool数值或None(未评估)')
         if self.confidence is not None:
             if isinstance(self.confidence,bool) or not isinstance(self.confidence,(int,float)) or not _m.isfinite(float(self.confidence)):
                 raise ValueError('confidence须有限非bool数值')
@@ -129,10 +134,14 @@ class SentimentResponse:
         for _d in self.data:
             if not isinstance(_d, SentimentData):
                 raise ValueError('data项须SentimentData')
-            for _f in ('value', 'change', 'score'):
+            for _f in ('value', 'score'):
                 _v = getattr(_d, _f)
                 if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(float(_v)):
                     raise ValueError(f'data.{_f}须有限非bool数值')
+            if _d.change is not None and (isinstance(_d.change, bool)
+                    or not isinstance(_d.change, (int, float))
+                    or not math.isfinite(float(_d.change))):
+                raise ValueError('data.change须有限非bool数值或None(未评估)')
             if not (0.0 <= float(_d.score) <= 1.0):
                 raise ValueError('data.score须0..1')
             if not isinstance(_d.timestamp, datetime):
@@ -355,8 +364,24 @@ class ISentimentDataSource(ABC):
         else:
             return "#00AA44"  # 深绿色：极度悲观（可能是机会）
 
-class BaseSentimentPlugin(ISentimentDataSource):
-    """情绪数据源插件基础类"""
+class InterfaceBaseSentimentPlugin(ISentimentDataSource):
+    """接口层情绪插件基础类(缓存/启停语义)。
+
+    与 plugins.sentiment_data_sources.base_sentiment_plugin.BaseSentimentPlugin
+    同名不同义:后者是带配置/校验的插件实现基类,新插件应继承后者。
+    本类旧名 BaseSentimentPlugin 保留为兼容别名,子类化时发 DeprecationWarning。
+    """
+
+    _sentiment_base_variant = 'interface_legacy'
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        import warnings
+        warnings.warn(
+            'InterfaceBaseSentimentPlugin(旧名 BaseSentimentPlugin)为接口层基类;'
+            '插件实现请改用 plugins.sentiment_data_sources.base_sentiment_plugin'
+            '.BaseSentimentPlugin,两者勿串用',
+            DeprecationWarning, stacklevel=2)
 
     def __init__(self):
         super().__init__()
@@ -415,11 +440,16 @@ class BaseSentimentPlugin(ISentimentDataSource):
             return 'empty'
         _now = datetime.now()
         for _d in _data:
-            for _f in ('value', 'change', 'score'):
+            for _f in ('value', 'score'):
                 _v = getattr(_d, _f, None)
                 if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
                         or not _math.isfinite(float(_v)):
                     return f'data_{_f}_invalid'
+            _ch = getattr(_d, 'change', None)
+            if _ch is not None and (isinstance(_ch, bool)
+                    or not isinstance(_ch, (int, float))
+                    or not _math.isfinite(float(_ch))):
+                return 'data_change_invalid'
             if not (0.0 <= float(_d.score) <= 1.0):
                 return 'data_score_range'
             _ts = getattr(_d, 'timestamp', None)
@@ -547,3 +577,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
         # 字符串 "false" 是合法禁用配置;无法解析的值拒绝
         return isinstance(config['enabled'], bool) or str(config['enabled']).strip().lower() in (
             'true','false','1','0','yes','no','on','off')
+
+
+# 兼容别名:旧导入路径不破,但与实现层同名基类不是同一个类
+BaseSentimentPlugin = InterfaceBaseSentimentPlugin

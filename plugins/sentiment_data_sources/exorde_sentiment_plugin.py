@@ -16,7 +16,7 @@ import json  # Added for json.JSONDecodeError
 
 from core.plugin_types import PluginType, PluginCategory
 from plugins.sentiment_data_sources.base_sentiment_plugin import BaseSentimentPlugin
-from plugins.sentiment_data_sources.config_base import ConfigurablePlugin, PluginConfigField, create_config_file_path, validate_api_key, validate_number_range
+from plugins.sentiment_data_sources.config_base import ConfigurablePlugin, PluginConfigField, create_config_file_path, validate_api_key, validate_number_range, validate_str_list
 from plugins.sentiment_data_source_interface import SentimentData, SentimentResponse
 from plugins.http_response_cap import response_json_capped
 
@@ -222,14 +222,31 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             if not is_valid:
                 return False, f"数据权重: {msg}"
 
-            # 验证主要情绪列表
-            primary_emotions = config.get("primary_emotions", [])
-            if not primary_emotions:
-                return False, "至少需要选择一种主要情绪"
-
-            for emotion in primary_emotions:
-                if emotion not in self.emotions:
-                    return False, f"无效的情绪类型: {emotion}"
+            # 列表字段严格 list[str]:字符串 topics 会被 join 拆字,必须拒绝
+            _ok, _msg = validate_str_list(
+                config.get("primary_emotions", []), options=self.emotions)
+            if not _ok:
+                return False, f"主要情绪: {_msg}"
+            _ok, _msg = validate_str_list(
+                config.get("topics", ["stock market"]),
+                options=["stock market", "trading", "investment", "crypto",
+                         "finance", "economy", "nasdaq", "sp500", "bitcoin"])
+            if not _ok:
+                return False, f"监控主题: {_msg}"
+            _ok, _msg = validate_str_list(
+                config.get("languages", ["en", "zh"]),
+                options=["en", "zh", "es", "fr", "de", "ja", "ko", "ru"])
+            if not _ok:
+                return False, f"分析语言: {_msg}"
+            for _k, _lo, _hi in (("request_timeout", 5, 60),
+                                 ("retry_times", 0, 10)):
+                if _k in config:
+                    _ok, _msg = validate_number_range(config[_k], _lo, _hi)
+                    if not _ok:
+                        return False, f"{_k}: {_msg}"
+            if "time_range" in config and config["time_range"] not in (
+                    "15m", "1h", "4h", "24h", "7d"):
+                return False, "time_range无效"
 
             return True, "配置验证通过"
 
@@ -304,8 +321,20 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         sentiment_data = []
         timeout = self.get_config("request_timeout", 15)
         topics = self.get_config("topics", ["stock market"])
+        _ok, _msg = validate_str_list(topics)
+        if not _ok:
+            self._safe_log("error", f"topics配置非法拒绝请求: {_msg}")
+            return []
         time_range = self.get_config("time_range", "1h")
         retry_times = self.get_config("retry_times", 3)
+        if isinstance(retry_times, bool) or not isinstance(retry_times, int) \
+                or not (0 <= retry_times <= 5):
+            self._safe_log("error", f"retry_times配置非法拒绝请求: {retry_times!r}")
+            return []
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(float(timeout)) or not (1 <= float(timeout) <= 120):
+            self._safe_log("error", f"request_timeout配置非法拒绝请求: {timeout!r}")
+            return []
 
         for attempt in range(retry_times + 1):
             try:
@@ -323,7 +352,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'Authorization': f'Bearer {api_key}'
                 }
 
-                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True)
+                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True, allow_redirects=False)
 
                 if response.status_code != 200:
 
@@ -331,20 +360,35 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
                 if response.status_code == 200:
                     data = response_json_capped(response)  # 流式封顶10MiB
-                    if data and 'sentiment_data' in data:
-                        for item in data['sentiment_data']:
+                    _rows = data.get('sentiment_data') if isinstance(data, dict) else None
+                    if isinstance(_rows, list) and _rows:
+                        _MAX_ROWS = 100  # 列表上限,防无界构造
+                        if len(_rows) > _MAX_ROWS:
+                            self._safe_log("warning",
+                                f"Exorde sentiment_data {len(_rows)}行超上限{_MAX_ROWS},截断")
+                            _rows = _rows[:_MAX_ROWS]
+                        _bad_rows = 0
+                        for item in _rows:
                             _keys=('joy','anger','fear','sadness','surprise','disgust','trust','anticipation')
                             if not isinstance(item,dict) or any(k not in item for k in _keys):
+                                _bad_rows += 1
                                 continue
                             emotion_scores = {k: item.get(k) for k in _keys}
-
-                            sentiment_items = self._create_sentiment_data_from_emotions(emotion_scores, "Exorde-Real")
+                            sentiment_items = self._create_sentiment_data_from_emotions(
+                                emotion_scores, "Exorde-Real",
+                                source_timestamp=self._parse_source_timestamp(item))
                             sentiment_data.extend(sentiment_items)
-
+                        if _bad_rows:
+                            self._safe_log("warning",
+                                f"Exorde契约错误: {_bad_rows}行缺情绪键/非dict已隔离")
                         self._safe_log("info", f"成功获取Exorde真实数据，包含{len(sentiment_data)}个指标")
                         break
+                    elif isinstance(_rows, list):
+                        self._safe_log("warning", "Exorde API返回空sentiment_data，当前无可用数据")
                     else:
-                        self._safe_log("warning", "Exorde API返回空数据或格式错误，当前无可用数据")
+                        # 契约错误与空数据区分日志
+                        self._safe_log("error",
+                            "Exorde契约错误: 响应非dict或sentiment_data缺失/非list")
                         if attempt == retry_times:
                             logger.warning("Exorde情绪数据: API返回空数据，不生成模拟数据")
 
@@ -409,7 +453,29 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         logger.warning("Exorde情绪插件: 当前无真实API配置，无法生成情绪光谱数据")
         return {}
 
-    def _create_sentiment_data_from_emotions(self, emotion_scores: Dict[str, float], source: str) -> List[SentimentData]:
+    @staticmethod
+    def _parse_source_timestamp(item):
+        """源时间解析:ISO字符串或epoch秒/毫秒;无/非法返None(未知,不冒新鲜)。"""
+        for _k in ('timestamp', 'time', 'created_at', 'updated_at', 'ts'):
+            _v = item.get(_k) if isinstance(item, dict) else None
+            if _v is None or isinstance(_v, bool):
+                continue
+            if isinstance(_v, (int, float)) and math.isfinite(float(_v)):
+                _sec = float(_v) / 1000.0 if float(_v) > 1e11 else float(_v)
+                try:
+                    return datetime.fromtimestamp(_sec)
+                except (OverflowError, OSError, ValueError):
+                    return None
+            if isinstance(_v, str) and _v.strip():
+                try:
+                    _dt = datetime.fromisoformat(_v.strip().replace('Z', '+00:00'))
+                except ValueError:
+                    return None
+                return _dt.replace(tzinfo=None) if _dt.tzinfo else _dt
+        return None
+
+    def _create_sentiment_data_from_emotions(self, emotion_scores: Dict[str, float], source: str,
+                                             source_timestamp=None) -> List[SentimentData]:
         if not emotion_scores:
             logger.warning(f"Exorde情绪数据: emotion_scores为空(source={source})，无法创建情绪数据")
             return []
@@ -421,6 +487,12 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return []
         sentiment_data = []
         emotion_threshold = self.get_config("emotion_threshold", 0.3)
+        # 源时间未知时 timestamp 仅为抓取时间,metadata 明示不冒新鲜;
+        # change=None 未评估(无前期数据),接口已允许,禁填0。
+        _ts = source_timestamp if isinstance(source_timestamp, datetime) else datetime.now()
+        _meta = {'change_evaluated': False,
+                 'timestamp_source': 'source' if isinstance(source_timestamp, datetime)
+                 else 'fetch_time_source_time_unknown'}
 
         dominant_emotion = max(emotion_scores, key=emotion_scores.get)
         dominant_score = emotion_scores[dominant_emotion] * 100
@@ -434,8 +506,9 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             change=None,
             signal=signal,
             suggestion=f"市场主导情绪为{dominant_emotion}({dominant_score:.1f}%)，建议{signal}",
-            timestamp=datetime.now(),
+            timestamp=_ts,
             source=source,
+            metadata=dict(_meta),
             score=round(max(0.0,min(1.0,dominant_score/100.0)),4)  # 未校准规则权重
         )
         sentiment_data.append(spectrum_data)
@@ -451,8 +524,9 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 change=None,
                 signal="情绪波动" if len(strong_emotions) >= 4 else "情绪稳定",
                 suggestion=f"市场情绪复杂度: {len(strong_emotions)}种强情绪",
-                timestamp=datetime.now(),
+                timestamp=_ts,
                 source=source,
+                metadata=dict(_meta),
                 score=round(max(0.0,min(1.0,strong_emotion_score/100.0)),4)
             )
             sentiment_data.append(intensity_data)

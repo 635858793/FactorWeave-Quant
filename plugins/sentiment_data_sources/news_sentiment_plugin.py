@@ -237,6 +237,9 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             if not is_valid:
                 return False, f"更新间隔: {msg}"
 
+            if "active_sources" in config:
+                self._validate_active_sources(config["active_sources"])
+
             # 验证权重配置格式
             source_weights = config.get("source_weights", "")
             try:
@@ -249,9 +252,19 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         except Exception as e:
             return False, f"配置验证异常: {str(e)}"
 
+    @staticmethod
+    def _validate_active_sources(active_sources):
+        """须 list[str]:字符串会被逐字拆成假新闻源,一律拒绝。"""
+        if not isinstance(active_sources, list) or not all(
+                isinstance(x, str) and x.strip() for x in active_sources):
+            raise ValueError(
+                f'active_sources须list[str]: {active_sources!r}')
+        return [x.strip() for x in active_sources]
+
     def get_available_indicators(self) -> List[str]:
         """获取可用的情绪指标列表"""
-        active_sources = self.get_config("active_sources", ["财经新闻", "分析师报告", "公司公告"])
+        active_sources = self._validate_active_sources(
+            self.get_config("active_sources", ["财经新闻", "分析师报告", "公司公告"]))
         indicators = [f"{source}情绪" for source in active_sources]
 
         if self.get_config("enable_trend_analysis", True):

@@ -103,42 +103,177 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             'cache_duration': 300,
         }
 
+    # 数值键域:键 -> (下限, 上限, 下限是否开区间, 是否须整数)
+    _NUMERIC_RANGES = {
+        'timeout': (0, 300, True, False),
+        'max_retries': (0, 10, False, True),
+        'max_failover_attempts': (0, 10, False, True),
+        'cache_duration': (0, 86400, False, False),
+        'cache_ttl': (0, 86400, False, False),
+        'pool_connections': (1, 1000, False, True),
+        'pool_maxsize': (1, 1000, False, True),
+        'max_connections': (1, 1000, False, True),
+        'rate_limit_per_minute': (1, 10000000, False, True),
+        'rate_limit_per_second': (1, 1000000, False, True),
+        'retry_backoff_factor': (0, 60, False, False),
+        'heartbeat_interval': (0, 86400, True, False),
+        'reconnect_delay': (0, 86400, False, False),
+        'max_reconnect_delay': (0, 86400, True, False),
+        'failover_cooldown': (0, 86400, False, False),
+        'validation_threshold': (0, 1, False, False),
+    }
+
+    def _validate_config_values(self, values: Dict[str, Any]):
+        """逐项校验传入键(白名单=DEFAULT_CONFIG键+enabled)。
+
+        返回 (error|None, 归一化后的值 dict);任一垃圾整批拒绝,
+        调用方不得半应用。类型以默认值类型为契约:字符串键不收
+        数字 api_key、bool 键走 strict_bool、数值键有限且在域内。
+        """
+        import math as _math
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        if not isinstance(values, dict):
+            return f"config_type_invalid:{type(values).__name__}", None
+        _allowed = set(self.DEFAULT_CONFIG) | {'enabled'}
+        _unknown = sorted(str(k) for k in values if k not in _allowed)
+        if _unknown:
+            return f"config_unknown_keys:{_unknown}", None
+        out = {}
+        for key, val in values.items():
+            if key == 'enabled':
+                if not is_valid_bool_value(val):
+                    return "config_enabled_invalid", None
+                out[key] = strict_bool(val, default=False)
+                continue
+            default = self.DEFAULT_CONFIG.get(key)
+            if isinstance(default, bool):
+                if not is_valid_bool_value(val):
+                    return f"config_{key}_invalid", None
+                out[key] = strict_bool(val, default=False)
+            elif isinstance(default, str):
+                if not isinstance(val, str):
+                    return f"config_{key}_invalid", None
+                if key in ('base_url', 'ws_url') and val.strip() \
+                        and '://' not in val:
+                    return f"config_{key}_invalid", None
+                out[key] = val
+            elif isinstance(default, dict):
+                if not isinstance(val, dict) or not self._valid_config_dict(val):
+                    return f"config_{key}_invalid", None
+                out[key] = val
+            elif isinstance(default, (list, tuple)):
+                if not isinstance(val, (list, tuple)):
+                    return f"config_{key}_invalid", None
+                out[key] = val
+            elif isinstance(default, (int, float)):
+                _lo, _hi, _open, _int_only = self._NUMERIC_RANGES.get(
+                    key, (0 if default >= 0 else None, None, False,
+                          isinstance(default, int)))
+                if isinstance(val, bool) or not isinstance(val, (int, float)) \
+                        or not _math.isfinite(val):
+                    return f"config_{key}_invalid", None
+                if _int_only and not isinstance(val, int):
+                    return f"config_{key}_invalid", None
+                if _lo is not None and (val <= _lo if _open else val < _lo):
+                    return f"config_{key}_invalid", None
+                if _hi is not None and val > _hi:
+                    return f"config_{key}_invalid", None
+                out[key] = val
+            elif default is None:
+                out[key] = val
+            else:
+                if not isinstance(val, type(default)):
+                    return f"config_{key}_invalid", None
+                out[key] = val
+        return None, out
+
+    @classmethod
+    def _valid_config_dict(cls, val, _depth=0) -> bool:
+        if _depth > 3:
+            return False
+        for k, v in val.items():
+            if not isinstance(k, str):
+                return False
+            if isinstance(v, dict):
+                if not cls._valid_config_dict(v, _depth + 1):
+                    return False
+            elif isinstance(v, (list, tuple)):
+                if not all(isinstance(x, str) for x in v):
+                    return False
+            elif not isinstance(v, (str, int, float, bool)) or v is None:
+                return False
+            elif isinstance(v, float):
+                import math as _m
+                if not _m.isfinite(v):
+                    return False
+        return True
+
     def initialize(self, config: Dict[str, Any] = None) -> bool:
         """
         同步初始化插件（快速，不做网络连接）
 
-        Args:
-            config: 配置参数
-
-        Returns:
-            bool: 初始化是否成功
+        白名单(DEFAULT_CONFIG键+enabled)+逐项校验,整批通过才
+        原子赋值;enabled=False 置 DEACTIVATED 返 False,无参/无
+        enabled 键重初始化不复活显式禁用。
         """
+        import copy as _c
+        _old_config = getattr(self, 'config', {})
+        _old_rate_limit = getattr(self, '_rate_limit', None)
         try:
-            self.plugin_state = PluginLifecycle.INITIALIZING
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                raise ValueError(f"config_type_invalid:{type(config).__name__}")
+            _err, _vals = self._validate_config_values(config)
+            if 'enabled' in config:
+                from core.bool_parsing import is_valid_bool_value, strict_bool
+                if not is_valid_bool_value(config['enabled']):
+                    raise ValueError("config_enabled_invalid")
+                if not strict_bool(config['enabled'], default=False):
+                    # 显式禁用 fail-closed:其余键即使垃圾也不应用,
+                    # 但禁用意图生效,不假启用
+                    self._explicitly_disabled = True
+                    self.enabled = False
+                    self.initialized = False
+                    self.plugin_state = PluginLifecycle.DEACTIVATED
+                    self.last_error = _err or "config_disabled"
+                    self.logger.warning(f"{self.name} 配置enabled=false,不初始化")
+                    return False
+            elif getattr(self, '_explicitly_disabled', False):
+                self.initialized = False
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                self.last_error = "config_disabled"
+                self.logger.warning(f"{self.name} 已显式禁用,无参重初始化不复活")
+                return False
+            if _err:
+                raise ValueError(_err)
 
-            # 合并配置
-            import copy as _c
+            self.plugin_state = PluginLifecycle.INITIALIZING
             merged = _c.deepcopy(self.DEFAULT_CONFIG)
-            merged.update(_c.deepcopy(config or {}))
+            merged.update(_c.deepcopy(
+                {k: v for k, v in _vals.items() if k != 'enabled'}))
+            merged['enabled'] = True
             self.config = merged
 
-            # 依赖检查
             from core.bool_parsing import receipt_ok as _rok_i
             if not _rok_i(self._check_dependencies()):
                 raise ImportError("依赖检查失败")
-
-            # 验证配置
             if not _rok_i(self._validate_config()):
                 raise ValueError("配置验证失败")
 
-            # 标记初始化完成
+            self._explicitly_disabled = False
+            self.enabled = True
             self.initialized = True
+            self.last_error = None
             self.plugin_state = PluginLifecycle.INITIALIZED
             self.logger.info(f"{self.name} 初始化成功")
-
             return True
 
         except Exception as e:
+            # 原子回滚:失败不半应用新配置
+            self.config = _old_config
+            if _old_rate_limit is not None:
+                self._rate_limit = _old_rate_limit
             self.initialized = False
             self.last_error = str(e)
             self.plugin_state = PluginLifecycle.FAILED
@@ -166,18 +301,12 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         Returns:
             bool: 配置是否有效
         """
-        # 基础验证:有限数校验,NaN比较恒False不得放行,字符串/bool拒绝
-        import math as _math
-        if 'timeout' in self.config:
-            _t = self.config['timeout']
-            if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _math.isfinite(_t) or not (0 < _t <= 300):
-                self.logger.error("timeout 须(0,300]有限数")
-                return False
-        if 'max_retries' in self.config:
-            _r = self.config['max_retries']
-            if isinstance(_r, bool) or not isinstance(_r, int) or not (0 <= _r <= 10):
-                self.logger.error("max_retries 须0..10整数")
-                return False
+        # 全键逐项校验(未知键/垃圾值/NaN/bool冒充数值一律拒绝)
+        _err, _ = self._validate_config_values(
+            {k: v for k, v in (self.config or {}).items()})
+        if _err:
+            self.logger.error(f"配置校验失败: {_err}")
+            return False
         return True
 
     def _do_connect(self) -> bool:
@@ -428,6 +557,10 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             bool: 连接是否成功
         """
         try:
+            if getattr(self, '_explicitly_disabled', False):
+                self.last_error = "config_disabled"
+                self.plugin_state = PluginLifecycle.DEACTIVATED
+                return False
             if self.plugin_state == PluginLifecycle.CONNECTED:
                 if self.is_connected():
                     return True

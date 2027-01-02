@@ -178,6 +178,7 @@ def _smart_request_with_retry(original_func, *args, _method=None, **kwargs):
         try:
             current_kwargs = dict(kwargs)  # 浅拷贝:流对象原样传递不deepcopy
             current_kwargs['timeout'] = _timeout
+            current_kwargs.setdefault('allow_redirects', False)  # 默认禁跟随3xx,防凭据头跨主机泄露
             base = dict(base_headers)
             if attempt == 0:
                 fill = (get_conservative_headers() if not base

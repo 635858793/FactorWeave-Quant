@@ -19,15 +19,8 @@ project_root = Path(__file__).parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-# 添加core目录到Python路径
-core_dir = project_root / "core"
-if str(core_dir) not in sys.path:
-    sys.path.insert(0, str(core_dir))
-
-# 添加examples目录到Python路径
-examples_dir = project_root / "examples"
-if str(examples_dir) not in sys.path:
-    sys.path.insert(0, str(examples_dir))
+# 不把 core/ examples/ 塞进 sys.path:core/gui 会遮蔽顶层 gui 包,
+# 致后续 gui.* 导入全灭;本模块导入均为全限定名,只需项目根。
 
 # 现在导入其他模块
 from loguru import logger
@@ -64,7 +57,7 @@ def _signal_action(signal):
 
 
 def _time_identity_ok(df, symbol):
-    """时序/身份门: index单调、无NaT、末根不未来(>1天容差);
+    """时序/身份门: index单调、无NaT、末根不未来(统一未来门>now+5min);
     身份列存在须与 symbol 经 symbols_match 互核(裸码/带后缀可等价,
     市场冲突拒绝);时间列存在须与 index 逐行互核,冲突拒绝——
     不得被后续 df['datetime']=df.index 覆盖掩盖。
@@ -83,8 +76,8 @@ def _time_identity_ok(df, symbol):
         idx=_pd.to_datetime(df.index, errors='coerce')
         if len(idx)==0 or idx.isna().any() or not idx.is_monotonic_increasing or idx.duplicated().any():
             return False
-        _now = _pd.Timestamp.now(tz=idx.tz) if getattr(idx, 'tz', None) is not None else _pd.Timestamp.now()
-        if idx[-1] > _now + _pd.Timedelta(days=1):
+        from core.future_gate import axis_has_future as _ahf_vw
+        if _ahf_vw(idx):
             return False
         # 时间列逐行互核
         def _naive(_x):
@@ -167,10 +160,38 @@ def _context_symbol_ok(plugin, market_data, context, df):
         return False
 
 def _valid_trade_inputs(signal, context):
-    for v in (signal.price, signal.volume, context.commission_rate, context.slippage):
+    # volume 须非 bool 正整数(篡改 0.5 股拒绝模拟成交)
+    if isinstance(signal.volume, bool) or not isinstance(signal.volume, int) \
+            or signal.volume <= 0:
+        return False
+    for v in (signal.price, context.commission_rate, context.slippage):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v):
             return False
-    return signal.price > 0 and signal.volume > 0 and 0 <= context.commission_rate <= 0.1 and 0 <= context.slippage <= 0.1
+    return signal.price > 0 and 0 <= context.commission_rate <= 0.1 and 0 <= context.slippage <= 0.1
+
+
+def _execute_guard(plugin, signal, context):
+    """execute_trade 复验:须已 initialize、context 合法且与
+    初始化 context 及 signal 三方同票;未初始化/错票拒绝成交。"""
+    _init_ctx = getattr(plugin, 'context', None)
+    if _init_ctx is None or not _valid_context(_init_ctx):
+        return "策略未初始化拒绝模拟成交"
+    if context is None or not _valid_context(context):
+        return "执行上下文非法拒绝模拟成交"
+    from core.symbol_identity import symbols_match as _sm
+    if not _sm(signal.symbol, context.symbol) \
+            or not _sm(signal.symbol, _init_ctx.symbol) \
+            or not _sm(context.symbol, _init_ctx.symbol):
+        return "信号/上下文/初始化标的不一致拒绝模拟成交"
+    return None
+
+
+def _require_perf_context(context):
+    if context is None:
+        raise ValueError("calculate_performance context 不得为 None(未评估)")
+    _sd, _ed = getattr(context, 'start_date', None), getattr(context, 'end_date', None)
+    if not isinstance(_sd, datetime) or not isinstance(_ed, datetime) or _sd > _ed:
+        raise ValueError("calculate_performance context 日期非法(未评估)")
 
 def _signal_fresh_ok(signal):
     """下单侧信号新鲜门(与 signal_adapters 同口径):symbol 非空字符串、
@@ -234,12 +255,73 @@ def _rejected(signal, action, msg):
                        timestamp=signal.timestamp, commission=0,
                        status=TradeStatus.REJECTED, error_message=msg)
 
+
+def _pos_key(symbol):
+    """持仓 canonical 键(iter224a):600000/600000.SH/SH600000
+    同键(A股裸码补市场),别名不再分裂成两仓。无效返回 None。"""
+    try:
+        from core.symbol_identity import canonical_key as _ck, \
+            a_share_market_code as _amc
+        _k = _ck(symbol)
+        if _k is None:
+            return None
+        if '.' not in _k:
+            _mkt, _code = _amc(symbol)
+            if _mkt:
+                return f'{_code}.{_mkt}'
+        return _k
+    except Exception:
+        return None
+
+
+def _get_position(plugin, symbol):
+    """按 canonical 键查持仓,兼容旧 raw 键存量;返回(key, pos)。"""
+    _positions = getattr(plugin, 'positions', None) or {}
+    _key = _pos_key(symbol)
+    if _key is not None and _key in _positions:
+        return _key, _positions[_key]
+    if symbol in _positions:
+        return symbol, _positions[symbol]
+    from core.symbol_identity import symbols_match as _sm
+    for _k, _v in _positions.items():
+        if _sm(_k, symbol):
+            return _k, _v
+    return _key, None
+
+
+def _pending_amount(plugin, symbol):
+    _ps = getattr(plugin, '_pending_sell', None) or {}
+    _key = _pos_key(symbol)
+    if _key is not None and _key in _ps:
+        return _ps[_key]
+    return _ps.get(symbol, 0)
+
+
 def _apply_position(plugin, trade_result):
     if trade_result.status not in (TradeStatus.FILLED, TradeStatus.PARTIALLY_FILLED, TradeStatus.SIMULATED):
         raise ValueError(f"非成交状态不得更新持仓: {trade_result.status}")
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v)
-           for v in (trade_result.price, trade_result.quantity)) or trade_result.price <= 0 or trade_result.quantity <= 0:
-        raise ValueError("成交价格/数量非法")
+    # iter224a:quantity 正整数(小数股 0.5 曾直调落账)、timestamp
+    # 未来/陈旧门(未来成交曾落账;陈旧上限2年防历史重放误杀,
+    # 另有同标的时间单调门在下方)。
+    _qty = trade_result.quantity
+    if isinstance(_qty, bool) or not isinstance(_qty, (int, float)) \
+            or not _math.isfinite(_qty) or _qty <= 0 \
+            or float(_qty) != int(float(_qty)):
+        raise ValueError(f"成交数量须正整数: {_qty!r}")
+    if isinstance(trade_result.price, bool) \
+            or not isinstance(trade_result.price, (int, float)) \
+            or not _math.isfinite(trade_result.price) \
+            or trade_result.price <= 0:
+        raise ValueError("成交价格非法")
+    from datetime import datetime as _dt, timedelta as _td
+    _ts = getattr(trade_result, 'timestamp', None)
+    if not isinstance(_ts, _dt):
+        raise ValueError(f"成交timestamp须datetime: {_ts!r}")
+    _now = _dt.now(_ts.tzinfo) if _ts.tzinfo is not None else _dt.now()
+    if _ts > _now + _td(minutes=5):
+        raise ValueError("成交timestamp未来拒绝落账")
+    if _now - _ts > _td(days=730):
+        raise ValueError("成交timestamp陈旧(>2年)拒绝落账")
     _applied = getattr(plugin, '_applied_trade_ids', None)
     if not isinstance(_applied, dict):
         from collections import OrderedDict as _OD
@@ -252,12 +334,26 @@ def _apply_position(plugin, trade_result):
     if trade_result.trade_id in _applied:
         raise ValueError("trade_id重复,拒绝重复更新持仓")
     symbol = trade_result.symbol
-    if not isinstance(symbol, str) or not symbol.strip() or symbol.strip().lower() in ('nan','none','<na>'):
-        raise ValueError("成交标的为空/非法,拒绝建仓")
+    from core.symbol_identity import is_valid_identity_value as _iviv
+    if not _iviv(symbol):
+        raise ValueError(f"成交标的非法,拒绝建仓: {symbol!r}")
     # 先校验再建仓:失败平仓先建零持仓会毒化后续卖出信号(volume=0)
     if trade_result.action not in (TradeAction.OPEN_LONG, TradeAction.CLOSE_LONG):
         raise ValueError(f"不支持的持仓动作: {trade_result.action}")
-    position = plugin.positions.get(symbol)
+    _pos_key_val, position = _get_position(plugin, symbol)
+    if _pos_key_val is None:
+        raise ValueError(f"成交标的身份无效: {symbol!r}")
+    if position is not None:
+        _last_ts = getattr(position, 'timestamp', None)
+        if isinstance(_last_ts, _dt):
+            _cmp_ts = _ts
+            if (_last_ts.tzinfo is None) != (_cmp_ts.tzinfo is None):
+                _cmp_ts = _cmp_ts.replace(tzinfo=None)
+                _last_cmp = _last_ts.replace(tzinfo=None)
+            else:
+                _last_cmp = _last_ts
+            if _cmp_ts < _last_cmp:
+                raise ValueError("成交timestamp早于持仓末笔,乱序拒绝落账")
     if trade_result.action == TradeAction.CLOSE_LONG and (
             position is None or trade_result.quantity > position.quantity):
         raise ValueError("卖出数量超过持仓,拒绝超卖")
@@ -266,7 +362,7 @@ def _apply_position(plugin, trade_result):
                             current_price=trade_result.price, market_value=0,
                             unrealized_pnl=0, realized_pnl=0,
                             timestamp=trade_result.timestamp)
-        plugin.positions[symbol] = position
+        plugin.positions[_pos_key_val] = position
     if trade_result.action == TradeAction.OPEN_LONG:
         total_cost = position.avg_price * position.quantity + trade_result.price * trade_result.quantity
         total_quantity = position.quantity + trade_result.quantity
@@ -283,7 +379,8 @@ def _apply_position(plugin, trade_result):
         raise ValueError(f"不支持的持仓动作: {trade_result.action}")
     if position.quantity == 0:
         _hs=getattr(plugin,'_hold_state',None)
-        if isinstance(_hs,dict): _hs.pop(symbol,None)
+        if isinstance(_hs,dict):
+            _hs.pop(_pos_key_val,None); _hs.pop(symbol,None)
     position.current_price = trade_result.price
     position.market_value = position.quantity * position.current_price
     position.unrealized_pnl = (position.current_price - position.avg_price) * position.quantity
@@ -291,9 +388,11 @@ def _apply_position(plugin, trade_result):
     _applied[trade_result.trade_id] = True
     if trade_result.action == TradeAction.CLOSE_LONG:
         _ps=getattr(plugin,'_pending_sell',None)
-        if isinstance(_ps,dict) and symbol in _ps:
-            _ps[symbol]=max(0,_ps[symbol]-trade_result.quantity)
-            if _ps[symbol]==0: _ps.pop(symbol,None)
+        if isinstance(_ps,dict):
+            for _pk in (_pos_key_val, symbol):
+                if _pk in _ps:
+                    _ps[_pk]=max(0,_ps[_pk]-trade_result.quantity)
+                    if _ps[_pk]==0: _ps.pop(_pk,None)
     while len(_applied) > 100000:
         _applied.popitem(last=False)
     plugin._applied_commission_total = getattr(plugin, '_applied_commission_total', 0.0) + float(_comm0)
@@ -452,14 +551,15 @@ class AdjMomentumPlugin(IStrategyPlugin):
             # 生成卖出信号（负动量）
             elif latest_momentum < -0.05:  # 动量<-5%
                 # 检查是否有持仓
-                if market_data.symbol in self.positions and getattr(self.positions[market_data.symbol],'quantity',0) > 0:
+                _sell_pos = _get_position(self, market_data.symbol)[1]
+                if _sell_pos is not None and getattr(_sell_pos,'quantity',0) > 0:
                     signal = Signal(
                         symbol=market_data.symbol,
                         signal_type=SignalType.SELL,
                         strength=min(abs(latest_momentum), 1.0),
                         timestamp=latest_time,
                         price=latest_price,
-                        volume=self.positions[market_data.symbol].quantity,
+                        volume=_sell_pos.quantity,
                         reason=f"负动量: {latest_momentum:.2%}",
                         score=min(abs(latest_momentum), 1.0)
                     )
@@ -483,13 +583,16 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 return _rejected(signal, None, f"信号类型不执行: {signal.signal_type}")
             if getattr(self, '_disposed', False):
                 return _rejected(signal, _action, "插件已cleanup拒绝复活")
+            _guard_err = _execute_guard(self, signal, context)
+            if _guard_err:
+                return _rejected(signal, _action, _guard_err)
             if not _signal_fresh_ok(signal):
                 return _rejected(signal, _action, "信号标的为空/时间戳未来或陈旧,拒绝模拟成交")
             if not _valid_trade_inputs(signal, context):
                 return _rejected(signal, _action, "价格/数量/费率/滑点非法")
             if _action == TradeAction.CLOSE_LONG:
-                _pos = self.positions.get(signal.symbol)
-                _pend = getattr(self,'_pending_sell',{}).get(signal.symbol,0)
+                _pos = _get_position(self, signal.symbol)[1]
+                _pend = _pending_amount(self, signal.symbol)
                 if _pos is None or signal.volume > _pos.quantity - _pend:
                     return _rejected(signal, _action, "卖出超过持仓(含已执行未落账预留)拒绝模拟成交")
             if _action == TradeAction.OPEN_LONG:
@@ -528,7 +631,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
             if _action == TradeAction.CLOSE_LONG:
                 _ps=getattr(self,'_pending_sell',None)
                 if not isinstance(_ps,dict): _ps=self._pending_sell={}
-                _ps[signal.symbol]=_ps.get(signal.symbol,0)+signal.volume
+                _pk=_pos_key(signal.symbol) or signal.symbol
+                _ps[_pk]=_ps.get(_pk,0)+signal.volume
             logger.info(f"交易执行: {trade_result}")
 
             return trade_result
@@ -545,6 +649,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """计算策略性能"""
+        _require_perf_context(context)
         try:
             if getattr(self,'_disposed',False):
                 return TradingPerformanceMetrics(total_return=None,annual_return=None,sharpe_ratio=None,max_drawdown=None,win_rate=None,profit_factor=None,total_trades=getattr(self,'_disposed_trade_count',0),winning_trades=0,losing_trades=0,avg_win=None,avg_loss=None,start_date=context.start_date,end_date=context.end_date)
@@ -632,6 +737,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
     def cleanup(self) -> None:
         """清理资源"""
+        if getattr(self, '_disposed', False):
+            return  # 幂等:二次 cleanup 不覆盖首次计数
         logger.info("清理策略资源")
         self._disposed_trade_count=len(getattr(self,'trades',[])); self._pending_sell={}
         self.positions.clear(); self.trades.clear()
@@ -837,13 +944,13 @@ class VWAPReversionPlugin(IStrategyPlugin):
             signals = []
             threshold = self.original_strategy.deviation_threshold
             # hold_period真接线:持仓按信号日期计数,到期全卖
-            _pos = self.positions.get(market_data.symbol)
+            _pos = _get_position(self, market_data.symbol)[1]
             _hs = getattr(self, '_hold_state', None)
             if _hs is None:
                 _hs = self._hold_state = {}
             if _pos is not None and getattr(_pos,'quantity',0) > 0:
                 _d = str(latest_time)[:10]
-                _st = _hs.setdefault(market_data.symbol, [0, None])
+                _st = _hs.setdefault(_pos_key(market_data.symbol) or market_data.symbol, [0, None])
                 if _st[1] != _d:
                     _st[1] = _d; _st[0] += 1
                 self.position_day_count = _st[0]
@@ -853,6 +960,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
                         strength=1.0, timestamp=latest_time, price=latest_price,
                         volume=_pos.quantity, reason=f"持有到期{_st[0]}天全卖", score=1.0)]
             else:
+                _hs.pop(_pos_key(market_data.symbol) or market_data.symbol, None)
                 _hs.pop(market_data.symbol, None)
                 self.position_day_count = 0; self._last_signal_date = None
 
@@ -873,14 +981,15 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
             # 卖出信号：价格高于VWAP
             elif latest_deviation > threshold:
-                if market_data.symbol in self.positions and self.positions[market_data.symbol].quantity > 0:
+                _sell_pos = _get_position(self, market_data.symbol)[1]
+                if _sell_pos is not None and _sell_pos.quantity > 0:
                     signal = Signal(
                         symbol=market_data.symbol,
                         signal_type=SignalType.SELL,
                         strength=min(latest_deviation / threshold, 1.0),
                         timestamp=latest_time,
                         price=latest_price,
-                        volume=self.positions[market_data.symbol].quantity,
+                        volume=_sell_pos.quantity,
                         reason=f"价格高于VWAP: {latest_deviation:.2%}",
                         score=min(abs(latest_deviation) / threshold, 1.0)
                     )
@@ -904,13 +1013,16 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 return _rejected(signal, None, f"信号类型不执行: {signal.signal_type}")
             if getattr(self, '_disposed', False):
                 return _rejected(signal, _action, "插件已cleanup拒绝复活")
+            _guard_err = _execute_guard(self, signal, context)
+            if _guard_err:
+                return _rejected(signal, _action, _guard_err)
             if not _signal_fresh_ok(signal):
                 return _rejected(signal, _action, "信号标的为空/时间戳未来或陈旧,拒绝模拟成交")
             if not _valid_trade_inputs(signal, context):
                 return _rejected(signal, _action, "价格/数量/费率/滑点非法")
             if _action == TradeAction.CLOSE_LONG:
-                _pos = self.positions.get(signal.symbol)
-                _pend = getattr(self,'_pending_sell',{}).get(signal.symbol,0)
+                _pos = _get_position(self, signal.symbol)[1]
+                _pend = _pending_amount(self, signal.symbol)
                 if _pos is None or signal.volume > _pos.quantity - _pend:
                     return _rejected(signal, _action, "卖出超过持仓(含已执行未落账预留)拒绝模拟成交")
             if _action == TradeAction.OPEN_LONG:
@@ -949,7 +1061,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
             if _action == TradeAction.CLOSE_LONG:
                 _ps=getattr(self,'_pending_sell',None)
                 if not isinstance(_ps,dict): _ps=self._pending_sell={}
-                _ps[signal.symbol]=_ps.get(signal.symbol,0)+signal.volume
+                _pk=_pos_key(signal.symbol) or signal.symbol
+                _ps[_pk]=_ps.get(_pk,0)+signal.volume
             logger.info(f"交易执行: {trade_result}")
             return trade_result
 
@@ -965,6 +1078,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """计算策略性能（复用AdjMomentumPlugin的实现）"""
+        _require_perf_context(context)
         # 与AdjMomentumPlugin相同的逻辑
         try:
             if getattr(self,'_disposed',False):
@@ -1041,6 +1155,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
     def cleanup(self) -> None:
         """清理资源"""
+        if getattr(self, '_disposed', False):
+            return  # 幂等:二次 cleanup 不覆盖首次计数
         logger.info("清理策略资源")
         self._disposed_trade_count=len(getattr(self,'trades',[])); self._pending_sell={}
         self.positions.clear(); self.trades.clear()

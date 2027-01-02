@@ -139,8 +139,9 @@ def test_circuit_breaker_peek_no_consume_and_nan():
     assert [cb.peek_can_execute() for _ in range(8)] == [True] * 8
     cb.record_success(float('nan'))
     cb.record_success(1.0)
-    import math
-    assert math.isfinite(cb.metrics.average_response_time)
+    # iter216:OPEN 无预留 success 不计数,无有效样本平均为 None
+    # (旧断言 isfinite(0.0) 正是假零口径)
+    assert cb.metrics.average_response_time is None
 
 
 def test_halt_only_extends():

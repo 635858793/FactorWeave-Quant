@@ -463,7 +463,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 }
 
-                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True)
+                response = requests.get(url, params=params, headers=headers, timeout=timeout, stream=True, allow_redirects=False)
 
                 if response.status_code != 200:
 
@@ -571,7 +571,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     'apikey': api_key
                 }
 
-                response = requests.get(url, params=params, timeout=timeout, stream=True)
+                response = requests.get(url, params=params, timeout=timeout, stream=True, allow_redirects=False)
 
                 if response.status_code != 200:
 
@@ -604,7 +604,8 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                             _ltd = _date.fromisoformat(_ltd_raw[:10])
                         except ValueError:
                             raise ValueError(f'AlphaVantage latest trading day无效: {_ltd_raw!r}')
-                        if _ltd > _date.today() + timedelta(days=1):
+                        from core.future_gate import moment_is_future as _mif221
+                        if _mif221(_ltd):
                             raise ValueError(f'AlphaVantage latest trading day未来拒绝: {_ltd}')
                         _ts = datetime(_ltd.year, _ltd.month, _ltd.day)
                         vix_sentiment = self._convert_vix_to_sentiment(vix_value)

@@ -86,7 +86,7 @@ def test_task_scheduler_cancel_serialized(tmp_path):
     ts.storage_path = tmp_path / 't.json'
     task = ScheduledTask(task_id='a', name='n', task_type=TaskType.ONE_TIME,
                          task_function='f', task_data={},
-                         next_execution_at='2999-01-01T00:00:00')
+                         next_execution_at=(__import__('datetime').datetime.now()+__import__('datetime').timedelta(days=1)).isoformat())
     assert ts._add_task(task) is True
     result = []
     with ts._get_save_lock():

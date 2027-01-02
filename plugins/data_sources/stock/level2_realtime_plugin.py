@@ -494,8 +494,21 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
         if not getattr(self,'_running',False) or not self._connection_status.get(source_id):
             return
         try:
-            # 解析JSON消息
-            data = json.loads(message) if isinstance(message, str) else message
+            # 严格JSON(iter222B):重复键/NaN/Infinity/溢出浮点拒绝,
+            # 直传 dict 同样查非有限,不让毒值进报价缓存。
+            from core.strict_json import (strict_json_loads as _sj_l2,
+                                          reject_nonfinite_values as _rnf_l2)
+            if isinstance(message, (str, bytes)):
+                if len(message) > 1024 * 1024:
+                    logger.error(f"Level2消息超1MiB拒绝: {source_id}")
+                    return
+                data = _sj_l2(message.decode('utf-8')
+                              if isinstance(message, bytes) else message)
+            else:
+                data = _rnf_l2(message)
+            if not isinstance(data, dict):
+                logger.error(f"Level2消息须JSON对象拒绝: {source_id} {type(data).__name__}")
+                return
 
             # 根据数据源类型处理消息
             if source_id == 'sina':
@@ -687,7 +700,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             while self._running and self._connection_status.get(source_id, False):
                 try:
                     # 发送心跳消息
-                    heartbeat_msg = json.dumps({'type': 'ping', 'timestamp': time.time()})
+                    heartbeat_msg = json.dumps({'type': 'ping', 'timestamp': time.time()}, allow_nan=False)
                     ws.send(heartbeat_msg)
                     time.sleep(self.config.heartbeat_interval)
                 except Exception as e:
