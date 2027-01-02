@@ -35,9 +35,14 @@ def _parse_metadata(v):
     if v is None or v == "":
         return {}
     if isinstance(v, str):
-        v = _json.loads(v)
+        # 严格解析:重复键后值覆盖可翻转 is_simulated,NaN/Infinity
+        # 不得洗进 metadata;失败抛错由调用方按既有口径处置
+        from core.strict_json import strict_json_loads
+        v = strict_json_loads(v)
     if not isinstance(v, dict):
         raise ValueError("metadata须为dict")
+    from core.strict_json import reject_nonfinite_values
+    reject_nonfinite_values(v)
     return __import__('copy').deepcopy(v)
 
 _SENSITIVE_SUBSTR = ('password','passwd','pwd','secret','apikey','passphrase','authcode','softwarekey','token','credential','privatekey','authorization')

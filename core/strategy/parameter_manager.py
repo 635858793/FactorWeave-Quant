@@ -466,12 +466,29 @@ class StrategyParameterManager:
             raise ValueError(f'未知优化方法: {method!r}')
         if isinstance(max_evaluations,bool) or not isinstance(max_evaluations,int) or not (1<=max_evaluations<=100000):
             raise ValueError('max_evaluations须1-100000整数')
+        if not isinstance(parameter_ranges, dict):
+            raise ValueError('parameter_ranges须dict')
         parallel=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(parallel)
         start_time = datetime.now()
         self._stats['optimizations_run'] += 1
 
         try:
-            if method == ParameterOptimizationMethod.GRID_SEARCH:
+            if not parameter_ranges and method not in (
+                    ParameterOptimizationMethod.GRID_SEARCH,
+                    ParameterOptimizationMethod.RANDOM_SEARCH):
+                # 零参数统一空基线(iter218):grid/random 本就评估
+                # 空基线(成功却被误报 all_evaluations_failed,见
+                # 下方 error 守卫),bayesian/genetic/pso 此前直接
+                # -inf;现后三法一致评估一次空参数基线,成功不写
+                # error,评估失败走下方 except 如实报 error
+                _score = self._evaluate_parameters(
+                    strategy, data, {}, objective_function)
+                result = ParameterOptimizationResult(
+                    best_parameters={}, best_score=_score,
+                    optimization_history=[
+                        {'parameters': {}, 'score': _score}],
+                    total_evaluations=1, total_combinations=1)
+            elif method == ParameterOptimizationMethod.GRID_SEARCH:
                 result = self._grid_search_optimization(
                     strategy, data, parameter_ranges, objective_function,
                     max_evaluations, parallel
@@ -499,7 +516,8 @@ class StrategyParameterManager:
             else:
                 raise ValueError(f'未知优化方法: {method!r}')
 
-            if not result.best_parameters and result.error is None:
+            if parameter_ranges and not result.best_parameters \
+                    and result.error is None:
                 result.error='all_evaluations_failed_or_no_valid_best'
             result.optimization_time = (
                 datetime.now() - start_time).total_seconds()
@@ -1118,10 +1136,23 @@ class StrategyParameterManager:
             _text = json.dumps(parameters, indent=2, ensure_ascii=False, allow_nan=False)  # 不可JSON/NaN拒绝,不静默转字符串
             if len(_text.encode('utf-8')) > 10 * 1024 * 1024:
                 raise ValueError('参数导出超10MB上限')
-            _tmp = str(filepath) + '.tmp'
-            with open(_tmp, 'w', encoding='utf-8') as f:
-                f.write(_text)
-            os.replace(_tmp, filepath)
+            # mkstemp O_EXCL 随机名(iter218):固定 .tmp 可被预置
+            # symlink 跟随覆盖 victim;同目录建临时文件保证
+            # os.replace 原子同文件系统,失败清理不留残tmp
+            import tempfile as _tf
+            _dir = os.path.dirname(os.path.abspath(str(filepath)))
+            _fd, _tmp = _tf.mkstemp(dir=_dir, prefix='.params-',
+                                    suffix='.tmp')
+            try:
+                with os.fdopen(_fd, 'w', encoding='utf-8') as f:
+                    f.write(_text)
+                os.replace(_tmp, filepath)
+            except BaseException:
+                try:
+                    os.unlink(_tmp)
+                except OSError:
+                    pass
+                raise
             return True
         except Exception as e:
             warnings.warn(f"Failed to export parameters: {e}")

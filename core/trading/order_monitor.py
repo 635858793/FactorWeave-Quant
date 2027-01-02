@@ -762,28 +762,66 @@ class OrderMonitor:
             return -1
 
     def generate_monitoring_report(self) -> Dict[str, Any]:
-        """生成监控报告"""
+        """生成监控报告(iter216):时间统一归一 aware UTC
+        (naive 按本地时区解释),窗口 [now-1h, now]/[now-1d, now]
+        未来告警/订单不计入最近窗口并标 degraded,aware 告警
+        不再整份报告报错;非法时间逐条隔离计数。"""
         try:
             from core.trading.order_models import OrderQuery
+            from datetime import timezone as _tz_om
 
-            now = datetime.now()
+            def _instant(_t):
+                if not isinstance(_t, datetime):
+                    return None
+                return (_t if _t.tzinfo else _t.astimezone()).astimezone(_tz_om.utc)
+
+            now = datetime.now(_tz_om.utc)
             one_hour_ago = now - timedelta(hours=1)
             one_day_ago = now - timedelta(days=1)
+            _degraded = []
 
-            # 统计活跃订单
             active_orders = self.repository.get_active_orders()
 
-            # 统计最近1小时订单
-            # 一次拉取分桶,不重复深分页(游标拉全)
-            daily_orders = [o for o in self.repository.iter_orders(
-                OrderQuery(start_time=one_day_ago, sort_order='asc')) if o.create_time >= one_day_ago]
-            recent_orders = [o for o in daily_orders if o.create_time >= one_hour_ago]
+            # 仓储查询仍传 naive 本地界(兼容存量比较),精确窗口
+            # 过滤在下方按 UTC 瞬间做,未来订单排除
+            _query_since = datetime.now() - timedelta(days=1)
+            _fetched = list(self.repository.iter_orders(
+                OrderQuery(start_time=_query_since, sort_order='asc')))
+            daily_orders, _future_orders, _bad_orders = [], 0, 0
+            for _o in _fetched:
+                _ct = _instant(getattr(_o, 'create_time', None))
+                if _ct is None:
+                    _bad_orders += 1
+                elif _ct > now:
+                    _future_orders += 1
+                elif _ct >= one_day_ago:
+                    daily_orders.append(_o)
+            recent_orders = [
+                _o for _o in daily_orders
+                if _instant(_o.create_time) >= one_hour_ago]
+            if _future_orders:
+                _degraded.append(f'future_orders_excluded:{_future_orders}')
+            if _bad_orders:
+                _degraded.append(f'invalid_order_time:{_bad_orders}')
 
-            # 统计告警
-            recent_alerts = [alert for alert in self._alerts if alert.alert_time >= one_hour_ago]
+            recent_alerts, _future_alerts, _bad_alerts = [], 0, 0
+            for _a in list(self._alerts):
+                _at = _instant(getattr(_a, 'alert_time', None))
+                if _at is None:
+                    _bad_alerts += 1
+                elif _at > now:
+                    _future_alerts += 1
+                elif _at >= one_hour_ago:
+                    recent_alerts.append(_a)
+            if _future_alerts:
+                _degraded.append(f'future_alerts_excluded:{_future_alerts}')
+            if _bad_alerts:
+                _degraded.append(f'invalid_alert_time:{_bad_alerts}')
 
+            _last_check = getattr(self, '_last_check_time', None)
             report = {
                 'report_time': now.isoformat(),
+                'degraded': ';'.join(_degraded) or None,
                 'active_orders': {
                     'total': len(active_orders),
                     'pending': len([o for o in active_orders if o.order_status == OrderStatus.PENDING]),
@@ -794,7 +832,8 @@ class OrderMonitor:
                     'total': len(recent_orders),
                     'filled': len([o for o in recent_orders if o.order_status == OrderStatus.FILLED]),
                     'cancelled': len([o for o in recent_orders if o.order_status == OrderStatus.CANCELLED]),
-                    'rejected': len([o for o in recent_orders if o.order_status == OrderStatus.REJECTED])
+                    'rejected': len([o for o in recent_orders if o.order_status == OrderStatus.REJECTED]),
+                    'future_excluded': _future_orders
                 },
                 'daily_orders': {
                     'total': len(daily_orders),
@@ -807,11 +846,15 @@ class OrderMonitor:
                     'info': len([a for a in recent_alerts if a.alert_level == AlertLevel.INFO]),
                     'warning': len([a for a in recent_alerts if a.alert_level == AlertLevel.WARNING]),
                     'error': len([a for a in recent_alerts if a.alert_level == AlertLevel.ERROR]),
-                    'critical': len([a for a in recent_alerts if a.alert_level == AlertLevel.CRITICAL])
+                    'critical': len([a for a in recent_alerts if a.alert_level == AlertLevel.CRITICAL]),
+                    'future_excluded': _future_alerts,
+                    'invalid_time': _bad_alerts
                 },
                 'monitoring_status': {
                     'enabled': self._monitoring_enabled,
-                    'last_check_time': self._last_check_time.isoformat(),
+                    'last_check_time': (_last_check.isoformat()
+                                        if isinstance(_last_check, datetime)
+                                        else None),
                     'last_check_error': self.last_check_error,
                     'check_interval': self._config['check_interval']
                 }
@@ -822,7 +865,8 @@ class OrderMonitor:
 
         except Exception as e:
             logger.error(f"生成监控报告异常: {e}")
-            return {'error': str(e), 'active_orders': None}
+            return {'error': str(e), 'active_orders': None,
+                    'degraded': f'report_failed:{e}'}
 
     def update_config(self, config: Dict[str, Any]) -> bool:
         import math as _m
@@ -836,7 +880,9 @@ class OrderMonitor:
         for _k in ('pending_timeout','submitted_timeout','partial_fill_timeout','check_interval'):
             if _k in config:
                 _v = config[_k]
-                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0:
+                # iter219:超时/间隔上界 30 天,1e308 落盘会让下游
+                # timedelta(seconds=...) OverflowError;超限拒绝不改现值
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0 or _v > 86400 * 30:
                     logger.error(f"监控配置非法拒绝: {_k}={_v!r}")
                     return False
         _pending = dict(config)

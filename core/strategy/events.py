@@ -113,6 +113,108 @@ def _markers_ok(item) -> bool:
     return True
 
 
+def _alias_values(item, names):
+    _out = []
+    for _n in names:
+        if isinstance(item, dict):
+            if _n in item and item[_n] is not None:
+                _out.append(item[_n])
+        elif hasattr(item, _n):
+            _v = getattr(item, _n)
+            if _v is not None:
+                _out.append(_v)
+    return _out
+
+
+def _identity_alias_ok(item) -> bool:
+    """身份别名全列互核:任一列无效或列间冲突不合格(迭代215)。"""
+    _vals = _alias_values(item, ('symbol', 'stock_code', 'code',
+                                 'ts_code'))
+    if not _vals:
+        return True  # 是否必填由调用方口径决定
+    from core.symbol_identity import (
+        identity_conflict, is_valid_identity_value)
+    return all(is_valid_identity_value(_v) for _v in _vals) \
+        and not identity_conflict(_vals)
+
+
+_DIR_CANON = {
+    'buy': 'buy', 'strong_buy': 'buy', 'long': 'buy',
+    'open_long': 'buy', 'b': 'buy', '买入': 'buy',
+    'sell': 'sell', 'strong_sell': 'sell', 'short': 'sell',
+    'open_short': 'sell', 'close_long': 'sell', 's': 'sell',
+    '卖出': 'sell',
+    'cover': 'cover', 'close_short': 'cover',
+    'hold': 'hold', 'neutral': 'hold',
+    'close': 'close',
+}
+
+
+def _direction_alias_ok(item, names=('signal_type', 'type', 'action',
+                                     'side', 'direction')) -> bool:
+    """方向别名全列互核:归一后冲突或未知方向不合格。"""
+    _vals = _alias_values(item, names)
+    if not _vals:
+        return True
+    _canons = set()
+    for _v in _vals:
+        if isinstance(_v, bool):
+            return False
+        if isinstance(_v, (int, float)):
+            if _v == 1:
+                _canons.add('buy')
+                continue
+            if _v == -1:
+                _canons.add('sell')
+                continue
+            return False
+        _s = str(getattr(_v, 'value', _v)).strip().lower()
+        if _s not in _DIR_CANON:
+            return False
+        _canons.add(_DIR_CANON[_s])
+    return len(_canons) <= 1
+
+
+def _price_alias_ok(item) -> bool:
+    """价格别名全列互核:冲突/坏价不合格。"""
+    import math as _m
+    _vals = _alias_values(item, ('price', 'buy_price',
+                                 'exec_price', 'fill_price',
+                                 'filled_price'))
+    if not _vals:
+        return True
+    if any(isinstance(_v, bool) or not isinstance(_v, (int, float))
+           or not _m.isfinite(_v) or _v < 0 for _v in _vals):
+        return False
+    return all(abs(float(_v) - float(_vals[0]))
+               <= 1e-9 * max(1.0, abs(float(_vals[0])))
+               for _v in _vals[1:])
+
+
+_STATUS_CANON = {
+    'ok': 'ok', 'success': 'ok', 'succeeded': 'ok',
+    'generated': 'created', 'created': 'created',
+    'completed': 'completed', 'done': 'completed',
+    'active': 'active', 'pending': 'pending',
+    'filled': 'filled', 'partially_filled': 'partially_filled',
+    'executed': 'executed', 'simulated': 'simulated',
+    'cancelled': 'cancelled', 'canceled': 'cancelled',
+    'rejected': 'rejected', 'failed': 'failed', 'error': 'failed',
+    'expired': 'expired',
+}
+
+
+def _status_aliases(item):
+    """status/state/order_status 全别名归一(iter218):任一别名
+    冲突/未知不得被首列掩盖;返回 (canon集合, 原始值列表)。"""
+    _vals = _alias_values(item, ('status', 'state', 'order_status'))
+    _canons = set()
+    for _v in _vals:
+        _s = str(getattr(_v, 'value', _v) or '').strip().lower()
+        _canons.add(_STATUS_CANON.get(_s, _s))
+    return _canons, _vals
+
+
 def _valid_signal_item(item) -> bool:
     """信号逐项校验:身份+方向齐全合法、标记不失败才计入指标;
     None/空/裸数值/无身份/未知方向/失败标记一律不计假信号。"""
@@ -123,6 +225,9 @@ def _valid_signal_item(item) -> bool:
         return False
     if not _markers_ok(item):
         return False
+    if not _identity_alias_ok(item) or not _direction_alias_ok(item) \
+            or not _price_alias_ok(item):
+        return False
     _sym, _has_sym = _item_field(
         item, ('symbol', 'stock_code', 'code', 'ts_code'))
     if not _has_sym or not isinstance(_sym, str) or not _sym.strip():
@@ -132,18 +237,65 @@ def _valid_signal_item(item) -> bool:
     _dir_s = str(getattr(_dir, 'value', _dir) or '').strip().lower()
     if not _has_dir or _dir_s not in _SIGNAL_DIRECTIONS:
         return False
-    _status, _has_status = _item_field(item, ('status',))
-    if _has_status:
-        _st = str(getattr(_status, 'value', _status) or '').strip().lower()
-        if _st not in ('ok', 'success', 'succeeded', 'generated',
-                       'created', 'completed', 'done', 'active'):
+    _canons, _svals = _status_aliases(item)
+    if _svals:
+        # 全别名互核一致且在有效集才计(iter218):status=ok 但
+        # state=cancelled 不得计有效信号
+        if len(_canons) != 1 or not _canons <= {
+                'ok', 'created', 'completed', 'active'}:
             return False
-    _price, _has_price = _item_field(item, ('price', 'buy_price'))
-    if _has_price:
-        import math as _m
-        if isinstance(_price, bool) or not isinstance(_price, (int, float)) \
-                or not _m.isfinite(_price) or _price < 0 \
-                or (_price == 0 and _dir_s not in ('hold', 'neutral')):
+    import math as _m
+    _is_hold = _dir_s in ('hold', 'neutral')
+    # 价格别名全列(iter221):exec_price/fill_price=0 的非hold
+    # 信号不得绕过 price 检查计入;_price_alias_ok 已核冲突/负价
+    _price_vals = _alias_values(
+        item, ('price', 'buy_price', 'exec_price', 'fill_price',
+               'filled_price'))
+    if _price_vals and not _is_hold \
+            and any(float(_v) <= 0 for _v in _price_vals):
+        return False
+    # 数量别名全列互核:负量/零量(非hold)/冲突不计假信号
+    _qty_vals = _alias_values(
+        item, ('quantity', 'qty', 'volume', 'shares'))
+    if _qty_vals:
+        if any(isinstance(_v, bool)
+               or not isinstance(_v, (int, float))
+               or not _m.isfinite(_v) or _v < 0
+               or (_v == 0 and not _is_hold) for _v in _qty_vals):
+            return False
+        if any(float(_v) != float(_qty_vals[0]) for _v in _qty_vals[1:]):
+            return False
+    # confidence/strength 须[0,1]且别名互核:999 不计
+    _conf_vals = _alias_values(item, ('confidence', 'strength'))
+    if _conf_vals:
+        if any(isinstance(_v, bool)
+               or not isinstance(_v, (int, float))
+               or not _m.isfinite(_v)
+               or not (0 <= float(_v) <= 1) for _v in _conf_vals):
+            return False
+        if any(abs(float(_v) - float(_conf_vals[0])) > 1e-9
+               for _v in _conf_vals[1:]):
+            return False
+    # 时间别名全列:未来(>300s偏差)/不可解析不计;缺失旧契约照常
+    _ts_vals = _alias_values(
+        item, ('timestamp', 'signal_time', 'created_at'))
+    for _tv in _ts_vals:
+        try:
+            if isinstance(_tv, datetime):
+                _moment = _tv
+            elif isinstance(_tv, (int, float)) \
+                    and not isinstance(_tv, bool) and _m.isfinite(_tv):
+                _moment = datetime.fromtimestamp(float(_tv))
+            elif isinstance(_tv, str) and _tv.strip():
+                _moment = datetime.fromisoformat(
+                    _tv.strip().replace('Z', '+00:00'))
+            else:
+                return False
+            _now = datetime.now(_moment.tzinfo) \
+                if _moment.tzinfo else datetime.now()
+            if (_moment - _now).total_seconds() > 300:
+                return False
+        except Exception:
             return False
     return True
 
@@ -159,19 +311,53 @@ def _valid_trade_result(item) -> bool:
         return False
     if not _markers_ok(item):
         return False
-    _status, _has_status = _item_field(item, ('status', 'state'))
-    if _has_status:
-        _st = str(getattr(_status, 'value', _status) or '').strip().lower()
-        return _st in _TRADE_EXECUTED_STATUSES
+    if not _identity_alias_ok(item) \
+            or not _direction_alias_ok(
+                item, ('side', 'action', 'direction', 'order_side',
+                       'signal_type')) \
+            or not _price_alias_ok(item):
+        return False
+    import math as _m
+
+    def _qty_group_ok(_names):
+        _vals = _alias_values(item, _names)
+        if not _vals:
+            return None
+        if any(isinstance(_v, bool)
+               or not isinstance(_v, (int, float))
+               or not _m.isfinite(_v) for _v in _vals):
+            return False
+        if any(float(_v) != float(_vals[0]) for _v in _vals[1:]):
+            return False
+        return float(_vals[0])
+
+    _filled_qty = _qty_group_ok(('filled_quantity', 'filled_qty'))
+    if _filled_qty is False:
+        return False
+    _order_qty = _qty_group_ok(('quantity', 'qty', 'volume', 'shares'))
+    if _order_qty is False:
+        return False
+    _canons, _svals = _status_aliases(item)
+    if _svals:
+        # 全别名互核一致才计已成交(iter218):status=filled 但
+        # state=cancelled 冲突不计
+        if len(_canons) != 1:
+            return False
+        _st = next(iter(_canons))
+        _executed_canon = {_STATUS_CANON.get(_x, _x)
+                           for _x in _TRADE_EXECUTED_STATUSES}
+        if _st not in _executed_canon:
+            return False
+        if _st in ('filled', 'partially_filled'):
+            # filled 须量>0:零成交/无量不得计已执行(迭代215)
+            _q = _filled_qty if _filled_qty is not None else _order_qty
+            return _q is not None and _q > 0
+        return True
     _succ, _has_succ = _item_field(item, ('success', 'ok'))
     if _has_succ:
         return True  # _markers_ok 已核 strict 真
-    _fq, _has_fq = _item_field(item, ('filled_quantity', 'filled_qty'))
-    if _has_fq:
-        import math as _m
-        return (not isinstance(_fq, bool)
-                and isinstance(_fq, (int, float))
-                and _m.isfinite(_fq) and _fq > 0)
+    if _filled_qty is not None:
+        return _filled_qty > 0
     return False
 
 
@@ -266,6 +452,21 @@ def create_signal_generated_event(
         raise ValueError('signals须list/tuple')
     if any(not _valid_signal_item(x) for x in signals):
         raise ValueError('signals含无效/失败标记项拒绝假计数')
+    if symbol is not None and str(symbol).strip() != '':
+        # 事件标的与每条 signal 身份互核:错票信号不得挂本事件计数
+        if not isinstance(symbol, str):
+            raise ValueError('symbol须字符串')
+        from core.symbol_identity import (
+            identity_conflict as _ic_ev,
+            is_valid_identity_value as _iiv_ev)
+        if not _iiv_ev(symbol):
+            raise ValueError(f'symbol身份无效: {symbol!r}')
+        for _x in signals:
+            _ids = _alias_values(
+                _x, ('symbol', 'stock_code', 'code', 'ts_code'))
+            if _ic_ev(_ids + [symbol]):
+                raise ValueError(
+                    'signals标的与事件symbol不一致拒绝串号计数')
     return SignalGeneratedEvent(
         strategy_id=strategy_id.strip(),
         strategy_name=strategy_name,

@@ -671,6 +671,52 @@ class XTPProTradingInterface(TradingInterface):
                 error_code="QUERY_FAILED"
             )
 
+    @staticmethod
+    def _fund_from_asset(account_id, asset):
+        """券商资产->FundInfo(iter222):字段有限非负互核,未评估
+        字段(margin/profit_ratio/无balance时profit)以metadata
+        assessed=False明示,不以0.0冒充已评估。非法返None。"""
+        import math as _mf
+        _acct = getattr(asset, 'account_id', None)
+        if _acct is not None and (not isinstance(_acct, str)
+                                  or _acct.strip() != str(account_id).strip()):
+            return None
+        _vals = {}
+        for _k in ('cash', 'frozen_cash', 'total_asset'):
+            _v = getattr(asset, _k, None)
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _mf.isfinite(float(_v)) or float(_v) < 0:
+                return None
+            _vals[_k] = float(_v)
+        _has_bal = hasattr(asset, 'balance') \
+            and getattr(asset, 'balance') is not None
+        _profit = 0.0
+        if _has_bal:
+            _b = getattr(asset, 'balance')
+            if isinstance(_b, bool) or not isinstance(_b, (int, float)) \
+                    or not _mf.isfinite(float(_b)):
+                return None
+            _profit = _vals['total_asset'] - float(_b)
+        from core.trading.account_models import FundInfo
+        try:
+            return FundInfo(
+                account_id=account_id,
+                total_balance=_vals['cash'] + _vals['frozen_cash'],
+                available_balance=_vals['cash'],
+                frozen_balance=_vals['frozen_cash'],
+                market_value=_vals['total_asset'] - _vals['cash'],
+                total_assets=_vals['total_asset'],
+                profit_loss=_profit,
+                profit_loss_ratio=0.0, margin_used=0.0,
+                margin_available=_vals['cash'], maintenance_margin=0.0,
+                update_time=datetime.now(),
+                metadata={'source': 'broker_xtp',
+                          'margin_assessed': False,
+                          'profit_assessed': bool(_has_bal),
+                          'profit_ratio_assessed': False})
+        except Exception:
+            return None
+
     def query_fund_info(self, account_id: str):
         _bound = getattr(self, 'bound_account_id', None)
         if not _bound:
@@ -692,19 +738,7 @@ class XTPProTradingInterface(TradingInterface):
                     logger.warning("XTP QueryAsset 异步返回,无同步资金数据")
                     return None
                 if asset:
-                    from core.trading.account_models import FundInfo
-                    return FundInfo(
-                        account_id=account_id,
-                        total_balance=asset.cash + asset.frozen_cash,
-                        available_balance=asset.cash,
-                        frozen_balance=asset.frozen_cash,
-                        market_value=asset.total_asset - asset.cash,
-                        total_assets=asset.total_asset,
-                        profit_loss=asset.total_asset - asset.balance if hasattr(asset, 'balance') else 0.0,
-                        profit_loss_ratio=0.0, margin_used=0.0,
-                        margin_available=asset.cash, maintenance_margin=0.0,
-                        update_time=datetime.now(),
-                        metadata={'source': 'broker_xtp'})
+                    return self._fund_from_asset(account_id, asset)
                 logger.warning("XTP QueryAsset 无结果,不以本地快照冒充实时资金")
                 return None
             try:
@@ -716,8 +750,10 @@ class XTPProTradingInterface(TradingInterface):
                 account_manager = service_container.try_resolve(AccountManager) or AccountManager(service_container, event_bus)
                 fund_info = account_manager.get_fund_info(account_id)
                 if fund_info:
-                    fund_info.metadata = {**(fund_info.metadata or {}),
-                        'source': 'local_snapshot', 'stale': True}
+                    _md = {**(fund_info.metadata or {}),
+                           'source': 'local_snapshot', 'stale': True}
+                    _md.setdefault('margin_assessed', False)
+                    fund_info.metadata = _md
                     return fund_info
 
                 account = account_manager.get_account(account_id)
@@ -751,22 +787,9 @@ class XTPProTradingInterface(TradingInterface):
             if XTP_AVAILABLE and not getattr(self,'is_simulated',True) and getattr(self,'is_real_broker',False) is True and getattr(self,'_XTPProTradingInterface__sdk_verified',False) is True:
                 asset = self._xtp_api.QueryAsset()
                 if asset and not isinstance(asset, (int, bool)):
-                    from core.trading.account_models import FundInfo
-                    fund_info = FundInfo(
-                        account_id=account_id,
-                        total_balance=asset.cash + asset.frozen_cash,
-                        available_balance=asset.cash,
-                        frozen_balance=asset.frozen_cash,
-                        market_value=asset.total_asset - asset.cash,
-                        total_assets=asset.total_asset,
-                        profit_loss=asset.total_asset - asset.balance if hasattr(asset, 'balance') else 0.0,
-                        profit_loss_ratio=0.0,
-                        margin_used=0.0,
-                        margin_available=asset.cash,
-                        maintenance_margin=0.0,
-                        update_time=datetime.now()
-                    )
-                    logger.debug(f"通过XTP API获取资金信息成功: {account_id}")
+                    fund_info = self._fund_from_asset(account_id, asset)
+                    if fund_info is not None:
+                        logger.debug(f"通过XTP API获取资金信息成功: {account_id}")
                     return fund_info
 
             logger.warning(f"无法获取XTP Pro账户资金信息: {account_id}")
@@ -808,11 +831,36 @@ class XTPProTradingInterface(TradingInterface):
                     from core.trading.account_models import PositionSide
                     from core.plugin_types import AssetType
 
+                    _seen222 = set()
                     for pos in positions_data:
                         import math as _mp
                         _vals = [getattr(pos,_k,None) for _k in ('quantity','can_use_quantity','open_price','last_price','market_value','unrealized_pnl')]
                         if any(isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _mp.isfinite(_v) for _v in _vals):
                             logger.error("XTP持仓行非有限整批拒绝不假同步"); return None
+                        # iter222: 量须整数,100.5不得int()截断成100
+                        if float(pos.quantity) != int(float(pos.quantity)) \
+                                or float(pos.can_use_quantity) != int(float(pos.can_use_quantity)):
+                            logger.error("XTP持仓量非整数整批拒绝"); return None
+                        _acct222 = getattr(pos, 'account_id', None)
+                        if _acct222 is not None and (
+                                not isinstance(_acct222, str)
+                                or _acct222.strip() != str(account_id).strip()):
+                            logger.error("XTP持仓行异户整批拒绝"); return None
+                        from core.symbol_identity import (
+                            a_share_market_code as _amc222,
+                            canonical_key as _ck222,
+                            identity_conflict as _ic222)
+                        _ticker = getattr(pos, 'ticker', None)
+                        if _ic222([_ticker]):
+                            logger.error("XTP持仓标的身份非法整批拒绝"); return None
+                        _mkt222, _code222 = _amc222(_ticker)
+                        _canon222 = (f'{_code222}.{_mkt222}' if _mkt222
+                                     else _ck222(_ticker))
+                        _side222 = 'long' if pos.quantity > 0 else 'short'
+                        if pos.quantity != 0:
+                            if (_canon222, _side222) in _seen222:
+                                logger.error("XTP持仓重复行整批拒绝"); return None
+                            _seen222.add((_canon222, _side222))
                         if pos.quantity == 0:
                             continue  # 零量不判SHORT假仓
                         if pos.can_use_quantity < 0 or abs(pos.can_use_quantity) > abs(pos.quantity) or pos.open_price <= 0 or pos.last_price <= 0:
@@ -833,8 +881,12 @@ class XTPProTradingInterface(TradingInterface):
                             cost_value=pos.open_price * abs(pos.quantity),
                             profit_loss=pos.unrealized_pnl,
                             profit_loss_ratio=(pos.unrealized_pnl / (pos.open_price*abs(pos.quantity)) if pos.open_price > 0 and pos.quantity else 0),
-                            open_time=datetime.now(),
-                            update_time=datetime.now()
+                            # iter222: 开仓时间未知不盖now冒新仓,
+                            # 哨兵+metadata标记(同步层保留本地open_time)
+                            open_time=datetime.now() - __import__(
+                                'datetime').timedelta(seconds=901),
+                            update_time=datetime.now(),
+                            metadata={'open_time_unknown': True}
                         )
                         positions.append(position)
 

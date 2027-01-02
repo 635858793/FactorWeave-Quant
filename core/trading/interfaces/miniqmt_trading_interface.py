@@ -437,10 +437,13 @@ class MiniQMTTradingInterface(TradingInterface):
             if str(_r)==str(order_id)[:64]:
                 _oid=_o.get('order_id') if isinstance(_o,dict) else getattr(_o,'order_id',None)
                 if _oid is not None: _hits.append(_oid)
-        if len(_hits)==1:
+        # 同委托号重复行只算一笔认领;行间冲突由查单互核判 UNKNOWN,
+        # 不同委托号同 remark 才是认领歧义
+        _uniq=list(dict.fromkeys(str(_h) for _h in _hits))
+        if len(_uniq)==1:
             self._orders.setdefault(order_id,{})['exchange_order_id']=_hits[0]
             return _hits[0]
-        if len(_hits)>1: self.last_error=f'remark认领歧义{len(_hits)}笔拒绝猜测:{order_id}'
+        if len(_uniq)>1: self.last_error=f'remark认领歧义{len(_uniq)}笔拒绝猜测:{order_id}'
         return None
 
     def cancel_order(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
@@ -591,25 +594,120 @@ class MiniQMTTradingInterface(TradingInterface):
             # 官方无 query_stock_order 单查: query_stock_orders(account)
             # 返回委托列表, 按 order_id 过滤; 查不到不编造。
             _orders = self._query_orders_cached()
-            order_query = None
+            # 同委托号多行全收互核:取首行会把异账户/异状态的第二行
+            # 静默吞掉,冲突行必须 UNKNOWN 待对账不报已成;完全一致
+            # 的重复行(快照重复)不误杀。委托号 bool/float截断不匹配。
+            _matches = []
             for _o in (_orders or []):
                 _oid = _o.get('order_id') if isinstance(_o, dict) \
                     else getattr(_o, 'order_id', None)
-                try:
-                    if int(_oid) == _ex_int:
-                        order_query = _o
-                        break
-                except (TypeError, ValueError):
+                if isinstance(_oid, bool) or _oid is None:
                     continue
+                if isinstance(_oid, float) and _oid != int(_oid):
+                    continue
+                try:
+                    if isinstance(_oid, str) and \
+                            str(int(_oid.strip())) != _oid.strip().lstrip('+'):
+                        continue
+                    if int(_oid) == _ex_int:
+                        _matches.append(_o)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            order_query = _matches[0] if _matches else None
 
             if order_query:
-                def _g0(obj, *names, default=None):
+                import math as _m
+
+                def _present(obj, names):
+                    _out = []
                     for n in names:
-                        v = obj.get(n) if isinstance(obj, dict) else getattr(obj, n, None)
-                        if v is not None:
-                            return v
-                    return default
-                _acct = _g0(order_query, 'account_id')
+                        v = obj.get(n) if isinstance(obj, dict) \
+                            else getattr(obj, n, None)
+                        if v is not None and v != '':
+                            _out.append(v)
+                    return _out
+
+                def _norm_num(v):
+                    if isinstance(v, bool):
+                        return ('bad', repr(v))
+                    if isinstance(v, (int, float)):
+                        return float(v) if _m.isfinite(float(v)) \
+                            else ('bad', repr(v))
+                    if isinstance(v, str):
+                        try:
+                            _f = float(v.strip())
+                        except ValueError:
+                            return ('bad', v)
+                        return _f if _m.isfinite(_f) else ('bad', v)
+                    return ('bad', repr(v))
+
+                def _alias_num(obj, names):
+                    """数值别名互核:等值放行,冲突返回 (None, True)。"""
+                    _vals = _present(obj, names)
+                    if not _vals:
+                        return None, False
+                    _norms = [_norm_num(v) for v in _vals]
+                    if any(isinstance(x, tuple) for x in _norms) or \
+                            max(_norms) - min(_norms) > 1e-9:
+                        return None, True
+                    return _norms[0], False
+
+                def _alias_str(obj, names):
+                    _vals = [str(v) for v in _present(obj, names)]
+                    if not _vals:
+                        return None, False
+                    return _vals[0], len(set(_vals)) > 1
+
+                def _row_signature(obj):
+                    _sig = []
+                    _conflict = False
+                    _a, _c = _alias_str(obj, ('account_id',))
+                    _sig.append(_a); _conflict |= _c
+                    for _names in (('order_remark', 'remark'),):
+                        _a, _c = _alias_str(obj, _names)
+                        _sig.append(_a); _conflict |= _c
+                    for _names in (('order_status', 'status'),
+                                   ('traded_volume', 'filled_qty'),
+                                   ('traded_price', 'avg_price'),
+                                   ('remain_qty', 'remaining_quantity')):
+                        _a, _c = _alias_num(obj, _names)
+                        _sig.append(_a); _conflict |= _c
+                    # 身份别名按规范键互核:600000 与 600000.SH 同股
+                    # 不误杀,错市场/异股才冲突
+                    _ids = _present(
+                        obj, ('stock_code', 'symbol', 'code', 'ts_code'))
+                    _canon = set()
+                    for _v in _ids:
+                        from core.symbol_identity import canonical_key as _ck, \
+                            a_share_market_code as _amc
+                        _k = _ck(_v)
+                        if _k is not None and '.' not in _k:
+                            _mkt, _code = _amc(_v)
+                            if _mkt:
+                                _k = f'{_code}.{_mkt}'
+                        _canon.add(_k if _k is not None else repr(_v))
+                    _sig.append(next(iter(_canon)) if len(_canon) == 1
+                                else None)
+                    _conflict |= len(_canon) > 1
+                    return tuple(_sig), _conflict
+
+                def _unknown(_msg, _code):
+                    return ExecutionResult(
+                        order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                        message=_msg, error_code=_code,
+                        details={'degraded': True,
+                                 'reconciliation_required': True})
+
+                _sigs = [_row_signature(_o) for _o in _matches]
+                if any(_c for _, _c in _sigs):
+                    return _unknown(
+                        "券商回报别名字段冲突,拒绝记账待对账",
+                        "ALIAS_CONFLICT")
+                if len({s for s, _ in _sigs}) > 1:
+                    return _unknown(
+                        f"同委托号{len(_matches)}行回报冲突,拒绝记账待对账",
+                        "DUPLICATE_ORDER_ROWS")
+                _acct, _ = _alias_str(order_query, ('account_id',))
                 _cfg_acct = str(getattr(self.config, 'account_id', '') or '')
                 if _acct is not None and _cfg_acct and str(_acct) != _cfg_acct:
                     return ExecutionResult(
@@ -618,52 +716,53 @@ class MiniQMTTradingInterface(TradingInterface):
                         error_code="ACCOUNT_MISMATCH",
                         details={'degraded': True,
                                  'reconciliation_required': True})
-                _remark = _g0(order_query, 'order_remark', 'remark')
-                if _remark not in (None, '') and str(_remark) != str(order_id)[:64]:
-                    return ExecutionResult(
-                        order_id=order_id, status=ExecutionStatus.UNKNOWN,
-                        message="券商回报remark与本地单不一致,拒绝记账待对账",
-                        error_code="REMARK_MISMATCH",
-                        details={'degraded': True,
-                                 'reconciliation_required': True})
-                def _g(obj, *names, default=None):
-                    for n in names:
-                        v = obj.get(n) if isinstance(obj, dict) else getattr(obj, n, None)
-                        if v is not None:
-                            return v
-                    return default
-                _raw = _g(order_query, 'order_status', 'status')
+                _remark, _ = _alias_str(
+                    order_query, ('order_remark', 'remark'))
+                if _remark is not None and _remark != str(order_id)[:64]:
+                    return _unknown(
+                        "券商回报remark与本地单不一致,拒绝记账待对账",
+                        "REMARK_MISMATCH")
+                _raw, _ = _alias_num(order_query, ('order_status', 'status'))
                 _map = {48:'pending',49:'pending',50:'submitted',51:'submitted',
                         52:'partially_filled',55:'partially_filled',
                         53:'cancelled',54:'cancelled',56:'filled',57:'rejected'}
-                try:
-                    if isinstance(_raw, bool) or (isinstance(_raw, float) and _raw != int(_raw)):
-                        raise ValueError('状态码非整数拒绝截断')
-                    _mapped = _map.get(int(_raw)) if _raw is not None else None
-                except (TypeError, ValueError, OverflowError):
-                    _mapped = None  # 非数字状态不原样透传冒充成功
+                _mapped = _map.get(int(_raw)) if _raw is not None \
+                    and float(_raw) == int(_raw) else None
                 if _mapped is None:
                     return ExecutionResult(
                         order_id=order_id, status=ExecutionStatus.FAILED,
                         message=f"未知券商订单状态码: {_raw}",
                         error_code="UNKNOWN_ORDER_STATUS")
-                import math as _m
-                _fq = _g(order_query,'traded_volume','filled_qty')
-                _rq = _g(order_query,'remain_qty')
-                _ap = _g(order_query,'traded_price','avg_price')
-                def _num(v):
-                    return v if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(float(v)) else None
-                _fq, _rq, _ap = _num(_fq), _num(_rq), _num(_ap)
+                _fq, _ = _alias_num(
+                    order_query, ('traded_volume', 'filled_qty'))
+                _rq, _ = _alias_num(
+                    order_query, ('remain_qty', 'remaining_quantity'))
+                _ap, _ = _alias_num(
+                    order_query, ('traded_price', 'avg_price'))
+                # 负剩余/负成交/非整数数量:账目矛盾,UNKNOWN 待对账
+                # 不报已成(旧逻辑负剩余原样 SUCCESS 透传)
+                if (_rq is not None and _rq < 0) or \
+                        (_fq is not None and _fq < 0) or \
+                        (_ap is not None and _ap < 0):
+                    return _unknown(
+                        "券商回报数量/价格为负,拒绝记账待对账",
+                        "NEGATIVE_ORDER_FIELD")
+                if any(_v is not None and float(_v) != int(_v)
+                       for _v in (_fq, _rq)):
+                    return _unknown(
+                        "券商回报数量非整数,拒绝记账待对账",
+                        "NONINTEGER_ORDER_QTY")
                 return ExecutionResult(
                     order_id=order_id,
                     status=ExecutionStatus.SUCCESS,
                     message="查询成功",
                     details={
+                        'operation': 'query',  # iter214:裸SUCCESS降UNKNOWN,查单须显式声明
                         'order_status': _mapped,
                         'filled_quantity': int(_fq) if _fq is not None and float(_fq)==int(_fq) else _fq,
                         'remaining_quantity': int(_rq) if _rq is not None and float(_rq)==int(_rq) else _rq,  # 缺失None不默认0冒充无剩余
                         'avg_price': _ap,
-                        'cancel_pending': str(_raw) in ('51','52')
+                        'cancel_pending': int(_raw) in (51, 52)
                     }
                 )
             else:
@@ -766,9 +865,24 @@ class MiniQMTTradingInterface(TradingInterface):
                     v = obj.get(name) if isinstance(obj, dict) \
                         else getattr(obj, name, None)
                     return default if v is None else v
-                _rows = [
-                    {
-                        'symbol': _p(pos, 'stock_code'),
+                _rows = []
+                for pos in positions:
+                    # iter222: 行account_id与绑定账户互核,异户/空白
+                    # 整批拒绝;标的别名全列互核不取首
+                    _acct = _p(pos, 'account_id')
+                    if _acct is not None and (
+                            not isinstance(_acct, str)
+                            or _acct.strip() != str(_bound).strip()):
+                        return None
+                    _aliases = [_p(pos, _k) for _k in
+                                ('stock_code', 'symbol', 'code', 'ts_code')]
+                    _aliases = [_a for _a in _aliases if _a is not None]
+                    from core.symbol_identity import \
+                        identity_conflict as _ic222
+                    if not _aliases or _ic222(_aliases):
+                        return None
+                    _rows.append({
+                        'symbol': str(_aliases[0]).strip(),
                         'quantity': _p(pos, 'volume'),
                         'available_quantity': _p(pos, 'can_use_volume'),
                         'avg_price': _p(pos, 'open_price'),
@@ -776,12 +890,19 @@ class MiniQMTTradingInterface(TradingInterface):
                         'market_value': _p(pos, 'market_value'),
                         'profit_loss': _p(pos, 'profit_loss'),
                         'profit_loss_ratio': _p(pos, 'profit_loss_ratio')
-                    }
-                    for pos in positions
-                ]
+                    })
                 import math as _m
+                from core.symbol_identity import (
+                    a_share_market_code as _amc222,
+                    canonical_key as _ck222)
+                def _canon222(_sym):
+                    _mkt, _code = _amc222(_sym)
+                    if _mkt:
+                        return f'{_code}.{_mkt}'
+                    return _ck222(_sym)
                 _seen=set()
                 for _r in _rows:
+                    _canon = _canon222(_r.get('symbol'))
                     _q, _ap = _r.get('quantity'), _r.get('avg_price')
                     def _bad(v, lo=None):
                         return v is not None and (isinstance(v, bool)
@@ -789,7 +910,7 @@ class MiniQMTTradingInterface(TradingInterface):
                             or not _m.isfinite(float(v))
                             or (lo is not None and float(v) < lo))
                     _av=_r.get('available_quantity')
-                    if not _r.get('symbol') or str(_r['symbol']) in _seen \
+                    if not _canon or _canon in _seen \
                             or isinstance(_q, bool) or not isinstance(_q, (int, float)) \
                             or not _m.isfinite(float(_q)) or float(_q) < 0 \
                             or float(_q) != int(float(_q)) \
@@ -801,7 +922,7 @@ class MiniQMTTradingInterface(TradingInterface):
                             or _bad(_r.get('profit_loss_ratio')) \
                             or (float(_q) > 0 and _ap is not None and float(_ap) == 0):
                         return None  # 行字段非法/重复标的整批拒绝,不假清仓/半同步
-                    _seen.add(str(_r['symbol']))
+                    _seen.add(_canon)
                 return _rows
             else:
                 return []

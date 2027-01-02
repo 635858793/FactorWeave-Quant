@@ -311,7 +311,13 @@ class PositionRiskMonitor:
                 return False
             if kdata is None or len(kdata) < 21:
                 return False
-            _attrs = getattr(kdata, 'attrs', None) or {}
+            _attrs = getattr(kdata, 'attrs', None)
+            if _attrs is None:
+                _attrs = {}
+            if not isinstance(_attrs, dict):
+                try: self.last_degraded = 'kdata_attrs_invalid'
+                except Exception: pass
+                return False
             if isinstance(_attrs, dict):
                 for _k in ('degraded', 'partial', 'error', 'failed'):
                     _v = _attrs.get(_k)
@@ -320,14 +326,57 @@ class PositionRiskMonitor:
                         try: self.last_degraded = f'kdata_attrs_{_k}:{_v}'
                         except Exception: pass
                         return False
-                if _attrs.get('assessed') is False:
-                    try: self.last_degraded = 'kdata_attrs_assessed_false'
-                    except Exception: pass
-                    return False
-                _acov = _attrs.get('coverage', _attrs.get('returns_coverage'))
-                if _acov is not None and isinstance(_acov, (int, float)) \
-                        and not isinstance(_acov, bool) and float(_acov) < 0.9:
-                    try: self.last_degraded = f'kdata_attrs_coverage:{_acov}'
+                # iter220:assessed 显式假/歧义("false"/0/None/"yes")
+                # 一律降级,旧版只认 is False 放行字符串假值
+                if 'assessed' in _attrs:
+                    from core.bool_parsing import (
+                        is_valid_bool_value as _ivb_k,
+                        strict_bool as _sb_k)
+                    if not _ivb_k(_attrs.get('assessed')) \
+                            or not _sb_k(_attrs.get('assessed')):
+                        try: self.last_degraded = (
+                            'kdata_attrs_assessed_false:'
+                            f"{_attrs.get('assessed')!r}")
+                        except Exception: pass
+                        return False
+                # coverage/returns_coverage 全别名互核:任一存在须
+                # 有限数值(非 bool/字符串/NaN/inf)∈[0,1] 且达
+                # 0.9 阈值,双别名不一致即冲突降级;旧版只取首值
+                # 且 NaN 比较恒假、字符串/超界值被放行
+                _cov_vals = []
+                for _ck in ('coverage', 'returns_coverage'):
+                    if _ck not in _attrs:
+                        continue
+                    _cv = _attrs.get(_ck)
+                    import numbers as _nums_k
+                    from decimal import Decimal as _Dec_k
+                    _is_num = (
+                        not isinstance(_cv, bool)
+                        and (isinstance(_cv, _nums_k.Real)
+                             or isinstance(_cv, _Dec_k)
+                             or (type(_cv).__module__.startswith('numpy')
+                                 and type(_cv).__name__ in (
+                                     'float16', 'float32', 'float64',
+                                     'int8', 'int16', 'int32', 'int64',
+                                     'uint8', 'uint16', 'uint32',
+                                     'uint64'))))
+                    if not _is_num:
+                        try: self.last_degraded = (
+                            f'kdata_attrs_{_ck}_invalid:{_cv!r}')
+                        except Exception: pass
+                        return False
+                    _cf = float(_cv)
+                    if not math.isfinite(_cf) or not (0.0 <= _cf <= 1.0) \
+                            or _cf < 0.9:
+                        try: self.last_degraded = (
+                            f'kdata_attrs_{_ck}:{_cv!r}')
+                        except Exception: pass
+                        return False
+                    _cov_vals.append(_cf)
+                if len(_cov_vals) > 1 and abs(
+                        _cov_vals[0] - _cov_vals[1]) > 1e-9:
+                    try: self.last_degraded = (
+                        f'kdata_attrs_coverage_conflict:{_cov_vals}')
                     except Exception: pass
                     return False
             # 多时间轴逐行互核:只看首轴会让陈旧/冲突的其它轴被掩盖,
@@ -478,7 +527,8 @@ class PositionRiskMonitor:
             if pd.isna(last):
                 return False
             _now = pd.Timestamp.now(tz=last.tz) if last.tz is not None else pd.Timestamp.now()
-            if last > _now + pd.Timedelta(hours=1):
+            from core.future_gate import moment_is_future
+            if moment_is_future(last):
                 try: self.last_degraded = 'kdata_future'
                 except Exception: pass
                 return False

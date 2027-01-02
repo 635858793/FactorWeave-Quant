@@ -413,8 +413,8 @@ class StandardMarketData:
             raise ValueError("StandardMarketData空表拒绝")
         if not df.index.is_monotonic_increasing or df.index.has_duplicates:
             raise ValueError("StandardMarketData索引须严格递增无重复")
-        _now = pd.Timestamp.now(tz=df.index.tz) if df.index.tz is not None else pd.Timestamp.now()
-        if df.index[-1] > _now + pd.Timedelta(days=1):
+        from core.future_gate import axis_has_future as _ahf221
+        if _ahf221(df.index):
             raise ValueError("StandardMarketData未来索引拒绝")
         required_cols = ['open', 'high', 'low', 'close', 'volume']
         if not all(col in df.columns for col in required_cols):

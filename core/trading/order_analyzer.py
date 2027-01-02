@@ -26,11 +26,18 @@ def _pct(v, digits=2):
     return "--" if v is None else f"{v:.{digits}%}"
 
 def _report_exportable(report):
-    """空/错误/未评估报告不得导出报成功。返回错误串或 None。"""
+    """空/错误/未评估报告不得导出报成功。返回错误串或 None。
+    统一标记口径:assessed='false'/degraded=1/error=dict 均拒绝。"""
     if not isinstance(report, dict) or not report:
         return 'empty_report'
-    if report.get('error') or report.get('assessed') is False:
-        return f"report_not_assessed:{report.get('error') or 'assessed_false'}"
+    from core.bool_parsing import markers_bad as _mb_oa, \
+        strict_bool as _sb_oa, is_valid_bool_value as _ivb_oa
+    if _mb_oa(report.get, lambda _k: _k in report):
+        return f"report_not_assessed:{report.get('error') or 'markers_bad'}"
+    for _k in ('success', 'ok'):
+        if _k in report and (not _ivb_oa(report.get(_k))
+                             or not _sb_oa(report.get(_k))):
+            return 'report_not_assessed:success_false'
     return None
 
 
@@ -40,12 +47,13 @@ def _chart_section(report, section, keys, lo=None, hi=None, integer=False):
     import math as _m
     if not isinstance(report, dict):
         return None
-    if report.get('error') or report.get('assessed') is False:
+    if _report_exportable(report) is not None:
         return None
     _sec = report.get(section)
     if not isinstance(_sec, dict) or not _sec:
         return None
-    if _sec.get('assessed') is False or _sec.get('degraded'):
+    from core.bool_parsing import markers_bad as _mb_cs
+    if _mb_cs(_sec.get, lambda _k: _k in _sec):
         return None
     _vals = []
     for _k in keys:
@@ -82,6 +90,75 @@ def _atomic_write_text(file_path, text):
             pass
         raise
 
+def _oa_count(obj, name):
+    """计数校验(iter221):须非负整数(bool/负数/小数拒绝)。"""
+    _v = getattr(obj, name)
+    if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+        raise ValueError(f'{name}须非负整数: {_v!r}')
+
+
+def _oa_num(obj, name, lo=None, hi=None, allow_none=True):
+    """数值校验:有限;None=未评估合法保留(allow_none时)。"""
+    import math as _m
+    _v = getattr(obj, name)
+    if _v is None and allow_none:
+        return
+    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+            or not _m.isfinite(_v) \
+            or (lo is not None and _v < lo) \
+            or (hi is not None and _v > hi):
+        raise ValueError(f'{name}非法: {_v!r}')
+
+
+def _oa_common(obj):
+    """四分析类共用:period非空、eligible/bad计数、coverage[0,1]、
+    bad不得超过eligible。"""
+    if not isinstance(obj.period, str) or not obj.period.strip():
+        raise ValueError(f'period须非空字符串: {obj.period!r}')
+    obj.period = obj.period.strip()
+    _oa_count(obj, 'eligible_count')
+    _oa_count(obj, 'bad_count')
+    if obj.bad_count > obj.eligible_count:
+        raise ValueError('bad_count超过eligible_count')
+    _oa_num(obj, 'coverage', 0.0, 1.0, allow_none=False)
+
+
+def _oa_strict_bool(obj, name):
+    if not isinstance(getattr(obj, name), bool):
+        raise ValueError(f'{name}须严格bool: {getattr(obj, name)!r}')
+
+
+def _oa_finite(v, lo=None, hi=None):
+    """有限数值或None(未评估):NaN/Inf/bool/字符串不得进统计。"""
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not _m.isfinite(float(v)):
+        return None
+    _f = float(v)
+    if (lo is not None and _f < lo) or (hi is not None and _f > hi):
+        return None
+    return _f
+
+
+def _oa_is_assessed(obj):
+    """assessed须严格True(iter222):'false'/1/None均未评估。"""
+    return getattr(obj, 'assessed', None) is True
+
+
+def _oa_analysis_degraded(a):
+    """分析对象降级判定:degraded非严格False(True或坏标记)、
+    assessed在场非严格True、total_orders为0/坏值均降级。"""
+    if hasattr(a, 'degraded') and getattr(a, 'degraded') is not False:
+        return True
+    if hasattr(a, 'assessed') and getattr(a, 'assessed') is not True:
+        return True
+    if hasattr(a, 'total_orders'):
+        _t = getattr(a, 'total_orders')
+        if isinstance(_t, bool) or not isinstance(_t, int) or _t == 0:
+            return True
+    return False
+
+
 class AnalysisPeriod(Enum):
     """分析周期"""
     HOUR = "hour"
@@ -110,6 +187,27 @@ class OrderExecutionAnalysis:
     eligible_count: int = 0
     bad_count: int = 0
     coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
+
+    def __post_init__(self):
+        # iter221构造校验:计数非负、比率[0,1]、金额非负有限;
+        # None=未评估合法保留,999/-5直构拒绝
+        _oa_common(self)
+        for _f in ('total_orders', 'filled_orders', 'cancelled_orders',
+                   'rejected_orders'):
+            _oa_count(self, _f)
+        if self.filled_orders + self.cancelled_orders \
+                + self.rejected_orders > self.total_orders:
+            raise ValueError('filled+cancelled+rejected超过total_orders')
+        _oa_num(self, 'fill_rate', 0.0, 1.0)
+        if self.total_orders > 0 and self.fill_rate is not None and abs(
+                self.fill_rate - self.filled_orders / self.total_orders) > 1e-6:
+            raise ValueError('fill_rate与filled/total不一致')
+        _oa_num(self, 'avg_execution_time', 0.0)
+        _oa_num(self, 'avg_fill_ratio', 0.0, 1.0)
+        for _f in ('total_value', 'filled_value', 'total_commission'):
+            _oa_num(self, _f, 0.0, allow_none=False)
+        _oa_num(self, 'avg_order_value', 0.0)
+        _oa_num(self, 'avg_fill_value', 0.0)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -153,6 +251,34 @@ class SlippageAnalysis:
     coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
     weighting_basis: str = 'filled_notional'
 
+    def __post_init__(self):
+        _oa_common(self)
+        _oa_strict_bool(self, 'assessed')
+        for _f in ('positive_slippage_count', 'negative_slippage_count',
+                   'sample_count'):
+            _oa_count(self, _f)
+        if self.positive_slippage_count + self.negative_slippage_count \
+                > self.sample_count and self.sample_count:
+            raise ValueError('正负滑点计数超过sample_count')
+        for _f in ('avg_slippage', 'max_slippage', 'min_slippage'):
+            _oa_num(self, _f)
+        _oa_num(self, 'slippage_std', 0.0)
+        _oa_num(self, 'avg_positive_slippage', 0.0)
+        _oa_num(self, 'avg_negative_slippage', None, 0.0)
+        _oa_num(self, 'avg_abs_slippage', 0.0, allow_none=False)
+        if self.min_slippage is not None and self.max_slippage is not None \
+                and self.min_slippage > self.max_slippage:
+            raise ValueError('min_slippage超过max_slippage')
+        if self.assessed and self.sample_count == 0:
+            raise ValueError('assessed=True但sample_count=0未评估冒充')
+        if self.assessed and (self.avg_slippage is None
+                              or self.max_slippage is None
+                              or self.min_slippage is None):
+            raise ValueError('assessed=True但滑点指标未评估')
+        if not isinstance(self.weighting_basis, str) \
+                or not self.weighting_basis.strip():
+            raise ValueError('weighting_basis须非空字符串')
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -191,6 +317,19 @@ class VolumeAnalysis:
     bad_count: int = 0
     coverage: float = 0.0  # 默认fail-closed:未评估不得满覆盖
 
+    def __post_init__(self):
+        _oa_common(self)
+        _oa_num(self, 'total_volume', 0.0, allow_none=False)
+        for _f in ('avg_volume_per_order', 'max_volume', 'min_volume',
+                   'volume_std'):
+            _oa_num(self, _f, 0.0)
+        _oa_num(self, 'buy_volume', 0.0, allow_none=False)
+        _oa_num(self, 'sell_volume', 0.0, allow_none=False)
+        _oa_num(self, 'buy_sell_ratio', 0.0)
+        if self.min_volume is not None and self.max_volume is not None \
+                and self.min_volume > self.max_volume:
+            raise ValueError('min_volume超过max_volume')
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -224,6 +363,27 @@ class OrderEfficiencyAnalysis:
     eligible_count: int = 0
     bad_count: int = 0
     degraded: bool = False
+
+    def __post_init__(self):
+        _oa_common(self)
+        _oa_strict_bool(self, 'assessed')
+        _oa_strict_bool(self, 'degraded')
+        for _f in ('efficiency_score', 'fill_efficiency',
+                   'cost_efficiency', 'time_efficiency'):
+            _oa_num(self, _f, 0.0, 1.0)
+        if self.assessed and (self.efficiency_score is None
+                              or self.fill_efficiency is None
+                              or self.cost_efficiency is None
+                              or self.time_efficiency is None):
+            raise ValueError('assessed=True但效率分项未评估')
+        if not isinstance(self.overall_rating, str) \
+                or not self.overall_rating.strip():
+            raise ValueError('overall_rating须非空字符串')
+        if isinstance(self.missing_components, (str, bytes)) or not isinstance(
+                self.missing_components, (list, tuple)) or any(
+                not isinstance(_x, str) for _x in self.missing_components):
+            raise ValueError('missing_components须字符串列表')
+        self.missing_components = tuple(self.missing_components)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -271,6 +431,62 @@ class OrderAnalyzer:
         except RuntimeError as e:
             raise ValueError(f"订单分析样本超上限{max_orders},请缩小时间范围") from e
 
+    @staticmethod
+    def _order_identity(order):
+        """订单身份键 (account_id, asset_type, order_id);缺失返None。
+
+        跨账户/跨资产同 order_id 是不同订单不得误剔;身份任一
+        缺失返None标坏(iter209),各分析入口计入 bad/coverage。
+        """
+        _acct = getattr(order, 'account_id', None)
+        _at = getattr(order, 'asset_type', None)
+        _at = getattr(_at, 'value', _at)
+        _oid = getattr(order, 'order_id', None)
+        if not isinstance(_acct, str) or not _acct.strip():
+            return None
+        if not isinstance(_at, str) or not _at.strip():
+            return None
+        if not isinstance(_oid, str) or not _oid.strip():
+            return None
+        return (_acct.strip(), _at.strip().lower(), _oid.strip())
+
+    @staticmethod
+    def _dedup_orders(orders):
+        """按身份键去重(保留首条):双计会虚增成交量/金额。
+
+        返回 (unique, duplicate_count)。身份完整按
+        (account_id, asset_type, order_id) 去重;身份缺失单保留
+        在样本内由各入口标坏(与其它坏单口径一致,不静默丢弃),
+        仅 order_id 相同且缺失维度相同时按同单去重防双计;
+        order_id 本身缺失无法判重,逐条保留标坏。
+        """
+        _seen = set()
+        _unique = []
+        _dup = 0
+        for _o in orders:
+            _key = OrderAnalyzer._order_identity(_o)
+            if _key is None:
+                _oid = getattr(_o, 'order_id', None)
+                if isinstance(_oid, str) and _oid.strip():
+                    _acct = getattr(_o, 'account_id', None)
+                    _at = getattr(_o, 'asset_type', None)
+                    _at = getattr(_at, 'value', _at)
+                    _key = (
+                        _acct.strip() if isinstance(_acct, str)
+                        and _acct.strip() else None,
+                        _at.strip().lower() if isinstance(_at, str)
+                        and _at.strip() else None,
+                        _oid.strip())
+                else:
+                    _unique.append(_o)
+                    continue
+            if _key in _seen:
+                _dup += 1
+                continue
+            _seen.add(_key)
+            _unique.append(_o)
+        return _unique, _dup
+
     def analyze_order_execution(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                              start_time: Optional[datetime] = None,
                              end_time: Optional[datetime] = None, _orders=None) -> OrderExecutionAnalysis:
@@ -287,10 +503,18 @@ class OrderAnalyzer:
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
+            _eligible_total = len(period_orders)
+            period_orders, _dup_n = self._dedup_orders(period_orders)
 
             if not period_orders:
                 logger.warning("时间范围内没有订单")
-                return self._empty_execution_analysis(period.value)
+                _empty = self._empty_execution_analysis(period.value)
+                if _eligible_total:
+                    # 全坏/全重复:保留 eligible/bad/coverage 不清零
+                    _empty.eligible_count = _eligible_total
+                    _empty.bad_count = _eligible_total
+                    _empty.coverage = 0.0
+                return _empty
 
             # 4. 统计订单状态
             total_orders = len(period_orders)
@@ -330,15 +554,45 @@ class OrderAnalyzer:
 
             def _bad(o):
                 import math as _mm
+                if self._order_identity(o) is None: return True
                 for _v in (o.commission, o.filled_value, o.total_value):
                     if not (isinstance(_v,(int,float)) and not isinstance(_v,bool) and _mm.isfinite(_v) and _v>=0): return True
+                # fill_ratio 本体须有限且在 [0,1]:NaN 与复算值比较恒 False
+                # 会漏检,须先验本体再勾稽
+                _fr = getattr(o, 'fill_ratio', None)
+                if _fr is not None and (isinstance(_fr, bool)
+                        or not isinstance(_fr, (int, float))
+                        or not _mm.isfinite(_fr) or not (0 <= _fr <= 1)):
+                    return True
                 _r=_ratio(o)
                 if _r is not None and isinstance(o.fill_ratio,(int,float)) and abs(_r-o.fill_ratio)>1e-6: return True
+                # 金额勾稽:total/filled_value 须与价*量*乘数一致
+                _mult = getattr(o, 'contract_multiplier', 1)
+                if isinstance(_mult, bool) or not isinstance(_mult, (int, float)) \
+                        or not _mm.isfinite(_mult) or _mult <= 0:
+                    return True
+                for _amt, _px, _qty in (
+                        (o.total_value, getattr(o, 'order_price', None),
+                         getattr(o, 'order_quantity', None)),
+                        (o.filled_value, getattr(o, 'filled_price', None),
+                         getattr(o, 'filled_quantity', None))):
+                    if all(isinstance(_v, (int, float))
+                           and not isinstance(_v, bool) and _mm.isfinite(_v)
+                           for _v in (_px, _qty)):
+                        _expected = float(_px) * float(_qty) * float(_mult)
+                        if abs(float(_amt) - _expected) > max(
+                                0.01, abs(_expected) * 1e-6):
+                            return True
+                if isinstance(o.filled_value, (int, float)) \
+                        and isinstance(o.commission, (int, float)) \
+                        and o.filled_value > 0 \
+                        and o.commission > o.filled_value:
+                    return True
                 if isinstance(o.filled_quantity,(int,float)) and isinstance(o.order_quantity,(int,float)) and o.filled_quantity>o.order_quantity: return True
                 if o.execute_time and o.create_time and o.execute_time<o.create_time: return True
                 if o.order_status==OrderStatus.FILLED and not (isinstance(o.filled_price,(int,float)) and not isinstance(o.filled_price,bool) and _mm.isfinite(o.filled_price) and o.filled_price>0): return True
                 return False
-            _bad_n=sum(1 for o in period_orders if _bad(o))
+            _bad_n=sum(1 for o in period_orders if _bad(o)) + _dup_n
             avg_order_value = total_value / total_orders if total_orders > 0 else 0
             _n=len([o for o in period_orders if isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool) and o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else None
 
@@ -357,8 +611,8 @@ class OrderAnalyzer:
                 total_commission=total_commission,
                 avg_order_value=avg_order_value,
                 avg_fill_value=avg_fill_value,
-                eligible_count=total_orders, bad_count=_bad_n,
-                coverage=(total_orders-_bad_n)/total_orders if total_orders else 0.0
+                eligible_count=_eligible_total, bad_count=_bad_n,
+                coverage=(_eligible_total-_bad_n)/_eligible_total if _eligible_total else 0.0
             )
 
             logger.info(f"订单执行分析完成: {analysis.to_dict()}")
@@ -383,19 +637,38 @@ class OrderAnalyzer:
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
+            _eligible_filled = sum(
+                1 for o in period_orders
+                if isinstance(getattr(o, 'filled_quantity', None), (int, float))
+                and not isinstance(o.filled_quantity, bool)
+                and o.filled_quantity > 0)
+            period_orders, _dup_n = self._dedup_orders(period_orders)
 
             if not period_orders:
                 logger.warning("时间范围内没有已成交订单")
-                return self._empty_slippage_analysis(period.value)
+                _empty = self._empty_slippage_analysis(period.value)
+                if _eligible_filled:
+                    _empty.eligible_count = _eligible_filled
+                    _empty.bad_count = _eligible_filled
+                    _empty.coverage = 0.0
+                return _empty
 
             # 4. 计算滑点(正=不利),按成交名义额(量*价*乘数)加权:
             # 小单大滑点不得与大单等权扭曲均值
             def _slip(o):
+                # 未知 order_type 方向未知:返回 None 剔除计 bad,
+                # 不得默认按卖出方向取反冒充滑点
                 raw = (o.filled_price - o.order_price) / o.order_price
-                return raw if o.order_type in (OrderType.BUY, OrderType.COVER) else -raw
+                if o.order_type in (OrderType.BUY, OrderType.COVER):
+                    return raw
+                if o.order_type in (OrderType.SELL, OrderType.SHORT):
+                    return -raw
+                return None
             import math as _m
             _pairs = []
             for o in period_orders:
+                if self._order_identity(o) is None:
+                    continue  # 身份缺失标坏,不进滑点样本
                 if not (isinstance(o.filled_quantity, (int, float))
                         and not isinstance(o.filled_quantity, bool)
                         and o.filled_quantity > 0
@@ -413,12 +686,16 @@ class OrderAnalyzer:
                     continue
                 _s = _slip(o)
                 _w = float(o.filled_quantity) * float(o.order_price) * float(_mult)
-                if _m.isfinite(_s) and _m.isfinite(_w) and _w > 0:
+                if _s is not None and _m.isfinite(_s) and _m.isfinite(_w) and _w > 0:
                     _pairs.append((_s, _w))
             slippages = [_s for _s, _w in _pairs]
             if not slippages:
                 logger.warning("没有可计算的滑点数据")
-                return self._empty_slippage_analysis(period.value)
+                _empty = self._empty_slippage_analysis(period.value)
+                _empty.eligible_count = _eligible_filled
+                _empty.bad_count = _eligible_filled
+                _empty.coverage = 0.0
+                return _empty
             _wsum = sum(_w for _s, _w in _pairs)
             def _wavg(_sel):
                 _sub = [(_s, _w) for _s, _w in _pairs if _sel(_s)]
@@ -434,10 +711,7 @@ class OrderAnalyzer:
             negative_slippage_count = sum(1 for _s in slippages if _s < 0)
             avg_positive_slippage = _wavg(lambda _s: _s > 0)
             avg_negative_slippage = _wavg(lambda _s: _s < 0)
-            _eligible = sum(1 for o in period_orders
-                            if isinstance(o.filled_quantity, (int, float))
-                            and not isinstance(o.filled_quantity, bool)
-                            and o.filled_quantity > 0)
+            _eligible = _eligible_filled  # 含重复单:去重剔除计 bad
             analysis = SlippageAnalysis(
                 period=period.value,
                 avg_slippage=avg_slippage,
@@ -479,23 +753,38 @@ class OrderAnalyzer:
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
+            _elig_total = len(period_orders)
+            period_orders, _dup_n = self._dedup_orders(period_orders)
 
             if not period_orders:
                 logger.warning("时间范围内没有订单")
-                return self._empty_volume_analysis(period.value)
+                _empty = self._empty_volume_analysis(period.value)
+                if _elig_total:
+                    _empty.eligible_count = _elig_total
+                    _empty.bad_count = _elig_total
+                    _empty.coverage = 0.0
+                return _empty
 
             # 4. 统计成交量
             import math as _m
-            _elig=len(period_orders)
+            _elig=_elig_total
             def _vok(o):
-                return (isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool)
+                return (self._order_identity(o) is not None
+                       and isinstance(o.filled_quantity,(int,float)) and not isinstance(o.filled_quantity,bool)
                        and _m.isfinite(o.filled_quantity) and o.filled_quantity>=0
+                       and o.order_type in (OrderType.BUY, OrderType.COVER,
+                                            OrderType.SELL, OrderType.SHORT)
                        and not (isinstance(o.order_quantity,(int,float)) and o.filled_quantity>o.order_quantity))
             volumes = [o.filled_quantity for o in period_orders if _vok(o)]
             period_orders = [o for o in period_orders if _vok(o)]
             _bad_n=_elig-len(period_orders)
             if not period_orders:
-                return self._empty_volume_analysis(period.value)
+                # 成交量全坏:保留 eligible/bad/coverage,不得清零冒充无样本
+                _empty = self._empty_volume_analysis(period.value)
+                _empty.eligible_count = _elig
+                _empty.bad_count = _bad_n
+                _empty.coverage = 0.0
+                return _empty
             total_volume = sum(volumes)
 
             # 5. 计算成交量统计
@@ -551,17 +840,24 @@ class OrderAnalyzer:
             # 2. 获取滑点分析
             slippage_analysis = self.analyze_slippage(period, start_time, end_time, _orders=_orders)
 
-            # 3. 计算成交效率（成交率）
-            fill_efficiency = execution_analysis.fill_rate
-
-            # 4. 计算成本效率（基于滑点）
+            # 3. 计算成交效率（成交率）:NaN/越界=未评估不进加权
             _missing = []
-            if getattr(slippage_analysis, 'assessed', False):
-                cost_efficiency = max(0, 1 - slippage_analysis.avg_abs_slippage * 10)
+            fill_efficiency = _oa_finite(
+                execution_analysis.fill_rate, 0.0, 1.0)
+            if fill_efficiency is None:
+                _missing.append('fill_rate')
+
+            # 4. 计算成本效率（基于滑点）:assessed须严格True
+            _abs_slip = _oa_finite(
+                getattr(slippage_analysis, 'avg_abs_slippage', None), 0.0)
+            if _oa_is_assessed(slippage_analysis) and _abs_slip is not None:
+                cost_efficiency = max(0, 1 - _abs_slip * 10)
             else:
                 cost_efficiency = None; _missing.append('slippage')
-            if execution_analysis.avg_execution_time is not None:
-                time_efficiency = min(1.0, max(0, 1 - execution_analysis.avg_execution_time / 300))
+            _avg_exec = _oa_finite(
+                execution_analysis.avg_execution_time, 0.0)
+            if _avg_exec is not None:
+                time_efficiency = min(1.0, max(0, 1 - _avg_exec / 300))
             else:
                 time_efficiency = None; _missing.append('execution_time')
             def _cov_of(_a):
@@ -635,7 +931,7 @@ class OrderAnalyzer:
             efficiency_analysis = self.analyze_order_efficiency(period, _st, _et, _orders=_orders)
 
             # 2. 生成综合报告
-            _deg = any(getattr(a,'degraded',False) or getattr(a,'assessed',True) is False or getattr(a,'total_orders',1)==0 for a in (execution_analysis,slippage_analysis,volume_analysis,efficiency_analysis))
+            _deg = any(_oa_analysis_degraded(a) for a in (execution_analysis,slippage_analysis,volume_analysis,efficiency_analysis))
             report = {
                 'success': True, 'degraded': _deg, 'assessed': not _deg,
                 'report_time': datetime.now().isoformat(),
@@ -779,25 +1075,25 @@ class OrderAnalyzer:
         """生成建议"""
         recommendations = []
 
-        if execution_analysis.fill_rate is None:
+        if _oa_finite(execution_analysis.fill_rate, 0.0, 1.0) is None:
             recommendations.append("无订单样本,执行情况未评估")
         elif execution_analysis.fill_rate < 0.8:
             recommendations.append("成交率较低，建议检查订单价格设置和市场流动性")
 
         # 基于滑点的建议
-        if getattr(slippage_analysis,'assessed',False) and abs(slippage_analysis.avg_slippage) > 0.001:
+        if _oa_is_assessed(slippage_analysis) and (_oa_finite(slippage_analysis.avg_slippage) is not None and abs(slippage_analysis.avg_slippage) > 0.001):
             recommendations.append("平均滑点较大，建议优化订单执行策略")
 
         # 基于效率的建议
-        if efficiency_analysis.efficiency_score is not None and efficiency_analysis.efficiency_score < 0.7:
+        if _oa_finite(efficiency_analysis.efficiency_score, 0.0, 1.0) is not None and efficiency_analysis.efficiency_score < 0.7:
             recommendations.append("订单效率较低，建议优化订单参数和执行时机")
 
         # 基于执行时间的建议
-        if execution_analysis.avg_execution_time is not None and execution_analysis.avg_execution_time > 10:
+        if _oa_finite(execution_analysis.avg_execution_time, 0.0) is not None and execution_analysis.avg_execution_time > 10:
             recommendations.append("平均执行时间较长，建议优化交易接口连接")
 
         if not recommendations:
-            recommendations.append("订单执行情况良好，继续保持" if execution_analysis.fill_rate is not None else "无数据,未评估")
+            recommendations.append("订单执行情况良好，继续保持" if _oa_finite(execution_analysis.fill_rate, 0.0, 1.0) is not None else "无数据,未评估")
 
         return recommendations
 
@@ -822,16 +1118,21 @@ class OrderAnalyzer:
                 logger.warning("时间范围内没有订单")
                 return {}  # 空dict=无资产数据,调用方判空;不得混入assessed键冒充资产
 
-            # 4. 按资产类型分组
+            # 4. 按资产类型分组(资产缺失归unknown桶披露,不崩不丢)
             asset_orders = defaultdict(list)
             for order in period_orders:
-                asset_orders[order.asset_type].append(order)
+                _at = getattr(order, 'asset_type', None)
+                _at = getattr(_at, 'value', _at)
+                _key = _at.strip().lower() if isinstance(_at, str) \
+                    and _at.strip() else 'unknown'
+                asset_orders[_key].append(order)
 
-            # 5. 对每种资产类型进行分析
+            # 5. 对每种资产类型进行分析(内含身份键去重,防双计)
             analyses = {}
             for asset_type, orders_list in asset_orders.items():
-                analysis = self._analyze_orders_for_asset(orders_list, period.value, asset_type.value)
-                analyses[asset_type.value] = analysis
+                analysis = self._analyze_orders_for_asset(
+                    orders_list, period.value, asset_type)
+                analyses[asset_type] = analysis
 
             logger.info(f"按资产类型分析完成: {len(analyses)} 种资产类型")
             return analyses
@@ -845,6 +1146,14 @@ class OrderAnalyzer:
         if not orders:
             return self._empty_execution_analysis(period)
 
+        _eligible = len(orders)
+        orders, _dup_n = self._dedup_orders(orders)
+        if not orders:
+            _empty = self._empty_execution_analysis(period)
+            _empty.eligible_count = _eligible
+            _empty.bad_count = _eligible
+            _empty.coverage = 0.0
+            return _empty
         total_orders = len(orders)
         filled_orders = len([o for o in orders if o.order_status == OrderStatus.FILLED])
         cancelled_orders = len([o for o in orders if o.order_status == OrderStatus.CANCELLED])
@@ -869,7 +1178,7 @@ class OrderAnalyzer:
             return None
         fill_ratios = [_ratio(o) for o in orders if _ratio(o) is not None and o.filled_quantity>0]
         avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else None
-        _bad = sum(1 for o in orders if not (_ok(o.total_value) and _ok(o.filled_value) and _ok(o.commission) and _ratio(o) is not None))
+        _bad = sum(1 for o in orders if self._order_identity(o) is None or not (_ok(o.total_value) and _ok(o.filled_value) and _ok(o.commission) and _ratio(o) is not None))
         total_value = sum(o.total_value for o in orders if _ok(o.total_value))
         filled_value = sum(o.filled_value for o in orders if _ok(o.filled_value))
         total_commission = sum(o.commission for o in orders if _ok(o.commission))
@@ -891,8 +1200,9 @@ class OrderAnalyzer:
             total_commission=total_commission,
             avg_order_value=avg_order_value,
             avg_fill_value=avg_fill_value,
-            eligible_count=total_orders-_bad, bad_count=_bad,
-            coverage=((total_orders-_bad)/total_orders if total_orders else 0.0)
+            eligible_count=_eligible, bad_count=_bad + _dup_n,
+            coverage=((_eligible - _bad - _dup_n) / _eligible
+                      if _eligible else 0.0)
         )
 
     def compare_asset_performance(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
@@ -977,7 +1287,7 @@ class OrderAnalyzer:
             asset_comparison = self.compare_asset_performance(period, _st, _et, _orders=_orders)
 
             # 4. 生成综合报告
-            _deg = any(getattr(a,'degraded',False) or getattr(a,'assessed',True) is False or getattr(a,'total_orders',1)==0 for a in (execution_analysis,slippage_analysis,volume_analysis,efficiency_analysis)) or not asset_analyses
+            _deg = any(_oa_analysis_degraded(a) for a in (execution_analysis,slippage_analysis,volume_analysis,efficiency_analysis)) or not asset_analyses
             report = {
                 'success': True, 'degraded': _deg, 'assessed': not _deg,
                 'report_time': datetime.now().isoformat(),
@@ -1025,36 +1335,39 @@ class OrderAnalyzer:
         """生成多资产建议"""
         recommendations = []
 
-        if execution_analysis.fill_rate is None:
+        if _oa_finite(execution_analysis.fill_rate, 0.0, 1.0) is None:
             recommendations.append("无订单样本,整体执行未评估")
         elif execution_analysis.fill_rate < 0.8:
             recommendations.append("整体成交率较低，建议检查订单价格设置和市场流动性")
 
         # 基于整体滑点的建议
-        if getattr(slippage_analysis,'assessed',False) and abs(slippage_analysis.avg_slippage) > 0.001:
+        if _oa_is_assessed(slippage_analysis) and (_oa_finite(slippage_analysis.avg_slippage) is not None and abs(slippage_analysis.avg_slippage) > 0.001):
             recommendations.append("整体平均滑点较大，建议优化订单执行策略")
 
         # 基于整体效率的建议
-        if efficiency_analysis.efficiency_score is not None and efficiency_analysis.efficiency_score < 0.7:
+        if _oa_finite(efficiency_analysis.efficiency_score, 0.0, 1.0) is not None and efficiency_analysis.efficiency_score < 0.7:
             recommendations.append("整体订单效率较低，建议优化订单参数和执行时机")
 
         # 基于资产类型差异的建议
         if asset_analyses:
-            fill_rates = [a.fill_rate for a in asset_analyses.values() if getattr(a, 'fill_rate', None) is not None]
+            fill_rates = [_oa_finite(a.fill_rate, 0.0, 1.0) for a in asset_analyses.values() if _oa_finite(getattr(a, 'fill_rate', None), 0.0, 1.0) is not None]
             if fill_rates and max(fill_rates) - min(fill_rates) > 0.3:
                 recommendations.append("不同资产类型的成交率差异较大，建议针对特定资产类型优化策略")
 
-            execution_times = [analysis.avg_execution_time for analysis in asset_analyses.values()
-                               if getattr(analysis,'avg_execution_time',None) is not None]
+            execution_times = [_oa_finite(analysis.avg_execution_time, 0.0) for analysis in asset_analyses.values()
+                               if _oa_finite(getattr(analysis,'avg_execution_time',None), 0.0) is not None]
             if len(execution_times) >= 2 and max(execution_times) - min(execution_times) > 5:
                 recommendations.append("不同资产类型的执行时间差异较大，建议检查特定资产类型的交易接口性能")
 
         # 基于执行时间的建议
-        if execution_analysis.avg_execution_time is not None and execution_analysis.avg_execution_time > 10:
+        if _oa_finite(execution_analysis.avg_execution_time, 0.0) is not None and execution_analysis.avg_execution_time > 10:
             recommendations.append("平均执行时间较长，建议优化交易接口连接")
 
         if not recommendations:
-            recommendations.append("订单执行情况良好，继续保持")
+            recommendations.append(
+                "订单执行情况良好，继续保持"
+                if _oa_finite(execution_analysis.fill_rate, 0.0, 1.0)
+                is not None else "无数据,未评估")
 
         return recommendations
 
@@ -1888,12 +2201,33 @@ class OrderAnalyzer:
             # 2. 查询订单
             orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
-            # 3. 过滤时间范围内的订单
-            period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
+            # 3. 过滤时间范围内的订单;create_time 非 datetime
+            # 标坏不崩整批(iter221)
+            _bad_time = 0
+            period_orders = []
+            for _o in orders:
+                _ct = getattr(_o, 'create_time', None)
+                if not isinstance(_ct, datetime):
+                    _bad_time += 1
+                    continue
+                try:
+                    if start_time <= _ct <= end_time:
+                        period_orders.append(_o)
+                except TypeError:
+                    _bad_time += 1
+            _eligible = len(period_orders) + _bad_time
+            # 重复订单去重(iter221):同身份双计分布/等待时间虚增;
+            # 重复计 bad 并披露 duplicate_count
+            period_orders, _dup_n = self._dedup_orders(period_orders)
 
             if not period_orders:
                 logger.warning("时间范围内没有订单")
-                return {'assessed': False, 'sample_count': 0}
+                return {'assessed': False, 'sample_count': 0,
+                        'eligible_count': _eligible,
+                        'bad_count': _eligible,
+                        'duplicate_count': _dup_n,
+                        'coverage': 0.0,
+                        'degraded': bool(_eligible)}
 
             # 4. 分析时间特征
             timing_analysis = {
@@ -1906,6 +2240,7 @@ class OrderAnalyzer:
                 'execution_times': [],
                 'waiting_times': []
             }
+            _bad_n = _dup_n + _bad_time
 
             # 5. 按小时统计
             for order in period_orders:
@@ -1924,11 +2259,22 @@ class OrderAnalyzer:
                 timing_analysis['submit_times'].append(order.create_time)
 
                 # 执行时间
-                if order.execute_time:
-                    timing_analysis['execution_times'].append(order.execute_time)
-
-                    # 等待时间
-                    waiting_time = (order.execute_time - order.create_time).total_seconds()
+                _et = getattr(order, 'execute_time', None)
+                if _et is not None:
+                    if not isinstance(_et, datetime):
+                        _bad_n += 1
+                        continue
+                    try:
+                        waiting_time = (_et - order.create_time).total_seconds()
+                    except TypeError:
+                        _bad_n += 1
+                        continue
+                    # 负等待(iter221):执行早于创建是坏数据,标坏
+                    # degraded 且不进等待统计,不得拉低均值冒快
+                    if waiting_time < 0:
+                        _bad_n += 1
+                        continue
+                    timing_analysis['execution_times'].append(_et)
                     timing_analysis['waiting_times'].append(waiting_time)
 
             # 6. 计算统计信息
@@ -1952,6 +2298,14 @@ class OrderAnalyzer:
                     'count': best_weekday[1]
                 }
 
+            timing_analysis['eligible_count'] = _eligible
+            timing_analysis['bad_count'] = _bad_n
+            timing_analysis['duplicate_count'] = _dup_n
+            timing_analysis['coverage'] = (
+                (_eligible - _bad_n) / _eligible if _eligible else 0.0)
+            timing_analysis['degraded'] = _bad_n > 0
+            timing_analysis['assessed'] = timing_analysis['coverage'] > 0
+            timing_analysis['sample_count'] = len(period_orders)
             logger.info(f"订单时间特征分析完成: {period.value}")
             return timing_analysis
 

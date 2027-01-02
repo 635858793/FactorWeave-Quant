@@ -154,7 +154,9 @@ class StrategyEngine:
             _reasons.append('attrs_unverifiable')
         for _k in ('degraded', 'partial', 'stale', 'is_degraded', '_degraded',
                    'error', 'errors', 'error_code', 'dropped_rows',
-                   'dropped_bad_rows'):
+                   'dropped_bad_rows', 'failed', 'assessed',
+                   'persist_pending', 'identity_conflict',
+                   'reconciliation_required', 'success'):
             if _k in _attrs:
                 _v = _attrs.get(_k)
                 from core.bool_parsing import _negative_marker_bad as _nmb
@@ -163,15 +165,55 @@ class StrategyEngine:
         return ';'.join(dict.fromkeys(_reasons)) or None
 
     @staticmethod
-    def _signals_valid(signals, strategy_name) -> bool:
+    def _data_window(data):
+        """数据时间窗 (lo,hi) naive Timestamp;无时间轴返 (None,None)。"""
+        try:
+            for _c in ('date', 'trade_date', 'datetime', 'timestamp'):
+                if _c in data.columns:
+                    _ts = pd.to_datetime(data[_c], errors='coerce')
+                    if _ts.notna().any():
+                        _lo, _hi = _ts.min(), _ts.max()
+                        if getattr(_lo, 'tzinfo', None) is not None:
+                            _lo = _lo.tz_localize(None)
+                            _hi = _hi.tz_localize(None)
+                        return _lo, _hi
+                    return None, None
+            if isinstance(data.index, pd.DatetimeIndex) and len(data.index):
+                _lo, _hi = data.index.min(), data.index.max()
+                if getattr(_lo, 'tzinfo', None) is not None:
+                    _lo = _lo.tz_localize(None)
+                    _hi = _hi.tz_localize(None)
+                return _lo, _hi
+        except Exception:
+            return None, None
+        return None, None
+
+    @staticmethod
+    def _signals_valid(signals, strategy_name, data=None) -> bool:
         """交付/入缓存前逐项校验:须 list[StrategySignal](鸭子 dict
-        {'error':'boom','signal_type':'buy'} 不得计 success)、复验
-        __post_init__(构造后篡改)、策略身份一致、metadata 无
-        error/degraded/partial 失败标记。空表合法(真无信号)。"""
+        不得计 success)、复验 __post_init__、策略身份一致、metadata
+        无失败标记、信号标的身份必填且合法互核(iter216:无身份信号
+        不得 success/入正缓存)、同时间戳同标的冲突/重复信号拒绝;
+        给 data 时信号身份须与数据身份一致且时间落在数据窗内
+        (陈旧信号不得冒充本窗信号)。空表合法(真无信号)。"""
         try:
             if not isinstance(signals, list) or len(signals) > 100000:
                 return False
-            from core.bool_parsing import _negative_marker_bad as _nmb
+            from core.bool_parsing import markers_bad as _mb_sv
+            from core.symbol_identity import (
+                is_valid_identity_value as _iiv_sv,
+                identity_conflict as _ic_sv, canonical_key as _ck_sv)
+            _data_ident = None
+            _lo = _hi = None
+            if data is not None:
+                from .base_strategy import data_identity_value as _div
+                _data_ident = _div(data)
+                if signals and _data_ident is None:
+                    return False
+                _lo, _hi = StrategyEngine._data_window(data)
+                if signals and _lo is None:
+                    return False
+            _seen = {}
             for _sig in signals:
                 if not isinstance(_sig, StrategySignal):
                     return False
@@ -181,10 +223,39 @@ class StrategyEngine:
                 _md = getattr(_sig, 'metadata', None)
                 if not isinstance(_md, dict):
                     return False
-                for _k in ('error', 'errors', 'error_code', 'degraded',
-                           'partial', 'failed', 'stale'):
-                    if _k in _md and _nmb(_md.get(_k)):
-                        return False
+                if _mb_sv(_md.get, lambda _k: _k in _md):
+                    return False
+                for _k in ('success', 'ok'):
+                    if _k in _md:
+                        from core.bool_parsing import strict_bool as _sb_sv, \
+                            is_valid_bool_value as _ivb_sv
+                        if not _ivb_sv(_md.get(_k)) or not _sb_sv(_md.get(_k)):
+                            return False
+                # 信号身份必填:metadata 至少一身份键,全键合法且互核,
+                # 与数据身份(若给)一致;True/'true' 不得冒充标的
+                _md_ids = [_md[_k] for _k in ('symbol', 'code', 'stock_code', 'ts_code')
+                           if _md.get(_k) is not None]
+                if not _md_ids:
+                    return False
+                if any(not _iiv_sv(_v) for _v in _md_ids) or _ic_sv(_md_ids):
+                    return False
+                if _data_ident is not None and _ic_sv(_md_ids + [_data_ident]):
+                    return False
+                _t = getattr(_sig, 'timestamp', None)
+                if not isinstance(_t, datetime):
+                    return False
+                # 墙钟日期口径(与 _cached_signals_valid 一致):
+                # aware 信号与数据窗同为本地墙钟时日期不移位
+                _tn = _t.replace(tzinfo=None)
+                if _lo is not None and (_tn.date() > _hi.date()
+                                        or _tn.date() < _lo.date()):
+                    return False
+                # 同戳同标的只许一条:冲突对(BUY/SELL、异价)与 exact
+                # 重复都拒绝,不静默取一/双计
+                _key = (_tn.isoformat(), _ck_sv(_md_ids[0]))
+                if _key in _seen:
+                    return False
+                _seen[_key] = _sig
             return True
         except Exception:
             return False
@@ -196,10 +267,26 @@ class StrategyEngine:
         try:
             if not isinstance(cached, list) or not cached or len(cached) > 100000:
                 return False
+            # iter216:与交付同一门——信号身份必填、与数据身份互核、
+            # 同戳冲突拒绝、时间窗内;无身份缓存不得命中报 success
+            if not StrategyEngine._signals_valid(cached, strategy_name, data):
+                return False
+            # 数据身份全列互核:任一列无效/多值/跨列冲突即缓存无效,
+            # 不得只匹配其中一列放行错票缓存信号
+            from core.symbol_identity import is_valid_identity_value as _iiv_se, \
+                identity_conflict as _ic_se
             _data_ids = []
             for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
                 if _c in data.columns:
-                    _data_ids += [str(v) for v in data[_c].dropna().unique()]
+                    _raw = list(data[_c])
+                    if not _raw or any(not _iiv_se(_v) for _v in _raw):
+                        return False
+                    _uniq = {str(_v).strip() for _v in _raw}
+                    if len(_uniq) != 1:
+                        return False
+                    _data_ids.extend(_uniq)
+            if _data_ids and _ic_se(_data_ids):
+                return False
             _lo = _hi = None
             for _c in ('date', 'trade_date', 'datetime', 'timestamp'):
                 if _c in data.columns:
@@ -224,12 +311,19 @@ class StrategyEngine:
                 if _hi is not None and (_tn.date() > _hi.date()
                                         or _tn.date() < _lo.date()):
                     return False
-                _md = getattr(_sig, 'metadata', None) or {}
-                if isinstance(_md, dict) and _data_ids:
-                    for _k in ('symbol', 'code', 'stock_code', 'ts_code'):
-                        if _md.get(_k) not in (None, '') and not any(
-                                _sm_se(str(_md[_k]), _d) for _d in _data_ids):
-                            return False
+                _md = getattr(_sig, 'metadata', None)
+                if not isinstance(_md, dict):
+                    return False
+                from core.bool_parsing import markers_bad as _mb_se
+                if _mb_se(_md.get, lambda _k: _k in _md):
+                    return False
+                _md_ids = [_md[_k] for _k in ('symbol', 'code', 'stock_code', 'ts_code')
+                           if _md.get(_k) is not None]
+                if _md_ids:
+                    if any(not _iiv_se(_v) for _v in _md_ids):
+                        return False
+                    if _ic_se(_md_ids + _data_ids):
+                        return False
             return True
         except Exception:
             return False
@@ -292,6 +386,23 @@ class StrategyEngine:
             if _data_degraded:
                 execution_info['degraded'] = _data_degraded
                 execution_info['data_degraded'] = _data_degraded
+            # iter216:引擎入口身份门——无身份列/多值/冲突的单标的
+            # 数据标的不可核,标 degraded、success=False、不查/不入
+            # 正缓存、不交付信号(与 validate_data 同口径端到端堵住)
+            from .base_strategy import data_identity_value as _div_eng
+            if _div_eng(data) is None:
+                execution_info['degraded'] = (
+                    (str(_data_degraded) + ';') if _data_degraded else ''
+                ) + 'identity_missing_or_conflict'
+                execution_info['data_degraded'] = execution_info['degraded']
+                execution_info['success'] = False
+                execution_info['error_message'] = (
+                    'identity_missing_or_conflict: 数据无唯一标的身份列'
+                    '(code/symbol/stock_code/ts_code),拒绝交付信号')
+                execution_info['signals_count'] = 0
+                execution_info['execution_time'] = time.time() - start_time
+                self._update_stats('failure', execution_info['execution_time'])
+                return [], execution_info
             if use_cache and not self._auto_submit_orders and not _data_degraded:
                 cached_result = self.cache.get(cache_key)
                 if cached_result is not None and not self._cached_signals_valid(
@@ -342,9 +453,13 @@ class StrategyEngine:
             # 不得计 success(鸭子策略返 [{'error':'boom'}] 假成功)
             if not isinstance(signals, list):
                 raise ValueError("策略必须返回信号列表")
-            if not self._signals_valid(signals, strategy_name):
+            if not self._signals_valid(signals, strategy_name, data):
+                # 身份缺失/冲突/同戳冲突/窗外:标 degraded,不交付、
+                # 不入正缓存,success=False(异常路径保留 degraded)
+                execution_info['degraded'] = 'signal_identity_or_conflict_invalid'
                 raise ValueError(
-                    f"策略信号逐项校验失败拒绝交付: "
+                    f"策略信号逐项校验失败拒绝交付"
+                    f"(身份缺失/与数据不一致/同戳冲突/时间窗外): "
                     f"{[type(_s).__name__ for _s in signals[:3]]}")
 
             # 缓存结果 - 传递策略名称用于分组管理
@@ -807,22 +922,45 @@ class StrategyEngine:
             self.last_history_error = str(e)
             return None
 
-    def clear_cache(self, strategy_name: Optional[str] = None):
+    def clear_cache(self, strategy_name: Optional[str] = None) -> bool:
         """
         清理缓存
 
         Args:
             strategy_name: 策略名称，None表示清理所有缓存
+
+        Returns:
+            bool: 是否按声明范围清理。单策略清理只走适配器的
+            invalidate_by_strategy/clear_strategy(按策略分组失效);
+            适配器不支持时拒绝并标 degraded,绝不全清命名空间
+            却报只清该策略(iter209)。
         """
         if strategy_name is None:
             self.cache.clear()
+            self.last_cache_clear_degraded = None
             self.logger.info("已清理所有策略缓存")
-        else:
-            if hasattr(self.cache, 'invalidate_by_strategy'):
-                self.cache.invalidate_by_strategy(strategy_name)
-            else:
-                self.cache.clear()
-            self.logger.info(f"已清理策略缓存: {strategy_name}")
+            return True
+        if not isinstance(strategy_name, str) or not strategy_name.strip():
+            self.last_cache_clear_degraded = \
+                f'invalid_strategy_name:{strategy_name!r}'
+            self.logger.warning(
+                f"单策略缓存清理拒绝(策略名非法,不全清): {strategy_name!r}")
+            return False
+        _name = strategy_name.strip()
+        for _method in ('invalidate_by_strategy', 'clear_strategy'):
+            _fn = getattr(self.cache, _method, None)
+            if callable(_fn):
+                _n = _fn(_name)
+                self.last_cache_clear_degraded = None
+                self.logger.info(
+                    f"已清理策略缓存: {_name} (via {_method}, 条目={_n})")
+                return True
+        self.last_cache_clear_degraded = \
+            'cache_adapter_no_per_strategy_invalidate'
+        self.logger.warning(
+            f"单策略缓存清理未执行(degraded): 适配器不支持按策略失效,"
+            f"拒绝全清命名空间冒充只清 {_name}")
+        return False
 
     def get_engine_stats(self) -> Dict[str, Any]:
         """获取引擎统计信息"""
@@ -937,7 +1075,10 @@ class StrategyEngine:
                 if str(strategy_name) not in self._strategy_params_override and len(self._strategy_params_override) >= 512:
                     raise ValueError('策略参数覆盖登记超512上限拒绝')
                 self._strategy_params_override[strategy_name] = merged
-                self.clear_cache(strategy_name)
+                if not self.clear_cache(strategy_name):
+                    self.logger.warning(
+                        f"热更新后单策略缓存未清理(degraded,旧信号可能命中): "
+                        f"{strategy_name}")
 
                 self.logger.info(f"策略参数热更新成功: {strategy_name}, params={params}")
                 return True

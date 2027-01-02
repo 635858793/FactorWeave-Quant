@@ -15,6 +15,97 @@ from core.containers import ServiceContainer
 from core.events import EventBus
 from core.plugin_types import AssetType
 
+_LONG_SIDE_ALIASES = frozenset({'long', 'buy', 'open_long', '多', '多头'})
+_SHORT_SIDE_ALIASES = frozenset({'short', 'sell', 'open_short', '空', '空头'})
+
+
+def _position_side(pos):
+    """持仓方向归一化:只认 long/short 及明确别名(iter209)。
+
+    未知/缺失/None/非字符串返 None=未评估,调用方不得当多头
+    豁免/计数/生成平仓单。
+    """
+    _raw = getattr(pos, 'side', None)
+    _raw = getattr(_raw, 'value', _raw)
+    if not isinstance(_raw, str):
+        return None
+    _s = _raw.strip().lower()
+    if _s in _LONG_SIDE_ALIASES:
+        return 'long'
+    if _s in _SHORT_SIDE_ALIASES:
+        return 'short'
+    return None
+
+
+def _account_total_assets(account):
+    """总资产勾稽(iter222):返 float 或 None(不可核验)。
+
+    total_assets 缺失/None/0 时以 balance+market_value 派生(旧契约);
+    在场则须非bool有限正数,且与 balance/market_value/available
+    勾稽(镜像 Account.__post_init__ 口径)——变异/脏快照虚增
+    total_assets 稀释仓位比率、掩盖日亏损,不得照单全收。
+    balance 等字段缺失(None/无属性)不误杀,仅在场时互核。
+    """
+    def _num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(float(v)):
+            return None
+        return float(v)
+
+    _raw = getattr(account, 'total_assets', None)
+    _bal_raw = getattr(account, 'balance', None)
+    _mv_raw = getattr(account, 'market_value', None)
+    _bal = _num(_bal_raw) if _bal_raw is not None else None
+    _mv = _num(_mv_raw) if _mv_raw is not None else None
+    if (_bal_raw is not None and (_bal is None or _bal < 0)) or \
+            (_mv_raw is not None and (_mv is None or _mv < 0)):
+        return None
+    if _raw is None or (_num(_raw) == 0.0):
+        if _bal is None and _mv is None:
+            return None
+        _derived = (_bal or 0.0) + (_mv or 0.0)
+        return _derived if _derived > 0 else None
+    _total = _num(_raw)
+    if _total is None or _total <= 0:
+        return None
+    _tol = max(1.0, abs(_bal or 0.0) * 0.01, abs(_total) * 0.01)
+    if _bal is not None and _mv is not None:
+        if _total > _bal + _mv + _tol:
+            return None
+        if _total + _tol < _bal and _mv <= _tol:
+            return None
+    _avail_raw = getattr(account, 'available_balance', None)
+    if _avail_raw is not None:
+        _avail = _num(_avail_raw)
+        if _avail is None or _avail < 0 or _avail > _total + 1e-6:
+            return None
+    return _total
+
+
+def _day_start_equity(meta):
+    """日初权益别名互核(iter222):返 (值|None, 冲突bool)。
+
+    day_start_equity/prev_total_assets 任一在场须非bool有限正数;
+    双在场须等值,冲突不得取首掩盖亏损。双缺失=(None,False)
+    走已实现口径;在场但非法=(None,True)不可核验。
+    """
+    _vals = []
+    for _k in ('day_start_equity', 'prev_total_assets'):
+        if _k not in meta or meta.get(_k) is None:
+            continue
+        _v = meta.get(_k)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not math.isfinite(float(_v)) or float(_v) <= 0:
+            return None, True
+        _vals.append(float(_v))
+    if not _vals:
+        return None, False
+    if len(_vals) == 2 and abs(_vals[0] - _vals[1]) > max(
+            1e-6, abs(_vals[0]) * 1e-9):
+        return None, True
+    return _vals[0], False
+
+
 
 @dataclass
 class ValidationResult:
@@ -25,8 +116,30 @@ class ValidationResult:
     details: Dict[str, Any] = None
 
     def __post_init__(self):
+        # iter214:'false' 字符串真值不得放行——合法 bool 集归一
+        # (True/1/'true' 与对称 False 集),歧义值拒绝构造。
+        from core.bool_parsing import strict_bool as _sb_vr, \
+            is_valid_bool_value as _ivb_vr
+        if not _ivb_vr(self.passed):
+            raise ValueError(f"ValidationResult.passed须合法bool: {self.passed!r}")
+        self.passed = _sb_vr(self.passed)
+        if self.message is None:
+            self.message = ""
+        if not isinstance(self.message, str):
+            raise ValueError("ValidationResult.message须为字符串")
+        if self.error_code is not None:
+            if not isinstance(self.error_code, str):
+                raise ValueError("ValidationResult.error_code须为字符串或None")
+            self.error_code = self.error_code.strip() or None
         if self.details is None:
             self.details = {}
+        if not isinstance(self.details, dict):
+            raise ValueError("ValidationResult.details须为dict")
+        self.details = __import__('copy').deepcopy(self.details)
+        # passed=True 与 error_code 并存是冲突假成功,fail-closed 降级
+        if self.passed and self.error_code:
+            self.passed = False
+            self.details.setdefault('passed_conflict', self.error_code)
 
 
 class OrderValidator:
@@ -371,8 +484,9 @@ class OrderValidator:
                                getattr(request, 'asset_type', None)) or '').lower()
             if _pat and _rat and _pat != _rat:
                 continue
-            pos_side = str(getattr(getattr(pos, 'side', None), 'value',
-                                   getattr(pos, 'side', 'long'))).lower()
+            pos_side = _position_side(pos)
+            if pos_side is None:
+                continue  # 方向未知/缺失:未评估,不计平仓可用量不豁免
             if want_short != (pos_side == 'short'):
                 continue
             avail = getattr(pos, 'available_quantity', None)
@@ -503,13 +617,9 @@ class OrderValidator:
             account = account_manager.get_account(account_id)
             if account is None:
                 return _unavail(f"账户不存在: {account_id}", "ACCOUNT_NOT_FOUND")
-            total_assets = float(getattr(account, 'total_assets', 0) or 0)
-            if not math.isfinite(total_assets) or total_assets <= 0:
-                _bal = float(getattr(account, 'balance', 0) or 0)
-                _mv = float(getattr(account, 'market_value', 0) or 0)
-                total_assets = _bal + _mv if math.isfinite(_bal) and math.isfinite(_mv) else float('nan')
-            if not math.isfinite(total_assets) or total_assets <= 0:
-                return _unavail("账户总资产非有限/未知/为零, 无法核验仓位限额",
+            total_assets = _account_total_assets(account)
+            if total_assets is None:
+                return _unavail("账户总资产非有限/未知/勾稽矛盾, 无法核验仓位限额",
                     "TOTAL_ASSETS_UNKNOWN")
             _mult = getattr(request, 'contract_multiplier', 1)
             if isinstance(_mult,bool) or not isinstance(_mult,(int,float)) or not math.isfinite(_mult) or _mult<=0:
@@ -534,8 +644,9 @@ class OrderValidator:
                         return float('nan')
                     v = float(getattr(pos, 'quantity', 0) or 0) * float(_pmult) * float(
                         getattr(pos, 'current_price', 0) or getattr(pos, 'open_price', 0) or 0)
-                pos_side = str(getattr(getattr(pos, 'side', None), 'value',
-                                       getattr(pos, 'side', 'long'))).lower()
+                pos_side = _position_side(pos)
+                if pos_side is None:
+                    return float('nan')  # 方向未知不计多头,敞口未评估
                 return -abs(v) if pos_side == 'short' else abs(v)
 
             # L10 同股持仓量非零但市值/价全0: 未知不得隐形放行
@@ -782,17 +893,20 @@ class OrderValidator:
             if not account:
                 return _unavailable(f"账户不存在/管理器不可用: {request.account_id}",
                                     "ACCOUNT_NOT_FOUND")
-            total_assets = float(getattr(account, 'total_assets', 0) or 0)
-            if not math.isfinite(total_assets) or total_assets <= 0:
-                _bal = float(getattr(account, 'balance', 0) or 0)
-                _mv = float(getattr(account, 'market_value', 0) or 0)
-                total_assets = _bal + _mv if math.isfinite(_bal) and math.isfinite(_mv) else float('nan')
-            if not math.isfinite(total_assets) or total_assets <= 0:
-                return _unavailable("账户总资产非有限/未知/为零, 无法核验单日亏损",
+            total_assets = _account_total_assets(account)
+            if total_assets is None:
+                return _unavailable("账户总资产非有限/未知/勾稽矛盾, 无法核验单日亏损",
                                     "TOTAL_ASSETS_UNKNOWN")
 
             meta = getattr(account, 'metadata', None) or {}
-            day_start = meta.get('day_start_equity') or meta.get('prev_total_assets')
+            if not isinstance(meta, dict):
+                return _unavailable("账户metadata形态非法, 无法核验单日亏损",
+                                    "DAY_START_EQUITY_UNKNOWN")
+            # iter222: 别名互核,冲突/非法不取首(取小值可掩盖亏损)
+            day_start, _ds_bad = _day_start_equity(meta)
+            if _ds_bad:
+                return _unavailable("日初权益别名冲突/非法, 无法核验单日亏损",
+                                    "DAY_START_EQUITY_UNKNOWN")
             _ds_date = str(meta.get('day_start_date') or '')
             if day_start:
                 from core.quant_rules import market_now as _mn
@@ -800,8 +914,6 @@ class OrderValidator:
                     # 无日期/非当日的日初权益永不过期会恒熔断或恒掩盖亏损,弃用
                     day_start = None  # 陈旧日初权益弃用,改已实现口径
             if day_start:
-                if not math.isfinite(float(day_start)) or float(day_start) <= 0:
-                    return _unavailable("日初权益非有限, 无法核验单日亏损", "DAY_START_EQUITY_UNKNOWN")
                 daily_pnl = total_assets - float(day_start)
                 pnl_source = 'equity_change'
                 unknown_cost = False
@@ -934,10 +1046,10 @@ class OrderValidator:
         """验证期货订单"""
         try:
             # 验证保证金比例
-            if isinstance(order.margin_ratio, bool) or not isinstance(order.margin_ratio, (int, float)) or not math.isfinite(order.margin_ratio) or order.margin_ratio < 0 or order.margin_ratio > 1:
+            if isinstance(order.margin_ratio, bool) or not isinstance(order.margin_ratio, (int, float)) or not math.isfinite(order.margin_ratio) or order.margin_ratio <= 0 or order.margin_ratio > 1:
                 return ValidationResult(
                     passed=False,
-                    message=f"保证金比例 {order.margin_ratio} 必须在0到1之间",
+                    message=f"保证金比例 {order.margin_ratio} 必须在(0,1]之间(0保证金拒绝)",
                     error_code="INVALID_MARGIN_RATIO",
                     details={'margin_ratio': order.margin_ratio}
                 )
