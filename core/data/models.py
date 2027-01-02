@@ -44,11 +44,12 @@ def _check_not_future(value, name):
     if value is None:
         return value
     if isinstance(value, datetime):
-        _v = value.replace(tzinfo=None) if value.tzinfo else value
-        if _v > datetime.now() + _timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if _mif221(value):
             raise ValueError(f"{name}不得为未来日期: {value!r}")
     elif isinstance(value, _date):
-        if value > _date.today() + _timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if _mif221(value):
             raise ValueError(f"{name}不得为未来日期: {value!r}")
     else:
         raise ValueError(f"{name}须datetime/date: {value!r}")
@@ -197,8 +198,8 @@ class KlineData:
                     raise ValueError("start_date晚于end_date")
             except TypeError:
                 raise ValueError("start_date/end_date不可比较")
-        if _n == 0:
-            return
+        # 空表同样核 required columns 与 attrs 身份:空表不得绕过
+        # 身份/结构校验冒充该标的的合法空结果
         required_columns = ['open', 'high', 'low', 'close', 'volume']
         missing_columns = [c for c in required_columns if c not in self.data.columns]
         if missing_columns:
@@ -218,6 +219,16 @@ class KlineData:
             if _ic in self.data.columns:
                 if not all(_id_match(_v) for _v in self.data[_ic]):
                     raise ValueError(f"df身份列{_ic}与stock_code不一致")
+        # attrs身份与stock_code互核(空表同样核,不得带错标的attrs交付)
+        _attrs = getattr(self.data, 'attrs', {}) or {}
+        for _ak in ('symbol', 'stock_code', 'code', 'ts_code'):
+            if _attrs.get(_ak) is not None and not _id_match(_attrs[_ak]):
+                raise ValueError(f"df attrs.{_ak}与stock_code不一致")
+        if _n == 0:
+            # 合法空表:结构/身份已核;标degraded披露无数据不冒充完整
+            self.data.attrs['degraded'] = True
+            self.data.attrs['empty'] = True
+            return
         _num = {}
         for _c in ('open', 'high', 'low', 'close', 'volume', 'amount'):
             if _c not in self.data.columns:
@@ -248,7 +259,8 @@ class KlineData:
             _t = pd.to_datetime(self.data[_dc], errors='coerce')
             if _t.isna().any():
                 raise ValueError(f"df日期列{_dc}含不可解析日期")
-            if (_t > pd.Timestamp.now() + pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_t, date_only=_dc in ('date','trade_date','report_date','announce_date')):
                 raise ValueError(f"df日期列{_dc}含未来日期")
             _parsed[_dc] = _t
         if _datecols:
@@ -367,6 +379,12 @@ class QueryParams:
 
     def __post_init__(self):
         self._validation_errors = []
+        # period归一在构造期完成;validate()纯校验不mutate入参字段
+        if isinstance(self.period, str):
+            try:
+                self.period = self._normalize_period(self.period)
+            except Exception:
+                pass  # 非法周期保留原值,由validate()拒绝披露
 
     def validate(self) -> bool:
         """验证参数并提供详细错误信息"""
@@ -377,22 +395,55 @@ class QueryParams:
             return False
 
         stock_code = str(self.stock_code).strip()
-        if not stock_code:
-            self._validation_errors.append(f"股票代码清理后为空: '{self.stock_code}'")
+        if not stock_code or stock_code != self.stock_code or len(stock_code) > 64:
+            self._validation_errors.append(f"股票代码非法: '{self.stock_code}'")
             return False
+        # 身份校验:前后缀冲突/垃圾后缀/A股后缀与代码段冲突拒绝
+        try:
+            from core.symbol_identity import (
+                parse_symbol, is_valid_identity_value, a_share_market_code)
+            if not is_valid_identity_value(stock_code):
+                self._validation_errors.append(f"股票代码身份非法: '{stock_code}'")
+                return False
+            _pm, _pc = parse_symbol(stock_code)
+            if _pm == 'CONFLICT' or not _pc:
+                self._validation_errors.append(f"股票代码身份冲突: '{stock_code}'")
+                return False
+            if _pm is not None and len(_pc) == 6 and _pc.isdigit():
+                if _pm not in ('SH', 'SZ', 'BJ') \
+                        or a_share_market_code(stock_code)[0] != _pm:
+                    self._validation_errors.append(
+                        f"股票代码市场后缀非法: '{stock_code}'")
+                    return False
+        except ImportError:
+            pass
 
+        # 不mutate:period归一只做本地校验,不回写self.period
         original_period = self.period
-        self.period = self._normalize_period(self.period)
+        try:
+            normalized_period = self._normalize_period(self.period)
+        except Exception:
+            self._validation_errors.append(f"无效的周期参数: '{original_period}'")
+            return False
 
         from core.plugin_types import Period
         valid_periods = [p.value for p in Period]
-        if self.period not in valid_periods:
-            self._validation_errors.append(f"无效的周期参数: '{original_period}' -> '{self.period}'")
+        if normalized_period not in valid_periods:
+            self._validation_errors.append(f"无效的周期参数: '{original_period}' -> '{normalized_period}'")
             return False
 
         if self.count is not None and (isinstance(self.count,bool) or not isinstance(self.count,int) or not (1 <= self.count <= 200000)):
             self._validation_errors.append(f"无效的count: {self.count!r}")
             return False
+        # 未来日期门:start/end不得未来(容忍1天时区差),类型非法拒绝
+        for _f in ('start_date', 'end_date'):
+            _v = getattr(self, _f)
+            if _v is not None:
+                try:
+                    _check_not_future(_v, _f)
+                except Exception as _e:
+                    self._validation_errors.append(str(_e))
+                    return False
         if self.start_date is not None and self.end_date is not None:
             try:
                 if self.start_date > self.end_date:

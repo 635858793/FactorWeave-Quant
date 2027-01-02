@@ -55,6 +55,8 @@ class RiskRule:
     updated_at: str = ""
     last_triggered: str = ""
     trigger_count: int = 0
+    # CAS 版本:0=未从库加载的旧构造(无版本信息),>=1 为库中版本
+    version: int = 0
 
 @dataclass
 class RiskAlert:
@@ -93,7 +95,8 @@ class RiskRuleManager:
         'sound_notification', 'webhook_notification',
         'dingtalk_notification', 'message_template', 'email_recipients',
         'sms_recipients', 'webhook_url', 'dingtalk_webhook_url',
-        'created_at', 'updated_at', 'last_triggered', 'trigger_count')
+        'created_at', 'updated_at', 'last_triggered', 'trigger_count',
+        'version')
     _ALERT_COLUMNS = (
         'id', 'rule_id', 'rule_name', 'metric_name', 'metric_value',
         'threshold_value', 'alert_level', 'message', 'status',
@@ -149,7 +152,8 @@ class RiskRuleManager:
                         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                         updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                         last_triggered TEXT DEFAULT '',
-                        trigger_count INTEGER DEFAULT 0
+                        trigger_count INTEGER DEFAULT 0,
+                        version INTEGER DEFAULT 1
                     )
                 ''')
 
@@ -222,6 +226,7 @@ class RiskRuleManager:
                     'updated_at': "TEXT DEFAULT ''",
                     'last_triggered': "TEXT DEFAULT ''",
                     'trigger_count': 'INTEGER DEFAULT 0',
+                    'version': 'INTEGER DEFAULT 1',
                 }
                 
                 for column_name, column_def in new_columns.items():
@@ -258,7 +263,19 @@ class RiskRuleManager:
             raise ValueError('max_alerts须非负整数')
         if isinstance(rule.trigger_count,bool) or not isinstance(rule.trigger_count,int) or rule.trigger_count<0:
             raise ValueError('trigger_count须非负整数')
+        _ver = getattr(rule, 'version', 0)
+        if isinstance(_ver,bool) or not isinstance(_ver,int) or _ver<0:
+            raise ValueError('version须非负整数(0=未加载旧构造)')
         return rule
+
+    @staticmethod
+    def _ensure_version_column(cursor):
+        """旧库兼容:version 列缺失时补列(默认1),不丢旧数据。"""
+        cursor.execute("PRAGMA table_info(risk_rules)")
+        _cols = [c[1] for c in cursor.fetchall()]
+        if _cols and 'version' not in _cols:
+            cursor.execute(
+                'ALTER TABLE risk_rules ADD COLUMN version INTEGER DEFAULT 1')
 
     def add_rule(self, rule: RiskRule) -> bool:
         """添加风险规则"""
@@ -267,6 +284,7 @@ class RiskRuleManager:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                self._ensure_version_column(cursor)
 
                 cursor.execute('''
                     INSERT INTO risk_rules (
@@ -276,8 +294,8 @@ class RiskRuleManager:
                         email_notification, sms_notification, desktop_notification,
                         sound_notification, webhook_notification, dingtalk_notification,
                         message_template, email_recipients, sms_recipients,
-                        webhook_url, dingtalk_webhook_url
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        webhook_url, dingtalk_webhook_url, version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 ''', (
                     rule.name, rule.rule_type, rule.priority, rule.enabled, rule.description,
                     rule.metric_name, rule.operator, rule.threshold_value, rule.threshold_unit, rule.duration,
@@ -289,6 +307,13 @@ class RiskRuleManager:
                 ))
 
                 rule.id = cursor.lastrowid
+                rule.version = 1
+                cursor.execute(
+                    'SELECT updated_at FROM risk_rules WHERE id = ?',
+                    (rule.id,))
+                _row = cursor.fetchone()
+                if _row:
+                    rule.updated_at = _row[0] or ''
 
                 logger.info(f"风险规则已添加: {rule.name}")
                 return True
@@ -301,13 +326,57 @@ class RiskRuleManager:
             return False
 
     def update_rule(self, rule: RiskRule) -> bool:
-        """更新风险规则"""
+        """更新风险规则(CAS 防陈旧副本复活已停用规则)。
+
+        稳妥方案:version 列 CAS 为主(updated_at 秒级精度同秒
+        变更不可分,不作唯一条件)。从库加载的副本带 version,
+        与库中不一致即冲突返 False;更新成功 version+1 并回填
+        副本,可连续更新。旧构造(version=0,如 GUI 对话框重构
+        丢失版本)兼容:enabled 与库中不同拒绝,启停须走
+        set_rule_enabled 专用方法;带 updated_at 时另作 CAS
+        互核。触发计数更新不 bump version,不使编辑副本失效。
+        """
         try:
             self._normalize_rule(rule)
+            if isinstance(rule.id, bool) or not isinstance(rule.id, int):
+                logger.error(f"rule.id须int拒绝: {rule.id!r}")
+                self.last_update_error = 'invalid_rule_id'
+                return False
+            from core.bool_parsing import strict_bool as _sb_upd
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
-
+                self._ensure_version_column(cursor)
+                cursor.execute(
+                    'SELECT enabled, version, updated_at '
+                    'FROM risk_rules WHERE id = ?', (rule.id,))
+                _cur = cursor.fetchone()
+                if _cur is None:
+                    logger.warning(f"未找到要更新的风险规则: {rule.id}")
+                    self.last_update_error = 'rule_not_found'
+                    return False
+                _db_enabled, _db_version, _db_updated = _cur
+                if not isinstance(_db_version, int) or isinstance(_db_version, bool) or _db_version < 1:
+                    _db_version = 1
+                _in_version = getattr(rule, 'version', 0) or 0
+                if _in_version > 0 and _in_version != _db_version:
+                    logger.warning(
+                        f"风险规则版本冲突拒绝陈旧副本: id={rule.id} "
+                        f"副本version={_in_version} 库version={_db_version}")
+                    self.last_update_error = 'version_conflict'
+                    return False
+                if getattr(rule, 'updated_at', '') and _db_updated \
+                        and str(rule.updated_at) != str(_db_updated):
+                    logger.warning(
+                        f"风险规则updated_at冲突拒绝陈旧副本: id={rule.id}")
+                    self.last_update_error = 'updated_at_conflict'
+                    return False
+                if _in_version == 0 and _sb_upd(rule.enabled) != _sb_upd(_db_enabled):
+                    logger.warning(
+                        "无版本副本不接受enabled变更,须走set_rule_enabled: "
+                        f"id={rule.id}")
+                    self.last_update_error = 'enabled_change_requires_set_rule_enabled'
+                    return False
                 cursor.execute('''
                     UPDATE risk_rules SET
                         name = ?, rule_type = ?, priority = ?, enabled = ?, description = ?,
@@ -317,8 +386,9 @@ class RiskRuleManager:
                         sound_notification = ?, webhook_notification = ?, dingtalk_notification = ?,
                         message_template = ?, email_recipients = ?, sms_recipients = ?,
                         webhook_url = ?, dingtalk_webhook_url = ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
+                        updated_at = CURRENT_TIMESTAMP,
+                        version = version + 1
+                    WHERE id = ? AND version = ?
                 ''', (
                     rule.name, rule.rule_type, rule.priority, rule.enabled, rule.description,
                     rule.metric_name, rule.operator, rule.threshold_value, rule.threshold_unit, rule.duration,
@@ -327,18 +397,72 @@ class RiskRuleManager:
                     rule.sound_notification, rule.webhook_notification, rule.dingtalk_notification,
                     rule.message_template, rule.email_recipients, rule.sms_recipients,
                     rule.webhook_url, rule.dingtalk_webhook_url,
-                    rule.id
+                    rule.id, _db_version
                 ))
-
-                if cursor.rowcount > 0:
-                    logger.info(f"风险规则已更新: {rule.name}")
-                    return True
-                else:
-                    logger.warning(f"未找到要更新的风险规则: {rule.id}")
+                if cursor.rowcount != 1:
+                    logger.warning(f"风险规则CAS更新冲突: {rule.id}")
+                    self.last_update_error = 'version_conflict'
                     return False
-
+                cursor.execute(
+                    'SELECT version, updated_at FROM risk_rules WHERE id = ?',
+                    (rule.id,))
+                _row = cursor.fetchone()
+                if _row:
+                    rule.version = _row[0]
+                    rule.updated_at = _row[1] or ''
+                self.last_update_error = None
+                logger.info(f"风险规则已更新: {rule.name}")
+                return True
         except Exception as e:
             logger.error(f"更新风险规则失败: {e}")
+            self.last_update_error = str(e)
+            return False
+
+    def set_rule_enabled(self, rule_id: int, enabled,
+                         expected_version: int = None) -> bool:
+        """专用启停:原子改 enabled 并 bump version。
+
+        expected_version 给定时 CAS 互核,冲突返 False。
+        """
+        if isinstance(rule_id, bool) or not isinstance(rule_id, int):
+            logger.error(f"rule_id须int拒绝: {rule_id!r}"); return False
+        from core.bool_parsing import strict_bool as _sb_en, \
+            is_valid_bool_value as _vb_en
+        if not _vb_en(enabled):
+            logger.error(f"enabled须严格bool拒绝: {enabled!r}"); return False
+        if expected_version is not None and (
+                isinstance(expected_version, bool)
+                or not isinstance(expected_version, int)
+                or expected_version < 1):
+            logger.error(f"expected_version须正整数: {expected_version!r}")
+            return False
+        try:
+            db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
+            with db.get_connection() as conn:
+                cursor = conn.cursor()
+                self._ensure_version_column(cursor)
+                if expected_version is None:
+                    cursor.execute(
+                        'UPDATE risk_rules SET enabled = ?, '
+                        'version = version + 1, '
+                        'updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                        (1 if _sb_en(enabled) else 0, rule_id))
+                else:
+                    cursor.execute(
+                        'UPDATE risk_rules SET enabled = ?, '
+                        'version = version + 1, '
+                        'updated_at = CURRENT_TIMESTAMP '
+                        'WHERE id = ? AND version = ?',
+                        (1 if _sb_en(enabled) else 0, rule_id,
+                         expected_version))
+                if cursor.rowcount != 1:
+                    self.last_update_error = 'version_conflict_or_not_found'
+                    return False
+                self.last_update_error = None
+                return True
+        except Exception as e:
+            logger.error(f"风险规则启停失败: {e}")
+            self.last_update_error = str(e)
             return False
 
     def delete_rule(self, rule_id: int) -> bool:
@@ -381,6 +505,7 @@ class RiskRuleManager:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                self._ensure_version_column(cursor)
 
                 cursor.execute(f"SELECT {', '.join(self._RULE_COLUMNS)} FROM risk_rules WHERE id = ?", (rule_id,))
                 row = cursor.fetchone()
@@ -399,6 +524,7 @@ class RiskRuleManager:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                self._ensure_version_column(cursor)
 
                 from core.bool_parsing import strict_bool as _sb_only
                 _cols = ', '.join(self._RULE_COLUMNS)
@@ -799,8 +925,11 @@ class RiskRuleManager:
             last_triggered=_g('last_triggered', '') or '',
             trigger_count=(int(_tc) if isinstance(_tc, int)
                            and not isinstance(_tc, bool) and _tc >= 0
-                           else (0 if _tc is None else None))
+                           else (0 if _tc is None else None)),
             # 坏计数=None未知,capped抑制不冒充0
+            version=(d.get('version') if isinstance(d.get('version'), int)
+                     and not isinstance(d.get('version'), bool)
+                     and d.get('version') >= 1 else 1)
         )
 
     def _row_to_alert(self, row) -> RiskAlert:

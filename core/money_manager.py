@@ -241,7 +241,28 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                     if _id_vals:
                         from core.symbol_identity import identity_conflict as _ic_mm
                         _id_bad = _ic_mm(_id_vals)
-                    if _acct_bad or _id_bad:
+                    # 持仓行坏标记(success/degraded/error/status终态)
+                    # 不计入敞口冒充已评估状态
+                    from core.bool_parsing import (
+                        markers_bad as _mb_mm_pos,
+                        is_valid_bool_value as _ivb_mm_pos,
+                        strict_bool as _sb_mm_pos)
+                    _pos_marker_bad = _mb_mm_pos(
+                        _pos_dict.get,
+                        lambda _k: _k in _pos_dict
+                        and _pos_dict.get(_k) is not None)
+                    for _k in ('success', 'ok'):
+                        if _pos_dict.get(_k) is not None and (
+                                not _ivb_mm_pos(_pos_dict.get(_k))
+                                or not _sb_mm_pos(_pos_dict.get(_k))):
+                            _pos_marker_bad = True
+                    _pst = _pos_dict.get('status')
+                    if _pst is not None and str(
+                            getattr(_pst, 'value', _pst)).strip().lower() \
+                            in ('failed', 'error', 'cancelled', 'rejected',
+                                'expired', 'degraded', 'stale', 'unknown'):
+                        _pos_marker_bad = True
+                    if _acct_bad or _id_bad or _pos_marker_bad:
                         self._state_unknown = True; _bad = True
                         continue
                     if _id_vals:
@@ -261,13 +282,45 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                         code = _id_vals[0]
                     pos = {'market_value': getattr(pos, 'market_value', None),
                            'quantity': getattr(pos, 'quantity', None),
-                           'current_price': getattr(pos, 'current_price', None)}
+                           'amount': getattr(pos, 'amount', None),
+                           'volume': getattr(pos, 'volume', None),
+                           'shares': getattr(pos, 'shares', None),
+                           'filled_quantity': getattr(
+                               pos, 'filled_quantity', None),
+                           'current_price': getattr(pos, 'current_price', None),
+                           'price': getattr(pos, 'price', None)}
                 if isinstance(pos, dict):
                     mv = pos.get('market_value')
-                    _qty = pos.get('quantity', pos.get('amount'))
-                    _px = pos.get('current_price', pos.get('price'))
                     def _num(v):
                         return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else None
+                    # 量价别名双写互核:quantity/amount/volume/shares/
+                    # filled_quantity(迭代212扩)、current_price/price
+                    # 同时出现须一致,冲突标状态未知且不计入敞口,
+                    # 不得取首列冒充低估敞口
+                    _alias_bad = False
+                    for _group in (('quantity', 'amount', 'volume',
+                                    'shares', 'filled_quantity'),
+                                   ('current_price', 'price')):
+                        _vals = [pos.get(_k) for _k in _group
+                                 if pos.get(_k) is not None]
+                        _nums = [_num(_v) for _v in _vals]
+                        if any(_n is None for _n in _nums) or (
+                                _nums and any(not _m.isclose(
+                                    _n, _nums[0], rel_tol=1e-9,
+                                    abs_tol=1e-9) for _n in _nums[1:])):
+                            _alias_bad = True
+                    if _alias_bad:
+                        self._state_unknown = True; _bad = True
+                        continue
+                    _qty = None
+                    for _qk in ('quantity', 'amount', 'volume', 'shares',
+                                'filled_quantity'):
+                        if pos.get(_qk) is not None:
+                            _qty = pos.get(_qk)
+                            break
+                    _px = pos.get('current_price')
+                    if _px is None:
+                        _px = pos.get('price')
                     _qty_n, _px_n = _num(_qty), _num(_px)
                     if _qty is not None and _qty_n is None:
                         self._state_unknown=True; _bad=True
@@ -330,17 +383,260 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                                stop_loss_price: float, available_cash: float,
                                position_info: Optional[Dict[str, Any]] = None) -> int:
         """计算头寸大小。position_info 可带 equity/total_assets/
-        peak_equity/positions/risk_budget_used, 先更新状态再缩放。"""
+        peak_equity/positions/risk_budget_used, 先更新状态再缩放。
+
+        迭代215:position_info 的 success/degraded/error/status 坏
+        标记、身份列冲突、时间戳陈旧/未来一律返 0 不给仓(且在
+        update_portfolio_state 前拦截不毒化状态);data 参数真校验
+        (非 DataFrame/空表/attrs 坏标记/身份与 position_info 冲突/
+        close 与现价脱节返 0),仓位公式本身不用 data 计算,经
+        last_position_size_data_status 明示披露。"""
         if getattr(self,'_disposed',False):
             self.last_position_size_error='disposed'; return 0
         try:
+            self.last_position_size_data_status = (
+                'data_not_provided_not_used_for_sizing'
+                if data is None else 'data_validated_not_used_for_sizing')
+            if position_info is not None and not isinstance(
+                    position_info, dict):
+                self.last_position_size_error = 'position_info_not_dict'
+                self.last_position_size_degraded = 'position_info_not_dict'
+                return 0
+            if position_info:
+                # markers/身份/时间戳门(状态更新前)
+                from core.bool_parsing import (
+                    markers_bad as _mb_mm,
+                    is_valid_bool_value as _ivb_mm,
+                    strict_bool as _sb_mm)
+                _marker_bad = _mb_mm(
+                    position_info.get,
+                    lambda _k: _k in position_info
+                    and position_info.get(_k) is not None)
+                for _k in ('success', 'ok'):
+                    if position_info.get(_k) is not None and (
+                            not _ivb_mm(position_info.get(_k))
+                            or not _sb_mm(position_info.get(_k))):
+                        _marker_bad = True
+                _st_raw = position_info.get('status')
+                if _st_raw is not None and str(
+                        getattr(_st_raw, 'value', _st_raw)).strip() != '':
+                    _st = str(getattr(_st_raw, 'value', _st_raw)) \
+                        .strip().lower()
+                    if _st in ('failed', 'failure', 'error', 'cancelled',
+                               'canceled', 'rejected', 'expired',
+                               'degraded', 'stale', 'unknown', 'pending'):
+                        _marker_bad = True
+                if _marker_bad:
+                    self.last_position_size_error = (
+                        'position_info_failure_marker')
+                    self.last_position_size_degraded = (
+                        'position_info_failure_marker')
+                    return 0
+                _id_vals = [position_info.get(_k) for _k in (
+                    'symbol', 'stock_code', 'code', 'ts_code', 'asset')
+                    if position_info.get(_k) is not None]
+                if _id_vals:
+                    from core.symbol_identity import (
+                        identity_conflict as _ic_mm_pi,
+                        is_valid_identity_value as _iiv_mm_pi)
+                    if any(not _iiv_mm_pi(_v) for _v in _id_vals) \
+                            or _ic_mm_pi(_id_vals):
+                        self.last_position_size_error = (
+                            'position_info_identity_conflict')
+                        self.last_position_size_degraded = (
+                            'position_info_identity_conflict')
+                        return 0
+                _acct_vals = [str(position_info.get(_k)).strip()
+                              for _k in ('account_id', 'owner_id',
+                                         'user_id')
+                              if position_info.get(_k) is not None
+                              and str(position_info.get(_k)).strip() != '']
+                if any(isinstance(position_info.get(_k), bool)
+                       for _k in ('account_id', 'owner_id', 'user_id')
+                       if position_info.get(_k) is not None) \
+                        or len(set(_acct_vals)) > 1:
+                    self.last_position_size_error = (
+                        'position_info_account_conflict')
+                    self.last_position_size_degraded = (
+                        'position_info_account_conflict')
+                    return 0
+                for _tk in ('timestamp', 'as_of', 'updated_at',
+                            'datetime', 'date', 'trade_date'):
+                    _tv = position_info.get(_tk)
+                    if _tv is None:
+                        continue
+                    _age = None
+                    try:
+                        import math as _m_ts
+                        from datetime import (
+                            datetime as _dt_mm, date as _date_mm)
+                        if isinstance(_tv, bool):
+                            raise ValueError('bool timestamp')
+                        if isinstance(_tv, _dt_mm):
+                            _moment = _tv
+                        elif isinstance(_tv, _date_mm):
+                            _moment = _dt_mm(_tv.year, _tv.month, _tv.day)
+                        elif isinstance(_tv, (int, float)):
+                            if not _m_ts.isfinite(_tv):
+                                raise ValueError('non-finite timestamp')
+                            _epoch = float(_tv)
+                            if _epoch > 1e12:
+                                _epoch /= 1000.0
+                            _moment = _dt_mm.fromtimestamp(_epoch)
+                        elif isinstance(_tv, str) and _tv.strip():
+                            _moment = _dt_mm.fromisoformat(
+                                _tv.strip().replace('Z', '+00:00'))
+                        else:
+                            raise ValueError('bad timestamp type')
+                        _now_mm = (_dt_mm.now(_moment.tzinfo)
+                                   if _moment.tzinfo else _dt_mm.now())
+                        _age = (_now_mm - _moment).total_seconds()
+                    except Exception:
+                        _age = None
+                    if _age is None or _age < -300 or _age > 5 * 86400:
+                        self.last_position_size_error = (
+                            f'position_info_timestamp_stale:{_tk}')
+                        self.last_position_size_degraded = (
+                            'position_info_timestamp_stale')
+                        return 0
+            # data 真校验:给了就须是可用行情表,不静默忽略坏数据
+            if data is not None:
+                _data_bad = None
+                if not hasattr(data, 'columns') \
+                        or not hasattr(data, 'empty'):
+                    _data_bad = 'data_not_dataframe'
+                elif data.empty:
+                    _data_bad = 'data_empty'
+                else:
+                    _attrs = getattr(data, 'attrs', None) or {}
+                    if isinstance(_attrs, dict) and _attrs:
+                        from core.bool_parsing import (
+                            mapping_markers_bad as _mmb_mm)
+                        # attrs 标记口径与 enhanced 一致:success/status
+                        # 失败、degraded/partial 真、assessed 假均坏
+                        _attr_bad = _mmb_mm(_attrs)
+                        for _k in ('success', 'ok'):
+                            if _k in _attrs:
+                                from core.bool_parsing import (
+                                    is_valid_bool_value as _ivb_a,
+                                    strict_bool as _sb_a)
+                                if not _ivb_a(_attrs.get(_k)) \
+                                        or not _sb_a(_attrs.get(_k)):
+                                    _attr_bad = True
+                        _ast = _attrs.get('status')
+                        if _ast is not None and str(
+                                getattr(_ast, 'value', _ast)) \
+                                .strip().lower() in (
+                                'failed', 'error', 'degraded', 'stale',
+                                'cancelled', 'rejected', 'unknown'):
+                            _attr_bad = True
+                        if _attr_bad:
+                            _data_bad = 'data_attrs_failure_marker'
+                    if _data_bad is None:
+                        _data_ids = []
+                        for _idc in ('symbol', 'stock_code', 'code',
+                                     'ts_code'):
+                            if _idc in data.columns:
+                                _vals = {str(_v).strip()
+                                         for _v in list(data[_idc])
+                                         if _v is not None
+                                         and str(_v).strip() != ''}
+                                if len(_vals) != 1:
+                                    _data_bad = 'data_identity_invalid'
+                                    break
+                                _data_ids.extend(_vals)
+                        if _data_bad is None and _data_ids:
+                            from core.symbol_identity import (
+                                identity_conflict as _ic_mm_data)
+                            _pi_ids = []
+                            if position_info:
+                                _pi_ids = [position_info.get(_k)
+                                           for _k in (
+                                               'symbol', 'stock_code',
+                                               'code', 'ts_code', 'asset')
+                                           if position_info.get(_k)
+                                           is not None]
+                            if _ic_mm_data(_data_ids + _pi_ids):
+                                _data_bad = 'data_identity_conflict'
+                    if _data_bad is None and 'close' in data.columns:
+                        import math as _m_close
+                        _close_vals = list(data['close'])
+                        _last_close = _close_vals[-1] if _close_vals \
+                            else None
+                        if isinstance(_last_close, bool) or not isinstance(
+                                _last_close, (int, float)) \
+                                or not _m_close.isfinite(
+                                    float(_last_close)) \
+                                or float(_last_close) <= 0:
+                            _data_bad = 'data_close_invalid'
+                        elif isinstance(current_price, (int, float)) \
+                                and not isinstance(current_price, bool) \
+                                and _m_close.isfinite(float(current_price)) \
+                                and float(current_price) > 0:
+                            _ratio = float(current_price) / float(
+                                _last_close)
+                            if not (0.2 <= _ratio <= 5.0):
+                                _data_bad = (
+                                    'data_close_disconnected_from_price')
+                if _data_bad is not None:
+                    self.last_position_size_error = _data_bad
+                    self.last_position_size_degraded = _data_bad
+                    self.last_position_size_data_status = _data_bad
+                    return 0
             if position_info:
                 if 'account_id' in position_info and position_info.get('account_id') is not None \
                         and not self._valid_account_id(position_info.get('account_id')):
                     self.last_position_size_error = 'invalid_account_id'
                     return 0  # 空身份不重置回撤预算、不给仓位
+                # 别名互核:equity/total_assets/net_assets/total_equity
+                # 同义别名冲突时拒绝给仓(未评估),不得只取 equity 按
+                # 虚高权益放大仓位(迭代212扩 net_assets/total_equity);
+                # position_info 内 available_cash/cash/available_balance
+                # 与入参 available_cash 冲突同样拒绝。在
+                # update_portfolio_state 前拦截防状态被毒化。
+                import math as _m_alias
+
+                def _alias_conflict(_vals, _ref=None):
+                    _present = [_v for _v in _vals if _v is not None]
+                    if _ref is not None:
+                        _present = _present + [_ref]
+                    if len(_present) < 2:
+                        return False
+                    if not all(isinstance(_v, (int, float))
+                               and not isinstance(_v, bool)
+                               and _m_alias.isfinite(float(_v))
+                               for _v in _present):
+                        return True
+                    _f = [float(_v) for _v in _present]
+                    return max(_f) - min(_f) > max(
+                        1.0, 0.01 * max(abs(_v) for _v in _f))
+
+                _eq_vals = [position_info.get(_k) for _k in (
+                    'equity', 'total_assets', 'net_assets', 'total_equity')]
+                _eq_present = [_v for _v in _eq_vals if _v is not None]
+                if _eq_present and (any(
+                        isinstance(_v, bool)
+                        or not isinstance(_v, (int, float))
+                        or not _m_alias.isfinite(float(_v))
+                        or float(_v) <= 0 for _v in _eq_present)
+                        or _alias_conflict(_eq_vals)):
+                    self.last_position_size_error = (
+                        f'权益别名冲突未评估: {_eq_present!r}')
+                    self.last_position_size_degraded = 'equity_alias_conflict'
+                    return 0
+                _cash_vals = [position_info.get(_k) for _k in (
+                    'available_cash', 'cash', 'available_balance')]
+                if any(_v is not None for _v in _cash_vals) and (
+                        _alias_conflict(_cash_vals)
+                        or _alias_conflict(_cash_vals, available_cash)):
+                    self.last_position_size_error = (
+                        f'现金别名与入参冲突未评估: {_cash_vals!r} '
+                        f'vs available_cash={available_cash!r}')
+                    self.last_position_size_degraded = 'cash_alias_conflict'
+                    return 0
+                _eq_in = _eq_present[0] if _eq_present else None
                 self.update_portfolio_state(
-                    equity=(position_info.get('equity') if position_info.get('equity') is not None else position_info.get('total_assets')),
+                    equity=_eq_in,
                     positions=position_info.get('positions'),
                     risk_budget_used=position_info.get('risk_budget_used'),
                     peak_equity=position_info.get('peak_equity'),
@@ -380,9 +676,13 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             # 1. 计算基础风险金额:现金与权益预算取较小值,现金>>权益
             # 不得按现金突破权益上限;权益缺失降级披露(旧契约按现金)
             _equity = getattr(self, 'current_equity', None)
-            if position_info and (position_info.get('equity') is not None
-                                  or position_info.get('total_assets') is not None):
-                _eq_raw = position_info.get('equity') if position_info.get('equity') is not None else position_info.get('total_assets')
+            _eq_alias_vals = [position_info.get(_k) for _k in (
+                'equity', 'total_assets', 'net_assets', 'total_equity')
+            ] if position_info else []
+            _eq_alias_present = [_v for _v in _eq_alias_vals
+                                 if _v is not None]
+            if _eq_alias_present:
+                _eq_raw = _eq_alias_present[0]
                 if isinstance(_eq_raw, bool) or not isinstance(_eq_raw, (int, float)) \
                         or not _mf.isfinite(float(_eq_raw)) or float(_eq_raw) <= 0:
                     self.last_position_size_error = 'equity非法拒绝给仓位'
@@ -424,7 +724,10 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             if float_size < min_trade_unit:
                 return 0
             self.last_position_size_degraded = (
-                None if (getattr(self,'_state_fed',False) and _equity is not None)
+                # data 不参与定量公式:无其它降级时明示披露,不冒充
+                # 已用行情数据算仓;有主降级时经 data_status 属性披露
+                getattr(self, 'last_position_size_data_status', None)
+                if (getattr(self,'_state_fed',False) and _equity is not None)
                 else 'portfolio_state_unfed' if not getattr(self,'_state_fed',False)
                 else 'equity_missing_cash_only')
             return int(float_size // min_trade_unit) * min_trade_unit

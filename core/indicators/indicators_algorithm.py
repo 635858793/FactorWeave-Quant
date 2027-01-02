@@ -36,6 +36,28 @@ except ImportError:
     logger.warning("Ta-lib 库不可用，使用自定义实现")
 
 
+def _validate_series_price(series, name):
+    """直接 calc 入口价格域:Series/非 bool/数值,NaN 暖机放行,inf/非正抛错。"""
+    if not isinstance(series, pd.Series):
+        raise TypeError(f"{name} 参数必须为pd.Series类型")
+    if series.dtype == bool or str(series.dtype) == 'boolean' or (
+            series.dtype == object and any(
+                isinstance(v, (bool, np.bool_)) for v in series.dropna())):
+        raise ValueError(f"{name} 为 bool 类型,拒绝当价格计算")
+    try:
+        values = pd.to_numeric(series, errors='raise').astype('float64').to_numpy()
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"{name} 非数值序列拒绝计算: {e}") from e
+    from core.indicators.library._common import validate_price_values
+    validate_price_values(values, name)
+    return values
+
+
+def _validate_period_arg(name, value):
+    from core.indicators.library._common import validate_period
+    return validate_period(name, value)
+
+
 # 渲染判组唯一来源（R282 统一 left_panel/middle_panel 判组口径）：
 # 这些指标在 indicator_mixin 有专门渲染分支（MA/MACD/RSI/BOLL + 本地 KDJ），
 # 其余一律走 TA-Lib 通用分支（talib 组）。
@@ -124,13 +146,15 @@ def get_talib_category():
 
 def calc_ma(close: pd.Series, n: int) -> pd.Series:
     """计算移动平均线，优先用ta-lib，自动回退pandas实现"""
+    n = _validate_period_arg('n', n)
+    _validate_series_price(close, 'calc_ma close')
     try:
-        if not isinstance(close, pd.Series):
-            raise TypeError("calc_ma: close参数必须为pd.Series类型")
         if TALIB_AVAILABLE and talib:
             return pd.Series(talib.MA(close.values, timeperiod=n), index=close.index, name=f"MA{n}")
         else:
             return close.rolling(window=n).mean().rename(f"MA{n}")
+    except (ValueError, TypeError):
+        raise
     except Exception as e:
         logger.error(f"计算MA指标失败: {e}")
         return pd.Series([float('nan')] * len(close), index=close.index, name=f"MA{n}")
@@ -140,16 +164,13 @@ def calc_ma(close: pd.Series, n: int) -> pd.Series:
 
 def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
     """计算MACD指标"""
-    if any(isinstance(x,bool) or not isinstance(x,int) or x<=0 for x in (fast,slow,signal)) or fast>=slow:
+    fast = _validate_period_arg('fast', fast)
+    slow = _validate_period_arg('slow', slow)
+    signal = _validate_period_arg('signal', signal)
+    if fast >= slow:
         raise ValueError('MACD周期须正int且fast<slow')
+    _validate_series_price(close, 'calc_macd close')
     try:
-        if not isinstance(close, pd.Series):
-            raise TypeError("calc_macd: close参数必须为pd.Series类型")
-        if any(isinstance(x,bool) or not isinstance(x,int) or x<=0 for x in (fast,slow,signal)) or fast>=slow:
-            raise ValueError('MACD周期须正int且fast<slow')
-        _v=close.astype('float64').values
-        if np.isinf(_v).any() or (np.isfinite(_v)&(_v<=0)).any():
-            raise ValueError('MACD价格须有限正数(NaN暖机除外)')
 
         if TALIB_AVAILABLE and talib:
             macd, macdsignal, macdhist = talib.MACD(
@@ -173,6 +194,8 @@ def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
             return (macd.rename("MACD"),
                     signal_line.rename("MACD_signal"),
                     histogram.rename("MACD_hist"))
+    except (ValueError, TypeError):
+        raise
     except Exception as e:
         logger.error(f"计算MACD指标失败: {e}")
         idx = close.index if isinstance(close, pd.Series) else None
@@ -186,15 +209,9 @@ def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
 
 def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
     """计算RSI指标"""
+    n = _validate_period_arg('n', n)
+    values = _validate_series_price(close, 'calc_rsi close')
     try:
-        if not isinstance(close, pd.Series):
-            raise TypeError("calc_rsi: close参数必须为pd.Series类型")
-
-        if isinstance(n,bool) or not isinstance(n,int) or n <= 0:
-            raise ValueError(f"RSI period must be positive int: {n}")
-        values = close.astype('float64').values
-        if np.isinf(values).any() or (np.isfinite(values)&(values<=0)).any():
-            return pd.Series(np.full(len(values),np.nan),index=close.index,name=f"RSI{n}")
         out = np.full(len(values), np.nan)
         if len(values) > n:
             deltas = np.diff(values)
@@ -223,6 +240,8 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
                 else:
                     out[i] = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
         return pd.Series(out, index=close.index, name=f"RSI{n}")
+    except (ValueError, TypeError):
+        raise
     except Exception as e:
         logger.error(f"计算RSI指标失败: {e}")
         return pd.Series([float('nan')] * len(close), index=close.index, name=f"RSI{n}")
@@ -231,10 +250,10 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
 def calc_boll(close: pd.Series, n: int = 20, p: float = 2.0):
     """布林带单源实现: 中轨=SMA, 带宽=p*总体标准差(ddof=0)。
     旧多实现混用 ddof=1(pandas默认)/ddof=0(TA-Lib), 同数据带宽漂移。"""
-    if not isinstance(close, pd.Series):
-        raise TypeError("calc_boll: close参数必须为pd.Series类型")
-    if n <= 0:
-        raise ValueError(f"BOLL period must be > 0: {n}")
+    n = _validate_period_arg('n', n)
+    from core.indicators.library._common import validate_bandwidth
+    p = validate_bandwidth('p', p)
+    _validate_series_price(close, 'calc_boll close')
     mid = close.rolling(window=n).mean()
     std = close.rolling(window=n).std(ddof=0)
     return (mid.rename("BOLL_mid"), (mid + p * std).rename("BOLL_upper"),
@@ -259,9 +278,20 @@ def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: 
     返回:
         Tuple[pd.Series, pd.Series, pd.Series]: (K, D, J) 序列
     """
+    n = _validate_period_arg('n', n)
+    m1 = _validate_period_arg('m1', m1)
+    m2 = _validate_period_arg('m2', m2)
+    _hv = _validate_series_price(high, 'calc_kdj high')
+    _lv = _validate_series_price(low, 'calc_kdj low')
+    _cv = _validate_series_price(close, 'calc_kdj close')
+    if not (len(high) == len(low) == len(close)) or not (
+            high.index.equals(low.index) and high.index.equals(close.index)):
+        raise ValueError("calc_kdj high/low/close 长度与 index 须一致,拒绝错位对齐")
+    _both = np.isfinite(_hv) & np.isfinite(_lv) & np.isfinite(_cv)
+    if _both.any() and ((_lv[_both] > _cv[_both]) | (_cv[_both] > _hv[_both])
+                         | (_lv[_both] > _hv[_both])).any():
+        raise ValueError("calc_kdj OHLC 关系非法: 须 low<=close<=high")
     try:
-        if n <= 0 or m1 <= 0 or m2 <= 0:
-            raise ValueError(f"KDJ periods must be > 0: {n}/{m1}/{m2}")
         # Chinese KDJ: RSV, then K/D EMA recursion seeded at 50.
         # Not TA-Lib STOCH: its SMA smoothing gave different K/D whenever
         # TA-Lib happened to be installed.
@@ -287,6 +317,8 @@ def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: 
         d = pd.Series(d_vals, index=close.index, name='D')
         j = (3 * k - 2 * d).rename('J')
         return k, d, j
+    except (ValueError, TypeError):
+        raise
     except Exception as e:
         logger.error(f"计算KDJ指标失败: {e}")
         empty_series = pd.Series([float('nan')] * len(close), index=close.index)
@@ -309,8 +341,10 @@ def calc_kdj_dataframe(df: pd.DataFrame, n: int = 9, m1: int = 3, m2: int = 3) -
     返回:
         DataFrame: 原始df加K、D、J列
     """
-    k, d, j = calc_kdj(df['high'], df['low'], df['close'], n=n, m1=m1, m2=m2)
-    result = df.copy()
+    from core.indicators.library._common import validated_copy
+    result = validated_copy(df, ['high', 'low', 'close'])
+    k, d, j = calc_kdj(result['high'], result['low'], result['close'],
+                       n=n, m1=m1, m2=m2)
     result['K'] = k
     result['D'] = d
     result['J'] = j

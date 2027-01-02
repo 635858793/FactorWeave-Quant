@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
-from ._common import validated_copy
+from ._common import (validated_copy, validate_period,
+                      validate_bandwidth, validate_matype)
 
 # 尝试导入TA-Lib
 try:
@@ -48,6 +49,8 @@ def calculate_obv(df: pd.DataFrame) -> pd.DataFrame:
 
             result['OBV'] = obv
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['OBV'] = pd.Series([float('nan')] * len(result), index=result.index)
@@ -84,6 +87,8 @@ def calculate_ad(df: pd.DataFrame) -> pd.DataFrame:
 
             result['AD'] = ad
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['AD'] = pd.Series([float('nan')] * len(result), index=result.index)
@@ -101,6 +106,7 @@ def calculate_cmf(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
     返回:
         DataFrame: 添加了CMF列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
     result = validated_copy(df, ['high','low','close','volume'])
     try:
         high = result['high']
@@ -121,6 +127,8 @@ def calculate_cmf(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
         if bool((_vol_sum == 0).any()):
             result.attrs['indicator_status'] = {'CMF': 'not_evaluated_zero_volume'}
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['CMF'] = pd.Series([float('nan')] * len(result), index=result.index)

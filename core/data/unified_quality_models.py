@@ -7,7 +7,7 @@
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List, Dict, Any, Union
 from decimal import Decimal
 from enum import Enum
@@ -176,21 +176,32 @@ class QualityDimensionScore:
         self.details = _copy.deepcopy(self.details)
         if not isinstance(self.check_time, datetime):
             raise ValueError("check_time须datetime")
+        _now = datetime.now(timezone.utc) if self.check_time.tzinfo else datetime.now()
+        _ct = self.check_time.astimezone(timezone.utc) if self.check_time.tzinfo else self.check_time
+        if _ct > _now + timedelta(seconds=60):
+            raise ValueError(f"check_time不得为未来: {self.check_time!r}")
 
     @property
-    def weighted_score(self) -> float:
-        """加权评分"""
+    def assessed_score(self):
+        """非COMPLETED维度未评估:None与真0分区分。"""
+        return self.score if self.status == QualityCheckStatus.COMPLETED else None
+
+    @property
+    def weighted_score(self):
+        """加权评分;非COMPLETED未评估返None,真0分与未评估区分。"""
+        if self.status != QualityCheckStatus.COMPLETED:
+            return None
         return self.score * self.weight
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
             'dimension': self.dimension.value,
-            'score': self.score,
+            'score': self.assessed_score,
             'weight': self.weight,
             'status': self.status.value,
             'message': self.message,
-            'details': self.details,
+            'details': _copy.deepcopy(self.details),
             'check_time': self.check_time.isoformat(),
             'weighted_score': self.weighted_score
         }
@@ -232,6 +243,35 @@ class QualityIssue:
         if not _ivb(self.is_resolved):
             raise ValueError(f"is_resolved须布尔: {self.is_resolved!r}")
         self.is_resolved = _sb(self.is_resolved)
+        for _f in ('title', 'description'):
+            if not isinstance(getattr(self, _f), str) or not getattr(self, _f).strip():
+                raise ValueError(f"{_f}须非空字符串")
+        for _f in ('field_name', 'recommendation', 'fix_suggestion',
+                   'impact_assessment'):
+            _v = getattr(self, _f)
+            if _v is not None and not isinstance(_v, str):
+                raise ValueError(f"{_f}须字符串或None")
+        if not isinstance(self.created_at, datetime):
+            raise ValueError("created_at须datetime")
+        if self.resolved_at is not None and not isinstance(self.resolved_at, datetime):
+            raise ValueError("resolved_at须datetime或None")
+        def _not_future(_t, _name):
+            _now = datetime.now(timezone.utc) if _t.tzinfo else datetime.now()
+            _tt = _t.astimezone(timezone.utc) if _t.tzinfo else _t
+            if _tt > _now + timedelta(seconds=60):
+                raise ValueError(f"{_name}不得为未来: {_t!r}")
+        _not_future(self.created_at, 'created_at')
+        if self.resolved_at is not None:
+            _not_future(self.resolved_at, 'resolved_at')
+        if self.is_resolved and self.resolved_at is None:
+            raise ValueError("已解决须resolved_at,不编造解决时间")
+        if not self.is_resolved and self.resolved_at is not None:
+            raise ValueError("未解决不得带resolved_at")
+        if self.resolved_at is not None:
+            if (self.created_at.tzinfo is None) != (self.resolved_at.tzinfo is None):
+                raise ValueError("created_at/resolved_at时区不一致")
+            if self.resolved_at < self.created_at:
+                raise ValueError("resolved_at早于created_at")
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -298,7 +338,7 @@ class UnifiedDataQualityMetrics:
     dimension_scores: Dict[QualityDimension, QualityDimensionScore] = field(default_factory=dict)
 
     # 综合评分
-    overall_score: Decimal = Decimal('0.0')    # 综合评分 (0.0-1.0)
+    overall_score: Optional[Decimal] = None    # 综合评分;None=未评估(无完成维度/覆盖不足)
     quality_level: DataQuality = DataQuality.UNKNOWN
 
     # 质量问题
@@ -356,7 +396,7 @@ class UnifiedDataQualityMetrics:
                 raise ValueError(f"dimension_scores键值dimension不一致: {_dim} vs {_v.dimension}")
             if _dim in _norm:
                 raise ValueError(f"dimension_scores重复维度: {_dim}")
-            _norm[_dim] = _v
+            _norm[_dim] = _copy.deepcopy(_v)  # 断活引用,外部改不污染指标
         self.dimension_scores = _norm
         _cov = _valid_unit_score(self.coverage)
         if _cov is None:
@@ -366,17 +406,63 @@ class UnifiedDataQualityMetrics:
             if not _ivb(getattr(self, _f)):
                 raise ValueError(f"{_f}须布尔: {getattr(self, _f)!r}")
             setattr(self, _f, _sb(getattr(self, _f)))
-        if self.previous_score is not None:
+        if self.previous_score is not None:  # 无条件校验,不因overall未评估放行坏值
             _ps = _valid_unit_score(self.previous_score)
             if _ps is None:
                 raise ValueError(f"previous_score须有限非bool 0..1: {self.previous_score!r}")
             self.previous_score = Decimal(str(_ps))
+        if not isinstance(self.check_timestamp, datetime):
+            raise ValueError(f"check_timestamp须datetime: {self.check_timestamp!r}")
+        _now = datetime.now(timezone.utc) if self.check_timestamp.tzinfo else datetime.now()
+        _ts = self.check_timestamp.astimezone(timezone.utc) if self.check_timestamp.tzinfo else self.check_timestamp
+        if _ts > _now + timedelta(seconds=60):
+            raise ValueError(f"check_timestamp不得为未来: {self.check_timestamp!r}")
+        _dur = _finite_number(self.check_duration)
+        if _dur is None or _dur < 0:
+            raise ValueError(f"check_duration须有限非bool非负: {self.check_duration!r}")
+        self.check_duration = _dur
+        # 计数勾稽:duplicate/invalid为记录数<=total;null可为单元格数<=total*fields
+        for _f in ('duplicate_records', 'invalid_records'):
+            if getattr(self, _f) > self.total_records:
+                raise ValueError(f"{_f}不得超过total_records")
+        if self.null_records > self.total_records * max(1, self.total_fields):
+            raise ValueError("null_records超过total_records*total_fields勾稽上限")
         if not isinstance(self.check_results, dict):
             raise ValueError("check_results须dict")
-        self.check_results = _copy.deepcopy(self.check_results)
-        self.issues = list(self.issues or [])
-        self.recommendations = list(self.recommendations or [])
-        self.action_items = list(self.action_items or [])
+        # check_results 规范键去重:'completeness' 与枚举同键冲突拒绝
+        _cr_norm = {}
+        for _k, _v in self.check_results.items():
+            _ck = _k
+            if isinstance(_k, str):
+                try:
+                    _ck = QualityDimension(_k)
+                except ValueError:
+                    _ck = _k
+            if _ck in _cr_norm:
+                raise ValueError(f"check_results重复规范键: {_k!r}")
+            _cr_norm[_ck] = _v
+        self.check_results = _copy.deepcopy(_cr_norm)
+        for _f in ('issues', 'recommendations', 'action_items'):
+            _v = getattr(self, _f)
+            if _v is None:
+                _v = []
+            if isinstance(_v, (str, bytes, dict)) or not isinstance(_v, (list, tuple)):
+                raise ValueError(f"{_f}须list,拒绝{type(_v).__name__}拆字/拆键")
+            setattr(self, _f, _copy.deepcopy(list(_v)))
+        if any(not isinstance(i, QualityIssue) for i in self.issues):
+            raise ValueError("issues须QualityIssue列表")
+        _issue_ids = [i.issue_id for i in self.issues]
+        if len(set(_issue_ids)) != len(_issue_ids):
+            raise ValueError("issues重复issue_id拒绝")
+        for _f in ('recommendations', 'action_items'):
+            if any(not isinstance(x, str) for x in getattr(self, _f)):
+                raise ValueError(f"{_f}须字符串列表")
+        if self.schema_name is not None and not isinstance(self.schema_name, str):
+            raise ValueError("schema_name须字符串或None")
+        if not isinstance(self.metric_date, date) or isinstance(self.metric_date, datetime):
+            raise ValueError("metric_date须date")
+        if self.metric_date > date.today():
+            raise ValueError(f"metric_date不得为未来: {self.metric_date!r}")
         self._update_issue_counts()
         self._calculate_overall_score()
         self._determine_quality_level()
@@ -390,33 +476,27 @@ class UnifiedDataQualityMetrics:
         self.low_issues = sum(1 for issue in self.issues if issue.level == QualityIssueLevel.LOW)
         self.info_issues = sum(1 for issue in self.issues if issue.level == QualityIssueLevel.INFO)
 
+    # 覆盖率低于此值总分未评估:少数维度高分不得冒充整体优秀
+    MIN_COVERAGE = 0.5
+
     def _calculate_overall_score(self):
-        """计算综合评分"""
-        if not self.dimension_scores:
-            self.overall_score = Decimal('0.0')
+        """计算综合评分;无COMPLETED或覆盖<50% => None未评估+degraded。"""
+        self._recalculate_coverage()
+        _done = [s for s in self.dimension_scores.values()
+                 if s.status == QualityCheckStatus.COMPLETED]
+        if not _done or self.coverage < self.MIN_COVERAGE:
+            self.overall_score = None
+            self.degraded = True
             return
-
-        total_weighted_score = Decimal('0.0')
-        total_weight = Decimal('0.0')
-
-        for score_info in self.dimension_scores.values():
-            if score_info.status == QualityCheckStatus.COMPLETED:
-                total_weighted_score += Decimal(str(score_info.weighted_score))
-                total_weight += Decimal(str(score_info.weight))
-
-        if total_weight > 0:
-            self.overall_score = total_weighted_score / total_weight
-        else:
-            self.overall_score = Decimal('0.0')
+        _tw = sum(Decimal(str(s.weight)) for s in _done)
+        self.overall_score = (sum(Decimal(str(s.weighted_score)) for s in _done) / _tw
+                              if _tw > 0 else None)
+        if self.coverage < 1.0:
+            self.degraded = True
 
     def _determine_quality_level(self):
-        """确定质量等级;无已完成维度=未评估UNKNOWN,不以0分冒充POOR"""
-        if self.dimension_scores and not any(
-                s.status == QualityCheckStatus.COMPLETED
-                for s in self.dimension_scores.values()):
-            self.quality_level = DataQuality.UNKNOWN
-            return
-        if not self.dimension_scores and float(self.overall_score) == 0.0:
+        """确定质量等级;总分未评估=UNKNOWN,不以序列化分冒充等级。"""
+        if self.overall_score is None:
             self.quality_level = DataQuality.UNKNOWN
             return
         self.quality_level = DataQuality.from_score(float(self.overall_score))
@@ -428,8 +508,11 @@ class UnifiedDataQualityMetrics:
         self.coverage = (_done / _total) if _total > 0 else 0.0
 
     def _calculate_trend(self):
-        """计算趋势"""
-        if self.previous_score is not None:
+        """计算趋势;overall/previous任一未评估趋势=None,不冒充stable。"""
+        if self.previous_score is None or self.overall_score is None:
+            self.score_trend = None
+            return
+        if True:
             diff = self.overall_score - self.previous_score
             if abs(diff) < Decimal('0.01'):  # 差异小于1%认为稳定
                 self.score_trend = "stable"
@@ -457,44 +540,71 @@ class UnifiedDataQualityMetrics:
             message=message,
             details=details or {}
         )
-        self.dimension_scores[dimension] = dimension_score
+        self.dimension_scores[dimension] = _copy.deepcopy(dimension_score)
         self._calculate_overall_score()
-        self._recalculate_coverage()
         self._determine_quality_level()
+        self.score_trend = None
+        self._calculate_trend()
 
     def add_issue(self, issue: QualityIssue):
-        """添加质量问题"""
-        self.issues.append(issue)
+        """添加质量问题:校验+deepcopy断活引用+回执,重复id拒绝。"""
+        if not isinstance(issue, QualityIssue):
+            return {'success': False, 'error': 'invalid_issue_type'}
+        if any(i.issue_id == issue.issue_id for i in self.issues):
+            return {'success': False, 'error': 'duplicate_issue_id',
+                    'issue_id': issue.issue_id}
+        self.issues.append(_copy.deepcopy(issue))
         self._update_issue_counts()
+        return {'success': True, 'issue_id': issue.issue_id}
 
     def get_issues_by_level(self, level: QualityIssueLevel) -> List[QualityIssue]:
-        """根据级别获取问题列表"""
-        return [issue for issue in self.issues if issue.level == level]
+        """根据级别获取问题列表(deepcopy,改返回值不污染内部)"""
+        if isinstance(level, str):
+            level = QualityIssueLevel(level)
+        return _copy.deepcopy(
+            [issue for issue in self.issues if issue.level == level])
 
     def get_issues_by_dimension(self, dimension: QualityDimension) -> List[QualityIssue]:
-        """根据维度获取问题列表"""
-        return [issue for issue in self.issues if issue.dimension == dimension]
+        """根据维度获取问题列表(deepcopy)"""
+        if isinstance(dimension, str):
+            dimension = QualityDimension(dimension)
+        return _copy.deepcopy(
+            [issue for issue in self.issues if issue.dimension == dimension])
 
     def get_critical_issues(self) -> List[QualityIssue]:
         """获取严重问题列表"""
         return self.get_issues_by_level(QualityIssueLevel.CRITICAL)
 
     def get_high_priority_issues(self) -> List[QualityIssue]:
-        """获取高优先级问题列表"""
-        return [issue for issue in self.issues
-                if issue.level in [QualityIssueLevel.CRITICAL, QualityIssueLevel.HIGH]]
+        """获取高优先级问题列表(deepcopy,改返回值不污染内部)"""
+        return _copy.deepcopy(
+            [issue for issue in self.issues
+             if issue.level in [QualityIssueLevel.CRITICAL, QualityIssueLevel.HIGH]])
 
     def get_unresolved_issues(self) -> List[QualityIssue]:
-        """获取未解决问题列表"""
-        return [issue for issue in self.issues if not issue.is_resolved]
+        """获取未解决问题列表(deepcopy)"""
+        return _copy.deepcopy(
+            [issue for issue in self.issues if not issue.is_resolved])
 
     def resolve_issue(self, issue_id: str):
-        """标记问题为已解决"""
+        """标记问题为已解决并回执:未知id明确失败不假成功,
+        已解决幂等不覆盖 resolved_at。"""
+        if not isinstance(issue_id, str) or not issue_id.strip():
+            return {'success': False, 'error': 'invalid_issue_id'}
         for issue in self.issues:
             if issue.issue_id == issue_id:
+                if issue.is_resolved:
+                    return {'success': True, 'issue_id': issue_id,
+                            'already_resolved': True,
+                            'resolved_at': (issue.resolved_at.isoformat()
+                                            if issue.resolved_at else None)}
                 issue.is_resolved = True
                 issue.resolved_at = datetime.now()
-                break
+                return {'success': True, 'issue_id': issue_id,
+                        'already_resolved': False,
+                        'resolved_at': issue.resolved_at.isoformat()}
+        return {'success': False, 'error': 'issue_not_found',
+                'issue_id': issue_id}
 
     def get_summary(self) -> Dict[str, Any]:
         """获取质量摘要"""
@@ -502,7 +612,8 @@ class UnifiedDataQualityMetrics:
             'data_source': self.data_source,
             'table_name': self.table_name,
             'total_records': self.total_records,
-            'overall_score': float(self.overall_score),
+            'overall_score': float(self.overall_score) if self.overall_score is not None else None,
+            'assessed': self.overall_score is not None,
             'quality_level': self.quality_level.value,
             'quality_description': self.quality_level.get_description(),
             'issues_summary': {
@@ -515,7 +626,8 @@ class UnifiedDataQualityMetrics:
                 'unresolved': len(self.get_unresolved_issues())
             },
             'dimension_scores': {
-                dim.value: score.score for dim, score in self.dimension_scores.items()
+                dim.value: {'score': score.assessed_score, 'status': score.status.value}
+                for dim, score in self.dimension_scores.items()
             },
             'trend': self.score_trend,
             'coverage': self.coverage,
@@ -540,7 +652,8 @@ class UnifiedDataQualityMetrics:
             'dimension_scores': {
                 dim.value: score.to_dict() for dim, score in self.dimension_scores.items()
             },
-            'overall_score': float(self.overall_score),
+            'overall_score': float(self.overall_score) if self.overall_score is not None else None,
+            'assessed': self.overall_score is not None,
             'quality_level': self.quality_level.value,
             'issues': [issue.to_dict() for issue in self.issues],
             'critical_issues': self.critical_issues,
@@ -548,10 +661,10 @@ class UnifiedDataQualityMetrics:
             'medium_issues': self.medium_issues,
             'low_issues': self.low_issues,
             'info_issues': self.info_issues,
-            'previous_score': float(self.previous_score) if self.previous_score else None,
+            'previous_score': float(self.previous_score) if self.previous_score is not None else None,
             'score_trend': self.score_trend,
-            'recommendations': self.recommendations,
-            'action_items': self.action_items,
+            'recommendations': _copy.deepcopy(self.recommendations),
+            'action_items': _copy.deepcopy(self.action_items),
             'check_timestamp': self.check_timestamp.isoformat(),
             'check_duration': self.check_duration,
             'checker_version': self.checker_version,
@@ -571,7 +684,7 @@ class UnifiedDataQualityMetrics:
 
     def to_json(self) -> str:
         """转换为JSON字符串"""
-        return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, default=str)
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, default=str, allow_nan=False)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'UnifiedDataQualityMetrics':
@@ -579,12 +692,14 @@ class UnifiedDataQualityMetrics:
         from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
         if not isinstance(data, dict):
             raise ValueError("quality metrics data须dict")
-        for _req in ('check_timestamp', 'overall_score', 'data_source', 'table_name', 'metric_date'):
+        for _req in ('check_timestamp', 'data_source', 'table_name', 'metric_date'):
             if data.get(_req) is None:
                 raise ValueError(f"quality metrics missing {_req}")
-        _os = _valid_unit_score(data['overall_score'])
-        if _os is None:
-            raise ValueError(f"quality overall_score须有限非bool 0..1: {data['overall_score']!r}")
+        _os = None
+        if data.get('overall_score') is not None:
+            _os = _valid_unit_score(data['overall_score'])
+            if _os is None:
+                raise ValueError(f"quality overall_score须有限非bool 0..1: {data['overall_score']!r}")
         _prev = None
         if data.get('previous_score') is not None:
             _prev = _valid_unit_score(data['previous_score'])
@@ -603,7 +718,7 @@ class UnifiedDataQualityMetrics:
             null_records=data.get('null_records', 0),
             duplicate_records=data.get('duplicate_records', 0),
             invalid_records=data.get('invalid_records', 0),
-            overall_score=Decimal(str(_os)),
+            overall_score=Decimal(str(_os)) if _os is not None else None,
             previous_score=_prev,
             score_trend=data.get('score_trend'),
             recommendations=_copy.deepcopy(data.get('recommendations', [])),
@@ -620,6 +735,8 @@ class UnifiedDataQualityMetrics:
             raise ValueError("dimension_scores须dict")
         for dim_name, score_data in dimension_scores_data.items():
             dimension = QualityDimension(dim_name) if isinstance(dim_name, str) else dim_name
+            if dimension in metrics.dimension_scores:
+                raise ValueError(f"dimension_scores重复维度: {dimension}")
             if not isinstance(score_data, dict):
                 raise ValueError(f"dimension {dim_name} score_data须dict")
             _inner = score_data.get('dimension')
@@ -631,9 +748,13 @@ class UnifiedDataQualityMetrics:
                 raise ValueError(f"dimension {dim_name} missing status/check_time")
             if 'score' not in score_data:
                 raise ValueError(f"dimension {dim_name} missing score")
+            _st = (QualityCheckStatus(score_data['status'])
+                   if isinstance(score_data['status'], str) else score_data['status'])
+            if score_data['score'] is None and _st == QualityCheckStatus.COMPLETED:
+                raise ValueError(f"dimension {dim_name} COMPLETED score不得缺失")
             metrics.dimension_scores[dimension] = QualityDimensionScore(
                 dimension=dimension,
-                score=score_data['score'],
+                score=score_data['score'] if score_data['score'] is not None else 0.0,
                 weight=score_data.get('weight', 1.0),
                 status=QualityCheckStatus(score_data['status']) if isinstance(score_data['status'], str) else score_data['status'],
                 message=score_data.get('message', ''),
@@ -641,21 +762,25 @@ class UnifiedDataQualityMetrics:
                 check_time=(score_data['check_time'] if isinstance(score_data['check_time'], datetime)
                             else datetime.fromisoformat(str(score_data['check_time'])))
             )
-        for issue_data in data.get('issues', []) or []:
-            metrics.issues.append(QualityIssue.from_dict(_copy.deepcopy(issue_data)))
-        # 恢复coverage/degraded/persistence_failed/check_results(缺失时coverage按维度重算)
-        if data.get('coverage') is not None:
-            _cov = _valid_unit_score(data['coverage'])
-            if _cov is None:
-                raise ValueError(f"coverage须有限非bool 0..1: {data['coverage']!r}")
-            metrics.coverage = _cov
-        else:
-            metrics._recalculate_coverage()
+        _issues_raw = data.get('issues', []) or []
+        if isinstance(_issues_raw, (str, bytes, dict)) or not isinstance(_issues_raw, (list, tuple)):
+            raise ValueError("issues须list")
+        for issue_data in _issues_raw:
+            if not isinstance(issue_data, dict):
+                raise ValueError("issues项须dict")
+            _new_issue = QualityIssue.from_dict(_copy.deepcopy(issue_data))
+            if any(i.issue_id == _new_issue.issue_id for i in metrics.issues):
+                raise ValueError(f"issues重复issue_id: {_new_issue.issue_id}")
+            metrics.issues.append(_new_issue)
+        # coverage按维度重算不信任序列化值;degraded取或(部分覆盖强制降级)
+        if data.get('coverage') is not None and _valid_unit_score(data['coverage']) is None:
+            raise ValueError(f"coverage须有限非bool 0..1: {data['coverage']!r}")
+        metrics._recalculate_coverage()
         for _f in ('degraded', 'persistence_failed'):
             if _f in data and data[_f] is not None:
                 if not _ivb(data[_f]):
                     raise ValueError(f"{_f}须布尔: {data[_f]!r}")
-                setattr(metrics, _f, _sb(data[_f]))
+                setattr(metrics, _f, bool(getattr(metrics, _f)) or _sb(data[_f]))
         _cr = data.get('check_results', {})
         if _cr is None:
             _cr = {}
@@ -667,13 +792,12 @@ class UnifiedDataQualityMetrics:
                 _key = QualityDimension(_k) if isinstance(_k, str) else _k
             except ValueError:
                 _key = _k
+            if _key in _restored_cr:
+                raise ValueError(f"check_results重复规范键: {_k!r}")
             _restored_cr[_key] = _copy.deepcopy(_v)
         metrics.check_results = _restored_cr
-        # 重算综合分/等级/趋势(不信任序列化overall_score冒充)
-        if metrics.dimension_scores:
-            metrics._calculate_overall_score()
-        else:
-            metrics.overall_score = Decimal(str(_os))
+        # 重算综合分/等级/趋势(不信任序列化overall_score冒充;无维度=未评估)
+        metrics._calculate_overall_score()
         metrics._update_issue_counts()
         metrics._determine_quality_level()
         metrics.score_trend = None
@@ -682,8 +806,9 @@ class UnifiedDataQualityMetrics:
 
     @classmethod
     def from_json(cls, json_str: str) -> 'UnifiedDataQualityMetrics':
-        """从JSON字符串创建"""
-        data = json.loads(json_str)
+        """从JSON字符串创建:严格JSON重复键/NaN拒绝。"""
+        from core.strict_json import strict_json_loads as _sj213
+        data = _sj213(json_str)
         return cls.from_dict(data)
 
 @dataclass
@@ -712,6 +837,13 @@ class QualityBenchmark:
         if _w is None or _w <= 0:
             raise ValueError(f"weight须有限非bool正数: {self.weight!r}")
         self.weight = _w
+        for _f in ('name', 'description'):
+            if not isinstance(getattr(self, _f), str) or not getattr(self, _f).strip():
+                raise ValueError(f"{_f}须非空字符串")
+        if self.industry_standard is not None and not isinstance(self.industry_standard, str):
+            raise ValueError("industry_standard须字符串或None")
+        if not isinstance(self.created_at, datetime):
+            raise ValueError("created_at须datetime")
 
     def is_met(self, score: float) -> bool:
         """检查是否达到基准;域外分不达标"""
@@ -736,6 +868,9 @@ class QualityProfile:
     updated_at: datetime = field(default_factory=datetime.now)
 
     def __post_init__(self):
+        for _f in ('profile_name', 'description', 'data_type'):
+            if not isinstance(getattr(self, _f), str) or not getattr(self, _f).strip():
+                raise ValueError(f"{_f}须非空字符串")
         if not isinstance(self.dimension_weights, dict):
             raise ValueError("dimension_weights须dict")
         _norm = {}
@@ -743,6 +878,8 @@ class QualityProfile:
             _dim = QualityDimension(_k) if isinstance(_k, str) else _k
             if not isinstance(_dim, QualityDimension):
                 raise ValueError(f"dimension_weights键非法: {_k!r}")
+            if _dim in _norm:
+                raise ValueError(f"dimension_weights重复维度: {_dim}")
             _w = _finite_number(_v)
             if _w is None or _w < 0:
                 raise ValueError(f"维度权重须有限非bool非负: {_v!r}")
@@ -750,21 +887,50 @@ class QualityProfile:
         if _norm and sum(_norm.values()) <= 0:
             raise ValueError("维度权重和须为正")
         self.dimension_weights = _norm
-        self.benchmarks = list(self.benchmarks or [])
+        _benchmarks = self.benchmarks if self.benchmarks is not None else []
+        if isinstance(_benchmarks, (str, bytes, dict)) \
+                or not isinstance(_benchmarks, (list, tuple)):
+            raise ValueError("benchmarks须list")
+        if any(not isinstance(b, QualityBenchmark) for b in _benchmarks):
+            raise ValueError("benchmarks须QualityBenchmark列表")
+        _names = [b.name for b in _benchmarks]
+        if len(set(_names)) != len(_names):
+            raise ValueError("benchmarks重复name拒绝")
+        _dim_names = [(b.dimension, b.name) for b in _benchmarks]
+        if len(set(_dim_names)) != len(_dim_names):
+            raise ValueError("benchmarks重复维度+name拒绝")
+        self.benchmarks = _copy.deepcopy(list(_benchmarks))
+        if self.custom_rules is not None and not isinstance(self.custom_rules, dict):
+            raise ValueError("custom_rules须dict")
         self.custom_rules = _copy.deepcopy(self.custom_rules or {})
+        for _f in ('created_at', 'updated_at'):
+            if not isinstance(getattr(self, _f), datetime):
+                raise ValueError(f"{_f}须datetime")
 
     def get_dimension_weight(self, dimension: QualityDimension) -> float:
         """获取维度权重"""
+        if isinstance(dimension, str):
+            dimension = QualityDimension(dimension)
         return self.dimension_weights.get(dimension, 1.0)
 
     def add_benchmark(self, benchmark: QualityBenchmark):
-        """添加基准"""
-        self.benchmarks.append(benchmark)
+        """添加基准:校验+deepcopy+回执,重复name拒绝不静默追加。"""
+        if not isinstance(benchmark, QualityBenchmark):
+            return {'success': False, 'error': 'invalid_benchmark_type'}
+        if any(b.name == benchmark.name for b in self.benchmarks):
+            return {'success': False, 'error': 'duplicate_benchmark_name',
+                    'name': benchmark.name}
+        self.benchmarks.append(_copy.deepcopy(benchmark))
         self.updated_at = datetime.now()
+        return {'success': True, 'name': benchmark.name,
+                'dimension': benchmark.dimension.value}
 
     def get_benchmarks_by_dimension(self, dimension: QualityDimension) -> List[QualityBenchmark]:
-        """根据维度获取基准"""
-        return [b for b in self.benchmarks if b.dimension == dimension]
+        """根据维度获取基准(deepcopy)"""
+        if isinstance(dimension, str):
+            dimension = QualityDimension(dimension)
+        return _copy.deepcopy(
+            [b for b in self.benchmarks if b.dimension == dimension])
 
 # 预定义质量配置文件
 def get_default_quality_profiles() -> Dict[str, QualityProfile]:

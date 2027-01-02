@@ -44,14 +44,47 @@ class ConversionBatchResult(list):
                 'failed': self.failed, 'partial': self.partial,
                 'all_failed': self.all_failed, 'errors': list(self.errors)}
 
+_IDENTITY_FIELDS213 = frozenset(
+    ('code', 'symbol', 'stock_code', 'ts_code', 'ticker'))
+
+
+def _alias_values_equal(old_field, new_field, a, b):
+    """别名等值严判:bool/int 混淆(True==1)不算相等;身份别名按
+    标的等价互核(600000 与 600000.SH 等价,异票冲突);数值 int/float
+    同值可等,字符串与数值不等。"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if old_field in _IDENTITY_FIELDS213 and new_field in _IDENTITY_FIELDS213:
+        if not isinstance(a, str) or not isinstance(b, str):
+            return False
+        try:
+            from core.symbol_identity import identity_conflict as _ic213
+            return not _ic213([a, b])
+        except Exception:
+            return a.strip().upper() == b.strip().upper()
+    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
+        import math as _m213
+        return _m213.isfinite(float(a)) and _m213.isfinite(float(b)) \
+            and float(a) == float(b)
+    return type(a) is type(b) and a == b
+
+
 def _apply_aliases(data, field_mappings):
-    """别名映射:新旧同现且值冲突拒绝,相等去旧。"""
+    """别名映射:新旧同现且值冲突拒绝,严等值去旧(身份保留带后缀者)。"""
     for old_field, new_field in field_mappings.items():
         if old_field in data:
             if new_field in data:
-                if data[old_field] != data[new_field]:
+                if not _alias_values_equal(
+                        old_field, new_field, data[old_field], data[new_field]):
                     raise DataValidationError(
                         f"别名冲突: {old_field}={data[old_field]!r} vs {new_field}={data[new_field]!r}")
+                # 身份等价时保留信息更全的带后缀/前缀值
+                if old_field in _IDENTITY_FIELDS213 \
+                        and isinstance(data[old_field], str) \
+                        and isinstance(data[new_field], str) \
+                        and ('.' in data[old_field] or len(data[old_field]) > len(data[new_field])) \
+                        and '.' not in data[new_field]:
+                    data[new_field] = data[old_field]
                 del data[old_field]
             else:
                 data[new_field] = data.pop(old_field)
@@ -83,14 +116,59 @@ def _convert_datetime_fields(data, datetime_fields):
                 raise DataValidationError(f"字段 {field} 时间解析失败: {data[field]!r}")
 
 def _convert_plugin_data(data):
-    if 'plugin_specific_data' in data and isinstance(data['plugin_specific_data'], str):
+    """plugin_specific_data 严格解析:重复键/NaN/Infinity/溢出拒绝,
+    直传 dict 递归查非有限并 deepcopy 断活引用,其他类型拒绝。"""
+    if 'plugin_specific_data' not in data or data['plugin_specific_data'] is None:
+        return
+    _raw = data['plugin_specific_data']
+    from core.strict_json import strict_json_loads as _sj213, reject_nonfinite_values as _rnf213
+    if isinstance(_raw, str):
+        if len(_raw) > 1_000_000:
+            raise DataValidationError("plugin_specific_data超1MB拒绝物化")
         try:
-            _parsed = json.loads(data['plugin_specific_data'])
-        except json.JSONDecodeError as e:
-            raise DataValidationError(f"plugin_specific_data JSON解析失败: {e}")
+            _parsed = _sj213(_raw)
+        except Exception as e:
+            raise DataValidationError(f"plugin_specific_data严格JSON解析失败: {e}")
         if not isinstance(_parsed, dict):
             raise DataValidationError("plugin_specific_data须JSON对象")
         data['plugin_specific_data'] = _parsed
+    elif isinstance(_raw, dict):
+        try:
+            _rnf213(_raw)
+        except Exception as e:
+            raise DataValidationError(f"plugin_specific_data非有限值拒绝: {e}")
+        if any(not isinstance(k, str) for k in _raw):
+            raise DataValidationError("plugin_specific_data键须字符串")
+        data['plugin_specific_data'] = _copy.deepcopy(_raw)
+    else:
+        raise DataValidationError(
+            f"plugin_specific_data须JSON对象字符串或dict: {type(_raw).__name__}")
+
+
+_MAX_BATCH_ITEMS213 = 10000
+
+
+def _bounded_batch_items(data_list, name='data_list'):
+    """批量入口容器校验有界:字符串不拆字/dict不拆键/None拒绝,
+    generator 有界物化,超限明确抛错不静默截断冒充全量。"""
+    if data_list is None or isinstance(data_list, (str, bytes, dict)):
+        raise DataValidationError(
+            f"{name}须为列表/元组/可迭代批量容器,拒绝{type(data_list).__name__}")
+    if isinstance(data_list, (list, tuple)):
+        if len(data_list) > _MAX_BATCH_ITEMS213:
+            raise DataValidationError(
+                f"{name}超批量上限{_MAX_BATCH_ITEMS213}拒绝: {len(data_list)}")
+        return list(data_list)
+    try:
+        import itertools as _it213
+        _items = list(_it213.islice(iter(data_list), _MAX_BATCH_ITEMS213 + 1))
+    except TypeError:
+        raise DataValidationError(
+            f"{name}须为列表/元组/可迭代批量容器,拒绝{type(data_list).__name__}")
+    if len(_items) > _MAX_BATCH_ITEMS213:
+        raise DataValidationError(
+            f"{name}超批量上限{_MAX_BATCH_ITEMS213}拒绝")
+    return _items
 
 class FinancialStatementConverter:
     """财务报表数据转换器"""
@@ -109,10 +187,10 @@ class FinancialStatementConverter:
         Raises:
             DataValidationError: 数据验证失败
         """
-        data = _copy.deepcopy(data)
         try:
             if not isinstance(data, dict):
                 raise DataValidationError("财务报表data须dict")
+            data = _copy.deepcopy(data)
             _apply_aliases(data, {'stock_code': 'symbol', 'code': 'symbol', 'ts_code': 'symbol'})
             # 验证必需字段
             required_fields = ['symbol', 'report_date', 'report_type']
@@ -135,7 +213,8 @@ class FinancialStatementConverter:
 
             if not isinstance(data.get('report_date'), date):
                 raise DataValidationError(f"report_date须日期: {data.get('report_date')!r}")
-            if data['report_date'] > date.today() + __import__('datetime').timedelta(days=1):
+            from core.future_gate import moment_is_future as _mif221
+            if _mif221(data['report_date'], date_only=True):
                 raise DataValidationError(f"report_date为未来报告期拒绝: {data['report_date']}")
 
             # 处理枚举字段
@@ -356,6 +435,12 @@ class FinancialStatementConverter:
         Returns:
             财务报表对象列表
         """
+        if not isinstance(df, pd.DataFrame):
+            raise DataValidationError(
+                f"from_dataframe须DataFrame,拒绝{type(df).__name__}")
+        if len(df) > _MAX_BATCH_ITEMS213:
+            raise DataValidationError(
+                f"from_dataframe超批量上限{_MAX_BATCH_ITEMS213}拒绝: {len(df)}")
         statements = []
         _errors = []
         _records = df.to_dict('records')
@@ -380,7 +465,10 @@ class FinancialStatementConverter:
         Returns:
             财务数据DataFrame
         """
-        data = [statement.to_dict() for statement in statements]
+        _items = _bounded_batch_items(statements, 'statements')
+        if any(not hasattr(s, 'to_dict') for s in _items):
+            raise DataValidationError("statements含无to_dict项拒绝")
+        data = [statement.to_dict() for statement in _items]
         return pd.DataFrame(data)
 
     @staticmethod
@@ -401,7 +489,8 @@ class FinancialStatementConverter:
         if not statement.report_date:
             raise DataValidationError("报告日期不能为空")
         _rd = statement.report_date.date() if isinstance(statement.report_date, datetime) else statement.report_date
-        if isinstance(_rd, date) and _rd > date.today() + __import__('datetime').timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if isinstance(_rd, date) and _mif221(_rd, date_only=True):
             raise DataValidationError(f"未来报告期拒绝: {_rd}")
 
         # 计算财务比率
@@ -424,10 +513,10 @@ class MacroEconomicDataConverter:
         Raises:
             DataValidationError: 数据验证失败
         """
-        data = _copy.deepcopy(data)
         try:
             if not isinstance(data, dict):
                 raise DataValidationError("宏观数据data须dict")
+            data = _copy.deepcopy(data)
             _apply_aliases(data, {'source': 'data_source'})
 
             # 如果没有提供category，尝试从indicator_code推断
@@ -466,7 +555,8 @@ class MacroEconomicDataConverter:
                             raise DataValidationError(f"日期字段 {field} 解析失败: {data[field]!r}")
             if not isinstance(data.get('data_date'), date):
                 raise DataValidationError(f"data_date须日期: {data.get('data_date')!r}")
-            if data['data_date'] > date.today() + __import__('datetime').timedelta(days=1):
+            from core.future_gate import moment_is_future as _mif221
+            if _mif221(data['data_date'], date_only=True):
                 raise DataValidationError(f"data_date为未来日期拒绝: {data['data_date']}")
             for _f in ('indicator_code', 'indicator_name', 'frequency', 'unit', 'category'):
                 if not isinstance(data.get(_f), str) or not data[_f].strip():
@@ -597,6 +687,12 @@ class MacroEconomicDataConverter:
         Returns:
             宏观经济数据对象列表
         """
+        if not isinstance(df, pd.DataFrame):
+            raise DataValidationError(
+                f"from_dataframe须DataFrame,拒绝{type(df).__name__}")
+        if len(df) > _MAX_BATCH_ITEMS213:
+            raise DataValidationError(
+                f"from_dataframe超批量上限{_MAX_BATCH_ITEMS213}拒绝: {len(df)}")
         macro_data_list = []
         _errors = []
         _records = df.to_dict('records')
@@ -621,7 +717,10 @@ class MacroEconomicDataConverter:
         Returns:
             宏观经济数据DataFrame
         """
-        data = [macro_data.to_dict() for macro_data in macro_data_list]
+        _items = _bounded_batch_items(macro_data_list, 'macro_data_list')
+        if any(not hasattr(s, 'to_dict') for s in _items):
+            raise DataValidationError("macro_data_list含无to_dict项拒绝")
+        data = [macro_data.to_dict() for macro_data in _items]
         return pd.DataFrame(data)
 
     @staticmethod
@@ -673,6 +772,7 @@ class BatchDataConverter:
         Returns:
             财务报表对象列表
         """
+        data_list = _bounded_batch_items(data_list)
         statements = []
         errors = []
 
@@ -706,6 +806,7 @@ class BatchDataConverter:
         Returns:
             宏观经济数据对象列表
         """
+        data_list = _bounded_batch_items(data_list)
         macro_data_list = []
         errors = []
 
@@ -735,6 +836,7 @@ class BatchDataConverter:
         Returns:
             DuckDB插入记录列表
         """
+        data_objects = _bounded_batch_items(data_objects, 'data_objects')
         records = []
         _errors = []
         for _i, obj in enumerate(data_objects):

@@ -177,24 +177,29 @@ class ApplicationMetricsService:
         Returns:
             指标数据字典
         """
+        if operation_name is not None and (
+                not isinstance(operation_name, str) or not operation_name.strip()):
+            raise ValueError(f"operation_name 须非空字符串或 None: {operation_name!r}")
         with self._metrics_lock:
-            if operation_name:
+            if operation_name is not None:
                 if operation_name in self.metrics:
-                    return self.metrics[operation_name].to_dict()
-                return {}
+                    _d = self.metrics[operation_name].to_dict()
+                    _d["found"] = True
+                    return _d
+                return {"name": operation_name, "found": False,
+                        "status": "unknown_operation",
+                        "avg_duration": None, "max_duration": None,
+                        "total_duration": None, "call_count": None,
+                        "error_count": None, "success_rate": None,
+                        "last_execution_time": None}
 
             return {name: metrics.to_dict() for name, metrics in self.metrics.items()}
 
     def get_slow_operations(self, threshold: float = 1.0) -> List[Dict[str, Any]]:
-        """
-        获取慢操作列表
-
-        Args:
-            threshold: 阈值（秒）
-
-        Returns:
-            慢操作列表
-        """
+        """获取慢操作列表;threshold 须有限非负,NaN 不得静默返 []。"""
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
+                or not math.isfinite(threshold) or threshold < 0:
+            raise ValueError(f"threshold 须有限非负: {threshold!r}")
         with self._metrics_lock:
             slow_ops = [
                 metrics.to_dict()
@@ -205,15 +210,10 @@ class ApplicationMetricsService:
             return sorted(slow_ops, key=lambda x: x["avg_duration"], reverse=True)
 
     def get_error_prone_operations(self, threshold: float = 0.1) -> List[Dict[str, Any]]:
-        """
-        获取容易出错的操作列表
-
-        Args:
-            threshold: 错误率阈值
-
-        Returns:
-            容易出错的操作列表
-        """
+        """获取容易出错的操作列表;threshold 须有限 [0,1]。"""
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
+                or not math.isfinite(threshold) or not (0 <= threshold <= 1):
+            raise ValueError(f"threshold 须有限[0,1]: {threshold!r}")
         with self._metrics_lock:
             error_prone = [
                 metrics.to_dict()
@@ -307,32 +307,73 @@ class ApplicationMetricsService:
             return False
 
     def load_metrics(self) -> bool:
-        """
-        从磁盘加载之前持久化的指标数据
-
-        Returns:
-            是否成功加载
-        """
+        """从磁盘加载:全量校验后原子提交,任一坏行整批拒绝不部分加载;
+        dispose 后拒绝复活加载。"""
+        if self._disposed:
+            logger.error("度量服务已dispose,load_metrics拒绝")
+            return False
         try:
             if not self._metrics_file.exists():
                 return False
             with open(self._metrics_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            saved_metrics = data.get("metrics", {})
+            if not isinstance(data, dict) or not isinstance(
+                    data.get("metrics"), dict):
+                logger.error("指标文件结构非法,整批拒绝加载")
+                return False
+            saved_metrics = data["metrics"]
+            if len(saved_metrics) > 10000:
+                logger.error("指标文件条目超上限,整批拒绝加载")
+                return False
+            _now = time.time()
+            _parsed = {}
+            for name, metric_data in saved_metrics.items():
+                if not isinstance(name, str) or not name.strip() \
+                        or not isinstance(metric_data, dict):
+                    raise ValueError(f"指标行非法: {name!r}")
+                if metric_data.get("name", name) != name:
+                    raise ValueError(f"指标 name 与键不一致: {name!r}")
+                _total = metric_data.get("total_duration", 0.0)
+                _max = metric_data.get("max_duration", 0.0)
+                _calls = metric_data.get("call_count", 0)
+                _errors = metric_data.get("error_count", 0)
+                _last = metric_data.get("last_execution_time")
+                for _v in (_total, _max):
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not math.isfinite(_v) or _v < 0:
+                        raise ValueError(f"指标 {name} duration 非法: {_v!r}")
+                for _v in (_calls, _errors):
+                    if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                        raise ValueError(f"指标 {name} 计数非法: {_v!r}")
+                if _errors > _calls:
+                    raise ValueError(f"指标 {name} error_count>call_count")
+                if _calls == 0 and (_total != 0 or _max != 0 or _errors != 0):
+                    raise ValueError(f"指标 {name} 零调用却有 duration/error")
+                if _max > _total + 1e-9:
+                    raise ValueError(f"指标 {name} max_duration>total_duration")
+                if _last is not None and (
+                        isinstance(_last, bool)
+                        or not isinstance(_last, (int, float))
+                        or not math.isfinite(_last) or _last <= 0
+                        or _last > _now + 60):
+                    raise ValueError(f"指标 {name} last_execution_time 非法/未来: {_last!r}")
+                m = OperationMetrics(name=name)
+                m.total_duration = float(_total)
+                m.max_duration = float(_max)
+                m.call_count = _calls
+                m.error_count = _errors
+                m.last_execution_time = float(_last) if _last is not None else None
+                _parsed[name] = m
             with self._metrics_lock:
-                for name, metric_data in saved_metrics.items():
+                if self._disposed:
+                    return False
+                for name, m in _parsed.items():
                     if name not in self.metrics:
-                        m = OperationMetrics(name=name)
-                        m.total_duration = metric_data.get("total_duration", 0.0)
-                        m.max_duration = metric_data.get("max_duration", 0.0)
-                        m.call_count = metric_data.get("call_count", 0)
-                        m.error_count = metric_data.get("error_count", 0)
-                        m.last_execution_time = metric_data.get("last_execution_time")
                         self.metrics[name] = m
-            logger.info(f"从 {self._metrics_file} 加载了 {len(saved_metrics)} 条指标记录")
+            logger.info(f"从 {self._metrics_file} 加载了 {len(_parsed)} 条指标记录")
             return True
         except Exception as e:
-            logger.error(f"加载指标数据失败: {e}")
+            logger.error(f"加载指标数据失败(整批未提交): {e}")
             return False
 
     def dispose(self) -> bool:

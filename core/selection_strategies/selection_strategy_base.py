@@ -34,6 +34,22 @@ class StrategyType(Enum):
     HYBRID = "hybrid"
 
 
+
+def _canonical_dedup_key(symbol):
+    """别名去重键:600000 与 600000.SH 同键(A股裸码补市场),
+    000001.SH 错市场不合并;无效返回 None。"""
+    from core.symbol_identity import canonical_key as _ck, \
+        a_share_market_code as _amc
+    _k = _ck(symbol)
+    if _k is None:
+        return None
+    if '.' not in _k:
+        _mkt, _code = _amc(symbol)
+        if _mkt:
+            return f'{_code}.{_mkt}'
+    return _k
+
+
 @dataclass
 class SelectionCriteria:
     """选股标准"""
@@ -67,15 +83,40 @@ class SelectionResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
+        # iter224a:直构守门——未来 selection_date、别名重复
+        # (600000+600000.SH 双计)、selected 不在 scores 里曾全过。
+        from core.future_gate import moment_is_future as _mif
+        if not isinstance(self.selection_date, (datetime, date)) \
+                or _mif(self.selection_date):
+            raise ValueError(
+                f"selection_date非法/未来拒绝: {self.selection_date!r}")
+        if not isinstance(self.selected_assets, (list, tuple)) \
+                or not isinstance(self.scores, dict):
+            raise ValueError("selected_assets须list、scores须dict")
+        from core.symbol_identity import is_valid_identity_value as _iviv
+        _sel_keys = []
         for _sym in self.selected_assets:
-            if not isinstance(_sym, str) or not _sym.strip():
-                raise ValueError(f"selected_assets 含空 symbol: {_sym!r}")
+            if not _iviv(_sym):
+                raise ValueError(f"selected_assets 含非法 symbol: {_sym!r}")
+            _k = _canonical_dedup_key(_sym)
+            if _k is None or _k in _sel_keys:
+                raise ValueError(f"selected_assets 别名重复: {_sym!r}")
+            _sel_keys.append(_k)
+        _score_keys = {}
         for _sym, _score in self.scores.items():
-            if not isinstance(_sym, str) or not _sym.strip():
-                raise ValueError(f"scores 含空 symbol: {_sym!r}")
+            if not _iviv(_sym):
+                raise ValueError(f"scores 含非法 symbol: {_sym!r}")
             if (isinstance(_score, bool) or not isinstance(_score, (int, float))
                     or not _math.isfinite(_score) or not (0 <= _score <= 100)):
                 raise ValueError(f"score 域外[0,100]: {_sym}={_score!r}")
+            _k = _canonical_dedup_key(_sym)
+            if _k is None or _k in _score_keys:
+                raise ValueError(f"scores 别名重复/冲突: {_sym!r}")
+            _score_keys[_k] = _sym
+        _missing = [_sym for _sym, _k in zip(self.selected_assets, _sel_keys)
+                    if _k not in _score_keys]
+        if _missing:
+            raise ValueError(f"selected_assets 不在 scores 中: {_missing}")
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -138,16 +179,17 @@ class SelectionStrategyBase(ABC):
             bool: 是否有效
         """
         if criteria is None: return False
-        if isinstance(criteria.max_assets,bool) or not isinstance(criteria.max_assets,int) or criteria.max_assets<=0:
+        # iter224a:max_assets 封顶10000(1e9 曾过校验)、
+        # selection_date 未来门(明日曾过校验,旧容忍+1天)。
+        if isinstance(criteria.max_assets,bool) or not isinstance(criteria.max_assets,int) or not (1<=criteria.max_assets<=10000):
             return False
         if isinstance(criteria.min_score,bool) or not isinstance(criteria.min_score,(int,float)) or not _math.isfinite(criteria.min_score) or not (0<=criteria.min_score<=100):
             return False
         if not isinstance(criteria.custom_params, dict): return False
         _d=getattr(criteria,'selection_date',None)
         if not isinstance(_d,(datetime,date)): return False
-        _dd=_d.date() if isinstance(_d,datetime) else _d
-        from datetime import timedelta as _td
-        if _dd>date.today()+_td(days=1): return False
+        from core.future_gate import moment_is_future as _mif
+        if _mif(_d): return False
         return True
 
     @staticmethod
@@ -221,6 +263,20 @@ class SelectionStrategyBase(ABC):
         """
         scores = {}
         self.last_failed_scores = []
+        _seen_keys = set()
+        def _dedup_key(_v):
+            # canonical_key 判重 + A股裸码补市场:600000 与
+            # 600000.SH 同股重复,000001.SH 错市场不合并
+            from core.symbol_identity import canonical_key as _ck, \
+                a_share_market_code as _amc
+            _k = _ck(_v)
+            if _k is None:
+                return None
+            if '.' not in _k:
+                _mkt, _code = _amc(_v)
+                if _mkt:
+                    return f'{_code}.{_mkt}'
+            return _k
         for fundamental_data in fundamental_data_list:
             try:
                 _sym0 = getattr(fundamental_data, 'symbol', None)
@@ -228,7 +284,12 @@ class SelectionStrategyBase(ABC):
                     self.last_failed_scores.append(repr(_sym0))
                     logger.warning(f"空 symbol 评分拒绝: {_sym0!r}")
                     continue
-                if fundamental_data.symbol in scores:
+                _dk = _dedup_key(_sym0)
+                if _dk is None:
+                    self.last_failed_scores.append(_sym0)
+                    logger.warning(f"symbol身份无效评分拒绝: {_sym0!r}")
+                    continue
+                if _dk in _seen_keys:
                     self.last_failed_scores.append(fundamental_data.symbol)
                     logger.warning(f"重复symbol评分跳过: {fundamental_data.symbol}")
                     continue
@@ -237,6 +298,7 @@ class SelectionStrategyBase(ABC):
                         or not _math.isfinite(score) or not (0 <= score <= 100)):
                     self.last_failed_scores.append(fundamental_data.symbol)
                     continue
+                _seen_keys.add(_dk)
                 scores[fundamental_data.symbol] = score
                 logger.debug(f"计算评分: {fundamental_data.symbol} = {score:.2f}")
             except Exception as e:
@@ -262,13 +324,30 @@ class SelectionStrategyBase(ABC):
         """
         if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not _math.isfinite(min_score):
             return {}
-        return {
-            symbol: score
-            for symbol, score in scores.items()
-            if isinstance(symbol, str) and symbol.strip()
-            and isinstance(score, (int, float)) and not isinstance(score, bool)
-            and _math.isfinite(score) and 0 <= score <= 100 and score >= min_score
-        }
+        # iter224a:canonical 去重——别名同分留一、异分冲突抛错
+        # 拒绝(不双计同一标的);非法身份 symbol 丢弃。
+        from core.symbol_identity import is_valid_identity_value as _iviv
+        _seen = {}
+        _out = {}
+        for symbol, score in scores.items():
+            if not _iviv(symbol) \
+                    or not isinstance(score, (int, float)) \
+                    or isinstance(score, bool) \
+                    or not _math.isfinite(score) \
+                    or not (0 <= score <= 100) or score < min_score:
+                continue
+            _k = _canonical_dedup_key(symbol)
+            if _k is None:
+                continue
+            if _k in _seen:
+                if _seen[_k][1] != score:
+                    raise ValueError(
+                        f"scores 别名冲突拒绝: {_seen[_k][0]}={_seen[_k][1]} "
+                        f"vs {symbol}={score}")
+                continue
+            _seen[_k] = (symbol, score)
+            _out[symbol] = score
+        return _out
 
     def select_top_assets(
         self,
@@ -284,15 +363,31 @@ class SelectionStrategyBase(ABC):
         Returns:
             List[str]: 选中的资产列表
         """
-        if isinstance(max_assets, bool) or not isinstance(max_assets, int) or max_assets <= 0:
+        if isinstance(max_assets, bool) or not isinstance(max_assets, int) \
+                or not (1 <= max_assets <= 10000):
             return []
-        sorted_assets = sorted(
-            ((k, v) for k, v in scores.items()
-             if isinstance(k, str) and k.strip()
-             and isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(v) and 0 <= v <= 100),
-            key=lambda x: x[1],
-            reverse=True
-        )
+        # iter224a:别名双计修复——600000/600000.SH 只占一个名额;
+        # 异分冲突抛错,同分留一;非法身份不入选。
+        from core.symbol_identity import is_valid_identity_value as _iviv
+        _seen = {}
+        _deduped = []
+        for k, v in scores.items():
+            if not _iviv(k) or not isinstance(v, (int, float)) \
+                    or isinstance(v, bool) or not _math.isfinite(v) \
+                    or not (0 <= v <= 100):
+                continue
+            _key = _canonical_dedup_key(k)
+            if _key is None:
+                continue
+            if _key in _seen:
+                if _seen[_key][1] != v:
+                    raise ValueError(
+                        f"scores 别名冲突拒绝: {_seen[_key][0]}={_seen[_key][1]} "
+                        f"vs {k}={v}")
+                continue
+            _seen[_key] = (k, v)
+            _deduped.append((k, v))
+        sorted_assets = sorted(_deduped, key=lambda x: x[1], reverse=True)
 
         selected_assets = [
             symbol for symbol, score in sorted_assets[:max_assets]

@@ -280,7 +280,12 @@ def beta_alpha(returns: Sequence[float], benchmark_returns: Sequence[float],
         if _ri is None or _bi is None or list(_ri) != list(_bi):
             raise ValueError('beta_alpha带索引序列须同索引对齐,拒绝异期位置配对')
     _ra=np.asarray(returns,dtype=float).ravel(); _ba=np.asarray(benchmark_returns,dtype=float).ravel()
-    if _ra.size==_ba.size and not (np.isfinite(_ra)==np.isfinite(_ba)).all():
+    # 原始不等长拒绝:各自 clean_returns 独立丢 NaN 后等长是错位
+    # 配对(异期收益拼 beta),不得交付
+    if _ra.size != _ba.size:
+        raise ValueError(
+            f'beta_alpha原始序列不等长拒绝错位配对: {_ra.size} vs {_ba.size}')
+    if not (np.isfinite(_ra)==np.isfinite(_ba)).all():
         raise ValueError('beta_alpha NaN位置不一致拒绝错位配对')
     r = clean_returns(returns); b = clean_returns(benchmark_returns)
     if r.size != b.size:
@@ -341,8 +346,16 @@ def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
                                   'var_99','cvar_99','max_drawdown_duration')
                       if _out.get(k) is None)
     _below = bool(r.size and np.any(r < -1.0))
-    _out["degraded"] = bool(_core_none or _extra_none or _below or (_raw.size and _dropped/_raw.size > 0.05))
+    # assessed/degraded 口径统一:assessed=True 仅当完整评估
+    # (核心+扩展指标齐全、零丢弃、覆盖满);任一降级因素存在时
+    # assessed=False,degraded=True,核心是否可读由 core_assessed/
+    # partially_assessed 披露,丢弃数 dropped_nonfinite 不丢。
+    _degraded = bool(_core_none or _extra_none or _below or _dropped > 0)
+    _core_assessed = bool(r.size >= 2 and _core_none == 0 and not _below)
+    _out["degraded"] = _degraded
     _out["coverage"] = float(r.size/_raw.size) if _raw.size else 0.0
-    _out["assessed"] = bool(r.size >= 2 and (not _raw.size or r.size/_raw.size >= 0.9) and _core_none == 0 and not _below)
+    _out["core_assessed"] = _core_assessed
+    _out["partially_assessed"] = bool(_core_assessed and _degraded)
+    _out["assessed"] = bool(_core_assessed and not _degraded)
     _out["sample_size"] = int(r.size)
     return _out

@@ -106,26 +106,34 @@ class RiskControlStrategy:
         返回降级原因或None。"""
         if not isinstance(risk_metrics, dict):
             return 'risk_metrics_not_dict'
-        from core.bool_parsing import _negative_marker_bad as _nmb_rc
+        from core.bool_parsing import markers_bad as _mb_rc
         for _src in (risk_metrics, self._market_risk(risk_metrics)):
-            for _k in ('error','errors','error_code','failed','stale'):
-                if _k in _src and _nmb_rc(_src.get(_k)):
-                    return f'risk_metrics_{_k}'
-            for _k in ('degraded','partial'):
-                _v = _src.get(_k)
-                if _v is True or (isinstance(_v, str) and _v.strip()
-                                  and _v.strip().lower() not in ('false','0','none','null','no')):
-                    return f'risk_metrics_{_k}'
+            # 统一标记口径:degraded=1/assessed='false'/error=dict 等
+            # 不得漏检后按正常指标算止损;success=False 同理
+            if _mb_rc(_src.get, lambda _k: _k in _src):
+                return 'risk_metrics_degraded_marker'
+            for _k in ('success', 'ok'):
+                if _k in _src:
+                    from core.bool_parsing import strict_bool as _sb_rc, \
+                        is_valid_bool_value as _ivb_rc
+                    if not _ivb_rc(_src.get(_k)) or not _sb_rc(_src.get(_k)):
+                        return f'risk_metrics_{_k}'
             _ids = [_src.get(_k) for _k in ('symbol','code','stock_code','ts_code','asset')
                     if _src.get(_k) is not None]
             if _ids:
-                if any(not isinstance(_v, str) or not _v.strip() for _v in _ids):
+                from core.symbol_identity import is_valid_identity_value as _iiv_rc
+                if any(not _iiv_rc(_v) for _v in _ids):
                     return 'risk_metrics_identity_type'
                 from core.symbol_identity import symbols_match as _sm_rc
                 if any(not _sm_rc(_v, str(asset)) for _v in _ids):
                     return 'risk_metrics_symbol_mismatch'
+            # 时间戳别名全核取最旧:新鲜 timestamp 不得掩盖陈旧
+            # as_of(首个命中 break 是假新鲜),任一别名无效/未来/
+            # 陈旧即降级
             for _k in ('timestamp','as_of','datetime','date','trade_date','updated_at'):
                 if _src.get(_k) is not None:
+                    if isinstance(_src.get(_k), bool):
+                        return 'risk_metrics_timestamp_invalid'
                     try:
                         _ts = pd.Timestamp(_src.get(_k))
                         if pd.isna(_ts):
@@ -138,8 +146,28 @@ class RiskControlStrategy:
                         return 'risk_metrics_timestamp_future'
                     if _age > 7 * 86400:
                         return 'risk_metrics_stale'
-                    break
         return None
+
+    def _write_level_monotonic(self, table, asset, position, account_id,
+                               price, level, kind):
+        """calculate_* 写水平走单调保护:更松覆盖拒绝并返回既有紧水平
+        (静默放宽会让已触发止损变未触发);容量满返回计算值+degraded。"""
+        _key = self._level_key(asset, position, account_id, price)
+        _existing = table.get(_key)
+        _prev_degraded = self.last_degraded
+        if self._set_level_monotonic(table, _key, level, position, kind):
+            if _prev_degraded and not str(_prev_degraded).startswith(
+                    f'{kind}_level_'):
+                self.last_degraded = _prev_degraded
+                self.degraded = True
+            return float(level)
+        if isinstance(_existing, (int, float)) \
+                and not isinstance(_existing, bool) \
+                and math.isfinite(float(_existing)):
+            return float(_existing)  # 放宽被拒:交付既有紧水平
+        self.last_degraded = f'{kind}_level_capacity_full'
+        self.degraded = True
+        return float(level)
 
     def calculate_stop_loss(self, asset: str, price: float,
                             position: float, risk_metrics: Dict, account_id=None) -> float:
@@ -161,8 +189,10 @@ class RiskControlStrategy:
                 # 风险指标缺失不假设中性:按5%保守止损(与触发兜底同口径)
                 _pct = self._validated_pct('stop_loss_pct', 0.05)
                 base_stop = price * (1-_pct) if position > 0 else price * (1+_pct) if position < 0 else price
-                if position != 0 and not self._put_level(self.stop_loss_levels, self._level_key(asset, position, account_id, price), base_stop):
-                    self.last_degraded = 'stop_loss_level_capacity_full'; self.degraded = True
+                if position != 0:
+                    base_stop = self._write_level_monotonic(
+                        self.stop_loss_levels, asset, position, account_id,
+                        price, base_stop, 'stop_loss')
                 return base_stop
             if position > 0:
                 base_stop = max(price * (1 - volatility * abs(beta)), price * 0.80)
@@ -196,8 +226,10 @@ class RiskControlStrategy:
                 distance = max(distance, price * 0.01)  # 距离地板1%,防零距离入场即触发
                 base_stop = price - direction * distance
 
-            if position != 0 and not self._put_level(self.stop_loss_levels, self._level_key(asset, position, account_id, price), base_stop):
-                    self.last_degraded = 'stop_loss_level_capacity_full'; self.degraded = True
+            if position != 0:
+                base_stop = self._write_level_monotonic(
+                    self.stop_loss_levels, asset, position, account_id,
+                    price, base_stop, 'stop_loss')
 
             return base_stop
 
@@ -205,9 +237,17 @@ class RiskControlStrategy:
             self.last_degraded = f'stop_loss_fallback:{type(e).__name__}'
             self.degraded = True
             logger.error(f"计算止损水平时出错: {str(e)}")
-            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0:
+            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0 \
+                    or isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
                 raise
-            return price * 1.1 if (isinstance(position,(int,float)) and not isinstance(position,bool) and math.isfinite(position) and position < 0) else price * 0.9
+            # fallback 用配置比例(默认5%->95不变),不用硬编码10%
+            # 交付比配置更松的止损水平(迭代215);配置坏则抛错
+            _pct = self._validated_pct('stop_loss_pct', 0.05)
+            if position > 0:
+                return price * (1 - _pct)
+            if position < 0:
+                return price * (1 + _pct)
+            return float(price)
 
     def calculate_take_profit(self, asset: str, price: float,
                               position: float, risk_metrics: Dict, account_id=None) -> float:
@@ -228,8 +268,10 @@ class RiskControlStrategy:
                 self.degraded = True
                 _pct = self._validated_pct('take_profit_pct', 0.05)
                 base_tp = price * (1+_pct) if position > 0 else price * (1-_pct) if position < 0 else price
-                if position != 0 and not self._put_level(self.take_profit_levels, self._level_key(asset, position, account_id, price), base_tp):
-                    self.last_degraded = 'take_profit_level_capacity_full'; self.degraded = True
+                if position != 0:
+                    base_tp = self._write_level_monotonic(
+                        self.take_profit_levels, asset, position, account_id,
+                        price, base_tp, 'take_profit')
                 return base_tp
             if position > 0:
                 base_tp = min(price * (1 + volatility * abs(beta)), price * 1.20)
@@ -248,8 +290,10 @@ class RiskControlStrategy:
                 distance = max(distance, price * 0.01)
                 base_tp = price + direction * distance
 
-            if position != 0 and not self._put_level(self.take_profit_levels, self._level_key(asset, position, account_id, price), base_tp):
-                    self.last_degraded = 'take_profit_level_capacity_full'; self.degraded = True
+            if position != 0:
+                base_tp = self._write_level_monotonic(
+                    self.take_profit_levels, asset, position, account_id,
+                    price, base_tp, 'take_profit')
 
             return base_tp
 
@@ -257,9 +301,16 @@ class RiskControlStrategy:
             self.last_degraded = f'take_profit_fallback:{type(e).__name__}'
             self.degraded = True
             logger.error(f"计算止盈水平时出错: {str(e)}")
-            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0:
+            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0 \
+                    or isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
                 raise
-            return price * 0.9 if (isinstance(position,(int,float)) and not isinstance(position,bool) and math.isfinite(position) and position < 0) else price * 1.1
+            # fallback 用配置比例(默认5%->105不变),不用硬编码10%
+            _pct = self._validated_pct('take_profit_pct', 0.05)
+            if position > 0:
+                return price * (1 + _pct)
+            if position < 0:
+                return price * (1 - _pct)
+            return float(price)
 
     def check_stop_loss_trigger(self, asset: str, position: float,
                                  entry_price: float, current_price: float,
@@ -287,12 +338,13 @@ class RiskControlStrategy:
 
             stop_price = self.stop_loss_levels.get(self._level_key(asset, position, account_id, entry_price))
             if stop_price is None or not math.isfinite(stop_price) or stop_price <= 0 or (position > 0 and stop_price >= entry_price) or (position < 0 and stop_price <= entry_price):
-                # R269-D3: 防御兜底 —— 无填充止损水平时按固定比例降级
-                # (多头 -5% / 空头 +5%), 消除"空 level 恒放行"空转 (原 :163-165 直接放行)。
+                # R269-D3: 防御兜底 —— 无填充止损水平时按配置比例降级
+                # (默认多头 -5% / 空头 +5%), 消除"空 level 恒放行"空转。
                 # 注: 动态止损价由 order_executor._fill_stop_loss_level 正常路径填充。
-                self.last_degraded = 'stop_loss_level_missing_fixed_5pct'
+                self.last_degraded = 'stop_loss_level_missing_config_pct'
                 self.degraded = True
-                stop_price = entry_price * (1 - 0.05) if position > 0 else entry_price * (1 + 0.05)
+                _pct = self._validated_pct('stop_loss_pct', 0.05)
+                stop_price = entry_price * (1 - _pct) if position > 0 else entry_price * (1 + _pct)
 
             if position > 0:
                 if current_price <= stop_price:
@@ -332,10 +384,11 @@ class RiskControlStrategy:
 
             tp_price = self.take_profit_levels.get(self._level_key(asset, position, account_id, entry_price))
             if tp_price is None or not math.isfinite(tp_price) or tp_price <= 0 or (position > 0 and tp_price <= entry_price) or (position < 0 and tp_price >= entry_price):
-                # 无填充止盈水平时固定比例兜底 (多头 +5% / 空头 -5%)
-                self.last_degraded = 'take_profit_level_missing_fixed_5pct'
+                # 无填充止盈水平时配置比例兜底 (默认多头 +5% / 空头 -5%)
+                self.last_degraded = 'take_profit_level_missing_config_pct'
                 self.degraded = True
-                tp_price = entry_price * (1 + 0.05) if position > 0 else entry_price * (1 - 0.05)
+                _pct = self._validated_pct('take_profit_pct', 0.05)
+                tp_price = entry_price * (1 + _pct) if position > 0 else entry_price * (1 - _pct)
 
             if position > 0:
                 if current_price >= tp_price:
@@ -352,7 +405,45 @@ class RiskControlStrategy:
             logger.error(f"检查止盈触发时出错: {str(e)}")
             return True, f"止盈检查异常(fail-closed): {str(e)}"
 
-    def set_stop_loss_level(self, asset, position, entry_price, level, account_id=None):
+    def _set_level_monotonic(self, table, key, level, position, kind,
+                             force=False):
+        """水平单调保护:同键更松覆盖默认拒绝(紧止损不得被更松水平
+        静默覆盖放宽风险;止盈更远同理),显式 force=True 才放行。
+        收紧/等值/新键正常写入;拒绝时 degraded 披露。"""
+        from core.bool_parsing import strict_bool as _sb_force
+        try:
+            _force = _sb_force(force)
+        except Exception:
+            return False
+        _existing = table.get(key)
+        if not _force and isinstance(_existing, (int, float)) \
+                and not isinstance(_existing, bool) \
+                and math.isfinite(float(_existing)):
+            _tol = 1e-12 * max(1.0, abs(float(_existing)))
+            if kind == 'stop_loss':
+                _looser = (float(level) < float(_existing) - _tol
+                           if position > 0
+                           else float(level) > float(_existing) + _tol)
+            else:  # take_profit:目标更远=更松(延迟止盈)
+                _looser = (float(level) > float(_existing) + _tol
+                           if position > 0
+                           else float(level) < float(_existing) - _tol)
+            if _looser:
+                self.last_degraded = f'{kind}_level_loosen_rejected'
+                self.degraded = True
+                logger.warning(
+                    f"{kind}水平更松覆盖拒绝: {_existing} -> {level}"
+                    "(显式force=True才放行)")
+                return False
+        _ok = self._put_level(table, key, float(level))
+        if _ok and str(getattr(self, 'last_degraded', '') or '').startswith(
+                f'{kind}_level_'):
+            self.last_degraded = None
+            self.degraded = False
+        return _ok
+
+    def set_stop_loss_level(self, asset, position, entry_price, level,
+                            account_id=None, force=False):
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                for v in (position, entry_price, level)):
             return False
@@ -364,9 +455,12 @@ class RiskControlStrategy:
             _key = self._level_key(asset, position, account_id, entry_price)
         except ValueError:
             return False
-        return self._put_level(self.stop_loss_levels, _key, float(level))
+        return self._set_level_monotonic(
+            self.stop_loss_levels, _key, level, position, 'stop_loss',
+            force=force)
 
-    def set_take_profit_level(self, asset, position, entry_price, level, account_id=None):
+    def set_take_profit_level(self, asset, position, entry_price, level,
+                              account_id=None, force=False):
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                for v in (position, entry_price, level)):
             return False
@@ -378,7 +472,9 @@ class RiskControlStrategy:
             _key = self._level_key(asset, position, account_id, entry_price)
         except ValueError:
             return False
-        return self._put_level(self.take_profit_levels, _key, float(level))
+        return self._set_level_monotonic(
+            self.take_profit_levels, _key, level, position, 'take_profit',
+            force=force)
 
     def _detect_market_regime(self, risk_metrics: Dict) -> str:
         """检测市场状态"""

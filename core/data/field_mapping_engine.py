@@ -614,30 +614,60 @@ class FieldMappingEngine:
                         return False
         for col in ('datetime', 'date', 'time', 'timestamp', 'report_date', 'data_date'):
             if col in cols:
+                if any(isinstance(v, bool) or type(v).__name__ == 'bool_'
+                       for v in df[col].tolist()):
+                    self.logger.warning(f"{col}含bool时间值,拒绝")
+                    return False
                 parsed = pd.to_datetime(df[col], errors='coerce')
+                # 全垃圾时间(有原始值但全NaT)不得放行冒充有时间轴
+                if df[col].notna().any() and not parsed.notna().any():
+                    self.logger.warning(f"{col}全部不可解析(全NaT),拒绝")
+                    return False
                 if parsed.notna().any():
                     try:
                         vals = parsed.dropna()
-                        if getattr(vals.dtype, 'tz', None) is not None:
-                            vals = vals.dt.tz_localize(None)
-                        if bool((vals > pd.Timestamp(datetime.now() + timedelta(days=1))).any()):
+                        from core.future_gate import axis_has_future as _ahf221
+                        if _ahf221(vals, date_only=col in ('date','report_date','data_date')):
                             self.logger.warning(f"{col}含未来时间,拒绝")
                             return False
                     except Exception:
                         return False
-        if 'symbol' in cols and 'code' in cols:
-            a = df['symbol'].astype(str).str.strip().str.upper()
-            b = df['code'].astype(str).str.strip().str.upper()
-            mask = df['symbol'].notna() & df['code'].notna()
-            if bool((a[mask] != b[mask]).any()):
-                self.logger.warning("symbol与code身份冲突")
+        # 身份列全互核:symbol/code/ts_code/stock_code/security_code
+        # 规范化 600000 / 600000.SH / SH600000 等价,后缀双 present 须一致
+        import re as _re214
+        def _canon214(v):
+            t = str(v).strip().upper()
+            m = _re214.fullmatch(r'(SH|SZ|BJ)[._-]?(\d{4,})', t)
+            if m:
+                return (m.group(2), m.group(1))
+            m = _re214.fullmatch(r'(.+?)\.(SH|SZ|BJ)', t)
+            if m:
+                return (m.group(1), m.group(2))
+            return (t, '')
+        _id_cols = [c for c in ('symbol', 'code', 'ts_code', 'stock_code',
+                                'security_code') if c in cols]
+        for col in _id_cols:
+            vals = df[col].dropna()
+            if any(isinstance(v, bool) or type(v).__name__ == 'bool_'
+                   for v in vals.tolist()):
+                self.logger.warning(f"{col}含bool身份值")
                 return False
-        for col in ('symbol', 'code'):
-            if col in cols:
-                vals = df[col].dropna().astype(str).str.strip()
-                if bool(vals.str.lower().isin(['nan', 'none', 'null', '']).any()):
-                    self.logger.warning(f"{col}含非法身份值")
-                    return False
+            strs = vals.astype(str).str.strip()
+            if bool(strs.str.lower().isin(['nan', 'none', 'null', '']).any()):
+                self.logger.warning(f"{col}含非法身份值")
+                return False
+        for _i in range(len(_id_cols)):
+            for _j in range(_i + 1, len(_id_cols)):
+                _a, _b = _id_cols[_i], _id_cols[_j]
+                _mask = df[_a].notna() & df[_b].notna()
+                for _va, _vb in zip(df.loc[_mask, _a].tolist(),
+                                    df.loc[_mask, _b].tolist()):
+                    _ca, _cb = _canon214(_va), _canon214(_vb)
+                    if _ca[0] != _cb[0] or (_ca[1] and _cb[1]
+                                            and _ca[1] != _cb[1]):
+                        self.logger.warning(
+                            f"{_a}与{_b}身份冲突: {_va!r} vs {_vb!r}")
+                        return False
         return True
 
     def _validate_column_data(self, column_data: pd.Series, column_name: str) -> bool:
@@ -662,7 +692,14 @@ class FieldMappingEngine:
 
             # 对于数值字段，检查是否包含有效数值
             if column_name in ['open', 'high', 'low', 'close', 'volume', 'value',
-                               'main_net_inflow', 'change_percent', 'market_value']:
+                               'main_net_inflow', 'change_percent', 'market_value',
+                               'current_price', 'prev_close', 'pre_close',
+                               'price', 'amount', 'turnover']:
+                # bool 价格 True->1.0 不得洗成真实价格
+                if str(non_null_data.dtype) == 'bool' or any(
+                        isinstance(v, bool) or type(v).__name__ == 'bool_'
+                        for v in non_null_data.tolist()):
+                    return False
                 try:
                     numeric_data = pd.to_numeric(non_null_data, errors='coerce')
                     valid = numeric_data.notna()
@@ -672,7 +709,7 @@ class FieldMappingEngine:
                     import numpy as _np
                     if not bool(_np.isfinite(vals).all()):
                         return False
-                    if column_name in ('open', 'high', 'low', 'close') and bool((vals <= 0).any()):
+                    if column_name in ('open', 'high', 'low', 'close', 'current_price', 'price') and bool((vals <= 0).any()):
                         return False
                     if column_name == 'volume' and bool((vals < 0).any()):
                         return False

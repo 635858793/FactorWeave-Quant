@@ -35,6 +35,9 @@ class MetricsRepository:
             db_path: 数据库文件路径
             cache_size: 内存缓存大小
         """
+        if isinstance(cache_size, bool) or not isinstance(cache_size, int) \
+                or not (0 <= cache_size <= 1000000):
+            raise ValueError(f"cache_size 须非负整数: {cache_size!r}")
         self.db_path = db_path
         self.cache_size = cache_size
         self.cache = {}
@@ -77,6 +80,25 @@ class MetricsRepository:
                 and not isinstance(value, bool) and isinstance(value, (int, float))
                 and math.isfinite(value))
 
+    @staticmethod
+    def _norm_name(metric_name) -> str:
+        if not isinstance(metric_name, str) or not metric_name.strip():
+            raise ValueError(f"metric_name 须非空字符串: {metric_name!r}")
+        return metric_name.strip()
+
+    @staticmethod
+    def _norm_category(category):
+        if category is None:
+            return None
+        if not isinstance(category, str):
+            raise ValueError(f"category 须字符串或 None: {category!r}")
+        return category.strip() or None
+
+    @staticmethod
+    def _valid_id(metric_id) -> bool:
+        return not isinstance(metric_id, bool) and isinstance(metric_id, int) \
+            and metric_id > 0
+
     def store_metric(self, metric_name: str, value: float, category: str = None, metadata: Dict = None) -> bool:
         """存储单个指标;成功 True/失败 False,NaN/bool/空名拒绝"""
         if not self._valid_metric(metric_name, value):
@@ -91,7 +113,8 @@ class MetricsRepository:
                 cursor.execute(
                     "INSERT INTO metrics (metric_name, value, timestamp, category, metadata)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (metric_name.strip(), float(value), timestamp, category, metadata_json))
+                    (metric_name.strip(), float(value), timestamp,
+                     self._norm_category(category), metadata_json))
             return True
         except Exception as e:
             logger.error(f"存储指标失败: {e}")
@@ -99,6 +122,9 @@ class MetricsRepository:
 
     def update_metric(self, metric_id: int, value: float, metadata: Dict = None) -> bool:
         """更新单个指标"""
+        if not self._valid_id(metric_id):
+            logger.error(f"更新指标拒绝坏 id: {metric_id!r}")
+            return False
         if not self._valid_metric("value", value):
             logger.error(f"更新指标拒绝坏值: {value!r}")
             return False
@@ -127,7 +153,10 @@ class MetricsRepository:
             return False
 
     def delete_metric(self, metric_id: int) -> bool:
-        """删除单个指标"""
+        """删除单个指标:id 须非 bool 正整数(True 不得删 id=1)。"""
+        if not self._valid_id(metric_id):
+            logger.error(f"删除指标拒绝坏 id: {metric_id!r}")
+            return False
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
@@ -166,6 +195,15 @@ class MetricsRepository:
         """
         from core.limit_validation import validate_limit
         limit = validate_limit(limit)  # 负 limit=全表,入口拒绝不吞成 []
+        metric_name = self._norm_name(metric_name)
+        category = self._norm_category(category)
+        for _nm, _ts in (("start_time", start_time), ("end_time", end_time)):
+            if _ts is not None and (isinstance(_ts, bool)
+                                    or not isinstance(_ts, (int, float))
+                                    or not math.isfinite(_ts) or _ts < 0):
+                raise ValueError(f"{_nm} 须有限非负时间戳: {_ts!r}")
+        if start_time is not None and end_time is not None and start_time > end_time:
+            raise ValueError("start_time>end_time 倒置拒绝")
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
@@ -174,15 +212,15 @@ class MetricsRepository:
                 query = "SELECT * FROM metrics WHERE metric_name = ?"
                 params = [metric_name]
 
-                if start_time:
+                if start_time is not None:
                     query += " AND timestamp >= ?"
                     params.append(start_time)
 
-                if end_time:
+                if end_time is not None:
                     query += " AND timestamp <= ?"
                     params.append(end_time)
 
-                if category:
+                if category is not None:
                     query += " AND category = ?"
                     params.append(category)
 
@@ -216,6 +254,12 @@ class MetricsRepository:
         Returns:
             历史数据列表
         """
+        if table not in ("resource_metrics_summary", "app_metrics_summary"):
+            raise ValueError(f"未知 table 拒绝裸返 []: {table!r}")
+        if not isinstance(start_time, datetime.datetime) \
+                or not isinstance(end_time, datetime.datetime) \
+                or start_time > end_time:
+            raise ValueError("start_time/end_time 须 datetime 且不倒置")
         try:
             start_timestamp = int(start_time.timestamp())
             end_timestamp = int(end_time.timestamp())
@@ -232,15 +276,18 @@ class MetricsRepository:
                     timestamp = cpu_item['timestamp']
 
                     # 查找对应时间的内存和磁盘数据
-                    memory_value = next((m['value'] for m in memory_data if abs(m['timestamp'] - timestamp) < 60), 0)
-                    disk_value = next((d['value'] for d in disk_data if abs(d['timestamp'] - timestamp) < 60), 0)
-
+                    memory_value = next((m['value'] for m in memory_data if abs(m['timestamp'] - timestamp) < 60), None)
+                    disk_value = next((d['value'] for d in disk_data if abs(d['timestamp'] - timestamp) < 60), None)
+                    _missing = [k for k, v in (('mem', memory_value),
+                                                ('disk', disk_value)) if v is None]
                     result.append({
                         'id': cpu_item['id'],
                         't_stamp': datetime.datetime.fromtimestamp(timestamp).isoformat(),
                         'cpu': cpu_item['value'],
-                        'mem': memory_value,
-                        'disk': disk_value
+                        'mem': memory_value,  # 缺失=None 不假零
+                        'disk': disk_value,
+                        'degraded': bool(_missing),
+                        'missing': _missing,
                     })
 
                 return result
@@ -282,23 +329,29 @@ class MetricsRepository:
 
                     return result
 
-            return []
+            raise ValueError(f"未知 table: {table!r}")
 
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"查询历史数据失败: {e}")
             return []
 
     def get_latest_metric(self, metric_name: str, category: str = None) -> Optional[Dict[str, Any]]:
-        """获取最新的指标值"""
+        """获取最新指标:排除未来行,标注 age_seconds/stale/degraded。"""
+        metric_name = self._norm_name(metric_name)
+        category = self._norm_category(category)
+        _now = int(time.time())
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
 
-                query = "SELECT * FROM metrics WHERE metric_name = ?"
-                params = [metric_name]
+                query = ("SELECT * FROM metrics WHERE metric_name = ?"
+                         " AND timestamp <= ?")
+                params = [metric_name, _now + 60]
 
-                if category:
+                if category is not None:
                     query += " AND category = ?"
                     params.append(category)
 
@@ -309,7 +362,12 @@ class MetricsRepository:
 
                 if row:
                     columns = [desc[0] for desc in cursor.description]
-                    return dict(zip(columns, row))
+                    _d = dict(zip(columns, row))
+                    _age = max(0, _now - int(_d['timestamp']))
+                    _d['age_seconds'] = _age
+                    _d['stale'] = _age > 600
+                    _d['degraded'] = _d['stale']
+                    return _d
 
                 return None
 

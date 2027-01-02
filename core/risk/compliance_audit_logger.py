@@ -92,9 +92,73 @@ class ComplianceFlag:
     compliance_level: ComplianceLevel
     mandatory: bool = True
     description: str = ""
-    
+
+    def __post_init__(self):
+        # iter214:level='critical' 字符串落盘 .value 崩溃毒缓存、
+        # mandatory='false' 落库 text 恒真——构造期归一,非法拒绝。
+        for _f in ('regulation', 'requirement'):
+            _v = getattr(self, _f)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f"ComplianceFlag.{_f}须非空字符串: {_v!r}")
+            setattr(self, _f, _v.strip())
+        if self.description is None:
+            self.description = ""
+        if not isinstance(self.description, str):
+            raise ValueError("ComplianceFlag.description须为字符串")
+        if isinstance(self.compliance_level, str):
+            _raw = self.compliance_level.strip().lower()
+            try:
+                self.compliance_level = ComplianceLevel(_raw)
+            except ValueError:
+                try:
+                    self.compliance_level = ComplianceLevel[_raw.upper()]
+                except KeyError:
+                    raise ValueError(
+                        f"ComplianceFlag.compliance_level未知: "
+                        f"{self.compliance_level!r}") from None
+        if not isinstance(self.compliance_level, ComplianceLevel):
+            raise ValueError("ComplianceFlag.compliance_level须ComplianceLevel枚举")
+        from core.bool_parsing import strict_bool as _sb_cf, \
+            is_valid_bool_value as _ivb_cf
+        if not _ivb_cf(self.mandatory):
+            raise ValueError(
+                f"ComplianceFlag.mandatory须合法bool: {self.mandatory!r}")
+        self.mandatory = _sb_cf(self.mandatory)
+
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        self.__post_init__()  # 构造后篡改复验归一,不输出毒标志
+        return {
+            'regulation': self.regulation,
+            'requirement': self.requirement,
+            'compliance_level': self.compliance_level.value,
+            'mandatory': self.mandatory,
+            'description': self.description,
+        }
+
+
+def _sanitize_compliance_flags(flags, source: str = 'unknown'):
+    """标志清单复验(iter214):构造后篡改/绕构造的非法标志逐个隔离为
+    CRITICAL invalid 标志,不入队毒化缓存、不崩落盘;合法标志归一后保留。"""
+    _out = []
+    for _f in flags or []:
+        if not isinstance(_f, ComplianceFlag):
+            _out.append(ComplianceFlag(
+                regulation="INTERNAL",
+                requirement=f"compliance_flag_invalid:{source}",
+                compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
+                description=f"合规标志非ComplianceFlag,已隔离: {type(_f).__name__}"))
+            continue
+        try:
+            _f.__post_init__()
+        except Exception as _e:
+            _out.append(ComplianceFlag(
+                regulation="INTERNAL",
+                requirement=f"compliance_flag_invalid:{source}",
+                compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
+                description=f"合规标志非法已隔离,本记录未完整评估: {_e}"))
+            continue
+        _out.append(_f)
+    return _out
 
 @dataclass
 class AuditRecord:
@@ -154,9 +218,24 @@ class AuditRecord:
             raise ValueError('AuditRecord context/request_details须dict')
         self.context = __import__('copy').deepcopy(self.context)
         self.request_details = __import__('copy').deepcopy(self.request_details)
-        self.compliance_flags = list(self.compliance_flags or [])
+        if self.compliance_flags is None:
+            self.compliance_flags = []
+        if isinstance(self.compliance_flags, (str, bytes)) or not isinstance(
+                self.compliance_flags, (list, tuple)):
+            raise ValueError('AuditRecord compliance_flags须列表')
+        # iter214:非法标志隔离为CRITICAL invalid,不毒化记录/缓存
+        self.compliance_flags = _sanitize_compliance_flags(
+            list(self.compliance_flags), source='audit_record')
         if self.event_id is not None and not isinstance(self.event_id, str):
             raise ValueError('event_id须字符串')
+        # iter216:user_id/plugin_id 写入 strip 同口径(查询亦 strip),
+        # 带空白写入不再查不到假空;空串归一 None,非字符串拒绝
+        for _idf in ('user_id', 'plugin_id'):
+            _idv = getattr(self, _idf)
+            if _idv is not None:
+                if not isinstance(_idv, str):
+                    raise ValueError(f'{_idf}须字符串或None')
+                setattr(self, _idf, _idv.strip() or None)
         self.checksum = None  # 外部自带校验和不接受,入账重算
         from core.bool_parsing import strict_bool as _sb
         if not isinstance(self.success, bool):
@@ -327,7 +406,10 @@ class ComplianceRuleEngine:
                         compliance_level=ComplianceLevel.CRITICAL, mandatory=True,
                         description=f"合规规则返回非list[ComplianceFlag],本记录未完整评估: {type(rule_result).__name__}"))
                 else:
-                    flags.extend(rule_result)
+                    # iter214:构造后篡改的非法标志隔离为CRITICAL
+                    # invalid,合法标志归一保留,不入队毒化
+                    flags.extend(_sanitize_compliance_flags(
+                        rule_result, source=rule_name))
             except Exception as e:
                 # 规则崩溃不得等于无标志=账面合规, 记CRITICAL未评估标志
                 logger.warning(f"合规规则检查失败 {rule_name}: {e}")
@@ -1190,6 +1272,13 @@ class ComplianceAuditLogger:
                         if any(r.event_id==record.event_id for r in self._record_cache):
                             raise RuntimeError(f"审计记录落盘失败仍在缓存: {record.event_id}")
                         return record.event_id
+                # 构造后被改带空白的 ID 同口径 strip 后再入账
+                for _idf2 in ('user_id', 'plugin_id'):
+                    _idv2 = getattr(record, _idf2, None)
+                    if isinstance(_idv2, str):
+                        setattr(record, _idf2, _idv2.strip() or None)
+                    elif _idv2 is not None:
+                        raise ValueError(f'{_idf2}须字符串或None')
                 # 毒记录预检:不可JSON序列化当场拒绝,不入缓存堵死全部审计
                 try:
                     json.dumps(record.context, allow_nan=False); json.dumps(record.request_details, allow_nan=False); json.dumps(record.symbols, allow_nan=False)
@@ -1206,8 +1295,9 @@ class ComplianceAuditLogger:
                         regulation="INTERNAL", requirement="comprehensive_user_id",
                         compliance_level=ComplianceLevel.HIGH, mandatory=True,
                         description="全面审计级别要求每条记录带user_id")]
-                record.compliance_flags = compliance_flags
-                
+                record.compliance_flags = _sanitize_compliance_flags(
+                    compliance_flags, source='log_record')
+
                 # 重新计算校验和（包含合规标志）
                 record.checksum = record._calculate_checksum()
                 try:
@@ -1248,6 +1338,8 @@ class ComplianceAuditLogger:
     
     def _save_record(self, record: AuditRecord) -> None:
         """保存记录到数据库"""
+        record.compliance_flags = _sanitize_compliance_flags(
+            record.compliance_flags, source='save_record')
         with self._get_connection() as conn:
             cursor = conn.cursor()
             
@@ -1345,6 +1437,8 @@ class ComplianceAuditLogger:
     
     def _save_record_with_cursor(self, cursor, record: AuditRecord) -> None:
         """使用游标保存记录"""
+        record.compliance_flags = _sanitize_compliance_flags(
+            record.compliance_flags, source='save_record')
         cursor.execute("""
             INSERT INTO audit_records (
                 event_id, timestamp, event_type, user_id, session_id,
@@ -1429,6 +1523,23 @@ class ComplianceAuditLogger:
         """
         if not (isinstance(limit,int) and not isinstance(limit,bool) and limit>0):
             raise ValueError(f'limit须为正整数: {limit!r}')
+        # iter214:event_type 枚举归一——'' 不得放宽全查,字符串值/名
+        # 归一不崩溃,空/未知/非字符串一律 ValueError。
+        if event_type is not None:
+            if isinstance(event_type, str):
+                _et_raw = event_type.strip().lower()
+                if not _et_raw:
+                    raise ValueError('event_type空过滤拒绝放宽查询')
+                try:
+                    event_type = EventType(_et_raw)
+                except ValueError:
+                    try:
+                        event_type = EventType[_et_raw.upper()]
+                    except KeyError:
+                        raise ValueError(
+                            f'未知event_type拒绝: {event_type!r}') from None
+            if not isinstance(event_type, EventType):
+                raise ValueError(f'event_type须EventType枚举或字符串: {event_type!r}')
         with self._lock:
             self._flush_cache()  # 先落盘,近期记录可查
             # 落盘失败时查询结果不完整, 标记供调用方判读
@@ -1450,20 +1561,22 @@ class ComplianceAuditLogger:
             conditions.append("timestamp <= ?")
             params.append((_end_utc + timedelta(days=2)).isoformat())
         if user_id is not None:
-            if not isinstance(user_id, str) or user_id == '':
+            if not isinstance(user_id, str) or not user_id.strip():
                 raise ValueError('user_id空过滤拒绝放宽查询')
-            conditions.append("user_id = ?")
-            params.append(user_id)
-        if event_type:
+            conditions.append("TRIM(user_id, ' '||char(9)||char(10)||char(13)) = ?")
+            params.append(user_id.strip())
+        if event_type is not None:
             conditions.append("event_type = ?")
             params.append(event_type.value)
         if plugin_id is not None:
-            if not isinstance(plugin_id, str) or plugin_id == '':
+            if not isinstance(plugin_id, str) or not plugin_id.strip():
                 raise ValueError('plugin_id空过滤拒绝放宽查询')
-            conditions.append("plugin_id = ?")
-            params.append(plugin_id)
+            conditions.append("TRIM(plugin_id, ' '||char(9)||char(10)||char(13)) = ?")
+            params.append(plugin_id.strip())
         where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-        self.last_query_truncated = limit > 1000
+        # iter217:截断标记按实际总数>返回数决定,不按请求
+        # limit>1000 预判(limit=2000但实际1条不得报截断)
+        self.last_query_truncated = False
         limit = min(limit, 1000)
         self.last_query_degraded = False
         self.last_query_degraded_reasons = []
@@ -1563,7 +1676,8 @@ class ComplianceAuditLogger:
                             if isinstance(_jv, (dict, list)):
                                 continue
                             try:
-                                record_dict[_jf] = json.loads(_jv)
+                                # 严格解析:重复键审计字段计坏JSON降级
+                                record_dict[_jf] = __import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(_jv)
                             except Exception:
                                 _bad_json = True
                                 break
@@ -1574,8 +1688,11 @@ class ComplianceAuditLogger:
                 if _examined >= (_total_in_window or 0):
                     break
                 _buffer = min(_buffer * 2, 8192)
-            if _total_in_window is not None and _examined < _total_in_window:
-                self.last_query_truncated = True
+            # iter217:截断标记按实际总数>返回数决定(limit封顶未
+            # 看完/坏JSON跳过少返回均披露;实际1条返回1条不截断)
+            self.last_query_truncated = bool(
+                _total_in_window is not None
+                and _total_in_window > len(records))
             return records
     
     def generate_compliance_report(self, start_time: datetime, end_time: datetime,
@@ -1592,6 +1709,17 @@ class ComplianceAuditLogger:
             Dict[str, Any]: 合规性报告
         """
         _degraded_reasons = []
+        # iter214:regulation='' 不得静默全量——空/非字符串过滤 degraded
+        # 拒绝(与 invalid_time_window 同口径,不冒充全量报告)。
+        if regulation is not None:
+            if not isinstance(regulation, str) or not regulation.strip():
+                return {'degraded': True,
+                        'degraded_reasons': ['invalid_regulation_filter'],
+                        'total_events': None,
+                        'pending_records': len(getattr(self, '_record_cache', []) or []),
+                        'last_flush_error': getattr(self, 'last_flush_error', None),
+                        'regulation_filter': regulation}
+            regulation = regulation.strip()
         if not isinstance(start_time, datetime) or not isinstance(end_time, datetime):
             return {'degraded': True, 'degraded_reasons': ['invalid_time_window'],
                     'total_events': None, 'pending_records': len(getattr(self,'_record_cache',[]) or []),
@@ -1609,18 +1737,30 @@ class ComplianceAuditLogger:
         _hi = (_end_utc + timedelta(days=2)).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT event_id, timestamp, event_type, user_id, plugin_id, success "
-                "FROM audit_records WHERE timestamp >= ? AND timestamp <= ?",
-                (_lo, _hi))
-            _rows = []
+            # iter217:流式聚合——只保留计数/分类/唯一值集合,
+            # 不物化全窗口明细行与 event_id 集合;报告字段不变。
+            # compliance_flags 靠 JOIN 带回 audit timestamp 逐行
+            # 复核窗口瞬间,不再靠全量 ID 集合成员判定。
             def _stream(_cur):
                 while True:
                     _batch = _cur.fetchmany(1000)
                     if not _batch:
                         break
                     yield from _batch
-            for _eid, _ts, _etype, _uid, _pid, _succ in _stream(cursor):
+            def _succ_kind(_v):
+                if isinstance(_v, bool):
+                    return 'ok' if _v else 'fail'
+                if isinstance(_v, (int, float)) and _v in (0, 1):
+                    return 'ok' if _v == 1 else 'fail'
+                return 'unknown'  # 2/'true'/None 等非0/1 不静默归类
+            cursor.execute(
+                "SELECT timestamp, event_type, user_id, plugin_id, success "
+                "FROM audit_records WHERE timestamp >= ? AND timestamp <= ?",
+                (_lo, _hi))
+            _total = _ok = _fail = _unknown_succ = 0
+            _users, _plugins = set(), set()
+            event_type_stats = {}
+            for _ts, _etype, _uid, _pid, _succ in _stream(cursor):
                 _instant, _was_naive = _parse_ts_utc(_ts)
                 if _instant is None:
                     if 'unparseable_timestamp' not in _degraded_reasons:
@@ -1630,30 +1770,32 @@ class ComplianceAuditLogger:
                     continue
                 if _was_naive and 'legacy_naive_timestamp_local_interpreted' not in _degraded_reasons:
                     _degraded_reasons.append('legacy_naive_timestamp_local_interpreted')
-                _rows.append((_eid, _etype, _uid, _pid, _succ))
-            def _succ_kind(_v):
-                if isinstance(_v, bool):
-                    return 'ok' if _v else 'fail'
-                if isinstance(_v, (int, float)) and _v in (0, 1):
-                    return 'ok' if _v == 1 else 'fail'
-                return 'unknown'  # 2/'true'/None 等非0/1 不静默归类
-            _unknown_succ = sum(1 for _r in _rows if _succ_kind(_r[4]) == 'unknown')
+                _total += 1
+                _kind = _succ_kind(_succ)
+                if _kind == 'ok':
+                    _ok += 1
+                elif _kind == 'fail':
+                    _fail += 1
+                else:
+                    _unknown_succ += 1
+                if _uid is not None and str(_uid).strip() != '':
+                    _users.add(_uid)
+                if _pid is not None and str(_pid).strip() != '':
+                    _plugins.add(_pid)
+                event_type_stats[_etype] = \
+                    event_type_stats.get(_etype, 0) + 1
             if _unknown_succ and 'unknown_success_value' not in _degraded_reasons:
                 _degraded_reasons.append('unknown_success_value')
-            def _uniq(_idx):
-                return len({_r[_idx] for _r in _rows
-                            if _r[_idx] is not None
-                            and str(_r[_idx]).strip() != ''})
             stats = {
-                'total_events': len(_rows),
-                'successful_events': sum(1 for _r in _rows if _succ_kind(_r[4]) == 'ok'),
-                'failed_events': sum(1 for _r in _rows if _succ_kind(_r[4]) == 'fail'),
+                'total_events': _total,
+                'successful_events': _ok,
+                'failed_events': _fail,
                 'unknown_success_events': _unknown_succ,
-                'unique_users': _uniq(2),
-                'unique_plugins': _uniq(3),
+                'unique_users': len(_users),
+                'unique_plugins': len(_plugins),
             }
-            _in_ids = {_r[0] for _r in _rows}
-            _flag_sql = ("SELECT cf.event_id, cf.regulation, cf.compliance_level "
+            _flag_sql = ("SELECT cf.regulation, cf.compliance_level, "
+                         "ar.timestamp "
                          "FROM compliance_flags cf "
                          "JOIN audit_records ar ON cf.event_id = ar.event_id "
                          "WHERE ar.timestamp >= ? AND ar.timestamp <= ?")
@@ -1663,14 +1805,13 @@ class ComplianceAuditLogger:
                 _flag_params.append(regulation)
             cursor.execute(_flag_sql, _flag_params)
             compliance_stats = {}
-            for _eid, _reg, _lvl in _stream(cursor):
-                if _eid not in _in_ids:
+            for _reg, _lvl, _ts in _stream(cursor):
+                _instant, _was_naive = _parse_ts_utc(_ts)
+                if _instant is None or not (
+                        _start_utc <= _instant <= _end_utc):
                     continue
                 compliance_stats.setdefault(_reg, {})[_lvl] = \
                     compliance_stats.setdefault(_reg, {}).get(_lvl, 0) + 1
-            event_type_stats = {}
-            for _r in _rows:
-                event_type_stats[_r[1]] = event_type_stats.get(_r[1], 0) + 1
             return {
                 "report_period": {
                     "start_time": _start_utc.isoformat(),

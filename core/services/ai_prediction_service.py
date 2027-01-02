@@ -1046,7 +1046,8 @@ class AIPredictionService(BaseService):
         for _idx in _all_date_series:
             if not _idx.is_monotonic_increasing or _idx.has_duplicates:
                 raise ValueError("K线日期须严格递增(乱序/重复拒绝)")
-            if len(_idx) and _idx.max() > pd.Timestamp.now() + pd.Timedelta(days=1):
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_idx):
                 raise ValueError("K线含未来日期拒绝")
         if len(_all_date_series) > 1:
             _first = _all_date_series[0]

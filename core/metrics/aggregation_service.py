@@ -105,6 +105,8 @@ class MetricsAggregationService:
 
     def _handle_resource_update(self, event: SystemResourceUpdated) -> bool:
         """处理资源更新;先全量校验后入缓存/落库,disk=None 跳过不崩,坏值整批拒绝无部分状态"""
+        if getattr(self, '_disposed', False):
+            return False
         cpu, mem, disk = event.cpu_percent, event.memory_percent, event.disk_percent
         if not self._valid_percent(cpu) or not self._valid_percent(mem) or (disk is not None and not self._valid_percent(disk)):
             logger.error(f"资源指标域外拒绝整批: cpu={cpu!r} memory={mem!r} disk={disk!r}")
@@ -115,6 +117,8 @@ class MetricsAggregationService:
             self.resource_metrics["memory"].append({"value": float(mem), "timestamp": now})
             if disk is not None:
                 self.resource_metrics["disk"].append({"value": float(disk), "timestamp": now})
+            for _k in self.resource_metrics:
+                del self.resource_metrics[_k][:-10000]
             self._check_resource_thresholds(event)
             if self.repository:
                 self.repository.store_metric(metric_name="cpu_usage", value=float(cpu), category="system")
@@ -123,8 +127,12 @@ class MetricsAggregationService:
                     self.repository.store_metric(metric_name="disk_usage", value=float(disk), category="system")
         return True
 
+    MAX_OPERATION_KEYS = 512
+
     def _handle_app_metric(self, event: ApplicationMetricRecorded) -> bool:
         """处理应用指标;duration 域校验+was_successful strict_bool,先校验后入缓存/落库"""
+        if getattr(self, '_disposed', False):
+            return False
         from core.bool_parsing import strict_bool
         name, duration = event.operation_name, event.duration
         if not isinstance(name, str) or not name.strip():
@@ -135,9 +143,15 @@ class MetricsAggregationService:
             logger.error(f"应用指标拒绝坏 duration: {duration!r}")
             return False
         success = strict_bool(event.was_successful)
+        name = name.strip()
         with self._lock:
+            if name not in self.app_metrics \
+                    and len(self.app_metrics) >= self.MAX_OPERATION_KEYS:
+                logger.error(f"operation 键基数超上限拒绝新键: {name!r}")
+                return False
             self.app_metrics.setdefault(name, []).append(
                 {"duration": float(duration), "success": success, "timestamp": time.time()})
+            del self.app_metrics[name][:-10000]
             self._check_app_thresholds(event)
             if self.repository:
                 self.repository.store_metric(
@@ -251,12 +265,14 @@ class MetricsAggregationService:
                 if m["timestamp"] >= cutoff_time
             ]
 
-        # 清理应用指标
-        for operation_name in self.app_metrics:
-            self.app_metrics[operation_name] = [
-                m for m in self.app_metrics[operation_name]
-                if m["timestamp"] >= cutoff_time
-            ]
+        # 清理应用指标:过期后删空键,不残留基数
+        for operation_name in list(self.app_metrics):
+            _kept = [m for m in self.app_metrics[operation_name]
+                     if m["timestamp"] >= cutoff_time]
+            if _kept:
+                self.app_metrics[operation_name] = _kept
+            else:
+                del self.app_metrics[operation_name]
 
     def _check_resource_thresholds(self, event: SystemResourceUpdated) -> None:
         """
@@ -336,6 +352,11 @@ class MetricsAggregationService:
         Args:
             interval: 聚合间隔（秒）
         """
+        if isinstance(interval, bool) or not isinstance(interval, int) \
+                or not (1 <= interval <= 86400):
+            raise ValueError(f"aggregation interval 须有界正整数[1,86400]: {interval!r}")
+        if getattr(self, '_disposed', False):
+            raise RuntimeError("MetricsAggregationService 已 dispose,拒绝改 interval")
         self.aggregation_interval = max(10, interval)  # 最小10秒
 
     # def set_alert_threshold(self, metric_name: str, value: float) -> bool:  # 已废弃

@@ -346,6 +346,29 @@ class CorpAction:
     rights_price: float = 0.0          # 配股价
     ref_close: Optional[float] = None  # 除权前一交易日收盘; needed for cash/rights factor
 
+    def __post_init__(self):
+        # iter224a:构造期拒 bool/NaN/inf/负数/字符串强转——此前
+        # CorpAction(cash=NaN) 直构穿透,action_multiplier 才抛错,
+        # 只构造不算因子的路径把毒值带进台账。
+        import math as _m
+        import numbers as _num
+        self.ex_date = parse_date(self.ex_date)
+        for _f in ('cash_per_share', 'bonus_ratio', 'rights_ratio',
+                   'rights_price'):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                    or not isinstance(_v, _num.Real) \
+                    or not _m.isfinite(float(_v)) or float(_v) < 0:
+                raise ValueError(f'CorpAction.{_f}须有限非负数值: {_v!r}')
+            setattr(self, _f, float(_v))
+        if self.ref_close is not None:
+            _v = self.ref_close
+            if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                    or not isinstance(_v, _num.Real) \
+                    or not _m.isfinite(float(_v)) or float(_v) <= 0:
+                raise ValueError(f'CorpAction.ref_close须有限正数: {_v!r}')
+            self.ref_close = float(_v)
+
 
 def action_multiplier(a: CorpAction) -> float:
     """HFQ factor multiplier stepping up on ex_date.
@@ -478,7 +501,8 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
     position_info 可为数值持仓, 或含 position/quantity/qty/shares/side
     的 dict。多列互核:数量列符号冲突、side列冲突、数量与side冲突
     返回 0 未评估(调用方不得按默认方向下止损),不取首列串向。
-    无持仓信息时默认多头方向 (default)。
+    显式 flat/零量返回 0(空仓无方向,迭代215);仅 None/空 dict
+    等无持仓信息时默认多头方向 (default)。
     """
     import math as _m
     if isinstance(default, bool) or default not in (1, -1):
@@ -489,7 +513,7 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
         if not _m.isfinite(float(position_info)):
             return 0
         qty = float(position_info)
-        return default if qty == 0 else (1 if qty > 0 else -1)
+        return 0 if qty == 0 else (1 if qty > 0 else -1)
     if not isinstance(position_info, dict):
         return default if position_info is None else 0
     _signs = set()
@@ -528,8 +552,12 @@ def position_direction(position_info: Any = None, default: int = 1) -> int:
         return 0  # 数量与side冲突未评估
     if _signs:
         return next(iter(_signs))
+    if _has_qty:
+        return 0  # 显式零量与 side 方向并存亦无持仓方向
     if _side_signs:
         return next(iter(_side_signs))
+    if _flat or _has_qty:
+        return 0  # 显式 flat/零量:空仓无方向,不默认多头
     return default
 
 
@@ -557,8 +585,14 @@ class IdempotencyRegistry:
     """client_order_id -> order_id; retry with same key returns original, never duplicates."""
 
     def __init__(self, max_entries: int = 100_000):
-        if max_entries < 1:
-            raise ValueError(f"max_entries must be >= 1: {max_entries}")
+        # 正 int 校验:bool/float/NaN/Inf/字符串不得冒充容量
+        # (True==1、1.5 截断、NaN 比较恒假都会让容量门失效)
+        if isinstance(max_entries, bool) \
+                or type(max_entries).__name__ == 'bool_' \
+                or not isinstance(max_entries, int) \
+                or max_entries < 1:
+            raise ValueError(
+                f"max_entries must be positive int: {max_entries!r}")
         self._map: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._max = max_entries
@@ -603,7 +637,13 @@ class IdempotencyRegistry:
         return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
     def claim(self, key: str, order_id: str) -> Tuple[str, bool]:
-        """Returns (order_id, is_new)."""
+        """Returns (order_id, is_new).key/order_id 须非空字符串,
+        空键会让无关订单共用墓碑串号、空 order_id 冒充已建单。"""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"key must be non-empty str: {key!r}")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise ValueError(
+                f"order_id must be non-empty str: {order_id!r}")
         with self._lock:
             if key in self._map:
                 return self._map[key], False
@@ -614,11 +654,13 @@ class IdempotencyRegistry:
 
 
 # ---------- SQL identifiers (values must stay bound parameters) ----------
-_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def validate_sql_identifier(name: str, allowlist: Optional[Iterable[str]] = None) -> str:
-    if not _IDENT.match(str(name)):
+    # iter224a:fullmatch——旧 ^...$ 的 $ 容忍尾随换行,'abc\n' 蒙混
+    # 标识符门;非 str 也不强转(True/123 不得冒充标识符)。
+    if not isinstance(name, str) or not _IDENT.fullmatch(name):
         raise ValueError(f"unsafe SQL identifier: {name!r}")
     if allowlist is not None and name not in set(allowlist):
         raise ValueError(f"SQL identifier not in allowlist: {name!r}")
@@ -630,16 +672,26 @@ def quote_sql_identifier(name: str, allowlist: Optional[Iterable[str]] = None) -
 
 
 def parse_date(v: Any) -> date:
+    # iter224a:aware 时间先转 Asia/Shanghai 再取日期——旧版直接
+    # .date() 取来源时区日期,'2024-01-01T20:00-05:00'(上海
+    # 01-02 09:00)被记成 01-01,PIT 门把未来公告放行。
     if isinstance(v, datetime):
+        if v.tzinfo is not None:
+            return v.astimezone(MARKET_TZ).date()
         return v.date()
     if isinstance(v, date):
         return v
+    if isinstance(v, bool) or v is None:
+        raise ValueError(f'非法日期: {v!r}')
     _s = str(v).strip()
     # 全串校验:日期后跟垃圾后缀不得截断蒙混PIT门;ISO时间部分须真合法
     if len(_s) > 10:
         if _s[10] not in ('T', ' '):
             raise ValueError(f'非法日期: {v!r}')
-        return datetime.fromisoformat(_s.replace('Z','+00:00')).date()
+        _dt = datetime.fromisoformat(_s.replace('Z', '+00:00'))
+        if _dt.tzinfo is not None:
+            return _dt.astimezone(MARKET_TZ).date()
+        return _dt.date()
     return datetime.fromisoformat(_s[:10]).date()
 
 
@@ -661,13 +713,36 @@ def corp_action_from_dividend_event(event: Any,
         # Never substitute announcement date for ex-date: factor would
         # jump weeks early. Caller must skip/flag this event.
         raise ValueError("dividend event missing ex-date (dividend_date)")
-    bonus = (float(getattr(event, "stock_dividend", 0) or 0)
-             + float(getattr(event, "stock_split", 0) or 0))
-    if bonus == 0.0:
-        bonus = float(getattr(event, "bonus_shares", 0) or 0)
+
+    def _field(_name):
+        # iter224a:bool/NaN/inf/负数/字符串拒绝——旧 float(x or 0)
+        # 把 True 当送股1.0、NaN 现金直穿构造。
+        import math as _m
+        import numbers as _num
+        _v = getattr(event, _name, None)
+        if _v is None:
+            return 0.0
+        if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                or not isinstance(_v, _num.Real) \
+                or not _m.isfinite(float(_v)) or float(_v) < 0:
+            raise ValueError(f'分红事件字段{_name}须有限非负数值: {_v!r}')
+        return float(_v)
+
+    _send = _field("stock_dividend")
+    _transfer = _field("stock_split")
+    _bonus_total = _field("bonus_shares")
+    _sum = _send + _transfer
+    # iter224a:bonus_shares(送转合计)与送+转互核——两者都非零且
+    # 不一致说明字段口径冲突/别名串值,整批拒绝不取一边冒充。
+    if _bonus_total > 0 and _sum > 0 \
+            and abs(_bonus_total - _sum) > 1e-9:
+        raise ValueError(
+            f'分红送转冲突: bonus_shares={_bonus_total} != '
+            f'stock_dividend+stock_split={_sum}')
+    bonus = _sum if _sum > 0 else _bonus_total
     return CorpAction(
         ex_date=parse_date(ex_raw),
-        cash_per_share=float(getattr(event, "cash_dividend", 0) or 0),
+        cash_per_share=_field("cash_dividend"),
         bonus_ratio=bonus,
         rights_ratio=0.0,
         rights_price=0.0,
