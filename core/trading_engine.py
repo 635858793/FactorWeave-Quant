@@ -92,6 +92,9 @@ class Position:
                 raise ValueError(f'{_f}须有限数值')
         if self.avg_price<0 or self.current_price<0:
             raise ValueError('价格须非负')
+        if self.quantity>0 and self.avg_price<=0:
+            # 有仓成本价0:市值会被算成全额浮盈,拒绝构造(iter209)
+            raise ValueError('有仓avg_price须>0,成本未知不得以0冒充')
         if (self.position_type == PositionType.EMPTY) != (self.quantity == 0):
             raise ValueError('EMPTY与quantity不一致:空仓量须0,非空量须>0')
         if self.timestamp is None:
@@ -116,6 +119,10 @@ class Position:
         import math as _m
         if isinstance(new_price,bool) or not isinstance(new_price,(int,float)) or not _m.isfinite(new_price) or new_price<=0:
             raise ValueError(f'无效价格: {new_price!r}')
+        if self.quantity>0 and (isinstance(self.avg_price,bool)
+                or not isinstance(self.avg_price,(int,float))
+                or not _m.isfinite(self.avg_price) or self.avg_price<=0):
+            raise ValueError('有仓avg_price未知/非法,浮盈未评估拒绝按0成本计算')
         self.current_price = new_price
         if self.position_type == PositionType.LONG:
             self.unrealized_pnl = (new_price - self.avg_price) * self.quantity
@@ -413,6 +420,81 @@ class TradingEngine:
             logger.error(f"添加交易信号失败: {e}")
             return False
 
+    @staticmethod
+    def _symbol_key(symbol):
+        """持仓统一键:canonical_key + A股裸码补市场。
+
+        600000/600000.SH/SH600000 同键合并;000001.SH(错市场)
+        与 000001(SZ) 不同键不合并;非A股按 canonical_key。
+        无效身份返回 None。
+        """
+        from core.symbol_identity import canonical_key as _ck, \
+            a_share_market_code as _amc
+        _k = _ck(symbol)
+        if _k is None:
+            return None
+        if '.' not in _k:
+            _mkt, _code = _amc(symbol)
+            if _mkt:
+                return f'{_code}.{_mkt}'
+        return _k
+
+    def _resolve_position(self, symbol, prefer=None):
+        """按统一键找持仓,合并存量别名拆仓(同方向/空仓)。
+
+        返回 (key, position) 或 (None, None)。多空并存的拆仓
+        不强行净额合并,返回多头键(卖出/平多口径),风控聚合
+        另行全量求和。
+        """
+        _target = self._symbol_key(symbol)
+        if _target is None:
+            return None, None
+        _matches = [k for k in list(self.positions)
+                    if self._symbol_key(k) == _target]
+        if not _matches:
+            return None, None
+        if len(_matches) == 1:
+            _k = _matches[0]
+            if _k != _target:
+                self.positions[_target] = self.positions.pop(_k)
+                self.positions[_target].symbol = _target
+                _k = _target
+            return _k, self.positions[_k]
+        _types = {self.positions[k].position_type for k in _matches
+                  if self.positions[k].quantity}
+        if len(_types) > 1:
+            for _want in (prefer, PositionType.LONG):
+                if _want is None:
+                    continue
+                for k in _matches:
+                    if self.positions[k].position_type == _want:
+                        return k, self.positions[k]
+            return _matches[0], self.positions[_matches[0]]
+        _base_key = _target if _target in _matches else _matches[0]
+        _base = self.positions[_base_key]
+        for k in _matches:
+            if k == _base_key:
+                continue
+            _p = self.positions.pop(k)
+            _total = _base.quantity + _p.quantity
+            if _total:
+                _base.avg_price = (
+                    _base.avg_price * _base.quantity
+                    + _p.avg_price * _p.quantity) / _total
+            _base.quantity = _total
+            _base.realized_pnl += _p.realized_pnl
+            if _p.quantity and _p.current_price:
+                _base.current_price = _p.current_price
+            if _base.quantity and _base.position_type == PositionType.EMPTY:
+                _base.position_type = _p.position_type
+        if _base_key != _target:
+            self.positions[_target] = self.positions.pop(_base_key)
+            _base = self.positions[_target]
+        _base.symbol = _target
+        if _base.current_price:
+            _base.update_price(_base.current_price)
+        return _target, _base
+
     def execute_signal(self, signal: TradingSignal) -> bool:
         # 幂等/账户绑定 check-then-act 须串行,防并发双执行跨账户串账
         _lock=getattr(self,'_execute_lock',None)
@@ -424,8 +506,33 @@ class TradingEngine:
     def _execute_signal_locked(self, signal: TradingSignal) -> bool:
         if getattr(signal, 'signal_type', None) in (SignalType.HOLD, SignalType.NEUTRAL):
             return not getattr(self, '_disposed', False)  # 无操作不绑账户不消费幂等键
-        _md = getattr(signal,'metadata',None) or {}
-        _acct = _md.get('account_id', _md.get('owner_id')) if isinstance(_md,dict) else None
+        _md = getattr(signal,'metadata',None)
+        if _md is None:
+            _md = {}
+        if not isinstance(_md, dict):
+            self.last_signal_error='invalid_metadata'; return False
+        # account_id/owner_id/user_id 全互核:任一出现须非空且
+        # 全部一致,冲突/空拒绝,不得取首个别名串账户
+        _acct_vals = []
+        for _k in ('account_id', 'owner_id', 'user_id'):
+            if _k in _md:
+                _acct_vals.append(_md.get(_k))
+            if hasattr(signal, _k):
+                _acct_vals.append(getattr(signal, _k))
+        _acct = None
+        if _acct_vals:
+            _norm = []
+            for _v in _acct_vals:
+                if isinstance(_v, bool) or _v is None \
+                        or not isinstance(_v, (str, int)) \
+                        or not str(_v).strip():
+                    self.last_signal_error='account_alias_empty'
+                    return False
+                _norm.append(str(_v).strip())
+            if len(set(_norm)) != 1:
+                self.last_signal_error='account_alias_conflict'
+                return False
+            _acct = _norm[0]
         _asset = getattr(signal,'asset_type',None) or getattr(self,'current_asset_type',None)
         _bound_acct = getattr(self,'_bound_account_id',None)
         _bound_asset = getattr(self,'_bound_asset_type',None)
@@ -483,26 +590,34 @@ class TradingEngine:
             elif signal.signal_type == SignalType.STRONG_SELL:
                 return self._execute_sell(signal)
             elif signal.signal_type == SignalType.CLOSE_LONG:
-                if signal.symbol not in self.positions:
+                _ck, _cpos = self._resolve_position(signal.symbol)
+                if _cpos is None:
                     logger.warning(f"无持仓，无法平多: {signal.symbol}")
                     return False
-                if self.positions[signal.symbol].position_type != PositionType.LONG:
+                if _cpos.position_type != PositionType.LONG:
                     logger.warning(
                         f"持仓方向不匹配，无法平多: {signal.symbol} "
-                        f"当前{self.positions[signal.symbol].position_type.value}"
+                        f"当前{_cpos.position_type.value}"
                     )
                     return False
                 return self._execute_sell(signal)
             elif signal.signal_type == SignalType.CLOSE_SHORT:
-                if signal.symbol not in self.positions:
+                _ck, _cpos = self._resolve_position(signal.symbol)
+                if _cpos is None:
                     logger.warning(f"无持仓，无法平空: {signal.symbol}")
                     return False
-                if self.positions[signal.symbol].position_type != PositionType.SHORT:
-                    logger.warning(
-                        f"持仓方向不匹配，无法平空: {signal.symbol} "
-                        f"当前{self.positions[signal.symbol].position_type.value}"
-                    )
-                    return False
+                if _cpos.position_type != PositionType.SHORT:
+                    # 多空拆仓并存时 _resolve 返回多头,须再找空头键
+                    _short = next(
+                        (p for k, p in self.positions.items()
+                         if self._symbol_key(k) == self._symbol_key(signal.symbol)
+                         and p.position_type == PositionType.SHORT), None)
+                    if _short is None:
+                        logger.warning(
+                            f"持仓方向不匹配，无法平空: {signal.symbol} "
+                            f"当前{_cpos.position_type.value}"
+                        )
+                        return False
                 return self._execute_buy(signal)
             else:
                 logger.warning(f"未知信号类型拒绝假成功: {signal.signal_type}")
@@ -524,12 +639,21 @@ class TradingEngine:
             # 计算交易成本
             cost = self._calculate_cost(price, volume, is_buy=True, asset_type=asset_type)
             total_cost = price * volume + cost
-            _cover_qty = min(volume, self.positions[symbol].quantity) if symbol in self.positions and self.positions[symbol].position_type==PositionType.SHORT else 0
+            _key, _existing = self._resolve_position(
+                symbol,
+                prefer=PositionType.SHORT
+                if signal.signal_type == SignalType.CLOSE_SHORT else None)
+            if _key is None:
+                _key = self._symbol_key(symbol)
+                if _key is None:
+                    logger.warning(f"标的身份无效拒绝买入: {symbol!r}")
+                    return False
+            _cover_qty = min(volume, _existing.quantity) if _existing is not None and _existing.position_type==PositionType.SHORT else 0
             if self.cash_balance is not None and total_cost > self.cash_balance: return False
 
-            # 更新仓位
-            if symbol in self.positions:
-                position = self.positions[symbol]
+            # 更新仓位(统一键,裸码/后缀不拆仓)
+            if _existing is not None:
+                position = _existing
                 if position.position_type == PositionType.LONG:
                     # 加仓
                     new_quantity = position.quantity + volume
@@ -559,16 +683,17 @@ class TradingEngine:
                     position.avg_price = price
             else:
                 # 新开仓
-                self.positions[symbol] = Position(
-                    symbol=symbol,
+                self.positions[_key] = Position(
+                    symbol=_key,
                     position_type=PositionType.LONG,
                     quantity=volume,
                     avg_price=price,
                     current_price=price
                 )
+                position = self.positions[_key]
 
             if self.cash_balance is not None: self.cash_balance -= total_cost
-            if symbol in self.positions: self.positions[symbol].update_price(price)
+            position.update_price(price)
             self._publish_trade_executed_event(signal, "buy", volume, price)
 
             logger.info(f"执行买入: {symbol} {volume}@{price}")
@@ -586,11 +711,10 @@ class TradingEngine:
             volume = signal.volume
             asset_type = signal.asset_type if signal.asset_type else self.current_asset_type
 
-            if symbol not in self.positions:
+            _key, position = self._resolve_position(symbol)
+            if position is None:
                 logger.warning(f"无持仓，无法卖出: {symbol}")
                 return False
-
-            position = self.positions[symbol]
             if position.position_type == PositionType.SHORT:
                 logger.warning('普通SELL不得当cover,须CLOSE_SHORT'); return False
             if position.quantity < volume:
@@ -677,7 +801,10 @@ class TradingEngine:
         asset_type = signal.asset_type
         min_trade_unit = self.min_trade_units.get(asset_type, 1)
         
-        _pos = self.positions.get(signal.symbol)
+        _pos = self._resolve_position(
+            signal.symbol,
+            prefer=PositionType.SHORT
+            if signal.signal_type == SignalType.CLOSE_SHORT else None)[1]
         _closing_odd = (_pos is not None and signal.volume <= _pos.quantity and (
             (_pos.position_type==PositionType.LONG and signal.signal_type in (SignalType.SELL,SignalType.STRONG_SELL,SignalType.CLOSE_LONG)) or
             (_pos.position_type==PositionType.SHORT and signal.signal_type in (SignalType.BUY,SignalType.STRONG_BUY,SignalType.CLOSE_SHORT))))
@@ -694,9 +821,14 @@ class TradingEngine:
         # 获取资产类型的最大仓位限制
         max_single_position = self.max_single_positions.get(asset_type, self.max_single_position)
 
-        # 检查单个股票仓位限制(新标的首次买入同样受限,不只查存量)
+        # 检查单个股票仓位限制(新标的首次买入同样受限,不只查存量;
+        # 别名拆仓按统一键聚合,裸码/后缀不得绕单股限额)
         if signal.signal_type in self._BUY_SIGNAL_TYPES:
-            _existing_qty = self.positions[signal.symbol].quantity if signal.symbol in self.positions else 0
+            _target = self._symbol_key(signal.symbol)
+            _existing_qty = sum(
+                pos.quantity for k, pos in self.positions.items()
+                if _target is not None
+                and self._symbol_key(k) == _target)
             new_value = (_existing_qty + signal.volume) * signal.price
             if new_value > max_single_position:
                 logger.warning(f"超过单个{asset_type.value}最大仓位限制: {new_value}")
@@ -771,18 +903,48 @@ class TradingEngine:
             prices: 股票代码到价格的映射
         """
         import math as _m
+        if not isinstance(prices, dict):
+            # 非dict(None/list/str)不得抛TypeError或按字符串包含误判
+            self.last_update_prices_error = \
+                f'invalid_prices_type:{type(prices).__name__}'
+            self.last_update_prices_failed = [
+                sym for sym, pos in self.positions.items() if pos.quantity]
+            self.last_update_prices_missing = list(
+                self.last_update_prices_failed)
+            logger.warning(
+                f"update_positions prices须dict: {type(prices).__name__}")
+            return False
+        self.last_update_prices_error = None
         _failed = []
-        _missing = [sym for sym, pos in self.positions.items()
-                    if pos.quantity and sym not in (prices or {})]
-        for symbol, position in self.positions.items():
-            if symbol in prices:
-                _p = prices[symbol]
-                if isinstance(_p,bool) or not isinstance(_p,(int,float)) or not _m.isfinite(_p) or _p <= 0:
-                    _failed.append(symbol); continue
-                try:
-                    position.update_price(_p)
-                except Exception as e:
-                    _failed.append(symbol); logger.error(f"更新持仓价格失败 {symbol}: {e}")
+        # 价格表按统一键归一:裸码/后缀同价合并,同股别名价格
+        # 冲突标记失败不取一侧冒充最新价
+        _price_by_key = {}
+        _conflict_keys = set()
+        for _sym, _p in prices.items():
+            _k = self._symbol_key(_sym)
+            if _k is None:
+                continue
+            if _k in _price_by_key and _price_by_key[_k] != _p:
+                _conflict_keys.add(_k)
+            else:
+                _price_by_key[_k] = _p
+        _missing = []
+        for symbol, position in list(self.positions.items()):
+            _k = self._symbol_key(symbol)
+            if _k is None or _k not in _price_by_key:
+                if position.quantity:
+                    _missing.append(symbol)
+                continue
+            if _k in _conflict_keys:
+                _failed.append(symbol)
+                continue
+            _p = _price_by_key[_k]
+            if isinstance(_p,bool) or not isinstance(_p,(int,float)) or not _m.isfinite(_p) or _p <= 0:
+                _failed.append(symbol); continue
+            try:
+                position.update_price(_p)
+            except Exception as e:
+                _failed.append(symbol); logger.error(f"更新持仓价格失败 {symbol}: {e}")
         self.last_update_prices_failed = _failed
         self.last_update_prices_missing = _missing
         if _missing:
@@ -799,7 +961,7 @@ class TradingEngine:
         Returns:
             持仓信息，如果没有持仓则返回None
         """
-        _p=self.positions.get(symbol)
+        _p = self._resolve_position(symbol)[1]
         return __import__('copy').deepcopy(_p) if _p is not None else None
 
     def get_all_positions(self) -> Dict[str, Position]:
@@ -813,9 +975,30 @@ class TradingEngine:
             return None
         return sum(_vals)
 
-    def get_total_pnl(self) -> float:
-        """获取总盈亏"""
-        return sum(pos.unrealized_pnl + pos.realized_pnl for pos in self.positions.values())
+    def get_total_pnl(self):
+        """获取总盈亏;任一有仓无价/成本未知返None未评估(iter209)。
+
+        与 get_portfolio_value 口径一致:无价持仓不得按0浮盈汇总
+        冒充已评估总盈亏。
+        """
+        import math as _m
+        for pos in self.positions.values():
+            if pos.quantity:
+                if (isinstance(pos.current_price, bool)
+                        or not isinstance(pos.current_price, (int, float))
+                        or not _m.isfinite(pos.current_price)
+                        or pos.current_price <= 0
+                        or isinstance(pos.avg_price, bool)
+                        or not isinstance(pos.avg_price, (int, float))
+                        or not _m.isfinite(pos.avg_price)
+                        or pos.avg_price <= 0):
+                    return None
+            for _v in (pos.unrealized_pnl, pos.realized_pnl):
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(_v):
+                    return None
+        return sum(pos.unrealized_pnl + pos.realized_pnl
+                   for pos in self.positions.values())
 
     def clear_positions(self):
         """清空所有持仓;幂等键与账户绑定保留墓碑,防清仓后同ID换账户重放。"""

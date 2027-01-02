@@ -33,7 +33,41 @@ from core.services.unified_data_manager import UnifiedDataManager
 from core.services.asset_service import AssetService
 
 from .base_dialog import BaseDialog
+from core.bool_parsing import strict_bool
 from core.utils.user_error import show_user_error
+
+
+_ORDER_TYPE_TEXT = {
+    OrderType.BUY: "买入",
+    OrderType.SELL: "卖出",
+    OrderType.SHORT: "卖空",
+    OrderType.COVER: "买平",
+}
+_ORDER_TYPE_COLOR = {
+    OrderType.BUY: "#c0392b",    # 红涨口径:买入红
+    OrderType.SELL: "#27ae60",   # 卖出绿
+    OrderType.SHORT: "#8e44ad",  # 卖空紫,与卖出区分
+    OrderType.COVER: "#2471a3",  # 买平蓝,与买入区分
+}
+
+
+def order_type_text(order_type) -> str:
+    """四方向映射;未知/缺失显未知,不冒充卖出。兼容枚举值字符串。"""
+    if isinstance(order_type, str):
+        try:
+            order_type = OrderType(order_type.strip().lower())
+        except ValueError:
+            return "未知"
+    return _ORDER_TYPE_TEXT.get(order_type, "未知")
+
+
+def order_type_color(order_type) -> QColor:
+    if isinstance(order_type, str):
+        try:
+            order_type = OrderType(order_type.strip().lower())
+        except ValueError:
+            return QColor("#7f8c8d")
+    return QColor(_ORDER_TYPE_COLOR.get(order_type, "#7f8c8d"))
 
 
 class OrderManagementDialog(BaseDialog):
@@ -744,9 +778,8 @@ class OrderManagementDialog(BaseDialog):
                 self.order_table.setItem(row, 2, QTableWidgetItem(order.stock_code))
 
                 # 订单方向
-                type_text = "买入" if order.order_type == OrderType.BUY else "卖出"
-                type_item = QTableWidgetItem(type_text)
-                type_item.setForeground(QColor("#27ae60") if order.order_type == OrderType.BUY else QColor("#e74c3c"))
+                type_item = QTableWidgetItem(order_type_text(order.order_type))
+                type_item.setForeground(order_type_color(order.order_type))
                 self.order_table.setItem(row, 3, type_item)
 
                 # 订单数量
@@ -1102,7 +1135,9 @@ class OrderManagementDialog(BaseDialog):
             self.order_id_label.setText(order.order_id)
             self.asset_type_label.setText(order.asset_type.value if order.asset_type else "-")
             self.stock_code_label.setText(order.stock_code)
-            self.order_type_label.setText("买入" if order.order_type == OrderType.BUY else "卖出")
+            self.order_type_label.setText(order_type_text(order.order_type))
+            self.order_type_label.setStyleSheet(
+                f"font-weight: bold; color: {order_type_color(order.order_type).name()};")
             self.order_quantity_label.setText(str(order.order_quantity))
             self.order_price_label.setText(f"{order.order_price:.2f}")
             self.order_status_label.setText(self.get_status_text(order.order_status))
@@ -1522,7 +1557,7 @@ class ValidationSettingsDialog(QDialog):
             # 交易时间验证
             self.validate_trading_time_checkbox = QCheckBox("启用交易时间验证")
             self.validate_trading_time_checkbox.setChecked(
-                self.validator._config.get('validate_trading_time', False)
+                strict_bool(self.validator._config.get('validate_trading_time', False), default=False)
             )
             self.validate_trading_time_checkbox.setToolTip(
                 "验证订单是否在交易时间内提交"
@@ -1532,7 +1567,7 @@ class ValidationSettingsDialog(QDialog):
             # 订单价值限制验证
             self.validate_order_value_checkbox = QCheckBox("启用订单价值限制验证")
             self.validate_order_value_checkbox.setChecked(
-                self.validator._config.get('validate_order_value', False)
+                strict_bool(self.validator._config.get('validate_order_value', False), default=False)
             )
             self.validate_order_value_checkbox.setToolTip(
                 "验证订单价值是否超过限制"
@@ -1542,7 +1577,7 @@ class ValidationSettingsDialog(QDialog):
             # 资金验证
             self.validate_funds_checkbox = QCheckBox("启用资金验证")
             self.validate_funds_checkbox.setChecked(
-                self.validator._config.get('validate_funds', False)
+                strict_bool(self.validator._config.get('validate_funds', False), default=False)
             )
             self.validate_funds_checkbox.setToolTip(
                 "资金验证开关尚未接线，勾选不生效"
@@ -1553,7 +1588,7 @@ class ValidationSettingsDialog(QDialog):
             # 持仓验证
             self.validate_position_checkbox = QCheckBox("启用持仓验证")
             self.validate_position_checkbox.setChecked(
-                self.validator._config.get('validate_position', False)
+                strict_bool(self.validator._config.get('validate_position', False), default=False)
             )
             self.validate_position_checkbox.setToolTip(
                 "持仓验证开关尚未接线，勾选不生效"
@@ -2538,7 +2573,7 @@ class OrderDetailDialog(QDialog):
             <table border="1" cellpadding="5" cellspacing="0" style="border-collapse: collapse; width: 100%;">
                 <tr><td><b>订单ID:</b></td><td>{self.order.order_id}</td></tr>
                 <tr><td><b>股票代码:</b></td><td>{self.order.stock_code}</td></tr>
-                <tr><td><b>订单方向:</b></td><td>{'买入' if self.order.order_type == OrderType.BUY else '卖出'}</td></tr>
+                <tr><td><b>订单方向:</b></td><td style="color:{order_type_color(self.order.order_type).name()}">{order_type_text(self.order.order_type)}</td></tr>
                 <tr><td><b>订单数量:</b></td><td>{self.order.order_quantity}</td></tr>
                 <tr><td><b>订单价格:</b></td><td>{self.order.order_price:.2f}</td></tr>
                 <tr><td><b>订单状态:</b></td><td>{self.order.order_status.value}</td></tr>

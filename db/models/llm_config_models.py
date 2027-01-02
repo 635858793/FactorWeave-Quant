@@ -33,7 +33,9 @@ def redact_config(obj):
         out = {}
         for k, v in obj.items():
             lk = str(k).lower()
-            if any(sk in lk for sk in _SECRET_KEYS) and v:
+            # 精确/后缀匹配: max_tokens 含 token 子串不得误脱敏(iter221B)
+            if any(lk == sk or lk.endswith('_' + sk)
+                   for sk in _SECRET_KEYS) and v:
                 out[k] = REDACTED
             else:
                 out[k] = redact_config(v)

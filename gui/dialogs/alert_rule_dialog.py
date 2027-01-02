@@ -325,6 +325,7 @@ class AlertRuleDialog(BaseDialog):
         """加载规则数据"""
         if not self.rule_data:
             return
+        self._config_fill_errors = []
 
         try:
             # 基本信息
@@ -340,22 +341,22 @@ class AlertRuleDialog(BaseDialog):
                 conditions = self.rule_data.get('conditions', {})
                 self.metric_type.setCurrentText(conditions.get('metric_type', conditions.get('metric_name', 'CPU使用率')))
                 self.operator.setCurrentText(conditions.get('operator', '>'))
-                self.threshold_value.setValue(conditions.get('threshold_value', 80.0))
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('threshold_value', self.threshold_value, conditions, 'threshold_value')])
                 self.threshold_unit.setCurrentText(conditions.get('threshold_unit', '%'))
-                self.duration.setValue(conditions.get('duration', 60))
-                self.check_interval.setValue(conditions.get('check_interval', 60))
-                self.silence_period.setValue(conditions.get('silence_period', 300))
-                self.max_alerts.setValue(conditions.get('max_alerts', 10))
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('duration', self.duration, conditions, 'duration')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('check_interval', self.check_interval, conditions, 'check_interval')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('silence_period', self.silence_period, conditions, 'silence_period')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_alerts', self.max_alerts, conditions, 'max_alerts')])
             else:
                 # 直接从扁平结构加载
                 self.metric_type.setCurrentText(self.rule_data.get('metric_name', 'CPU使用率'))
                 self.operator.setCurrentText(self.rule_data.get('operator', '>'))
-                self.threshold_value.setValue(self.rule_data.get('threshold_value', 80.0))
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('threshold_value', self.threshold_value, self.rule_data, 'threshold_value')])
                 self.threshold_unit.setCurrentText(self.rule_data.get('threshold_unit', '%'))
-                self.duration.setValue(self.rule_data.get('duration', 60))
-                self.check_interval.setValue(self.rule_data.get('check_interval', 60))
-                self.silence_period.setValue(self.rule_data.get('silence_period', 300))
-                self.max_alerts.setValue(self.rule_data.get('max_alerts', 10))
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('duration', self.duration, self.rule_data, 'duration')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('check_interval', self.check_interval, self.rule_data, 'check_interval')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('silence_period', self.silence_period, self.rule_data, 'silence_period')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_alerts', self.max_alerts, self.rule_data, 'max_alerts')])
 
             # 通知设置
             if 'notifications' in self.rule_data:
@@ -521,6 +522,11 @@ class AlertRuleDialog(BaseDialog):
 
     def accept_rule(self):
         """接受规则"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         if self.validate_rule():
             rule_data = self.get_rule_data()
             self.rule_saved.emit(rule_data)

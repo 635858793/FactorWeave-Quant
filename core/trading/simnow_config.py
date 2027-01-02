@@ -21,6 +21,19 @@ class SimNowEnvironment(Enum):
     ENV_7X24 = "env_7x24"
 
 
+def _validate_front(value, field_name):
+    """front 须 tcp://host:port(iter216):host 非空无空白/斜杠,
+    port 1..65535;任意字符串不得当 CTP 前置。返回 strip 值。"""
+    import re as _re_front
+    if not isinstance(value, str):
+        raise ValueError(f'{field_name}须tcp://host:port字符串: {value!r}')
+    _v = value.strip()
+    _m = _re_front.fullmatch(r'tcp://([^\s/:]+):(\d{1,5})', _v)
+    if not _m or not (1 <= int(_m.group(2)) <= 65535):
+        raise ValueError(f'{field_name}须tcp://host:port且端口1..65535: {value!r}')
+    return _v
+
+
 @dataclass
 class SimNowConfig:
     """SimNow配置"""
@@ -36,16 +49,37 @@ class SimNowConfig:
     quote_front: str = ""
     
     def __post_init__(self):
-        """根据环境自动填充前置地址"""
+        """根据环境自动填充前置地址;身份 strip 同源(iter216):
+        investor_id 规范值与 account_id/ctp_investor_id 一致;
+        带 investor 时空密码拒绝(裸模板无 investor 仍可构造);
+        自定义 front 须 tcp://host:port。"""
         if isinstance(self.environment, str):
-            self.environment = SimNowEnvironment(self.environment)
+            self.environment = SimNowEnvironment(
+                self.environment.strip().lower())
         if not isinstance(self.environment, SimNowEnvironment):
             raise ValueError(f'environment须SimNowEnvironment或合法枚举字符串,拒绝{type(self.environment).__name__}')
+        for _f in ('broker_id', 'app_id', 'product_info'):
+            _v = getattr(self, _f)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_f}须非空字符串')
+            setattr(self, _f, _v.strip())
+        if not isinstance(self.investor_id, str):
+            raise ValueError('investor_id须字符串')
+        self.investor_id = self.investor_id.strip()
+        if not isinstance(self.password, str):
+            raise ValueError('password须字符串')
+        if self.investor_id and not self.password.strip():
+            raise ValueError('investor_id非空时password不得为空')
+        if not isinstance(self.auth_code, str):
+            raise ValueError('auth_code须字符串')
         _tf, _qf = self.trade_front, self.quote_front
         self._update_front_addresses()
-        if _tf: self.trade_front = _tf  # 自定义前置不静默覆盖
-        if _qf: self.quote_front = _qf
-    
+        if _tf:
+            self.trade_front = _validate_front(_tf, 'trade_front')
+        if _qf:
+            self.quote_front = _validate_front(_qf, 'quote_front')
+        self.fronts_custom_kept = bool(_tf or _qf)
+
     def _update_front_addresses(self):
         """更新前置地址"""
         if self.environment == SimNowEnvironment.GROUP_1:
@@ -61,18 +95,40 @@ class SimNowConfig:
             self.trade_front = "tcp://180.168.146.187:10201"
             self.quote_front = "tcp://180.168.146.187:10211"
     
-    def set_environment(self, environment: SimNowEnvironment):
-        """
-        设置环境类型
-        
-        Args:
-            environment: 环境类型
-        """
+    def set_environment(self, environment: SimNowEnvironment,
+                        overwrite_custom_fronts: bool = False):
+        """设置环境;自定义 front 默认保留并披露
+        (fronts_custom_kept=True),显式 overwrite_custom_fronts=True
+        才覆盖为新环境默认前置(iter216 不静默覆盖)。"""
+        if isinstance(environment, str):
+            environment = SimNowEnvironment(environment.strip().lower())
         if not isinstance(environment, SimNowEnvironment):
             raise ValueError('environment无效,拒绝留旧前置不一致')
+        from core.bool_parsing import strict_bool as _sb_env, \
+            is_valid_bool_value as _ivb_env
+        if not _ivb_env(overwrite_custom_fronts):
+            raise ValueError(
+                f'overwrite_custom_fronts须合法bool: {overwrite_custom_fronts!r}')
+        overwrite_custom_fronts = _sb_env(overwrite_custom_fronts)
+        _old_tf, _old_qf = self.trade_front, self.quote_front
+        # 当前 front 是否自定义:与旧环境默认值比
+        _probe = SimNowConfig.__new__(SimNowConfig)
+        _probe.environment = self.environment
+        _probe._update_front_addresses()
+        _custom_tf = _old_tf != _probe.trade_front
+        _custom_qf = _old_qf != _probe.quote_front
         self.environment = environment
         self._update_front_addresses()
-    
+        if not overwrite_custom_fronts:
+            # 逐个保留自定义 front,非自定义随新环境更新
+            if _custom_tf:
+                self.trade_front = _old_tf
+            if _custom_qf:
+                self.quote_front = _old_qf
+            self.fronts_custom_kept = bool(_custom_tf or _custom_qf)
+        else:
+            self.fronts_custom_kept = False
+
     def to_dict(self) -> dict:
         """转换为字典"""
         return {
@@ -113,9 +169,17 @@ class SimNowAccountCreator:
         from core.trading.account_models import Account, AccountStatus, TradingInterfaceType
         if not isinstance(investor_id,str) or not investor_id.strip():
             raise ValueError('investor_id不能为空')
+        investor_id = investor_id.strip()
+        if not isinstance(password,str) or not password.strip():
+            raise ValueError('password不能为空')
+        if not isinstance(account_name,str) or not account_name.strip():
+            raise ValueError('account_name须非空字符串')
+        account_name = account_name.strip()
+        if isinstance(environment, str):
+            environment = SimNowEnvironment(environment.strip().lower())
         if not isinstance(environment, SimNowEnvironment):
             raise ValueError('environment无效')
-        
+
         config = SimNowConfig(
             environment=environment,
             investor_id=investor_id,
@@ -241,7 +305,12 @@ class SimNowEnvironmentInfo:
         Returns:
             dict: 环境信息
         """
-        import copy as _c; return _c.deepcopy(cls.ENVIRONMENT_INFO.get(environment, {}))
+        if isinstance(environment, str):
+            environment = SimNowEnvironment(environment.strip().lower())
+        if not isinstance(environment, SimNowEnvironment) \
+                or environment not in cls.ENVIRONMENT_INFO:
+            raise ValueError(f'未知SimNow环境拒绝返裸空dict: {environment!r}')
+        import copy as _c; return _c.deepcopy(cls.ENVIRONMENT_INFO[environment])
     
     @classmethod
     def get_all_environments_info(cls) -> dict:
@@ -266,9 +335,13 @@ def get_simnow_config(investor_id: str, password: str, environment: SimNowEnviro
     Returns:
         SimNowConfig: SimNow配置对象
     """
+    if not isinstance(investor_id, str) or not investor_id.strip():
+        raise ValueError('investor_id不能为空')
+    if not isinstance(password, str) or not password.strip():
+        raise ValueError('password不能为空')
     return SimNowConfig(
         environment=environment,
-        investor_id=investor_id,
+        investor_id=investor_id.strip(),
         password=password
     )
 

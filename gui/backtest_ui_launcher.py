@@ -411,6 +411,7 @@ class BacktestUILauncher(QMainWindow if PYQT5_AVAILABLE else object):
 
         # 日志显示区域
         self.log_display = QTextEdit()
+        self.log_display.document().setMaximumBlockCount(2000)
         self.log_display.setStyleSheet("""
             QTextEdit {
                 background-color: #1e2329;

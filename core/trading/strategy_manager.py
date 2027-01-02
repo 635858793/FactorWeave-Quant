@@ -104,6 +104,87 @@ class StrategyManager:
 
         return self._strategy_service
 
+    @staticmethod
+    def _norm_strategy_id(value):
+        """strategy_id 规范化(iter223):须 str 且 strip 非空,
+        ' s1 ' 与 's1' 同一身份;非 str 返回 None(坏行)。"""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip()
+
+    @staticmethod
+    def _norm_owner_id(value):
+        """owner_id 规范化:None→''(本地),str→strip;
+        非 str(int 123 等)返回 None 表示类型非法坏行,
+        不得与 '123' 静默不等绕过重复互核。"""
+        if value is None:
+            return ''
+        if not isinstance(value, str):
+            return None
+        return value.strip()
+
+    def _duplicate_strategy_conflict(self, strategy_service, strategy_id,
+                                     owner_id) -> bool:
+        """同 owner 同 id 多行身份冲突互核(缓存命中/miss 同等执行):
+        单行查询取到 enabled 不得掩盖新增 disabled 冲突行。
+        列表不可用/形态无效同样 fail-closed。无列表接口的旧服务
+        保持原契约(仅单行复核)。"""
+        _list_fn = getattr(strategy_service, 'get_all_strategy_configs', None)
+        if not callable(_list_fn):
+            return False
+        try:
+            _all = _list_fn()
+        except Exception as _le:
+            self.last_strategy_error = f'strategy_list_unavailable:{_le}'
+            return True
+        if _all is None:
+            # 列表接口存在却返回 None=不可用,fail-closed(空列表才无冲突)
+            self.last_strategy_error = 'strategy_list_unavailable:None'
+            return True
+        if isinstance(_all, (dict, str, bytes)) or not hasattr(_all, '__iter__'):
+            self.last_strategy_error = 'strategy_list_invalid'
+            return True
+        _qid = self._norm_strategy_id(strategy_id)
+        _qowner = self._norm_owner_id(owner_id)
+        if _qid is None or _qowner is None:
+            self.last_strategy_error = 'strategy_identity_invalid'
+            return True
+        _matches = []
+        _bad_matches = 0
+        for _c in _all:
+            _raw_id = getattr(_c, 'strategy_id', None)
+            _rid = self._norm_strategy_id(_raw_id)
+            _id_bad = _rid is None and _raw_id is not None \
+                and str(_raw_id).strip() == _qid
+            if _rid != _qid and not _id_bad:
+                continue
+            _meta_raw = getattr(_c, 'metadata', None)
+            if _meta_raw is not None \
+                    and not isinstance(_meta_raw, dict):
+                # metadata 坏行 owner 不可核:同 id 按冲突候选
+                _matches.append(_c); _bad_matches += 1
+                continue
+            _m = _meta_raw if isinstance(_meta_raw, dict) else {}
+            _raw_owner = _m.get('owner_id')
+            _rowner = self._norm_owner_id(_raw_owner)
+            if _rowner is None:
+                # owner 非 str:字符串化与查询 owner 相同即坏行
+                # 冲突候选(enabled '123' + disabled 123 不交付)
+                if str(_raw_owner).strip() == _qowner:
+                    _matches.append(_c); _bad_matches += 1
+                continue
+            if _rowner != _qowner:
+                continue
+            _matches.append(_c)
+            if _id_bad:
+                _bad_matches += 1
+        if len(_matches) > 1 or _bad_matches:
+            self.last_strategy_error = 'duplicate_strategy_id'
+            self.last_conflicts = [str(strategy_id)]
+            logger.error(f"策略身份冲突多行拒绝交付: {strategy_id}")
+            return True
+        return False
+
     def get_strategy(self, strategy_id: str, owner_id: Optional[str] = None) -> Optional[Strategy]:
         """
         获取策略信息
@@ -118,7 +199,17 @@ class StrategyManager:
             self.last_error = 'disposed'
             self.last_strategy_error = 'disposed'
             return None
-        _ck = (owner_id or '', strategy_id)  # 缓存键含租户, 防跨租户串扰
+        # 查询身份规范化(iter223):id/owner strip,非 str 拒绝,
+        # 空白别名不得绕重复互核/缓存键串扰
+        _qid = self._norm_strategy_id(strategy_id)
+        _qowner = self._norm_owner_id(owner_id)
+        if _qid is None or _qowner is None:
+            self.last_error = 'strategy_identity_invalid'
+            self.last_strategy_error = 'strategy_identity_invalid'
+            self.last_degraded = 'strategy_identity_invalid'
+            return None
+        strategy_id, owner_id = _qid, _qowner
+        _ck = (owner_id, strategy_id)  # 缓存键含租户, 防跨租户串扰
         with self._cache_lock:
             _hit = self._strategy_cache.get(_ck)
             if _hit is not None:
@@ -131,6 +222,12 @@ class StrategyManager:
                         del self._strategy_cache[_ck]
                         self.last_strategy_error = 'strategy_service_unavailable_cache_rejected'
                         return None
+                    # 缓存命中同等复核重复行冲突:新增 disabled 冲突行
+                    # 不得被60s缓存掩盖继续交付 enabled
+                    if self._duplicate_strategy_conflict(
+                            _svc, strategy_id, owner_id):
+                        del self._strategy_cache[_ck]
+                        return None
                     if _svc is not None:
                         try:
                             _cfg = _svc.get_strategy_config(
@@ -142,28 +239,41 @@ class StrategyManager:
                             del self._strategy_cache[_ck]
                             self.last_strategy_error = 'strategy_metadata_not_dict'
                             return None
-                        if _cfg and (getattr(_cfg,'strategy_id',None) != strategy_id
-                                     or ((_cfg.metadata or {}).get('owner_id') or '') != (owner_id or '')):
+                        if _cfg and (self._norm_strategy_id(
+                                         getattr(_cfg, 'strategy_id', None))
+                                     != strategy_id
+                                     or self._norm_owner_id(
+                                         (_cfg.metadata or {}).get('owner_id'))
+                                     != owner_id):
                             del self._strategy_cache[_ck]
                             self.last_strategy_error = 'strategy_identity_mismatch'
+                            return None
+                        if _cfg and (not isinstance(
+                                getattr(_cfg, 'plugin_type', None), str)
+                                or not _cfg.plugin_type.strip()):
+                            del self._strategy_cache[_ck]
+                            self.last_strategy_error = 'strategy_plugin_type_invalid'
+                            self.last_degraded = 'strategy_plugin_type_invalid'
                             return None
                         if not _cfg or not strict_bool(getattr(_cfg, 'enabled', False)):
                             del self._strategy_cache[_ck]
                             if not _cfg:
                                 return None
                             _strat = Strategy(
-                                strategy_id=_cfg.strategy_id,
-                                name=_cfg.strategy_id,
-                                plugin_type=_cfg.plugin_type,
+                                strategy_id=strategy_id,
+                                name=strategy_id,
+                                plugin_type=_cfg.plugin_type.strip(),
                                 default_account_id=(_cfg.metadata or {}).get('default_account_id'),
                                 metadata=__import__('copy').deepcopy(_cfg.metadata or {}),
                                 enabled=False,
-                                owner_id=(_cfg.metadata or {}).get('owner_id'))
+                                owner_id=self._norm_owner_id(
+                                    (_cfg.metadata or {}).get('owner_id'))
+                                if (_cfg.metadata or {}).get('owner_id') is not None else None)
                             import copy as _copy
                             return _copy.deepcopy(_strat)
                         _strat.enabled = True
                         _strat.default_account_id = (_cfg.metadata or {}).get('default_account_id')
-                        _strat.plugin_type = _cfg.plugin_type
+                        _strat.plugin_type = _cfg.plugin_type.strip()
                         _strat.metadata = __import__('copy').deepcopy(_cfg.metadata or {})
                     import copy as _copy
                     return _copy.deepcopy(_strat)  # 活引用隔离
@@ -185,52 +295,42 @@ class StrategyManager:
                 logger.debug(f"策略配置不存在: {strategy_id}")
                 return None
             # 身份冲突互核:同 owner 同 id 多行(enabled+disabled)时
-            # 单行查询取到 enabled 不得交付,fail-closed
-            _list_fn = getattr(strategy_service, 'get_all_strategy_configs', None)
-            if callable(_list_fn):
-                try:
-                    _all = _list_fn()
-                except Exception as _le:
-                    self.last_strategy_error = f'strategy_list_unavailable:{_le}'
-                    return None
-                if _all is not None:
-                    if isinstance(_all, dict) or not hasattr(_all, '__iter__'):
-                        self.last_strategy_error = 'strategy_list_invalid'
-                        return None
-                    _matches = []
-                    for _c in _all:
-                        _m = _c.metadata if isinstance(
-                            getattr(_c, 'metadata', None), dict) else {}
-                        if getattr(_c, 'strategy_id', None) == strategy_id \
-                                and (_m.get('owner_id') or '') == (owner_id or ''):
-                            _matches.append(_c)
-                    if len(_matches) > 1:
-                        self.last_strategy_error = 'duplicate_strategy_id'
-                        self.last_conflicts = [str(strategy_id)]
-                        with self._cache_lock:
-                            self._strategy_cache.pop(_ck, None)
-                        logger.error(f"策略身份冲突多行拒绝交付: {strategy_id}")
-                        return None
+            # 单行查询取到 enabled 不得交付,fail-closed(与缓存命中同口径)
+            if self._duplicate_strategy_conflict(
+                    strategy_service, strategy_id, owner_id):
+                with self._cache_lock:
+                    self._strategy_cache.pop(_ck, None)
+                return None
             if getattr(strategy_config, 'metadata', None) is not None \
                     and not isinstance(strategy_config.metadata, dict):
                 self.last_strategy_error = 'strategy_metadata_not_dict'
                 logger.error(f"策略metadata非dict拒绝: {strategy_id}")
                 return None
-            if getattr(strategy_config,'strategy_id',None) != strategy_id or \
-                    ((strategy_config.metadata or {}).get('owner_id') or '') != (owner_id or ''):
+            if self._norm_strategy_id(
+                    getattr(strategy_config, 'strategy_id', None)) != strategy_id or \
+                    self._norm_owner_id(
+                        (strategy_config.metadata or {}).get('owner_id')) != owner_id:
                 self.last_strategy_error = 'strategy_identity_mismatch'
                 logger.error(f"策略身份不符拒绝缓存: 请求{strategy_id}/{owner_id} 返回{getattr(strategy_config,'strategy_id',None)}")
                 return None
+            if not isinstance(getattr(strategy_config, 'plugin_type', None), str) \
+                    or not strategy_config.plugin_type.strip():
+                self.last_strategy_error = 'strategy_plugin_type_invalid'
+                self.last_degraded = 'strategy_plugin_type_invalid'
+                logger.error(f"策略plugin_type非法拒绝: {strategy_id}")
+                return None
 
-            # 创建 Strategy 对象
+            # 创建 Strategy 对象(身份交付规范化值)
+            _meta_cfg = strategy_config.metadata or {}
             strategy = Strategy(
-                strategy_id=strategy_config.strategy_id,
-                name=strategy_config.strategy_id,  # 使用 strategy_id 作为名称
-                plugin_type=strategy_config.plugin_type,
-                default_account_id=strategy_config.metadata.get('default_account_id'),
-                metadata=__import__('copy').deepcopy(strategy_config.metadata or {}),
+                strategy_id=strategy_id,
+                name=strategy_id,  # 使用 strategy_id 作为名称
+                plugin_type=strategy_config.plugin_type.strip(),
+                default_account_id=_meta_cfg.get('default_account_id'),
+                metadata=__import__('copy').deepcopy(_meta_cfg),
                 enabled=strict_bool(getattr(strategy_config, 'enabled', False)),
-                owner_id=strategy_config.metadata.get('owner_id')
+                owner_id=(self._norm_owner_id(_meta_cfg.get('owner_id'))
+                          if _meta_cfg.get('owner_id') is not None else None)
             )
 
             import copy as _copy
@@ -267,52 +367,100 @@ class StrategyManager:
             self.last_error = 'disposed'
             self.last_degraded = 'disposed'
             return {}
+        _qowner = self._norm_owner_id(owner_id)
+        if _qowner is None:
+            self.last_error = 'strategy_identity_invalid'
+            self.last_degraded = 'strategy_identity_invalid'
+            return {}
+        owner_id = _qowner
         strategy_service = self._get_strategy_service()
         if not strategy_service:
             self.last_error = 'StrategyService不可用'
+            self.last_degraded = 'strategy_service_unavailable'
             logger.debug("StrategyService 不可用，无法获取策略列表")
             return {}
 
         try:
             strategy_configs = strategy_service.get_all_strategy_configs()
+            if strategy_configs is None or isinstance(
+                    strategy_configs, (dict, str, bytes)) \
+                    or not hasattr(strategy_configs, '__iter__'):
+                self.last_error = 'strategy_list_invalid'
+                self.last_degraded = 'strategy_list_invalid'
+                self.last_skipped = 0
+                self.last_conflicts = []
+                return {}
             strategies = {}
 
+            # 两遍分组(iter223):id/owner strip+类型严检,
+            # 非 str 坏行计冲突/跳过披露;单条坏行(缺
+            # plugin_type 等)逐行隔离跳过计数,好行交付,
+            # degraded 披露,不拖死全表
             _skipped = 0
             _conflicts = []
+            _candidates = {}
+            _bad_ids = set()
             for config in strategy_configs:
-                _meta = config.metadata if isinstance(getattr(config,'metadata',None), dict) else {}
-                if getattr(config,'metadata',None) is not None and not isinstance(config.metadata, dict):
+                _raw_sid = getattr(config, 'strategy_id', None)
+                _sid = self._norm_strategy_id(_raw_sid)
+                _meta_raw = getattr(config, 'metadata', None)
+                if _meta_raw is not None \
+                        and not isinstance(_meta_raw, dict):
                     _skipped += 1
+                    if _sid:
+                        _bad_ids.add(_sid)
                     continue  # 单条坏配置隔离,不拖死全表
-                if (_meta.get('owner_id') or '') != (owner_id or ''):
+                _meta = _meta_raw if isinstance(_meta_raw, dict) else {}
+                _raw_owner = _meta.get('owner_id')
+                _rowner = self._norm_owner_id(_raw_owner)
+                if _rowner is None:
+                    if str(_raw_owner).strip() == owner_id:
+                        _skipped += 1
+                        if _sid:
+                            _bad_ids.add(_sid)
+                    continue  # 非 str owner 坏行不交付任何租户
+                if _rowner != owner_id:
                     continue  # 只列本租户/本地策略, 不跨租户枚举
-                _sid = getattr(config, 'strategy_id', None)
-                if not _sid or not str(_sid).strip():
+                if _sid is None:
                     _skipped += 1
+                    if _raw_sid is not None and str(_raw_sid).strip():
+                        _bad_ids.add(str(_raw_sid).strip())
                     continue
-                if _sid in strategies or str(_sid) in _conflicts:
-                    # 同 owner 重复 strategy_id 身份冲突 fail-closed:
-                    # 已交付首条一并撤下(enabled+disabled 双行不得
-                    # 交付 enabled),缓存同步清除
-                    _skipped += 1
-                    if str(_sid) not in _conflicts:
-                        _conflicts.append(str(_sid))
-                    strategies.pop(_sid, None)
+                _candidates.setdefault(_sid, []).append((config, _meta))
+            for _sid, _rows in _candidates.items():
+                if len(_rows) > 1 or _sid in _bad_ids:
+                    # 同 owner 重复/坏行同 id 身份冲突 fail-closed:
+                    # enabled+disabled 双行不得交付 enabled,
+                    # 缓存同步清除
+                    _skipped += len(_rows)
+                    _conflicts.append(_sid)
                     with self._cache_lock:
-                        self._strategy_cache.pop((owner_id or '', _sid), None)
+                        self._strategy_cache.pop((owner_id, _sid), None)
                     continue
-                strategy = Strategy(
-                    strategy_id=_sid,
-                    name=_sid,
-                    plugin_type=config.plugin_type,
-                    default_account_id=_meta.get('default_account_id'),
-                    metadata=__import__('copy').deepcopy(_meta),
-                    enabled=strict_bool(getattr(config, 'enabled', False)),
-                    owner_id=_meta.get('owner_id')
-                )
+                config, _meta = _rows[0]
+                try:
+                    if not isinstance(
+                            getattr(config, 'plugin_type', None), str) \
+                            or not config.plugin_type.strip():
+                        raise ValueError('plugin_type非法/缺失')
+                    strategy = Strategy(
+                        strategy_id=_sid,
+                        name=_sid,
+                        plugin_type=config.plugin_type.strip(),
+                        default_account_id=_meta.get('default_account_id'),
+                        metadata=__import__('copy').deepcopy(_meta),
+                        enabled=strict_bool(
+                            getattr(config, 'enabled', False)),
+                        owner_id=(self._norm_owner_id(
+                            _meta.get('owner_id'))
+                            if _meta.get('owner_id') is not None else None)
+                    )
+                except Exception:
+                    _skipped += 1  # 逐行隔离:坏行跳过,好行交付
+                    continue
                 strategies[_sid] = strategy
                 with self._cache_lock:
-                    self._strategy_cache[(owner_id or '', _sid)] = (__import__('copy').deepcopy(strategy), time.time())
+                    self._strategy_cache[(owner_id, _sid)] = (__import__('copy').deepcopy(strategy), time.time())
                     while len(self._strategy_cache) > 512:
                         self._strategy_cache.pop(next(iter(self._strategy_cache)), None)
 
@@ -324,12 +472,13 @@ class StrategyManager:
             self.last_error = (
                 f'重复strategy_id身份冲突不交付,跳过{_skipped}条: {_conflicts}'
                 if _conflicts else
-                (f'跳过{_skipped}条坏配置(metadata非dict)' if _skipped else None))
+                (f'跳过{_skipped}条坏配置' if _skipped else None))
             logger.debug(f"成功获取 {len(strategies)} 个策略")
             return strategies
 
         except Exception as e:
             self.last_error = str(e)
+            self.last_degraded = f'strategy_list_failed:{type(e).__name__}'
             logger.error(f"获取策略列表失败: {e}")
             return {}
 

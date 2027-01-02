@@ -574,13 +574,31 @@ class CompactAdvancedFilterDialog(BaseDialog):
             self.preview_progress.setVisible(True)
             filters = self._collect_filter_conditions()
             self.preview_requested.emit(filters)
+        except ValueError as e:
+            # iter223B: 反转区间拒绝发出预览并明示,不照常 emit
+            logger.warning(f"预览区间非法拒绝: {e}")
+            self.preview_label.setText(f"区间非法,未发出预览: {e}")
         except Exception as e:
             logger.error(f"更新预览失败: {e}")
         finally:
             self.preview_progress.setVisible(False)
 
     def _collect_filter_conditions(self):
-        """收集所有筛选条件"""
+        """收集所有筛选条件;反转区间抛 ValueError 拒绝(iter223B)。"""
+        # 区间校验前置:涨跌幅/成交量/日期任一 min>max 整批拒绝,
+        # 调用方(_apply_filters 弹窗/_update_preview 标示)不 emit
+        if self.change_min_spin.value() > self.change_max_spin.value():
+            raise ValueError(
+                f"涨跌幅区间反转: {self.change_min_spin.value()} > "
+                f"{self.change_max_spin.value()}")
+        if self.volume_min_spin.value() > self.volume_max_spin.value():
+            raise ValueError(
+                f"成交量区间反转: {self.volume_min_spin.value()} > "
+                f"{self.volume_max_spin.value()}")
+        if self.start_date.date() > self.end_date.date():
+            raise ValueError(
+                f"日期区间反转: {self.start_date.date().toString('yyyy-MM-dd')} > "
+                f"{self.end_date.date().toString('yyyy-MM-dd')}")
         conditions = {}
 
         # 基础筛选条件
@@ -731,11 +749,17 @@ class CompactAdvancedFilterDialog(BaseDialog):
             import json as _j
             raw = QSettings("FactorWeave", "FilterSchemes").value(filter_name)
             if raw:
+                self._config_fill_errors = []
                 d = _j.loads(raw)
-                self.change_min_spin.setValue(d.get('change_min', 0))
-                self.change_max_spin.setValue(d.get('change_max', 10))
-                self.volume_min_spin.setValue(d.get('volume_min', 0))
-                self.volume_max_spin.setValue(d.get('volume_max', 100000))
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('change_min', self.change_min_spin, d, 'change_min')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('change_max', self.change_max_spin, d, 'change_max')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('volume_min', self.volume_min_spin, d, 'volume_min')])
+                self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('volume_max', self.volume_max_spin, d, 'volume_max')])
+                if self._config_fill_errors:
+                    QMessageBox.warning(self, "方案字段非法",
+                        "以下字段非法/缺失,已保留当前值未应用: "
+                        + ", ".join(self._config_fill_errors))
+                    self._config_fill_errors = []
                 return
         except Exception as e:
             show_user_error(self, "错误", e, context='加载筛选方案失败:')
@@ -839,7 +863,21 @@ class CompactAdvancedFilterDialog(BaseDialog):
             show_user_error(self, "错误", e, context='应用筛选条件时出错:', level='warning')
 
     def update_preview_data(self, total_count, matched_count, sample_data):
-        """更新预览数据"""
+        """更新预览数据;matched>total 等异常计数标异常不显 250%。"""
+        def _cnt(_v):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)):
+                return None
+            if _v != _v or abs(_v) == float('inf') or _v < 0 or int(_v) != _v:
+                return None
+            return int(_v)
+        _total, _matched = _cnt(total_count), _cnt(matched_count)
+        if _total is None or _matched is None or _matched > _total:
+            self.total_count_label.setText(f"总数: {total_count}（异常）")
+            self.matched_count_label.setText(f"匹配: {matched_count}（异常）")
+            self.filtered_percent_label.setText("过滤率: 异常（匹配数大于总数）")
+            self.preview_label.setText("匹配结果: 异常（计数不一致）")
+            return
+        total_count, matched_count = _total, _matched
         self.total_count_label.setText(f"总数: {total_count}")
         self.matched_count_label.setText(f"匹配: {matched_count}")
 

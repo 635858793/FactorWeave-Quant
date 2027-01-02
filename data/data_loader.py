@@ -523,7 +523,8 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
                     warnings.append(f'{_dc}未知(PIT降级)')
                 else:
                     errors.append(f'{_dc}含NaT/缺失且未明示PIT未知')
-            if (_d > pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_d, date_only=_dc != 'datetime'):
                 errors.append(f'{_dc}含未来公告日期')
     # degraded列须真bool口径:字符串降级原因不得冒充结构化契约
     if 'degraded' in df.columns:
@@ -990,14 +991,80 @@ def load_stock_data(file_path: str) -> pd.DataFrame:
     return _load_stock_data_cached(file_path, _st.st_mtime_ns, _st.st_size, _digest).copy()
 
 _TIME_COL_NAMES = ('date', 'datetime', 'timestamp', 'trade_date', 'report_date', 'announce_date', 'time')
+_EPOCH_UNITS = {'s': 's', 'sec': 's', 'seconds': 's', 'ms': 'ms',
+                'millis': 'ms', 'us': 'us', 'ns': 'ns'}
+
+
+def _time_col_unit(name):
+    """时间列判定(精确名/后缀,子串不算:candidate 含 date 不是时间列)。
+
+    返回 epoch 单位('s'/'ms'/'us'/'ns')、'' 表示普通日期列、None 非时间列。
+    timestamp_ms 等数值 epoch 须按单位解析,不能当 ns 解析成 1970。
+    """
+    _n = str(name).strip().lower()
+    if _n in _TIME_COL_NAMES:
+        return ''
+    for _suf, _unit in _EPOCH_UNITS.items():
+        if _n.endswith('_' + _suf):
+            _base = _n[:-(len(_suf) + 1)]
+            if _base in _TIME_COL_NAMES or _base.endswith(
+                    ('_date', '_datetime', '_timestamp', '_time')):
+                return _unit
+    if _n.endswith(('_date', '_datetime', '_timestamp', '_time')):
+        return ''
+    return None
+
 
 def _all_time_series(df):
-    """全部业务时间列+DatetimeIndex;RangeIndex不解析成1970。"""
+    """全部业务时间列+DatetimeIndex;RangeIndex不解析成1970;重复列按位置取。"""
     out = {}
-    for _c in df.columns:
-        if str(_c).lower() in _TIME_COL_NAMES or 'date' in str(_c).lower() or 'timestamp' in str(_c).lower() \
-                or pd.api.types.is_datetime64_any_dtype(df[_c]):
-            out[str(_c)] = pd.Series(pd.to_datetime(df[_c], errors='coerce').values, index=df.index)
+    _seen = {}
+    for _i, _c in enumerate(df.columns):
+        _col = df.iloc[:, _i]
+        _unit = _time_col_unit(_c)
+        if _unit is None and not pd.api.types.is_datetime64_any_dtype(_col):
+            continue
+        _name = str(_c)
+        _seen[_name] = _seen.get(_name, 0) + 1
+        _key = _name if _seen[_name] == 1 else f'{_name}#{_seen[_name]}'
+        if _unit:
+            _num = pd.to_numeric(_col, errors='coerce')
+            _parsed = pd.to_datetime(_num, unit=_unit, errors='coerce')
+        elif pd.api.types.is_numeric_dtype(_col) and _unit == '':
+            # 纯数值日期:YYYYMMDD 或按量级唯一落入 1990-2100 的 epoch 单位;
+            # 无法唯一判定标 NaT 未评估,不当 ns 解析成 1970 冒充
+            _num = pd.to_numeric(_col, errors='coerce')
+            _vals = _num.dropna()
+            _parsed = None
+            if len(_vals) and bool(((_vals >= 19000101) & (_vals <= 21001231)
+                                    & (_vals % 1 == 0)).all()):
+                _cand = pd.to_datetime(_vals.astype('int64').astype(str),
+                                       format='%Y%m%d', errors='coerce')
+                if _cand.notna().all():
+                    _parsed = pd.Series(pd.NaT, index=df.index,
+                                        dtype='datetime64[ns]')
+                    _parsed.loc[_vals.index] = _cand.values
+            if _parsed is None and len(_vals):
+                for _u, _lo, _hi in (('s', 631152000, 4102444800),
+                                     ('ms', 631152000000, 4102444800000),
+                                     ('us', 631152000000000, 4102444800000000),
+                                     ('ns', 631152000000000000, 4102444800000000000)):
+                    if bool(((_vals >= _lo) & (_vals <= _hi)).all()):
+                        _parsed = pd.to_datetime(_num, unit=_u, errors='coerce')
+                        break
+            if _parsed is None:
+                _parsed = pd.Series(pd.NaT, index=df.index,
+                                    dtype='datetime64[ns]')
+            out[_key] = pd.Series(pd.DatetimeIndex(_parsed).values,
+                                  index=df.index) \
+                if not isinstance(_parsed, pd.Series) else \
+                pd.Series(_parsed.values, index=df.index)
+            continue
+        else:
+            _parsed = pd.to_datetime(_col, errors='coerce')
+        out[_key] = pd.Series(pd.DatetimeIndex(_parsed).values, index=df.index) \
+            if not isinstance(_parsed, pd.Series) else \
+            pd.Series(_parsed.values, index=df.index)
     if isinstance(df.index, pd.DatetimeIndex):
         out['__index__'] = pd.Series(df.index, index=df.index)
     return out
@@ -1016,9 +1083,8 @@ def _time_series_problems(df):
         if _t.isna().any():
             problems.append(f'{_name}_unparseable')
         if _t.notna().any():
-            _tz = getattr(_t.dtype, 'tz', None)
-            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
-            if (_t > _now + pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_t, date_only=str(_name).lower().split('#')[0] in ('date','trade_date','report_date','announce_date','announcement_date','disclosure_date','release_date')):
                 problems.append(f'{_name}_future')
         _dup = (pd.DataFrame({'_k':_id_keys,'_t':_t.values}).duplicated().any() if _id_keys is not None
                 else df.assign(_t=_t.values).duplicated(subset=[_sym, '_t']).any() if _sym else _t.duplicated().any())
@@ -1053,6 +1119,11 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
     errors = []; warnings = []
     if df is None or len(df) == 0:
         return DataValidationResult(is_valid=False, errors=['股票数据为空'], warnings=[])
+    _dup_cols = sorted({str(c) for c in df.columns[df.columns.duplicated()]})
+    if _dup_cols:
+        return DataValidationResult(
+            is_valid=False,
+            errors=[f'重复列未评估:{",".join(_dup_cols)}'], warnings=[])
 
     # 检查必需的列
     required_columns = ['open', 'high', 'low', 'close', 'volume']
@@ -1135,7 +1206,8 @@ def align_and_process_data(kdata, freq='D', method='ffill',
         raise ValueError('align索引含NaT拒绝')
     _tz=kdata.index.tz
     _now=pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
-    if len(kdata) and kdata.index.max() > _now+pd.Timedelta(days=1):
+    from core.future_gate import axis_has_future as _ahf221, future_mask as _fm221
+    if _ahf221(kdata.index):
         raise ValueError('align未来索引拒绝(未来数据不进日网格)')
     _idk=_identity_group_keys(kdata)
     if _idk is not None:
@@ -1151,15 +1223,33 @@ def align_and_process_data(kdata, freq='D', method='ffill',
     if availability_lag_days:
         data = data.copy()
         data.index = data.index + pd.Timedelta(days=availability_lag_days)
+    # lag 后再查未来:生效日被推到未来的观测尚未可用,不得进网格冒充
+    # 当前值;日网格口径日期>今天即未来行,剔除计数标degraded
+    _future_mask = _fm221(data.index, date_only=True)
+    _future_dropped = int(_future_mask.sum())
+    if _future_dropped:
+        data = data[~_future_mask]
+        if data.empty:
+            _empty = data.copy()
+            _empty.attrs = dict(getattr(kdata, 'attrs', {}) or {})
+            _empty.attrs.update(degraded=True,
+                                future_lag_rows_dropped=_future_dropped)
+            return _empty
     if (data.index.max()-data.index.min()).days > 36500:
         raise ValueError('对齐跨度超100年拒绝物化无界日网格')
-    daily = pd.date_range(start=data.index.min(), end=data.index.max(),
+    _grid_end = min(data.index.max(), _now.normalize())  # 网格截到今日,不推未来
+    daily = pd.date_range(start=data.index.min(), end=_grid_end,
                           freq='D')
     # ffill only: value known on day t comes from observations effective
     # on/before t. 超 max_ffill_days 的陈旧填充置 NaN 并计数 degraded,
     # 多年旧低频值不得冒充当前有效。
     if method != 'ffill':
-        return data.reindex(daily)
+        _none_out = data.reindex(daily)
+        _none_out.attrs = dict(getattr(data, 'attrs', {}) or {})
+        _none_out.attrs['future_lag_rows_dropped'] = _future_dropped
+        if _future_dropped:
+            _none_out.attrs['degraded'] = True
+        return _none_out
     _out = data.reindex(daily, method='ffill')
     _obs_date = pd.Series(data.index, index=data.index).reindex(daily, method='ffill')
     _age_days = (pd.Series(daily, index=daily) - _obs_date).dt.days
@@ -1172,6 +1262,9 @@ def align_and_process_data(kdata, freq='D', method='ffill',
         _stale_cells = int(_out.loc[_stale, _value_cols].notna().sum().sum())
         _out.loc[_stale, _value_cols] = np.nan
     _out.attrs = dict(getattr(data, 'attrs', {}) or {})
+    _out.attrs['future_lag_rows_dropped'] = _future_dropped
+    if _future_dropped:
+        _out.attrs['degraded'] = True
     _out.attrs['max_ffill_days'] = int(max_ffill_days)
     _out.attrs['stale_ffill_rows'] = int(_stale.sum())
     _out.attrs['stale_ffill_cells'] = _stale_cells
@@ -1206,7 +1299,8 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                     if _v is None or (isinstance(_v, str) and not _v.strip()):
                         return None
                     _ts = pd.to_datetime(_v, errors='coerce')
-                    if pd.isna(_ts) or _ts > pd.Timestamp.now() + pd.Timedelta(days=1):
+                    from core.future_gate import moment_is_future as _mif221
+                    if pd.isna(_ts) or _mif221(_ts, date_only=True):
                         raise ValueError('基本面公告日坏日期/未来拒绝')
                     return str(_ts.date())
             return None
@@ -1332,8 +1426,23 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         'field_distributions': {},
         'quality_score': 100,
         'warnings': [],
-        'errors': []
+        'errors': [],
+        'freshness': None,
+        'duplicate_columns': [],
     }
+    # 重复列:披露并封顶,内部按位置改名评估不崩(df[col] 返 DataFrame 会炸)
+    _dup = sorted({str(c) for c in df.columns[df.columns.duplicated()]})
+    if _dup:
+        report['duplicate_columns'] = _dup
+        report['errors'].append(f"duplicate_columns:{','.join(_dup)}")
+        report['quality_score'] = min(report['quality_score'], 59)
+        _seen = {}
+        _cols = []
+        for _c in df.columns:
+            _seen[_c] = _seen.get(_c, 0) + 1
+            _cols.append(_c if _seen[_c] == 1 else f'{_c}__dup{_seen[_c]}')
+        df = df.copy()
+        df.columns = _cols
     # 缺失字段统计
     required_cols = ['open', 'high', 'low', 'close', 'volume']
     for col in required_cols:
@@ -1439,6 +1548,41 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         for _prob in _tprobs:
             report['errors'].append(_prob)
             report['quality_score'] = min(report['quality_score'], 59)
+        # 新鲜度:最新时间距今分档扣分+披露,陈旧数据不冒充满分当前数据
+        _latest_by_col = {}
+        for _name, _t in _tmap.items():
+            _valid = _t.dropna()
+            if len(_valid):
+                _latest_by_col[_name] = _valid.max()
+        if _latest_by_col:
+            _latest = max(_latest_by_col.values())
+            _tz = getattr(_latest, 'tzinfo', None)
+            _now = pd.Timestamp.now(tz=_tz) if _tz is not None else pd.Timestamp.now()
+            _age_days = float((_now - _latest).total_seconds() / 86400.0)
+            _stale = _age_days > 7
+            report['freshness'] = {
+                'latest': str(_latest),
+                'age_days': round(_age_days, 3),
+                'stale': bool(_stale),
+                'threshold_days': 7,
+                'latest_by_column': {k: str(v) for k, v in _latest_by_col.items()},
+            }
+            if _age_days > 365:
+                report['errors'].append(f'data_stale_over_365d:{_age_days:.0f}d')
+                report['quality_score'] = min(report['quality_score'], 59)
+            elif _age_days > 180:
+                report['warnings'].append(f'data_stale:{_age_days:.0f}d')
+                report['quality_score'] -= 20
+            elif _age_days > 30:
+                report['warnings'].append(f'data_stale:{_age_days:.0f}d')
+                report['quality_score'] -= 10
+            elif _age_days > 7:
+                report['warnings'].append(f'data_stale:{_age_days:.0f}d')
+                report['quality_score'] -= 5
+        else:
+            report['freshness'] = {'latest': None, 'age_days': None,
+                                   'stale': None, 'threshold_days': 7,
+                                   'latest_by_column': {}}
     report['is_valid'] = not report['errors'] and report['quality_score'] >= 60
     if len(df) == 0:
         report['quality_score'] = 0

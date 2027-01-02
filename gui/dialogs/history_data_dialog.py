@@ -321,6 +321,7 @@ class HistoryDataDialog(BaseDialog):
 
         # 更新日志
         self.update_log = QTextEdit()
+        self.update_log.document().setMaximumBlockCount(2000)
         self.update_log.setMaximumHeight(200)
         self.update_log.setReadOnly(True)
         progress_layout.addWidget(self.update_log)
@@ -621,7 +622,14 @@ class HistoryDataDialog(BaseDialog):
         try:
             if self.update_thread and self.update_thread.isRunning():
                 self.update_thread.requestInterruption()
-                self.update_thread.wait(3000)  # 等待3秒
+                if not self.update_thread.wait(3000):  # 超时未停
+                    # 未真停不得报已停止/启用开始(双跑面):报停止中,保留停止按钮可重试
+                    self.start_update_button.setEnabled(False)
+                    self.stop_update_button.setEnabled(True)
+                    self.update_log.append(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] "
+                        "数据更新停止中(线程未退出,未启用开始)")
+                    return
 
             self.progress_bar.close()
 

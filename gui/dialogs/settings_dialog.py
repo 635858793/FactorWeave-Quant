@@ -940,7 +940,7 @@ class SettingsDialog(BaseDialog):
                     self.intra_op_threads_spin.setValue(
                         gpu_config.get('intra_op_threads', 4))
                     self.mixed_precision_checkbox.setChecked(
-                        gpu_config.get('mixed_precision', False))
+                        _sb(gpu_config.get('mixed_precision', False), False))
 
         except Exception as e:
             logger.error(f"Failed to load current settings: {e}")

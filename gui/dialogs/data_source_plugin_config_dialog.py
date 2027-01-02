@@ -972,6 +972,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
     def apply_config_to_ui(self):
         """将配置应用到UI控件"""
+        self._config_fill_errors = []
         try:
             config = self.current_config
             logger.info(f"应用配置到UI: {self.source_id}, 配置节数: {len(config)}")
@@ -983,10 +984,13 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
             logger.info(f"设置UI控件: 主机={host}, 端口={port}")
 
-            self.host_edit.setText(host)
-            self.port_spin.setValue(port)
+            if isinstance(host, str):
+                self.host_edit.setText(host)
+            else:
+                self._config_fill_errors.append('host')
+            self._config_fill_errors += __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('port', self.port_spin, conn, 'port')])
             self.use_ssl_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(conn.get("use_ssl", True)))
-            self.timeout_spin.setValue(conn.get("timeout", 30))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('timeout', self.timeout_spin, conn, 'timeout')])
 
             # 认证配置
             auth = config.get("auth", {})
@@ -1002,35 +1006,35 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
             # 路由配置
             routing = config.get("routing", {})
-            self.weight_slider.setValue(routing.get("weight", 50))
-            self.priority_spin.setValue(routing.get("priority", 5))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('weight', self.weight_slider, routing, 'weight')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('priority', self.priority_spin, routing, 'priority')])
 
             strategy = routing.get("strategy", "优先级")
             index = self.strategy_combo.findText(strategy)
             if index >= 0:
                 self.strategy_combo.setCurrentIndex(index)
 
-            self.max_retries_spin.setValue(routing.get("max_retries", 3))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_retries', self.max_retries_spin, routing, 'max_retries')])
 
             # 监控配置
             monitoring = config.get("monitoring", {})
-            self.health_interval_spin.setValue(monitoring.get("health_interval", 30))
-            self.health_timeout_spin.setValue(monitoring.get("health_timeout", 10))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('health_interval', self.health_interval_spin, monitoring, 'health_interval')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('health_timeout', self.health_timeout_spin, monitoring, 'health_timeout')])
             self.enable_auto_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(monitoring.get("enable_auto_check", True)))
 
             # 高级配置
             advanced = config.get("advanced", {})
             self.enable_cache_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(advanced.get("enable_cache", True)))
-            self.cache_ttl_spin.setValue(advanced.get("cache_ttl", 300))
-            self.max_cache_size_spin.setValue(advanced.get("max_cache_size", 100))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('cache_ttl', self.cache_ttl_spin, advanced, 'cache_ttl')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_cache_size', self.max_cache_size_spin, advanced, 'max_cache_size')])
             self.enable_rate_limit_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(advanced.get("enable_rate_limit", False)))
-            self.requests_per_second_spin.setValue(advanced.get("requests_per_second", 10))
-            self.burst_size_spin.setValue(advanced.get("burst_size", 20))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('requests_per_second', self.requests_per_second_spin, advanced, 'requests_per_second')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('burst_size', self.burst_size_spin, advanced, 'burst_size')])
 
             # 线程池配置
-            self.max_pool_size_spin.setValue(advanced.get("max_pool_size", 5))
-            self.pool_timeout_spin.setValue(advanced.get("pool_timeout", 30))
-            self.pool_cleanup_interval_spin.setValue(advanced.get("pool_cleanup_interval", 300))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_pool_size', self.max_pool_size_spin, advanced, 'max_pool_size')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('pool_timeout', self.pool_timeout_spin, advanced, 'pool_timeout')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('pool_cleanup_interval', self.pool_cleanup_interval_spin, advanced, 'pool_cleanup_interval')])
 
             custom_params = advanced.get("custom_params", {})
             if custom_params:
@@ -1235,6 +1239,11 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
     def save_config(self):
         """保存配置"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         try:
             # 验证配置
             config = self.collect_config_from_ui()
@@ -1298,6 +1307,11 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
     def save_and_reconnect(self):
         """保存配置并重连适配器（不关闭对话框）"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         try:
             config = self.collect_config_from_ui()
             if not config:

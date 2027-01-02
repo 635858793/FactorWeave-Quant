@@ -69,10 +69,21 @@ def convert_strategy_to_trading_signal(
             raise ValueError(f"metadata asset_type非法拒绝默认STOCK_A: {_at!r}")
         if _at_parsed != asset_type:
             raise ValueError(f"metadata asset_type与显式参数冲突拒绝覆盖: {_at_parsed!r}!={asset_type!r}")
+    # iter219:全仓无概率校准实现,confidence_calibrated 为真即篡改/
+    # 编造(构造期已拒,此处防构造后篡改与 metadata 夹带),拒绝转换。
+    from core.bool_parsing import strict_bool as _sb, \
+        is_valid_bool_value as _ivb_cal
+    for _cal_src in (getattr(strategy_signal, "confidence_calibrated",
+                             False),
+                     enriched_metadata.get("confidence_calibrated",
+                                           False)):
+        if not _ivb_cal(_cal_src) or _sb(_cal_src):
+            raise ValueError(
+                'confidence_calibrated为真/非法无校准来源拒绝转换: '
+                f'{_cal_src!r}')
     enriched_metadata["strategy_name"] = strategy_signal.strategy_name
     enriched_metadata["score"] = float(_conf)
-    from core.bool_parsing import strict_bool as _sb
-    enriched_metadata["confidence_calibrated"] = _sb(getattr(strategy_signal, "confidence_calibrated", False))
+    enriched_metadata["confidence_calibrated"] = False
 
     if strategy_signal.stop_loss is not None:
         enriched_metadata["stop_loss"] = strategy_signal.stop_loss
@@ -95,11 +106,20 @@ def convert_strategy_to_trading_signal(
         )
 
     symbol = str(symbol).strip()
-    if not symbol:
-        raise ValueError("StrategySignal 转 TradingSignal 失败: symbol 为空拒绝转换,不以 asset_type 冒充标的")
+    from core.symbol_identity import is_valid_identity_value as _iiv
+    if not symbol or not _iiv(symbol):
+        raise ValueError("StrategySignal 转 TradingSignal 失败: symbol 为空/占位拒绝转换,不以 asset_type 冒充标的")
     from core.symbol_identity import identity_conflict as _ic
-    _md_codes = [enriched_metadata.get(k) for k in ('stock_code','symbol','code','ts_code')
-                 if enriched_metadata.get(k)]
+    _md_codes = []
+    for _k in ('stock_code', 'symbol', 'code', 'ts_code'):
+        if _k not in enriched_metadata:
+            continue
+        _v = enriched_metadata.get(_k)
+        if _v is None or (isinstance(_v, str) and not _v.strip()):
+            continue  # 空白不占首选、不挡合法 symbol
+        if not _iiv(_v):
+            raise ValueError(f"metadata {_k} 身份非法拒绝转换: {_v!r}")
+        _md_codes.append(_v.strip())
     if _md_codes and _ic([symbol] + _md_codes):
         raise ValueError(f"metadata标的身份冲突拒绝转换: {_md_codes!r} vs {symbol!r}")
     _uids = [v for v in (getattr(strategy_signal,'user_id',None), enriched_metadata.get('user_id'))
@@ -185,6 +205,9 @@ class SignalToOrderConverter:
                 or not _m.isfinite(_ps) or _ps < 1 or int(_ps) != _ps):
             logger.warning(f"SignalToOrderConverter: position_size非整数股数拒绝转换: {_ps!r}")
             return None
+        if _ps > 10**9:  # iter219:与第一转换器一致的数量上限
+            logger.warning(f"SignalToOrderConverter: position_size超上限1e9拒绝转换: {_ps!r}")
+            return None
         quantity = int(_ps)
         _price = signal.price
         if (isinstance(_price, bool) or not isinstance(_price, (int, float))
@@ -196,10 +219,12 @@ class SignalToOrderConverter:
             logger.warning("SignalToOrderConverter: metadata非dict拒绝转换"); return None
         _md = signal.metadata or {}
         _codes=[]
+        from core.symbol_identity import is_valid_identity_value as _iiv2
         for _v in (_md.get('stock_code'),_md.get('symbol'),_md.get('code'),_md.get('ts_code'),getattr(signal,'stock_code',None),getattr(signal,'symbol',None),getattr(signal,'code',None),getattr(signal,'ts_code',None)):
-            if _v is None or _v=='' : continue
-            if isinstance(_v,bool) or not isinstance(_v,str):
-                logger.warning(f"SignalToOrderConverter: 标的身份非字符串拒绝: {_v!r}"); return None
+            if _v is None or (isinstance(_v, str) and not _v.strip()):
+                continue  # 空白不占首选、不挡合法 symbol
+            if not _iiv2(_v):
+                logger.warning(f"SignalToOrderConverter: 标的身份非法/占位拒绝: {_v!r}"); return None
             _codes.append(_v.strip())
         from core.symbol_identity import identity_conflict as _ic2
         if _codes and _ic2(_codes):
@@ -253,7 +278,17 @@ class SignalToOrderConverter:
         strategy_id = strategy_name or signal.strategy_name
         if not str(strategy_id or '').strip():
             logger.warning("SignalToOrderConverter: 无strategy身份拒绝,不编造default"); return None
-        from core.bool_parsing import strict_bool as _sb2
+        from core.bool_parsing import strict_bool as _sb2, \
+            is_valid_bool_value as _ivb2_cal
+        # iter219:全仓无校准实现,calibrated 为真(属性篡改/metadata
+        # 夹带)拒绝产单,与第一转换器一致。
+        for _cal_src in (getattr(signal, 'confidence_calibrated', False),
+                         _md.get('confidence_calibrated', False)):
+            if not _ivb2_cal(_cal_src) or _sb2(_cal_src):
+                logger.warning(
+                    "SignalToOrderConverter: confidence_calibrated"
+                    f"为真/非法无校准来源拒绝: {_cal_src!r}")
+                return None
         # 迭代101: 信号新鲜度闸。此前convert不校验timestamp, 行情断更后
         # 几天前的旧信号被当新信号市价发出。未来戳拒绝; 年龄上限默认4天
         # (覆盖周末), metadata.max_signal_age_days可调, 非法值拒绝。
@@ -308,5 +343,5 @@ class SignalToOrderConverter:
             user_id=str(_uid),
             metadata={**__import__('core.trading.order_models',fromlist=['strip_internal_order_metadata']).strip_internal_order_metadata(
                         {k: v for k, v in (dict(signal.metadata) if signal.metadata else {}).items() if k != 'client_order_id'}),
-                  'score': float(signal.confidence), 'confidence_calibrated': _sb2(getattr(signal, 'confidence_calibrated', False)), 'take_profit': getattr(signal,'take_profit',None)},
+                  'score': float(signal.confidence), 'confidence_calibrated': False, 'take_profit': getattr(signal,'take_profit',None)},
         )

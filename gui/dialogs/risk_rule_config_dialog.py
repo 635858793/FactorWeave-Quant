@@ -286,6 +286,7 @@ class RiskRuleConfigDialog(BaseDialog):
         """加载规则数据到界面"""
         if not self.rule_data:
             return
+        self._config_fill_errors = []
 
         try:
             # 基本信息
@@ -315,17 +316,17 @@ class RiskRuleConfigDialog(BaseDialog):
             if index >= 0:
                 self.operator_combo.setCurrentIndex(index)
 
-            self.threshold_spin.setValue(self.rule_data.get('threshold_value', 80.0))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('threshold_value', self.threshold_spin, self.rule_data, 'threshold_value')])
 
             unit = self.rule_data.get('threshold_unit', '%')
             index = self.unit_combo.findText(unit)
             if index >= 0:
                 self.unit_combo.setCurrentIndex(index)
 
-            self.duration_spin.setValue(self.rule_data.get('duration', 60))
-            self.check_interval_spin.setValue(self.rule_data.get('check_interval', 60))
-            self.silence_period_spin.setValue(self.rule_data.get('silence_period', 300))
-            self.max_alerts_spin.setValue(self.rule_data.get('max_alerts', 10))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('duration', self.duration_spin, self.rule_data, 'duration')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('check_interval', self.check_interval_spin, self.rule_data, 'check_interval')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('silence_period', self.silence_period_spin, self.rule_data, 'silence_period')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_alerts', self.max_alerts_spin, self.rule_data, 'max_alerts')])
 
             # 通知设置
             self.email_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('email_notification', False),False))
@@ -350,6 +351,11 @@ class RiskRuleConfigDialog(BaseDialog):
 
     def save_rule(self):
         """保存规则"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         try:
             # 验证必填字段
             if not self.rule_name_edit.text().strip():

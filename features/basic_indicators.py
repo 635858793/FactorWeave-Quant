@@ -11,18 +11,14 @@ from typing import Dict, Any, Optional
 from loguru import logger
 from core.indicators.indicators_algorithm import calc_kdj
 
-def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    添加基本技术指标
+_IDENTITY_COLS = ('symbol', 'code', 'stock_code', 'ts_code')
+_NEVER_FILL_COLS = _IDENTITY_COLS + (
+    'name', 'stock_name', 'date', 'datetime', 'trade_date', 'time',
+    'timestamp', 'open', 'high', 'low', 'close', 'volume')
 
-    参数:
-        df: 输入DataFrame
 
-    返回:
-        DataFrame: 添加了技术指标的DataFrame
-    """
-    result = df.copy()
-
+def _add_basic_indicators_single(result: pd.DataFrame) -> pd.DataFrame:
+    """单标的指标计算;面板由 add_basic_indicators 分组后逐组调用。"""
     # 计算移动平均线
     close_data = result['close']
     if not isinstance(close_data, pd.Series):
@@ -31,9 +27,6 @@ def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
         result[f'MA{window}'] = talib.MA(close_data, timeperiod=window, matype=0)
 
     # 计算MACD
-    close_data = result['close']
-    if not isinstance(close_data, pd.Series):
-        close_data = pd.Series(close_data)
     result['macd'], result['signal_line'], result['macd_hist'] = talib.MACD(
         close_data, fastperiod=12, slowperiod=26, signalperiod=9)
 
@@ -63,16 +56,53 @@ def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
         result['volume_ma10'] = result['volume'].rolling(window=10).mean()
         result['volume_ratio'] = result['volume'] / result['volume_ma5']
 
-    # Q23: warmup NaNs stay NaN (see advanced_indicators); fillna(0)
-    # fabricated MA/RSI=0 readings. ffill indicator cols only —
-    # OHLCV原列保留NaN,停牌close不得变陈旧价冒充真实价格。
-    _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
-                   if c in result.columns]
-    _ind_cols = [c for c in result.columns if c not in _price_cols]
+    # Q23: warmup NaNs stay NaN;ffill 指标列 only — OHLCV/身份/日期列
+    # 永不填充,停牌close不得变陈旧价、身份不得被上一票填充串号。
+    _ind_cols = [c for c in result.columns if c not in _NEVER_FILL_COLS]
     if _ind_cols:
         result[_ind_cols] = result[_ind_cols].ffill()
-
     return result
+
+
+def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    添加基本技术指标。多标的面板按身份键分组计算,指标/ffill 不跨
+    标的边界;身份列缺失/为空的行拒绝(无法归组不得串上一票)。
+    """
+    result = df.copy()
+    _id_cols = [c for c in _IDENTITY_COLS if c in result.columns]
+    if not _id_cols:
+        return _add_basic_indicators_single(result)
+    _keys = []
+    for _i in range(len(result)):
+        _parts = []
+        for _c in _id_cols:
+            _v = result[_c].iloc[_i]
+            if _v is None or (not isinstance(_v, str) and pd.isna(_v)) \
+                    or (isinstance(_v, str) and not _v.strip()):
+                raise ValueError(
+                    f'add_basic_indicators 身份列 {_c} 第{_i}行缺失/为空,'
+                    '拒绝跨票填充归组')
+            _parts.append(str(_v).strip())
+        if len(set(_parts)) > 1:
+            # 多身份列同行不一致=身份冲突,不得任选一列归组
+            _norm = {_p.split('.')[0] for _p in _parts}
+            if len(_norm) > 1:
+                raise ValueError(
+                    f'add_basic_indicators 身份列冲突 {_parts},拒绝归组')
+        _keys.append(_parts[0])
+    if len(set(_keys)) <= 1:
+        return _add_basic_indicators_single(result)
+    if '_xiami_pos' in result.columns:
+        raise ValueError('add_basic_indicators 输入含保留列 _xiami_pos,拒绝覆盖')
+    result['_xiami_pos'] = range(len(result))
+    _parts_out = []
+    for _key in dict.fromkeys(_keys):
+        _mask = [k == _key for k in _keys]
+        _sub = result[_mask].copy()
+        _parts_out.append(_add_basic_indicators_single(_sub))
+    _out = pd.concat(_parts_out).sort_values('_xiami_pos', kind='stable')
+    return _out.drop(columns=['_xiami_pos'])
 
 def calculate_base_indicators(df):
     """

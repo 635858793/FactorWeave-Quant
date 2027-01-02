@@ -278,24 +278,44 @@ class TradingController(QObject):
                 return False
             total_assets = portfolio.total_assets
             market_value = portfolio.market_value
-            try:
-                total_assets_f = float(total_assets)
-                market_value_f = float(market_value)
-            except (TypeError, ValueError):
-                self.log_updated.emit("风险检查失败: 资产数值无效,拒绝信号")
+            # 严格数值:bool/字符串 float 强转不得冒充资产(True=1 元总资产、
+            # '100000' 字符串资产均属上游类型故障,fail-closed)
+            if any(isinstance(_v, bool) or type(_v).__name__ == 'bool_'
+                   or not isinstance(_v, (int, float))
+                   for _v in (total_assets, market_value)):
+                self.log_updated.emit("风险检查失败: 资产数值类型无效,拒绝信号")
                 return False
+            total_assets_f = float(total_assets)
+            market_value_f = float(market_value)
             import math
             if not math.isfinite(total_assets_f) or total_assets_f <= 0 \
                     or not math.isfinite(market_value_f) or market_value_f < 0:
                 self.log_updated.emit("风险检查失败: 总资产非正或市值无效,拒绝信号")
                 return False
-            # 开仓信号自身金额计入敞口:79%时任意大买单不得放行
-            _qty = self._signal_field(signal, 'quantity', 'volume', 'amount', 'shares')
-            _px = self._signal_field(signal, 'price', 'limit_price')
-            if not (isinstance(_qty, (int, float)) and not isinstance(_qty, bool)
-                    and isinstance(_px, (int, float)) and not isinstance(_px, bool)
-                    and math.isfinite(_qty) and math.isfinite(_px) and _qty > 0 and _px > 0):
-                self.log_updated.emit("风险检查失败: 开仓数量/价格未知,拒绝信号")
+            # 开仓信号自身金额计入敞口:79%时任意大买单不得放行。
+            # 别名全互核:quantity/volume/amount/shares 与 price/limit_price
+            # 同时出现须一致,只取首值会被小别名掩盖大单绕 80% 门
+            def _alias_value(names):
+                _vals = []
+                for _n in names:
+                    _v = signal.get(_n) if isinstance(signal, dict) \
+                        else getattr(signal, _n, None)
+                    if _v is not None:
+                        _vals.append(_v)
+                if not _vals:
+                    return None
+                if any(isinstance(_v, bool) or type(_v).__name__ == 'bool_'
+                       or not isinstance(_v, (int, float))
+                       or not math.isfinite(_v) or _v <= 0 for _v in _vals):
+                    return None
+                _f = [float(_v) for _v in _vals]
+                if max(_f) > min(_f) * (1 + 1e-9) + 1e-12:
+                    return None  # 别名冲突拒绝,不取首值/最小值
+                return _f[0]
+            _qty = _alias_value(('quantity', 'volume', 'amount', 'shares'))
+            _px = _alias_value(('price', 'limit_price'))
+            if _qty is None or _px is None:
+                self.log_updated.emit("风险检查失败: 开仓数量/价格未知或别名冲突,拒绝信号")
                 return False
             _sig_value = float(_qty) * float(_px)
             exposure = (market_value_f + _sig_value) / total_assets_f
@@ -332,17 +352,50 @@ class TradingController(QObject):
                 # 使用交易服务执行订单
                 if hasattr(self._trading_service, 'execute_signal'):
                     result = self._trading_service.execute_signal(order)
-                    _raw_ok = result.get('success') if isinstance(result, dict) else getattr(result,'success',None)
-                    _status = str(result.get('status','') if isinstance(result, dict) else getattr(result,'status','')).strip().lower()
-                    _err = result.get('error') if isinstance(result, dict) else getattr(result,'error',None)
-                    from core.bool_parsing import strict_bool as _sb2
-                    _ok = _sb2(_raw_ok) if _raw_ok is not None else _status in ('success','filled','submitted','simulated')
-                    # status/error 矛盾一票否决:已成交不得当失败重试,已拒绝不得当成功
-                    if _status in ('rejected','failed','error','cancelled','canceled') or _err:
-                        _ok = False
-                    elif _status in ('filled','submitted','simulated','success') and _raw_ok is not None and not _sb2(_raw_ok):
-                        _ok = False
-                        self.last_execute_conflict = f'status={_status} success={_raw_ok!r}'
+                    # 统一 receipt_ok 全标记互核:degraded/partial/error_code/
+                    # assessed=False/persist_pending/status pending|unknown|
+                    # partial 与 success=True 并存一律不记成功。
+                    # submitted/simulated/filled 为本链路正向状态,归一后
+                    # 仍与 success/负向标记互核(success=False+filled 冲突拒绝)
+                    from core.bool_parsing import receipt_ok as _rok_tc, \
+                        mapping_markers_bad as _mmb_tc
+                    if isinstance(result, dict):
+                        _receipt = dict(result)
+                    elif result is True or result is False or result is None \
+                            or isinstance(result, (str, int, float)):
+                        _receipt = result
+                    else:
+                        _receipt = {}
+                        for _k in ('success', 'ok', 'status', 'degraded',
+                                   'partial', 'error', 'errors', 'error_code',
+                                   'error_message', 'failed', 'stale',
+                                   'assessed', 'persist_pending',
+                                   'persist_failed', 'identity_conflict',
+                                   'reconciliation_required', 'cancel_confirmed',
+                                   'complete', 'is_degraded'):
+                            if hasattr(result, _k):
+                                _receipt[_k] = getattr(result, _k)
+                        if not _receipt:
+                            _receipt = result
+                    if isinstance(_receipt, dict):
+                        _st = _receipt.get('status')
+                        _stv = getattr(_st, 'value', _st)
+                        if isinstance(_stv, str) and _stv.strip().lower() in (
+                                'submitted', 'simulated', 'filled'):
+                            _receipt['status'] = 'success'
+                        _details = _receipt.get('details')
+                        _detail_bad = isinstance(_details, dict) \
+                            and _mmb_tc(_details)
+                        if 'details' in _receipt and _details is not None \
+                                and not isinstance(_details, dict):
+                            _detail_bad = True
+                    else:
+                        _detail_bad = False
+                    _ok = _rok_tc(_receipt) and not _detail_bad
+                    if not _ok and isinstance(result, (dict,)) or (
+                            not _ok and hasattr(result, 'status')):
+                        self.last_execute_conflict = (
+                            f'receipt_not_ok:{result!r}'[:200])
                     if _ok:
                         self.signal_updated.emit({'type': 'order', 'data': result})
                         self.log_updated.emit(f"订单执行成功: {order}")
@@ -468,10 +521,14 @@ class TradingController(QObject):
                 stock_code = params.get('stock', '')
                 stock_name = params.get('stock_name', '')
                 strategy_name = params.get('strategy_name', '未知策略')
-                _sb13 = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool
-                _is_prof = not (results.get('error') or results.get('errors')
-                                or _sb13(results.get('degraded'))
-                                or _sb13(results.get('persist_failed')))
+                _is_prof = self._backtest_is_professional(results)
+                if not _is_prof:
+                    # 负向标记/未评估结果不得冒充专业回测完成:
+                    # 标 degraded 供下游识别(事件仍发,UI 契约不变)
+                    results['degraded'] = True
+                    results.setdefault(
+                        'degraded_reason',
+                        'backtest_result_markers_bad_or_unassessed')
                 _trades13 = results.get('trades', [])
                 if not isinstance(_trades13, list):
                     _trades13 = []; results['degraded'] = True; _is_prof = False
@@ -511,6 +568,48 @@ class TradingController(QObject):
             self.log_updated.emit(error_msg)
             return None
 
+    @staticmethod
+    def _backtest_is_professional(results) -> bool:
+        """专业回测判定(迭代212):顶层与 performance/risk_metrics/
+        backtest_result 嵌套的 success=False/assessed=False/partial/
+        degraded/status=failed/error 等负向标记任一命中即非专业,
+        不得只看 error/degraded 两键冒充。risk_metrics 已算出时
+        assessed 须 strict 真。"""
+        if not isinstance(results, dict) or not results:
+            return False
+        from core.bool_parsing import (
+            markers_bad, strict_bool, is_valid_bool_value)
+        _ok_statuses = ('ok', 'success', 'succeeded', 'done', 'completed',
+                        'complete', 'ready', 'active', 'healthy',
+                        'finished', 'passed', 'pass')
+
+        def _bad(_d):
+            if markers_bad(_d.get, lambda _k: _k in _d):
+                return True
+            for _k in ('success', 'ok'):
+                if _k in _d and (not is_valid_bool_value(_d.get(_k))
+                                 or not strict_bool(_d.get(_k))):
+                    return True
+            if 'status' in _d:
+                _v = getattr(_d.get('status'), 'value', _d.get('status'))
+                if not isinstance(_v, str) or _v.strip().lower() \
+                        not in _ok_statuses:
+                    return True
+            return False
+
+        if _bad(results):
+            return False
+        for _sub_key in ('performance', 'risk_metrics', 'backtest_result'):
+            _sub = results.get(_sub_key)
+            if isinstance(_sub, dict) and _bad(_sub):
+                return False
+        _rm = results.get('risk_metrics')
+        if isinstance(_rm, dict) and 'assessed' in _rm:
+            if not is_valid_bool_value(_rm.get('assessed')) \
+                    or not strict_bool(_rm.get('assessed')):
+                return False
+        return True
+
     def calculate_risk_metrics(self, results):
         """计算风险指标"""
         try:
@@ -520,17 +619,34 @@ class TradingController(QObject):
                         'var_95': None, 'assessed': False}
 
             performance = results.get('performance', {})
+            if not isinstance(performance, dict):
+                return {'max_drawdown': None, 'sharpe_ratio': None,
+                        'var_95': None, 'assessed': False}
 
-            # 统一引擎键名var_95(旧读'var'恒None假未评估)
+            # 统一引擎键名var_95(旧读'var'恒None假未评估)。
+            # 值域门(迭代212):max_drawdown 为正分数∈[0,1]、
+            # |sharpe|<=100、|var_95|<=1(VaR 符号口径不变,负值
+            # 小幅合法);越界=指标不可信判未评估,不冒充已评估。
+            # performance 自带负向标记同样未评估。
+            import math as _m_rm
+            from core.bool_parsing import markers_bad as _mb_rm
+            _ranges = {'max_drawdown': (0.0, 1.0),
+                       'sharpe_ratio': (-100.0, 100.0),
+                       'var_95': (-1.0, 1.0)}
+            _assessed = not _mb_rm(performance.get,
+                                   lambda _k: _k in performance)
+            for _k, (_lo, _hi) in _ranges.items():
+                _v = performance.get(_k)
+                if isinstance(_v, bool) \
+                        or not isinstance(_v, (int, float)) \
+                        or not _m_rm.isfinite(float(_v)) \
+                        or not (_lo <= float(_v) <= _hi):
+                    _assessed = False
             return {
                 'max_drawdown': performance.get('max_drawdown'),
                 'sharpe_ratio': performance.get('sharpe_ratio'),
                 'var_95': performance.get('var_95'),
-                'assessed': all(isinstance(performance.get(k),(int,float))
-                                and not isinstance(performance.get(k),bool)
-                                and performance.get(k) == performance.get(k)
-                                and abs(performance.get(k)) != float('inf')
-                                for k in ('max_drawdown', 'sharpe_ratio', 'var_95')),
+                'assessed': _assessed,
             }
 
         except Exception as e:

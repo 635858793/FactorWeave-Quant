@@ -23,6 +23,117 @@ from core.utils.user_error import show_user_error
 
 logger = logger
 
+_IDENTITY_KEYS213 = ('code', 'symbol', 'stock_code', 'ts_code', 'ticker')
+_MAX_SEARCH_ROWS213 = 20000
+
+
+def _clean_search_rows(rows):
+    """搜索行全身份互核清洗:别名冲突/空码/坏行剔除计数,NaN 文本/
+    数值字段归一 unknown/None 并计数,重复冲突剔除、相同去重。
+    返回 (clean_rows, dropped_reasons list)。"""
+    import math as _m213
+    if rows is None:
+        return [], ['missing_rows']
+    if isinstance(rows, (str, bytes, dict)):
+        rows = [rows]
+    try:
+        import itertools as _it213
+        _items = list(_it213.islice(iter(rows), _MAX_SEARCH_ROWS213 + 1))
+    except TypeError:
+        return [], ['bad_container']
+    dropped = []
+    if len(_items) > _MAX_SEARCH_ROWS213:
+        dropped.append('truncated')
+        _items = _items[:_MAX_SEARCH_ROWS213]
+    clean, seen = [], {}
+    for _item in _items:
+        if isinstance(_item, str):
+            _item = {'code': _item}
+        if not isinstance(_item, dict):
+            # 对象行取身份/展示属性
+            if any(hasattr(_item, k) for k in _IDENTITY_KEYS213):
+                _item = {k: getattr(_item, k, None) for k in
+                         _IDENTITY_KEYS213 + ('name', 'market', 'industry',
+                                              'price', 'market_cap', 'volume',
+                                              'turnover_rate')}
+            else:
+                dropped.append('bad_row'); continue
+        _id_vals = []
+        for _k in _IDENTITY_KEYS213:
+            _v = _item.get(_k)
+            if _v is None:
+                continue
+            if isinstance(_v, float) and _m213.isnan(_v):
+                dropped.append('nan_identity'); _id_vals = None; break
+            if isinstance(_v, str) and _v.strip().lower() in (
+                    '', 'nan', 'none', 'null', '<na>'):
+                continue
+            _id_vals.append(_v)
+        if _id_vals is None:
+            continue
+        if not _id_vals or any(not isinstance(v, str) or not v.strip()
+                               for v in _id_vals):
+            dropped.append('missing_or_bad_code'); continue
+        try:
+            from core.symbol_identity import identity_conflict as _ic213
+            if _ic213(_id_vals):
+                dropped.append('identity_conflict'); continue
+        except Exception:
+            dropped.append('identity_conflict'); continue
+        _code = next(str(_item[k]).strip() for k in _IDENTITY_KEYS213
+                     if isinstance(_item.get(k), str) and _item[k].strip())
+        def _text(_k, _default):
+            _v = _item.get(_k)
+            if _v is None or (isinstance(_v, float) and _m213.isnan(_v)) \
+                    or not isinstance(_v, str) or not _v.strip() \
+                    or _v.strip().lower() in ('nan', 'none', 'null', '<na>'):
+                if _v is not None and _v != '':
+                    dropped.append(f'invalid_{_k}')
+                return _default
+            return _v.strip()
+        _row = {'code': _code,
+                'name': _text('name', _code),
+                'market': _text('market', '未知'),
+                'industry': _text('industry', '未知')}
+        for _k in ('price', 'market_cap', 'volume', 'turnover_rate'):
+            _v = _item.get(_k)
+            if _v is None:
+                _row[_k] = None
+            elif isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m213.isfinite(_v) or _v < 0:
+                dropped.append(f'invalid_{_k}')
+                _row[_k] = None
+            else:
+                _row[_k] = float(_v)
+        try:
+            from core.symbol_identity import parse_symbol as _ps213
+            _mkt, _bare = _ps213(_code)
+            if _mkt is None and len(_bare) == 6 and _bare.isdigit():
+                try:
+                    from core.quant_rules import infer_market as _infer213
+                    _mkt = _infer213(_bare)
+                except Exception:
+                    _mkt = None
+            _key = f'{_bare}.{_mkt}' if _mkt else (_bare or _code.upper())
+        except Exception:
+            _key = _code.upper()
+        _prev = seen.get(_key)
+        if _prev is not None:
+            dropped.append('duplicate' if _prev == _row
+                           else 'duplicate_conflict')
+            continue
+        seen[_key] = _row
+        clean.append(_row)
+    return clean, dropped
+
+
+def _dropped_disclosure213(dropped):
+    if not dropped:
+        return None
+    from collections import Counter as _C213
+    _counts = ','.join(f'{k}={v}' for k, v in sorted(_C213(dropped).items()))
+    return f'剔除/归一{len(dropped)}项({ _counts })，结果为部分数据'
+
 
 class SearchWorker(QThread):
     """搜索工作线程"""
@@ -38,6 +149,8 @@ class SearchWorker(QThread):
 
     def run(self):
         """执行搜索"""
+        self.partial_disclosure = None  # 复用 worker 不串旧披露
+        self._unevaluated_count = 0
         try:
             import time
 
@@ -60,7 +173,13 @@ class SearchWorker(QThread):
                         _partial_flags.append(str(_attrs['status']).lower())
                     if _partial_flags:
                         self.partial_disclosure = f"股票池{'/'.join(sorted(set(_partial_flags)))}，结果为部分数据非完整搜索"
-                    stocks = stock_df.to_dict('records') if stock_df is not None and not stock_df.empty else []
+                    if stock_df is None:
+                        stocks = []
+                    elif hasattr(stock_df, 'to_dict') and hasattr(stock_df, 'empty'):
+                        stocks = (stock_df.head(_MAX_SEARCH_ROWS213 + 1).to_dict('records')
+                                  if not stock_df.empty else [])
+                    else:
+                        stocks = stock_df
                 else:
                     self.search_error.emit("数据管理器未注册,无法搜索")
                     return
@@ -68,30 +187,23 @@ class SearchWorker(QThread):
                 logger.warning(f"数据管理器不可用: {e}")
                 self.search_error.emit(f"数据管理器不可用: {e}")
                 return
+            # 全身份互核清洗:别名冲突/空码/NaN 剔除并 partial 披露
+            stocks, _dropped213 = _clean_search_rows(stocks)
+            self.dropped_reasons = _dropped213
+            _drop_msg = _dropped_disclosure213(_dropped213)
+            if _drop_msg:
+                self.partial_disclosure = (
+                    f"{self.partial_disclosure}；{_drop_msg}"
+                    if self.partial_disclosure else _drop_msg)
             total_stocks = len(stocks) if stocks else 0
             if total_stocks == 0:
-                self.search_error.emit("股票池为空(源失败或未导入),不是无命中")
+                self.search_error.emit("股票池为空或全为坏行(源失败或未导入),不是无命中")
                 return
 
-            for i, stock_info in enumerate(stocks):
+            for i, stock in enumerate(stocks):
                 if i % 10 == 0:
                     progress = int((i + 1) / total_stocks * 100)
                     self.search_progress.emit(progress)
-
-                code = stock_info.get('code', '') if isinstance(stock_info, dict) else str(stock_info)
-                name = stock_info.get('name', code) if isinstance(stock_info, dict) else code
-
-                stock = {
-                    'code': code,
-                    'name': name,
-                    'market': stock_info.get('market', '未知') if isinstance(stock_info, dict) else '未知',
-                    'industry': stock_info.get('industry', '未知') if isinstance(stock_info, dict) else '未知',
-                    'price': stock_info.get('price') if isinstance(stock_info, dict) else None,
-                    'market_cap': stock_info.get('market_cap') if isinstance(stock_info, dict) else None,
-                    'volume': stock_info.get('volume') if isinstance(stock_info, dict) else None,
-                    'turnover_rate': stock_info.get('turnover_rate') if isinstance(stock_info, dict) else None
-                }
-
                 if self._matches_criteria(stock):
                     results.append(stock)
             _uneval = getattr(self, '_unevaluated_count', 0)
@@ -112,7 +224,11 @@ class SearchWorker(QThread):
                              ('market_cap_min','market_cap'),('market_cap_max','market_cap'),
                              ('volume_min','volume'),('volume_max','volume'),
                              ('turnover_min','turnover_rate'),('turnover_max','turnover_rate')):
-                if params.get(_pk):
+                if params.get(_pk) is not None:
+                    _b = params.get(_pk)
+                    if isinstance(_b, bool) or not isinstance(_b, (int, float)) or _b != _b or abs(_b) == float('inf'):
+                        self._unevaluated_count = getattr(self, '_unevaluated_count', 0) + 1
+                        return False
                     _v = stock.get(_sk)
                     if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v != _v or abs(_v) == float('inf'):
                         self._unevaluated_count = getattr(self, '_unevaluated_count', 0) + 1
@@ -135,27 +251,27 @@ class SearchWorker(QThread):
                 return False
 
             # 价格范围筛选
-            if params.get('price_min') and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] < params['price_min']):
+            if params.get('price_min') is not None and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] < params['price_min']):
                 return False
-            if params.get('price_max') and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] > params['price_max']):
+            if params.get('price_max') is not None and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] > params['price_max']):
                 return False
 
             # 市值范围筛选
-            if params.get('market_cap_min') and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] < params['market_cap_min']):
+            if params.get('market_cap_min') is not None and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] < params['market_cap_min']):
                 return False
-            if params.get('market_cap_max') and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] > params['market_cap_max']):
+            if params.get('market_cap_max') is not None and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] > params['market_cap_max']):
                 return False
 
             # 成交量范围筛选
-            if params.get('volume_min') and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] < params['volume_min']):
+            if params.get('volume_min') is not None and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] < params['volume_min']):
                 return False
-            if params.get('volume_max') and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] > params['volume_max']):
+            if params.get('volume_max') is not None and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] > params['volume_max']):
                 return False
 
             # 换手率范围筛选
-            if params.get('turnover_min') and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] < params['turnover_min']):
+            if params.get('turnover_min') is not None and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] < params['turnover_min']):
                 return False
-            if params.get('turnover_max') and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] > params['turnover_max']):
+            if params.get('turnover_max') is not None and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] > params['turnover_max']):
                 return False
 
             return True
@@ -180,6 +296,7 @@ class AdvancedSearchDialog(BaseDialog):
             stock_service: 股票服务（可选，用于真实搜索）
         """
         self.search_worker = None
+        self._search_generation = 0
         self.stock_service = stock_service
 
         super().__init__(
@@ -468,6 +585,17 @@ class AdvancedSearchDialog(BaseDialog):
                 'turnover_max': self.turnover_max_spin.value() if self.turnover_max_spin.value() < 100 else None,
             }
 
+            # 新搜索先清旧 worker/披露,旧结果不得串到本次
+            self._search_generation = getattr(self, '_search_generation', 0) + 1
+            _old = getattr(self, 'search_worker', None)
+            if _old is not None:
+                try:
+                    _old.search_completed.disconnect()
+                    _old.search_error.disconnect()
+                    _old.search_progress.disconnect()
+                except Exception:
+                    pass
+            self.search_worker = None
             # 显示进度条
             self.progress_bar.setVisible(True)
             self.progress_bar.setValue(0)
@@ -491,19 +619,22 @@ class AdvancedSearchDialog(BaseDialog):
         """执行真实搜索"""
         try:
             # 参数映射：将对话框参数转换为 stock_service 期望的参数
+            # None=不限,显式 0 必须保留(0 or 默认值会把上限 0 改写成不限)
+            def _bound(v, default):
+                return default if v is None else v
             conditions = {
                 'code': search_params.get('code'),
                 'name': search_params.get('name'),
                 'market': search_params.get('market'),
                 'industry': search_params.get('industry'),
-                'min_price': search_params.get('price_min') or 0,
-                'max_price': search_params.get('price_max') or 10000,
-                'min_cap': search_params.get('market_cap_min') or 0,
+                'min_price': _bound(search_params.get('price_min'), 0),
+                'max_price': _bound(search_params.get('price_max'), float('inf')),
+                'min_cap': _bound(search_params.get('market_cap_min'), 0),
                 'max_cap': search_params.get('market_cap_max'),
-                'min_volume': search_params.get('volume_min') or 0,
+                'min_volume': _bound(search_params.get('volume_min'), 0),
                 'max_volume': search_params.get('volume_max'),
-                'min_turnover': search_params.get('turnover_min') or 0,
-                'max_turnover': search_params.get('turnover_max') or 100,
+                'min_turnover': _bound(search_params.get('turnover_min'), 0),
+                'max_turnover': _bound(search_params.get('turnover_max'), float('inf')),
             }
 
             # 执行搜索
@@ -515,7 +646,7 @@ class AdvancedSearchDialog(BaseDialog):
                 self._on_search_error(str(_err))
                 return
             self.progress_bar.setValue(100)
-            self._on_search_completed(results)
+            self._on_search_completed(results, partial_disclosure=None)
             if _err:
                 self.result_label.setText(
                     f"共找到 {len(results)} 只股票（部分数据缺失: {_err}）")
@@ -526,25 +657,42 @@ class AdvancedSearchDialog(BaseDialog):
 
     def _perform_mock_search(self, search_params: Dict[str, Any]):
         """执行模拟搜索"""
-        # 启动搜索线程
-        self.search_worker = SearchWorker(search_params)
-        self.search_worker.search_completed.connect(
-            self._on_search_completed)
-        self.search_worker.search_error.connect(self._on_search_error)
-        self.search_worker.search_progress.connect(
-            self._on_search_progress)
-        self.search_worker.start()
+        _gen = getattr(self, '_search_generation', 0)
+        _worker = SearchWorker(search_params)
+        self.search_worker = _worker
+        # 披露/结果绑定本次 worker+代次,旧 worker 迟到信号直接丢弃
+        _worker.search_completed.connect(
+            lambda results, w=_worker, g=_gen: self._on_search_completed(
+                results, generation=g,
+                partial_disclosure=w.partial_disclosure))
+        _worker.search_error.connect(
+            lambda msg, g=_gen: self._on_search_error(msg, generation=g))
+        _worker.search_progress.connect(
+            lambda v, g=_gen: self._on_search_progress(v)
+            if g == getattr(self, '_search_generation', 0) else None)
+        _worker.start()
 
     def _on_search_progress(self, progress: int):
         """更新搜索进度"""
         self.progress_bar.setValue(progress)
 
-    def _on_search_completed(self, results: List[Dict[str, Any]]):
+    def _on_search_completed(self, results: List[Dict[str, Any]],
+                             generation=None, partial_disclosure=None):
         """搜索完成处理"""
+        if generation is not None and generation != getattr(
+                self, '_search_generation', 0):
+            return  # 旧搜索迟到结果不覆盖本次
         try:
             # 隐藏进度条
             self.progress_bar.setVisible(False)
-
+            # 服务结果同样全互核清洗,坏行/NaN 不进表格冒充命中
+            results, _dropped213 = _clean_search_rows(results)
+            _drop_msg = _dropped_disclosure213(_dropped213)
+            if _drop_msg:
+                partial_disclosure = (
+                    f"{partial_disclosure}；{_drop_msg}"
+                    if partial_disclosure else _drop_msg)
+            self.last_search_dropped_reasons = _dropped213
             # 更新结果表格
             self.result_table.setRowCount(len(results))
             for i, stock in enumerate(results):
@@ -556,15 +704,15 @@ class AdvancedSearchDialog(BaseDialog):
                     i, 2, QTableWidgetItem(stock['market']))
                 self.result_table.setItem(
                     i, 3, QTableWidgetItem(stock['industry']))
-                _f = lambda v, fmt: format(v, fmt) if isinstance(v, (int, float)) else "N/A"
+                _f = lambda v, fmt: format(v, fmt) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf') else "N/A"
                 self.result_table.setItem(i, 4, QTableWidgetItem(_f(stock.get('price'), '.2f')))
                 _mc = stock.get('market_cap')
                 self.result_table.setItem(i, 5, QTableWidgetItem(
-                    f"{_mc/100000000:.2f}" if isinstance(_mc, (int, float)) else "N/A"))
+                    f"{_mc/100000000:.2f}" if isinstance(_mc, (int, float)) and not isinstance(_mc, bool) and _mc == _mc and abs(_mc) != float('inf') else "N/A"))
                 self.result_table.setItem(i, 6, QTableWidgetItem(_f(stock.get('volume'), ',')))
                 self.result_table.setItem(i, 7, QTableWidgetItem(_f(stock.get('turnover_rate'), '.2f')))
 
-            _partial = getattr(getattr(self, 'search_worker', None), 'partial_disclosure', None)
+            _partial = partial_disclosure
             self.result_label.setText(
                 f"共找到 {len(results)} 只股票" + (f"（部分结果：{_partial}）" if _partial else ""))
 
@@ -575,8 +723,11 @@ class AdvancedSearchDialog(BaseDialog):
             logger.error(f"Failed to process search results: {e}")
             show_user_error(self, "结果处理错误", e, context='处理搜索结果失败:', level='critical')
 
-    def _on_search_error(self, error_msg: str):
+    def _on_search_error(self, error_msg: str, generation=None):
         """搜索错误处理"""
+        if generation is not None and generation != getattr(
+                self, '_search_generation', 0):
+            return
         # 隐藏进度条
         self.progress_bar.setVisible(False)
 

@@ -372,6 +372,7 @@ class CloudApiDialog(BaseDialog):
         realtime_layout = QVBoxLayout(realtime_group)
 
         self.monitor_log = QTextEdit()
+        self.monitor_log.document().setMaximumBlockCount(2000)
         self.monitor_log.setMaximumHeight(200)
         self.monitor_log.setReadOnly(True)
         realtime_layout.addWidget(self.monitor_log)

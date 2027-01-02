@@ -814,33 +814,85 @@ class WorkspaceManager:
         self.settings = settings or QSettings()
         self.current_workspace = "default"
         
+    MAX_WORKSPACE_BYTES = 8 * 1024 * 1024
+
+    @staticmethod
+    def _validate_workspace(name, state):
+        """工作区schema校验(iter224B):name单段/state须dict/有限/限深。"""
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 \
+                or any(c in name for c in '/\\\x00') \
+                or any(ord(c) < 32 for c in name):
+            raise ValueError(f'workspace name非法: {name!r}')
+        if not isinstance(state, dict):
+            raise ValueError(f'workspace state须JSON对象: {type(state).__name__}')
+        def _check(v, depth=0):
+            if depth > 32:
+                raise ValueError('workspace state嵌套过深')
+            if isinstance(v, dict):
+                if len(v) > 10000:
+                    raise ValueError('workspace state键数超上限10000')
+                for k, item in v.items():
+                    if not isinstance(k, str) or not k:
+                        raise ValueError(f'workspace state键须非空字符串: {k!r}')
+                    _check(item, depth + 1)
+            elif isinstance(v, list):
+                if len(v) > 10000:
+                    raise ValueError('workspace state列表超上限10000')
+                for item in v:
+                    _check(item, depth + 1)
+            elif isinstance(v, float):
+                import math as _math
+                if not _math.isfinite(v):
+                    raise ValueError('workspace state含非有限数值')
+            elif v is not None and not isinstance(v, (str, int, bool)):
+                raise ValueError(f'workspace state含非法类型: {type(v).__name__}')
+        _check(state)
+        return state
+
     def save_workspace(self, name: str, state: Dict):
+        # 本地保存只验name/dict(QSettings可存QByteArray布局);
+        # JSON schema严校验在import/export入口
+        if not isinstance(name, str) or not name.strip() or '/' in name:
+            raise ValueError(f'workspace name非法: {name!r}')
+        if not isinstance(state, dict):
+            raise ValueError(f'workspace state须dict: {type(state).__name__}')
+        import copy as _copy
         key = f"{self.WORKSPACE_KEY}/{name}"
-        self.settings.setValue(key, state)
-        
+        self.settings.setValue(key, _copy.deepcopy(state))
+
     def load_workspace(self, name: str) -> Optional[Dict]:
         key = f"{self.WORKSPACE_KEY}/{name}"
-        return self.settings.value(key)
-        
+        _state = self.settings.value(key)
+        import copy as _copy
+        return _copy.deepcopy(_state)
+
     def get_workspaces(self) -> List[str]:
         self.settings.beginGroup(self.WORKSPACE_KEY)
         workspaces = self.settings.childGroups()
         self.settings.endGroup()
         return list(workspaces)
-        
+
     def delete_workspace(self, name: str):
         key = f"{self.WORKSPACE_KEY}/{name}"
         self.settings.remove(key)
-        
+
     def export_workspace(self, name: str, file_path: str):
         state = self.load_workspace(name)
-        if state:
-            import json
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-                
-    def import_workspace(self, name: str, file_path: str):
+        if state is None:
+            raise ValueError(f'workspace不存在拒绝假导出: {name!r}')
+        self._validate_workspace(name, state)
         import json
-        with open(file_path, 'r', encoding='utf-8') as f:
-            state = json.load(f)
+        with open(file_path, 'w', encoding='utf-8') as f:
+            json.dump(state, f, ensure_ascii=False, indent=2, allow_nan=False)
+
+    def import_workspace(self, name: str, file_path: str):
+        """导入工作区(iter224B:限长读+strict_json拒重复键/NaN+schema)。
+
+        校验全过才保存,坏文件不覆盖已有workspace。
+        """
+        from core.strict_json import strict_json_load_file
+        state = strict_json_load_file(file_path, self.MAX_WORKSPACE_BYTES)
+        self._validate_workspace(name, state)
         self.save_workspace(name, state)
+        import copy as _copy
+        return _copy.deepcopy(state)

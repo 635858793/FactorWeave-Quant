@@ -11,6 +11,7 @@
 
 from loguru import logger
 import json
+import math
 import os
 from typing import Dict, Any, List, Optional
 from datetime import datetime
@@ -35,6 +36,11 @@ from .base_dialog import BaseDialog
 from core.services.strategy_service import StrategyService
 from core.services.trading_service import TradingService
 from core.services.unified_data_manager import UnifiedDataManager
+from core.bool_parsing import is_valid_bool_value, strict_bool
+from core.strict_json import strict_json_loads, strict_json_load_file
+
+# iter220B: 系统配置导入/加载上限 1MiB(四段配置远小于此)
+MAX_CONFIG_BYTES = 1024 * 1024
 from core.utils.user_error import show_user_error
 
 logger = logger
@@ -117,6 +123,140 @@ class SystemConfig:
     cache_size: int = 1000                # 缓存大小
 
 
+
+# 字段规格:(类型, 下限, 上限, 可表示步长/枚举集)。比例字段在界面以
+# 百分数显示(值*100,后缀%),量程与步长按百分数换算后与此处比例
+# 范围一致,默认配置往返不变;越界/超精度显式拒绝,不静默钳制篡改。
+_CONFIG_FIELD_SPECS = {
+    'RiskControlConfig': {
+        'max_daily_loss': ('float', 0.01, 0.5, 1e-5),
+        'max_single_trade': ('float', 0.01, 1.0, 1e-5),
+        'max_positions': ('int', 1, 100, None),
+        'max_strategies': ('int', 1, 20, None),
+        'position_size_limit': ('float', 0.01, 1.0, 1e-5),
+        'stop_loss_enabled': ('bool', None, None, None),
+        'take_profit_enabled': ('bool', None, None, None),
+        'margin_call_threshold': ('float', 0.1, 0.9, 1e-4),
+        'leverage_limit': ('float', 1.0, 10.0, 0.1),
+    },
+    'TradingInterfaceConfig': {
+        'interface_type': ('enum', None, None,
+                           ('simulation', 'paper', 'real')),
+        'broker_name': ('str', None, None, None),
+        'api_endpoint': ('str', None, None, None),
+        'api_key': ('str', None, None, None),
+        'secret_key': ('str', None, None, None),
+        'account_id': ('str', None, None, None),
+        'commission_rate': ('float', 0.0001, 0.01, 1e-6),
+        'min_commission': ('float', 0.1, 100.0, 0.1),
+        'slippage': ('float', 0.0001, 0.01, 1e-6),
+        'timeout': ('int', 5, 300, None),
+        'retry_count': ('int', 1, 10, None),
+        'enable_logging': ('bool', None, None, None),
+    },
+    'MonitoringConfig': {
+        'enable_alerts': ('bool', None, None, None),
+        'email_alerts': ('bool', None, None, None),
+        'sms_alerts': ('bool', None, None, None),
+        'desktop_alerts': ('bool', None, None, None),
+        'alert_sound': ('bool', None, None, None),
+        'loss_alert_threshold': ('float', 0.01, 0.5, 1e-5),
+        'profit_alert_threshold': ('float', 0.01, 1.0, 1e-5),
+        'position_alert_threshold': ('float', 0.1, 1.0, 1e-4),
+        'smtp_server': ('str', None, None, None),
+        'smtp_port': ('int', 1, 65535, None),
+        'email_username': ('str', None, None, None),
+        'email_password': ('str', None, None, None),
+        'alert_recipients': ('list_str', None, None, None),
+    },
+    'SystemConfig': {
+        'auto_start': ('bool', None, None, None),
+        'auto_save': ('bool', None, None, None),
+        'save_interval': ('int', 60, 3600, None),
+        'log_level': ('enum', None, None,
+                      ('DEBUG', 'INFO', 'WARNING', 'ERROR')),
+        'max_log_files': ('int', 1, 100, None),
+        'data_update_interval': ('int', 500, 10000, None),
+        'chart_update_interval': ('int', 1000, 30000, None),
+        'theme': ('enum', None, None, ('default', 'dark', 'light', 'blue')),
+        'font_family': ('enum', None, None,
+                        ('Arial', 'Microsoft YaHei', 'SimSun', 'Consolas')),
+        'font_size': ('int', 8, 24, None),
+        'window_opacity': ('float', 0.5, 1.0, 0.01),
+        'max_concurrent_backtests': ('int', 1, 10, None),
+        'max_concurrent_optimizations': ('int', 1, 5, None),
+        'cache_enabled': ('bool', None, None, None),
+        'cache_size': ('int', 100, 10000, None),
+    },
+}
+
+
+def _validate_config_field(section, name, value, spec):
+    kind, lo, hi, extra = spec
+    where = f'{section}.{name}'
+    if kind == 'bool':
+        if not is_valid_bool_value(value):
+            raise ValueError(f'配置字段 {where} 不是合法布尔值: {value!r}')
+        return strict_bool(value, default=False)
+    if kind == 'str':
+        if not isinstance(value, str):
+            raise ValueError(f'配置字段 {where} 必须是字符串: {value!r}')
+        return value
+    if kind == 'enum':
+        if value not in extra:
+            raise ValueError(f'配置字段 {where} 取值不在允许集 {extra}: {value!r}')
+        return value
+    if kind == 'list_str':
+        if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value):
+            raise ValueError(f'配置字段 {where} 必须是字符串列表: {value!r}')
+        return list(value)
+    # 数值:bool/字符串/非有限一律拒绝,不强转
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'配置字段 {where} 必须是数值: {value!r}')
+    if not math.isfinite(value):
+        raise ValueError(f'配置字段 {where} 非有限: {value!r}')
+    if kind == 'int':
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f'配置字段 {where} 必须是整数: {value!r}')
+        value = int(value)
+    else:
+        value = float(value)
+    if not (lo <= value <= hi):
+        raise ValueError(
+            f'配置字段 {where}={value!r} 超出允许范围 [{lo}, {hi}],拒绝静默钳制')
+    if extra is not None:  # 界面步长可表示性,防 Qt 舍入静默篡改
+        quotient = value / extra
+        if abs(quotient - round(quotient)) > 1e-6:
+            raise ValueError(
+                f'配置字段 {where}={value!r} 超出界面可表示精度(步长 {extra}),拒绝静默舍入')
+    return value
+
+
+def _validate_config_section(cls, data, section):
+    """逐字段校验一个配置段,返回归一化实例;任一字段非法整体拒绝。"""
+    if not isinstance(data, dict):
+        raise ValueError(f'配置段 {section} 必须是对象: {type(data).__name__}')
+    specs = _CONFIG_FIELD_SPECS[cls.__name__]
+    unknown = sorted(set(data) - set(specs))
+    if unknown:
+        raise ValueError(f'配置段 {section} 含未知字段: {unknown}')
+    values = {}
+    for name, spec in specs.items():
+        if name in data:
+            values[name] = _validate_config_field(
+                section, name, data[name], spec)
+    return cls(**values)
+
+
+def _validate_config_instance(cls, config):
+    """已构造的配置对象同样逐字段校验归一(字符串 bool 等不直达控件)。"""
+    if not isinstance(config, cls):
+        raise ValueError(
+            f'配置对象类型错误: 期望 {cls.__name__},实际 {type(config).__name__}')
+    return _validate_config_section(cls, asdict(config), cls.__name__)
+
+
 class RiskControlConfigWidget(QWidget):
     """风险控制配置组件"""
 
@@ -135,12 +275,12 @@ class RiskControlConfigWidget(QWidget):
         basic_layout = QFormLayout(basic_group)
 
         self.max_daily_loss_spin = QDoubleSpinBox()
-        self.max_daily_loss_spin.setRange(0.01, 0.5)
+        self.max_daily_loss_spin.setRange(1.0, 50.0)  # 百分数,对应比例 0.01~0.5
         self.max_daily_loss_spin.setDecimals(3)
         self.max_daily_loss_spin.setSuffix("%")
 
         self.max_single_trade_spin = QDoubleSpinBox()
-        self.max_single_trade_spin.setRange(0.01, 1.0)
+        self.max_single_trade_spin.setRange(1.0, 100.0)  # 百分数,对应比例 0.01~1.0
         self.max_single_trade_spin.setDecimals(3)
         self.max_single_trade_spin.setSuffix("%")
 
@@ -151,7 +291,7 @@ class RiskControlConfigWidget(QWidget):
         self.max_strategies_spin.setRange(1, 20)
 
         self.position_size_limit_spin = QDoubleSpinBox()
-        self.position_size_limit_spin.setRange(0.01, 1.0)
+        self.position_size_limit_spin.setRange(1.0, 100.0)  # 百分数,对应比例 0.01~1.0
         self.position_size_limit_spin.setDecimals(3)
         self.position_size_limit_spin.setSuffix("%")
 
@@ -171,7 +311,7 @@ class RiskControlConfigWidget(QWidget):
         self.take_profit_checkbox = QCheckBox("启用止盈")
 
         self.margin_call_spin = QDoubleSpinBox()
-        self.margin_call_spin.setRange(0.1, 0.9)
+        self.margin_call_spin.setRange(10.0, 90.0)  # 百分数,对应比例 0.1~0.9
         self.margin_call_spin.setDecimals(2)
         self.margin_call_spin.setSuffix("%")
 
@@ -189,7 +329,8 @@ class RiskControlConfigWidget(QWidget):
         layout.addStretch()
 
     def _load_config(self):
-        """加载配置"""
+        """加载配置(先逐字段校验归一,非法整体拒绝不半应用)"""
+        self.config = _validate_config_instance(RiskControlConfig, self.config)
         self.max_daily_loss_spin.setValue(self.config.max_daily_loss * 100)
         self.max_single_trade_spin.setValue(self.config.max_single_trade * 100)
         self.max_positions_spin.setValue(self.config.max_positions)
@@ -273,7 +414,7 @@ class TradingInterfaceConfigWidget(QWidget):
         trading_layout = QFormLayout(trading_group)
 
         self.commission_rate_spin = QDoubleSpinBox()
-        self.commission_rate_spin.setRange(0.0001, 0.01)
+        self.commission_rate_spin.setRange(0.01, 1.0)  # 百分数,对应比例 0.0001~0.01
         self.commission_rate_spin.setDecimals(4)
         self.commission_rate_spin.setSuffix("%")
 
@@ -282,7 +423,7 @@ class TradingInterfaceConfigWidget(QWidget):
         self.min_commission_spin.setDecimals(1)
 
         self.slippage_spin = QDoubleSpinBox()
-        self.slippage_spin.setRange(0.0001, 0.01)
+        self.slippage_spin.setRange(0.01, 1.0)  # 百分数,对应比例 0.0001~0.01
         self.slippage_spin.setDecimals(4)
         self.slippage_spin.setSuffix("%")
 
@@ -312,7 +453,9 @@ class TradingInterfaceConfigWidget(QWidget):
         layout.addStretch()
 
     def _load_config(self):
-        """加载配置"""
+        """加载配置(先逐字段校验归一,非法整体拒绝不半应用)"""
+        self.config = _validate_config_instance(
+            TradingInterfaceConfig, self.config)
         # 设置接口类型
         if self.config.interface_type == "simulation":
             self.simulation_radio.setChecked(True)
@@ -329,9 +472,9 @@ class TradingInterfaceConfigWidget(QWidget):
         self.account_id_edit.setText(self.config.account_id)
 
         # 设置交易参数
-        self.commission_rate_spin.setValue(self.config.commission_rate * 10000)  # 转换为基点
+        self.commission_rate_spin.setValue(self.config.commission_rate * 100)  # 比例->百分数
         self.min_commission_spin.setValue(self.config.min_commission)
-        self.slippage_spin.setValue(self.config.slippage * 10000)  # 转换为基点
+        self.slippage_spin.setValue(self.config.slippage * 100)  # 比例->百分数
         self.timeout_spin.setValue(self.config.timeout)
         self.retry_count_spin.setValue(self.config.retry_count)
         self.enable_logging_checkbox.setChecked(self.config.enable_logging)
@@ -352,9 +495,9 @@ class TradingInterfaceConfigWidget(QWidget):
             api_key=self.api_key_edit.text(),
             secret_key=self.secret_key_edit.text(),
             account_id=self.account_id_edit.text(),
-            commission_rate=self.commission_rate_spin.value() / 10000,
+            commission_rate=self.commission_rate_spin.value() / 100,
             min_commission=self.min_commission_spin.value(),
-            slippage=self.slippage_spin.value() / 10000,
+            slippage=self.slippage_spin.value() / 100,
             timeout=self.timeout_spin.value(),
             retry_count=self.retry_count_spin.value(),
             enable_logging=self.enable_logging_checkbox.isChecked()
@@ -412,17 +555,17 @@ class MonitoringConfigWidget(QWidget):
         condition_layout = QFormLayout(condition_group)
 
         self.loss_alert_spin = QDoubleSpinBox()
-        self.loss_alert_spin.setRange(0.01, 0.5)
+        self.loss_alert_spin.setRange(1.0, 50.0)  # 百分数,对应比例 0.01~0.5
         self.loss_alert_spin.setDecimals(3)
         self.loss_alert_spin.setSuffix("%")
 
         self.profit_alert_spin = QDoubleSpinBox()
-        self.profit_alert_spin.setRange(0.01, 1.0)
+        self.profit_alert_spin.setRange(1.0, 100.0)  # 百分数,对应比例 0.01~1.0
         self.profit_alert_spin.setDecimals(3)
         self.profit_alert_spin.setSuffix("%")
 
         self.position_alert_spin = QDoubleSpinBox()
-        self.position_alert_spin.setRange(0.1, 1.0)
+        self.position_alert_spin.setRange(10.0, 100.0)  # 百分数,对应比例 0.1~1.0
         self.position_alert_spin.setDecimals(2)
         self.position_alert_spin.setSuffix("%")
 
@@ -464,7 +607,8 @@ class MonitoringConfigWidget(QWidget):
         layout.addStretch()
 
     def _load_config(self):
-        """加载配置"""
+        """加载配置(先逐字段校验归一,非法整体拒绝不半应用)"""
+        self.config = _validate_config_instance(MonitoringConfig, self.config)
         self.enable_alerts_checkbox.setChecked(self.config.enable_alerts)
         self.email_alerts_checkbox.setChecked(self.config.email_alerts)
         self.sms_alerts_checkbox.setChecked(self.config.sms_alerts)
@@ -627,7 +771,8 @@ class SystemConfigWidget(QWidget):
         layout.addStretch()
 
     def _load_config(self):
-        """加载配置"""
+        """加载配置(先逐字段校验归一,非法整体拒绝不半应用)"""
+        self.config = _validate_config_instance(SystemConfig, self.config)
         self.auto_start_checkbox.setChecked(self.config.auto_start)
         self.auto_save_checkbox.setChecked(self.config.auto_save)
         self.save_interval_spin.setValue(self.config.save_interval)
@@ -637,7 +782,7 @@ class SystemConfigWidget(QWidget):
         self.theme_combo.setCurrentText(self.config.theme)
         self.font_family_combo.setCurrentText(self.config.font_family)
         self.font_size_spin.setValue(self.config.font_size)
-        self.opacity_slider.setValue(int(self.config.window_opacity * 100))
+        self.opacity_slider.setValue(int(round(self.config.window_opacity * 100)))
 
         self.data_update_interval_spin.setValue(self.config.data_update_interval)
         self.chart_update_interval_spin.setValue(self.config.chart_update_interval)
@@ -768,34 +913,63 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
         layout.addLayout(button_layout)
 
-    def _load_all_configs(self) -> bool:
-        """加载所有配置; 返回是否成功装入界面。"""
-        try:
-            if os.path.exists(self.config_file):
-                with open(self.config_file, 'r', encoding='utf-8') as f:
-                    config_data = json.load(f)
+    _CONFIG_SECTIONS = (
+        ('risk_control', 'risk', RiskControlConfig, 'risk_config_widget'),
+        ('trading_interface', 'trading', TradingInterfaceConfig,
+         'trading_config_widget'),
+        ('monitoring', 'monitoring', MonitoringConfig,
+         'monitoring_config_widget'),
+        ('system', 'system', SystemConfig, 'system_config_widget'),
+    )
+    _CONFIG_META_KEYS = ('last_updated', 'exported_at', 'version')
 
-                # 加载各个配置
-                if not isinstance(config_data, dict) or not config_data:
-                    return False
-                # 先全部构造校验,后段失败不半装界面
-                _new = {}
-                if 'risk_control' in config_data:
-                    _new['risk'] = RiskControlConfig(**config_data['risk_control'])
-                if 'trading_interface' in config_data:
-                    _new['trading'] = TradingInterfaceConfig(**config_data['trading_interface'])
-                if 'monitoring' in config_data:
-                    _new['monitoring'] = MonitoringConfig(**config_data['monitoring'])
-                if 'system' in config_data:
-                    _new['system'] = SystemConfig(**config_data['system'])
-                if not _new:
-                    return False
-                for _k, _w in (('risk', self.risk_config_widget), ('trading', self.trading_config_widget),
-                               ('monitoring', self.monitoring_config_widget), ('system', self.system_config_widget)):
-                    if _k in _new:
-                        _w.config = _new[_k]; _w._load_config()
-                return True
-            return False
+    def _validate_config_data(self, config_data, require_all=False):
+        """全部段逐字段预校验,返回 {widget键: 归一化实例};失败抛错不应用。"""
+        if not isinstance(config_data, dict) or not config_data:
+            raise ValueError('配置数据必须是非空对象')
+        allowed = {sec for sec, *_ in self._CONFIG_SECTIONS} | set(
+            self._CONFIG_META_KEYS)
+        unknown = sorted(set(config_data) - allowed)
+        if unknown:
+            raise ValueError(f'配置含未知段: {unknown}')
+        for meta in self._CONFIG_META_KEYS:
+            if meta in config_data and not isinstance(config_data[meta], str):
+                raise ValueError(f'配置元字段 {meta} 必须是字符串')
+        validated = {}
+        for section, key, cls, _attr in self._CONFIG_SECTIONS:
+            if section in config_data:
+                validated[key] = _validate_config_section(
+                    cls, config_data[section], section)
+            elif require_all:
+                raise ValueError(f'配置缺少必需段: {section}')
+        if not validated:
+            raise ValueError('配置不含任何可识别配置段')
+        return validated
+
+    def _apply_validated_configs(self, validated):
+        """预校验全过后一次性应用;应用中途异常回滚原界面配置。"""
+        widgets = {key: getattr(self, attr)
+                   for _sec, key, _cls, attr in self._CONFIG_SECTIONS}
+        snapshot = {key: widgets[key].config for key in validated}
+        try:
+            for key, config in validated.items():
+                widgets[key].config = config
+                widgets[key]._load_config()
+        except Exception:
+            for key, config in snapshot.items():
+                widgets[key].config = config
+                widgets[key]._load_config()
+            raise
+
+    def _load_all_configs(self) -> bool:
+        """加载所有配置; 返回是否成功装入界面(失败保持原界面)。"""
+        try:
+            if not os.path.exists(self.config_file):
+                return False
+            config_data = strict_json_load_file(self.config_file, MAX_CONFIG_BYTES)
+            validated = self._validate_config_data(config_data)
+            self._apply_validated_configs(validated)
+            return True
         except Exception as e:
             logger.error(f"加载配置失败: {e}")
             show_user_error(self, "警告", e, context='加载配置失败:', level='warning')
@@ -814,7 +988,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
             _tmp = str(self.config_file) + '.tmp'
             with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(config_data, f, ensure_ascii=False, indent=2)
+                json.dump(config_data, f, ensure_ascii=False, indent=2, allow_nan=False)
                 f.flush(); os.fsync(f.fileno())
             os.replace(_tmp, self.config_file)
 
@@ -896,37 +1070,23 @@ class EnhancedConfigManagementDialog(BaseDialog):
             self.accept()
 
     def _import_config(self):
-        """导入配置"""
+        """导入配置:严格JSON+逐字段预校验全过后才一次性装入界面。"""
         file_path, _ = QFileDialog.getOpenFileName(
             self, "导入配置", "", "JSON Files (*.json)"
         )
 
         if file_path:
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    config_data = json.load(f)
-
-                # 验证配置格式
-                required_sections = ['risk_control', 'trading_interface', 'monitoring', 'system']
-                if not all(section in config_data for section in required_sections):
-                    QMessageBox.warning(self, "错误", "配置文件格式不正确")
-                    return
-
-                # 导入只装界面,不改保存目标(防覆盖导入源文件)
-                _orig = self.config_file
-                self.config_file = file_path
-                try:
-                    _ok = self._load_all_configs()
-                finally:
-                    self.config_file = _orig
-                if _ok:
-                    QMessageBox.information(self, "成功", "配置已导入界面（尚未保存/应用，保存将写入原配置）")
-                else:
-                    QMessageBox.warning(self, "导入失败", "配置未能装入界面")
-
+                config_data = strict_json_load_file(file_path, MAX_CONFIG_BYTES)
+                # 四段齐全且逐字段合法才应用;失败保持原界面,不半应用
+                validated = self._validate_config_data(
+                    config_data, require_all=True)
+                self._apply_validated_configs(validated)
+                QMessageBox.information(
+                    self, "成功", "配置已导入界面（尚未保存/应用，保存将写入原配置）")
             except Exception as e:
                 logger.error(f"导入配置失败: {e}")
-                show_user_error(self, "错误", e, context='导入配置失败:', level='critical')
+                show_user_error(self, "导入失败", e, context='导入配置失败:', level='warning')
 
     def _export_config(self):
         """导出配置"""
@@ -948,7 +1108,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
                 }
 
                 with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(config_data, f, ensure_ascii=False, indent=2)
+                    json.dump(config_data, f, ensure_ascii=False, indent=2, allow_nan=False)
 
                 QMessageBox.information(self, "成功", f"配置已导出到: {file_path}")
 
