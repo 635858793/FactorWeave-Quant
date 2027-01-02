@@ -244,7 +244,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 import requests
                 self.session = requests.Session()
 
-            response = self.session.get(base_url, timeout=10, stream=True)
+            response = self.session.get(base_url, timeout=10, stream=True, allow_redirects=False)
             response.close()  # 只看状态码,不物化响应体
             self.logger.info(f"交易所 {exchange} HTTP {response.status_code}")
             # 403/451/429/500 不是连接成功: 假健康会让死源留在候选首位
@@ -654,7 +654,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             start_time = time.time()
             response = self.session.get(
                 url, params=params,
-                timeout=self.config.get('timeout', 30), stream=True)
+                timeout=self.config.get('timeout', 30), stream=True, allow_redirects=False)
+            if 300 <= response.status_code < 400:
+                raise Exception(f'重定向拒绝(不跟随3xx): HTTP {response.status_code}')
             response.raise_for_status()
             result = response_json_capped(response)  # 流式封顶10MiB,超限抛错走error路径
             self._record_request(success=True, response_time=time.time() - start_time)
@@ -670,8 +672,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         if df is None or df.empty:
             return df
         import numpy as _np
+        from core.future_gate import axis_has_future as _ahf221
         _bad = df.index.isna().any() or df.index.duplicated().any() \
-            or (pd.to_datetime(df.index, errors='coerce') > pd.Timestamp.now() + pd.Timedelta(days=1)).any()
+            or _ahf221(pd.to_datetime(df.index, errors='coerce'))
         for _c in ('open','high','low','close'):
             if _c not in df.columns:
                 _bad = True; break

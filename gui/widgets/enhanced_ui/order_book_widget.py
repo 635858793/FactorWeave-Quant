@@ -25,6 +25,53 @@ from core.events.event_bus import EventBus, OrderBookEvent
 from core.utils.mpl_blit import BlitEngine
 
 
+_MAX_BOOK_LEVELS = 10000  # 单侧档数封顶(iter221B),超限整侧未评估
+
+
+def _norm_levels(levels, reverse=False):
+    """盘口归一化:任一档坏(非dict/bool/字符串/NaN/inf/价<=0/量<0)整侧None未评估;
+    合法档按价排序(bids降/asks升)并合并同价量,合并溢出inf整侧None;
+    档数超封顶整侧None不无上限物化/排序。空表返[]。"""
+    if levels is None:
+        return []
+    if not isinstance(levels, (list, tuple)):
+        return None
+    if len(levels) > _MAX_BOOK_LEVELS:
+        logger.warning(f"盘口档数{len(levels)}超封顶{_MAX_BOOK_LEVELS},整侧未评估")
+        return None
+    _merged = {}
+    for _lv in levels:
+        if not isinstance(_lv, dict):
+            return None
+        _p, _v = _lv.get('price'), _lv.get('volume')
+        for _x in (_p, _v):
+            if isinstance(_x, bool) or not isinstance(_x, (int, float)) or not math.isfinite(_x):
+                return None
+        if _p <= 0 or _v < 0:
+            return None
+        _sum = _merged.get(float(_p), 0.0) + float(_v)
+        if not math.isfinite(_sum):
+            return None  # 同价量求和溢出,不显inf
+        _merged[float(_p)] = _sum
+    if _merged and not math.isfinite(sum(_merged.values())):
+        return None  # 全侧累计量溢出
+    return [{'price': _p, 'volume': _merged[_p]}
+            for _p in sorted(_merged, reverse=reverse)]
+
+
+def _norm_book(data):
+    """(bids, asks) 归一化;任一侧坏或交叉(best_ask<best_bid)返(None,None)。"""
+    if not isinstance(data, dict):
+        return None, None
+    _b = _norm_levels(data.get('bids', []), reverse=True)
+    _a = _norm_levels(data.get('asks', []), reverse=False)
+    if _b is None or _a is None:
+        return None, None
+    if _b and _a and _a[0]['price'] < _b[0]['price']:
+        return None, None  # 交叉盘口坏数据,价差显--
+    return _b, _a
+
+
 class OrderBookDepthChart(FigureCanvas):
     """订单簿深度图表"""
 
@@ -74,7 +121,10 @@ class OrderBookDepthChart(FigureCanvas):
     def update_data(self, bids: List[Dict], asks: List[Dict]):
         """更新订单簿数据（R267 blit：动态层局部重绘，轴范围变化时重建背景）"""
         try:
-            # 空数据：移除动态层并全量重绘（blit 背景失效，防残留）
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
+            if bids and asks and asks[0]['price'] < bids[0]['price']:
+                bids = asks = None
+            # 空/坏数据：移除动态层并全量重绘（blit 背景失效，防残留）
             if not bids or not asks:
                 self._clear_depth_artists()
                 self._blit.invalidate()
@@ -443,10 +493,16 @@ class OrderBookWidget(QWidget):
         """保存订单簿快照"""
         import copy as _copy
         _ts = data.get('timestamp') or data.get('update_time')
+        if isinstance(_ts, datetime):
+            _now = datetime.now(_ts.tzinfo) if _ts.tzinfo else datetime.now()
+            if (_ts - _now).total_seconds() > 60:
+                _ts = None  # 未来时间戳未评估,不进TWAP/VWAP窗口
+        elif not hasattr(_ts, 'strftime'):
+            _ts = None
         snapshot = {
-            'timestamp': _ts if hasattr(_ts, 'strftime') else None,
+            'timestamp': _ts,
             'received_at': datetime.now(),
-            'source_time_known': hasattr(_ts, 'strftime'),
+            'source_time_known': _ts is not None,
             'data': _copy.deepcopy(data)
         }
 
@@ -482,9 +538,10 @@ class OrderBookWidget(QWidget):
         if not self.order_book_data:
             return
 
-        bids = self.order_book_data.get('bids', [])
-        asks = self.order_book_data.get('asks', [])
-
+        bids, asks = _norm_book(self.order_book_data)
+        if bids is None:
+            self.order_table.setRowCount(0)
+            return
         # 确保有足够的数据
         max_depth = min(self.display_depth, max(len(bids), len(asks)))
         self.order_table.setRowCount(max_depth)
@@ -580,9 +637,9 @@ class OrderBookWidget(QWidget):
         if not self.order_book_data:
             return
 
-        bids = self.order_book_data.get('bids', [])
-        asks = self.order_book_data.get('asks', [])
-
+        bids, asks = _norm_book(self.order_book_data)
+        if bids is None:
+            bids, asks = [], []
         # 限制显示的深度
         display_bids = bids[:self.display_depth]
         display_asks = asks[:self.display_depth]
@@ -594,31 +651,14 @@ class OrderBookWidget(QWidget):
         if not self.order_book_data:
             return
 
-        bids = self.order_book_data.get('bids', [])
-        asks = self.order_book_data.get('asks', [])
-
+        bids, asks = _norm_book(self.order_book_data)
         if not bids or not asks:
             for label in self.metrics_labels.values():
-                label.setText("--")  # 空盘口清旧指标不挂陈旧值
+                label.setText("--")  # 空/坏/交叉盘口清旧指标不挂陈旧值
             return
-
         try:
-            # 计算各种指标;零价/NaN/负量是坏盘口,不得显示0.000冒充真实价差
-            import math as _math
-            def _ok(levels):
-                return all(_math.isfinite(float(l.get('price', 0))) and float(l.get('price', 0)) > 0
-                           and _math.isfinite(float(l.get('volume', 0))) and float(l.get('volume', 0)) >= 0
-                           for l in levels[:10])
-            if not _ok(bids) or not _ok(asks):
-                for _k in self.metrics_labels:
-                    self.metrics_labels[_k].setText("--")
-                return
             best_bid = bids[0]['price']
             best_ask = asks[0]['price']
-            if best_ask < best_bid:  # 交叉盘口坏数据
-                for _k in self.metrics_labels:
-                    self.metrics_labels[_k].setText("--")
-                return
 
             # 买卖比
             total_bid_volume = sum(bid['volume'] for bid in bids[:10])
@@ -672,14 +712,19 @@ class OrderBookWidget(QWidget):
 
         except Exception as e:
             logger.error(f"计算分析指标失败: {e}")
+            for _k in self.metrics_labels:
+                self.metrics_labels[_k].setText("--")
 
     def _calculate_price_impact(self, bids: List[Dict], asks: List[Dict], volume: float) -> float:
         """计算价格影响"""
         try:
             # 简化的价格影响计算
-            if not bids or not asks:
-                return None  # 无盘口未知,不冒充完全平衡
-
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
+            if not bids or not asks or isinstance(volume, bool) \
+                    or not isinstance(volume, (int, float)) or not math.isfinite(volume) or volume <= 0:
+                return None  # 无/坏盘口或量无效未知,不冒充完全平衡
+            if asks[0]['price'] < bids[0]['price']:
+                return None
             best_bid = bids[0]['price']
             best_ask = asks[0]['price']
 
@@ -712,32 +757,35 @@ class OrderBookWidget(QWidget):
                 if _w is not None: _w.setText(_t)
             return
 
-        bids = self.order_book_data.get('bids', [])
-        asks = self.order_book_data.get('asks', [])
-
-        # 计算统计数据
+        bids, asks = _norm_book(self.order_book_data)
+        if bids is None:
+            for _a, _t in (('total_bid_volume', '总买量: --'), ('total_ask_volume', '总卖量: --'),
+                           ('weighted_bid_price', '加权买价: --'), ('weighted_ask_price', '加权卖价: --'),
+                           ('update_time', '更新时间: --')):
+                _w = getattr(self, _a, None)
+                if _w is not None: _w.setText(_t)
+            return
         total_bid_volume = sum(bid['volume'] for bid in bids)
         total_ask_volume = sum(ask['volume'] for ask in asks)
-
-        # 加权平均价格;零量/无盘口未知,不显示0.000
         weighted_bid_price = (sum(bid['price'] * bid['volume'] for bid in bids) / total_bid_volume
                               if bids and total_bid_volume > 0 else None)
         weighted_ask_price = (sum(ask['price'] * ask['volume'] for ask in asks) / total_ask_volume
                               if asks and total_ask_volume > 0 else None)
-
-        # 更新显示
         self.total_bid_volume.setText(f"总买量: {total_bid_volume:,.0f}" if bids else "总买量: --")
         self.total_ask_volume.setText(f"总卖量: {total_ask_volume:,.0f}" if asks else "总卖量: --")
         self.weighted_bid_price.setText(
             f"加权买价: {weighted_bid_price:.{self.price_precision}f}" if weighted_bid_price else "加权买价: --")
         self.weighted_ask_price.setText(
             f"加权卖价: {weighted_ask_price:.{self.price_precision}f}" if weighted_ask_price else "加权卖价: --")
-
-        # 更新时间用源时间戳,缺失显--不造新鲜
+        # 更新时间:源时间戳须datetime且不未来(容忍60s时钟偏差),否则显--不造新鲜
         _ts = self.order_book_data.get('timestamp') or self.order_book_data.get('update_time')
+        _ts_ok = hasattr(_ts, 'strftime') and isinstance(_ts, datetime)
+        if _ts_ok:
+            _now = datetime.now(_ts.tzinfo) if _ts.tzinfo else datetime.now()
+            if (_ts - _now).total_seconds() > 60:
+                _ts_ok = False
         self.update_time.setText(
-            f"更新时间: {_ts.strftime('%H:%M:%S')}" if hasattr(_ts, 'strftime')
-            else f"更新时间: {_ts}" if _ts else "更新时间: --")
+            f"更新时间: {_ts.strftime('%H:%M:%S')}" if _ts_ok else "更新时间: --（时间戳未评估）")
 
     def _perform_depth_analysis(self):
         """执行深度分析"""
@@ -745,9 +793,9 @@ class OrderBookWidget(QWidget):
             return
 
         try:
-            bids = self.order_book_data.get('bids', [])
-            asks = self.order_book_data.get('asks', [])
-
+            bids, asks = _norm_book(self.order_book_data)
+            if bids is None:
+                bids, asks = [], []
             # 执行更深入的分析
             analysis_result = {
                 'timestamp': datetime.now(),
@@ -767,6 +815,7 @@ class OrderBookWidget(QWidget):
     def _calculate_liquidity_score(self, bids: List[Dict], asks: List[Dict]) -> float:
         """计算流动性评分"""
         try:
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
             if not bids or not asks:
                 return None  # 无盘口未知,不冒充完全平衡
 
@@ -817,6 +866,7 @@ class OrderBookWidget(QWidget):
     def _calculate_market_pressure(self, bids: List[Dict], asks: List[Dict]) -> str:
         """计算市场压力"""
         try:
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
             if not bids or not asks:
                 return "未知"
 
@@ -851,6 +901,7 @@ class OrderBookWidget(QWidget):
             VWAP值
         """
         try:
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
             if not bids or not asks:
                 return None  # 无盘口未知,不冒充完全平衡
             
@@ -874,8 +925,8 @@ class OrderBookWidget(QWidget):
             
             for snapshot in relevant_snapshots:
                 data = snapshot['data']
-                snapshot_bids = data.get('bids', [])
-                snapshot_asks = data.get('asks', [])
+                snapshot_bids = _norm_levels(data.get('bids', []), reverse=True) or []
+                snapshot_asks = _norm_levels(data.get('asks', [])) or []
                 
                 for bid in snapshot_bids:
                     total_value += bid['price'] * bid['volume']
@@ -918,13 +969,10 @@ class OrderBookWidget(QWidget):
             # 计算每个快照的中间价
             mid_prices = []
             for snapshot in relevant_snapshots:
-                data = snapshot['data']
-                bids = data.get('bids', [])
-                asks = data.get('asks', [])
-                
+                data = snapshot.get('data') if isinstance(snapshot, dict) else None
+                bids, asks = _norm_book(data) if isinstance(data, dict) else (None, None)
                 if bids and asks:
-                    mid_price = (bids[0]['price'] + asks[0]['price']) / 2
-                    mid_prices.append(mid_price)
+                    mid_prices.append((bids[0]['price'] + asks[0]['price']) / 2)
             
             if not mid_prices:
                 return None  # 快照不足未知,不显示0.000
@@ -957,6 +1005,7 @@ class OrderBookWidget(QWidget):
             买卖压力指数，范围[-1, 1]，正值表示买盘压力，负值表示卖盘压力
         """
         try:
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
             if not bids or not asks:
                 return None  # 无盘口未知,不冒充完全平衡
             
@@ -987,6 +1036,7 @@ class OrderBookWidget(QWidget):
             订单流不平衡度，范围[0, 1]，值越大表示不平衡度越高
         """
         try:
+            bids, asks = _norm_levels(bids, reverse=True), _norm_levels(asks)
             if not bids or not asks:
                 return None  # 无盘口未知,不冒充完全平衡
             

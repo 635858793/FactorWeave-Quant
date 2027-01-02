@@ -11,6 +11,15 @@ import json
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 import threading
+from core.bool_parsing import strict_bool
+from core.strict_json import strict_json_loads
+
+
+def _validate_limit(limit, cap=1000):
+    """limit 须正整数并封顶:-1 在 SQLite 是全表,不得透传。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f'limit须正整数: {limit!r}')
+    return min(limit, cap)
 
 
 class OptimizationDatabaseManager:
@@ -227,6 +236,7 @@ class OptimizationDatabaseManager:
 
     def get_algorithm_versions(self, pattern_name: str, limit: int = 10) -> List[Dict]:
         """获取算法版本列表"""
+        limit = _validate_limit(limit)
         db = UnifiedSQLiteAccess.get_instance(self.db_path)
         with db.get_connection() as conn:
             cursor = conn.cursor()
@@ -246,11 +256,11 @@ class OptimizationDatabaseManager:
                     'id': row[0],
                     'version_number': row[1],
                     'algorithm_code': row[2],
-                    'parameters': json.loads(row[3]) if row[3] else {},
+                    'parameters': strict_json_loads(row[3]) if row[3] else {},
                     'created_time': row[4],
                     'created_by': row[5],
                     'description': row[6],
-                    'is_active': bool(row[7]),
+                    'is_active': strict_bool(row[7], default=False),  # 'false'不得假启用
                     'optimization_method': row[8]
                 })
 
@@ -293,6 +303,7 @@ class OptimizationDatabaseManager:
 
     def get_performance_history(self, pattern_name: str, limit: int = 50) -> List[Dict]:
         """获取性能历史记录"""
+        limit = _validate_limit(limit)
         db = UnifiedSQLiteAccess.get_instance(self.db_path)
         with db.get_connection() as conn:
             cursor = conn.cursor()
@@ -311,7 +322,7 @@ class OptimizationDatabaseManager:
             for row in cursor.fetchall():
                 record = dict(zip(columns, row))
                 if record['test_conditions']:
-                    record['test_conditions'] = json.loads(
+                    record['test_conditions'] = strict_json_loads(
                         record['test_conditions'])
                 history.append(record)
 
@@ -366,6 +377,10 @@ class OptimizationDatabaseManager:
                 ''', values)
 
     def cleanup_old_versions(self, pattern_name: str, keep_count: int = 10):
+        if isinstance(keep_count, bool) or not isinstance(keep_count, int) \
+                or keep_count < 0:
+            raise ValueError(f'keep_count须非负整数: {keep_count!r}')
+        keep_count = min(keep_count, 100000)
         """清理旧版本，保留最近的版本"""
         db = UnifiedSQLiteAccess.get_instance(self.db_path)
         with db.get_connection() as conn:
@@ -373,13 +388,14 @@ class OptimizationDatabaseManager:
 
             # 获取要删除的版本ID
             cursor.execute('''
-                SELECT id FROM algorithm_versions 
-                WHERE pattern_name = ? AND is_active = 0
+                SELECT id, is_active FROM algorithm_versions
+                WHERE pattern_name = ?
                 ORDER BY version_number DESC
-                LIMIT -1 OFFSET ?
-            ''', (pattern_name, keep_count))
+            ''', (pattern_name,))
 
-            old_version_ids = [row[0] for row in cursor.fetchall()]
+            _inactive = [row[0] for row in cursor.fetchall()
+                         if not strict_bool(row[1], default=False)]
+            old_version_ids = _inactive[keep_count:]
 
             if old_version_ids:
                 # 删除相关的性能指标
@@ -409,9 +425,10 @@ class OptimizationDatabaseManager:
             stats['total_versions'] = cursor.fetchone()[0]
 
             # 活跃版本数
-            cursor.execute(
-                'SELECT COUNT(*) FROM algorithm_versions WHERE is_active = 1')
-            stats['active_versions'] = cursor.fetchone()[0]
+            cursor.execute('SELECT is_active FROM algorithm_versions')
+            stats['active_versions'] = sum(
+                1 for (v,) in cursor.fetchall()
+                if strict_bool(v, default=False))
 
             # 优化任务统计
             cursor.execute('''

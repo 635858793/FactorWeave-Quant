@@ -259,6 +259,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 交易产品信息
         """
+        force_refresh = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force_refresh, default=False)  # "false"/垃圾值不强制刷新
         try:
             # 检查缓存
             current_time = time.time()
@@ -563,18 +564,53 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
                 return {'error': self.last_error, 'degraded': True}
 
+            if not isinstance(data, list) or not isinstance(data[0], dict):
+                self.last_error = 'depth_data_invalid'
+                return {'error': self.last_error, 'degraded': True}
             depth_item = data[0]
             if depth_item.get('instId') and str(depth_item.get('instId')).upper()!=str(symbol).upper():
                 self.last_error='inst_id_mismatch'; return {'error':self.last_error,'degraded':True}
-            _raw_bids = depth_item.get('bids', []) or []
-            _raw_asks = depth_item.get('asks', []) or []
+            _raw_bids = depth_item.get('bids')
+            _raw_asks = depth_item.get('asks')
+            # 全档校验(含截断外隐藏档):乱序/重复价/bool量/隐藏交叉
+            # 不得只查首档放行;原始档数有界防无界物化。
+            def _side_okx(_rows, _desc):
+                if not isinstance(_rows, list) or not _rows or len(_rows) > 10000:
+                    raise ValueError('empty_or_oversized_side')
+                _out = []
+                for _row in _rows:
+                    if isinstance(_row, (str, bytes, dict)) \
+                            or not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad_level')
+                    if isinstance(_row[0], bool) or isinstance(_row[1], bool):
+                        raise ValueError('bool_level')
+                    _p, _q = float(_row[0]), float(_row[1])
+                    if _p != _p or abs(_p) == float('inf') or _p <= 0 \
+                            or _q != _q or abs(_q) == float('inf') or _q < 0:
+                        raise ValueError('nonfinite_level')
+                    _out.append([_p, _q])
+                _prices = [x[0] for x in _out]
+                if len(set(_prices)) != len(_prices):
+                    raise ValueError('duplicate_price')
+                if _prices != sorted(_prices, reverse=_desc):
+                    raise ValueError('unordered_side')
+                return _out
+            try:
+                _all_bids = _side_okx(_raw_bids, True)
+                _all_asks = _side_okx(_raw_asks, False)
+            except (ValueError, TypeError) as _e213:
+                self.last_error = f'depth_invalid:{_e213}'
+                return {'error': self.last_error, 'degraded': True}
+            if _all_bids[0][0] >= _all_asks[0][0]:
+                self.last_error = 'crossed_book'
+                return {'error': self.last_error, 'degraded': True}
             from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
             _ts_okx = depth_item.get('ts')  # 缺戳保持 None,不填 0 冒充纪元
             _flags = _dtf(_ts_okx)
             depth_data = {
                 'symbol': symbol,
-                'bids': [[float(price), float(qty)] for price, qty, *_ in _raw_bids[:_effective_limit]],
-                'asks': [[float(price), float(qty)] for price, qty, *_ in _raw_asks[:_effective_limit]],
+                'bids': _all_bids[:_effective_limit],
+                'asks': _all_asks[:_effective_limit],
                 'timestamp': _ts_okx,
                 'stale': _flags['stale'], 'stale_unknown': _flags['stale_unknown'],
                 'timestamp_status': _flags['timestamp_status'],

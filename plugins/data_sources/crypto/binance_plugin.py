@@ -265,6 +265,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 交易所信息
         """
+        force_refresh = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force_refresh, default=False)  # "false"/垃圾值不强制刷新
         try:
             # 检查缓存
             current_time = time.time()
@@ -627,19 +628,28 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                     or _bp[0] >= _ap[0]):
                 self.last_error = 'depth_crossed_or_unordered'
                 return {'error': self.last_error, 'degraded': True}
-            _ts = next((response.get(_k) for _k in ('timestamp', 'ts', 'time')
-                        if response.get(_k) not in (None, '')), None)
-            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
-            _flags = _dtf(_ts)
+            from plugins.data_sources.crypto._kline_validation import (
+                depth_alias_flags as _daf, valid_sequence_id as _vsi)
+            _flags, _ts, _ts_conflict = _daf(
+                response, ('timestamp', 'ts', 'time'))
+            _id_vals = [response[_k] for _k in
+                        ('lastUpdateId', 'last_update_id', 'update_id')
+                        if response.get(_k) is not None]
+            _ids = [_vsi(v) for v in _id_vals]
+            _id_ok = bool(_ids) and all(v is not None for v in _ids) \
+                and len(set(_ids)) == 1
             _partial = limit > 5000 or len(_bids) > limit or len(_asks) > limit
             depth_data = {
                 'symbol': symbol.upper(), 'bids': _bids[:limit], 'asks': _asks[:limit],
-                'last_update_id': response.get('lastUpdateId'),
+                'last_update_id': _ids[0] if _id_ok else None,
+                'sequence_status': 'ok' if _id_ok else (
+                    'missing' if not _id_vals else 'invalid_or_conflict'),
                 'timestamp': _ts, 'received_at': datetime.now().isoformat(),
                 'stale': _flags['stale'], 'stale_unknown': _flags['stale_unknown'],
                 'timestamp_status': _flags['timestamp_status'],
                 'timestamp_age_seconds': _flags['timestamp_age_seconds'],
-                'partial': _partial, 'degraded': bool(_partial or _flags['degraded']),
+                'partial': _partial,
+                'degraded': bool(_partial or _flags['degraded'] or not _id_ok),
             }
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
@@ -668,14 +678,22 @@ class BinancePlugin(HTTPAPIPluginTemplate):
 
             response = self._request('GET', endpoint, params=params)
 
-            if not response:
+            if not response or not isinstance(response, list):
                 return _empty_error_df(self)
 
             df = pd.DataFrame(response)
 
-            if df.empty:
+            if df.empty or not {'time', 'price', 'qty'} <= set(df.columns):
+                self.last_error = 'trades_missing_columns'
                 return _empty_error_df(self)
-            df['time'] = pd.to_datetime(df['time'], unit='ms')
+            # 超limit切片标partial:请求limit>1000被钳、或返回行数>limit
+            _truncated = limit > 1000 or len(df) > limit
+            _returned = len(df)
+            if len(df) > limit:
+                df = df.head(limit).copy()
+            _raw_time_max = pd.to_numeric(df['time'], errors='coerce').max()
+            _time_bad = pd.to_numeric(df['time'], errors='coerce').isna().any()
+            df['time'] = pd.to_datetime(df['time'], unit='ms', errors='coerce')
             df['price'] = pd.to_numeric(df['price'], errors='coerce')
             df['qty'] = pd.to_numeric(df['qty'], errors='coerce')
             _bad=~(np.isfinite(df['price'])&(df['price']>0)&np.isfinite(df['qty'])&(df['qty']>=0))
@@ -683,6 +701,26 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                 df=df[~_bad].copy(); df.attrs['partial']=True; df.attrs['dropped_nonfinite']=int(_bad.sum())
             if df.empty:
                 return _empty_error_df(self)
+            if _truncated:
+                df.attrs['partial'] = True
+                df.attrs['truncated'] = True
+                df.attrs['requested_limit'] = limit
+                df.attrs['returned_rows'] = _returned
+            # 成交时间新鲜度与depth同口径:未来>5s/最新成交超龄60s/
+            # 无戳不可解析标stale/degraded
+            from plugins.data_sources.crypto._kline_validation import (
+                depth_timestamp_flags as _dtf_trades)
+            _flags = _dtf_trades(
+                None if _time_bad or _raw_time_max != _raw_time_max
+                else float(_raw_time_max))
+            df.attrs.update({
+                'stale': _flags['stale'],
+                'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+            })
+            if _flags['degraded'] or df.attrs.get('partial'):
+                df.attrs['degraded'] = True
 
             self.logger.info(f"获取 {symbol} 最近成交成功，共 {len(df)} 条")
             return df

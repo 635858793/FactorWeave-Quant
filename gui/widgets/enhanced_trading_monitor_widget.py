@@ -48,6 +48,23 @@ from core.strategy_extensions import Signal, SignalType, Position
 
 logger = logger
 
+
+def _finite_num(v):
+    """有限数值或 None:NaN/Inf/bool/字符串不冒充 0(iter222B)。"""
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    _f = float(v)
+    return _f if _m.isfinite(_f) else None
+
+
+def _fmt_num(v, suffix='', comma=False):
+    _f = _finite_num(v)
+    if _f is None:
+        return '--'
+    return (f"{_f:,.2f}{suffix}" if comma else f"{_f:.2f}{suffix}")
+
+
 class RealTimeChart(QWidget):
     """实时图表组件"""
 
@@ -300,8 +317,8 @@ class SignalMonitorWidget(QWidget):
                 signal_item.setBackground(QColor(255, 182, 193))  # 浅红色
 
             self.signal_table.setItem(row, 3, signal_item)
-            self.signal_table.setItem(row, 4, QTableWidgetItem(f"{signal.price:.2f}"))
-            self.signal_table.setItem(row, 5, QTableWidgetItem(f"{signal.strength:.2f}"))
+            self.signal_table.setItem(row, 4, QTableWidgetItem(_fmt_num(signal.price)))
+            self.signal_table.setItem(row, 5, QTableWidgetItem(_fmt_num(signal.strength)))
 
 class OrderMonitorWidget(QWidget):
     """订单监控组件"""
@@ -408,8 +425,10 @@ class OrderMonitorWidget(QWidget):
                 action_item.setBackground(QColor(255, 182, 193))  # 浅红色
 
             self.order_table.setItem(row, 4, action_item)
-            self.order_table.setItem(row, 5, QTableWidgetItem(str(order.quantity)))
-            self.order_table.setItem(row, 6, QTableWidgetItem(f"{order.price:.2f}"))
+            _oq = _finite_num(order.quantity)
+            self.order_table.setItem(row, 5, QTableWidgetItem(
+                str(int(_oq)) if _oq is not None and _oq == int(_oq) else '--'))
+            self.order_table.setItem(row, 6, QTableWidgetItem(_fmt_num(order.price)))
 
             # 状态用颜色区分
             status_item = QTableWidgetItem(order.status)
@@ -442,10 +461,10 @@ class PositionMonitorWidget(QWidget):
         summary_group = QGroupBox("持仓汇总")
         summary_layout = QFormLayout(summary_group)
 
-        self.total_positions_label = QLabel("0")
-        self.total_market_value_label = QLabel("0.00")
+        self.total_positions_label = QLabel("--")
+        self.total_market_value_label = QLabel("--")
         self.total_pnl_label = QLabel("--")  # 未接入不编造资产 (迭代112)
-        self.total_pnl_pct_label = QLabel("0.00%")
+        self.total_pnl_pct_label = QLabel("--")
 
         summary_layout.addRow("持仓数量:", self.total_positions_label)
         summary_layout.addRow("总市值:", self.total_market_value_label)
@@ -479,37 +498,44 @@ class PositionMonitorWidget(QWidget):
         """更新持仓信息"""
         positions = portfolio.positions
 
-        # 更新汇总信息
+        # 更新汇总信息:NaN/Inf 显 -- 不显 nan/inf/假零
         self.total_positions_label.setText(str(len(positions)))
-        self.total_market_value_label.setText(f"{portfolio.market_value:.2f}")
-        self.total_pnl_label.setText(f"{portfolio.total_profit_loss:.2f}")
-        self.total_pnl_pct_label.setText(f"{portfolio.total_profit_loss_pct:.2f}%")
+        self.total_market_value_label.setText(_fmt_num(portfolio.market_value))
+        self.total_pnl_label.setText(_fmt_num(portfolio.total_profit_loss))
+        self.total_pnl_pct_label.setText(_fmt_num(portfolio.total_profit_loss_pct, '%'))
 
         # 更新持仓明细
         self.position_table.setRowCount(len(positions))
 
         for row, position in enumerate(positions):
             self.position_table.setItem(row, 0, QTableWidgetItem(position.symbol))
-            self.position_table.setItem(row, 1, QTableWidgetItem(str(position.quantity)))
-            self.position_table.setItem(row, 2, QTableWidgetItem(f"{position.avg_price:.2f}"))
-            self.position_table.setItem(row, 3, QTableWidgetItem(f"{position.current_price:.2f}"))
-            self.position_table.setItem(row, 4, QTableWidgetItem(f"{position.market_value:.2f}"))
+            _qty = _finite_num(position.quantity)
+            self.position_table.setItem(row, 1, QTableWidgetItem(
+                str(int(_qty)) if _qty is not None and _qty == int(_qty) else '--'))
+            self.position_table.setItem(row, 2, QTableWidgetItem(_fmt_num(position.avg_price)))
+            self.position_table.setItem(row, 3, QTableWidgetItem(_fmt_num(position.current_price)))
+            self.position_table.setItem(row, 4, QTableWidgetItem(_fmt_num(position.market_value)))
 
-            # 盈亏用颜色区分
-            pnl_item = QTableWidgetItem(f"{position.unrealized_pnl:.2f}")
-            pnl_pct = (position.unrealized_pnl / (position.quantity * position.avg_price)) * 100 if position.quantity > 0 and position.avg_price else float('nan')
-            pnl_pct_item = QTableWidgetItem(f"{pnl_pct:.2f}%" if pnl_pct==pnl_pct else "--")
+            # 盈亏用颜色区分:非有限不着色不显假零
+            _pnl = _finite_num(position.unrealized_pnl)
+            pnl_item = QTableWidgetItem(_fmt_num(_pnl))
+            _cost = (_qty * _finite_num(position.avg_price)
+                     if _qty is not None and _finite_num(position.avg_price) is not None else None)
+            pnl_pct = (_pnl / _cost * 100) if _pnl is not None and _cost else None
+            pnl_pct_item = QTableWidgetItem(_fmt_num(pnl_pct, '%'))
 
-            if position.unrealized_pnl > 0:
+            if _pnl is not None and _pnl > 0:
                 pnl_item.setBackground(QColor(144, 238, 144))  # 浅绿色
                 pnl_pct_item.setBackground(QColor(144, 238, 144))
-            elif position.unrealized_pnl < 0:
+            elif _pnl is not None and _pnl < 0:
                 pnl_item.setBackground(QColor(255, 182, 193))  # 浅红色
                 pnl_pct_item.setBackground(QColor(255, 182, 193))
 
             self.position_table.setItem(row, 5, pnl_item)
             self.position_table.setItem(row, 6, pnl_pct_item)
-            self.position_table.setItem(row, 7, QTableWidgetItem(position.timestamp.strftime("%H:%M:%S")))
+            _ts = getattr(position, 'timestamp', None)
+            self.position_table.setItem(row, 7, QTableWidgetItem(
+                _ts.strftime("%H:%M:%S") if hasattr(_ts, 'strftime') else '--'))
 
 class RiskMonitorWidget(QWidget):
     """风险监控组件"""
@@ -585,40 +611,46 @@ class RiskMonitorWidget(QWidget):
         self._check_risk_warnings(portfolio, performance_stats)
 
     def _check_risk_warnings(self, portfolio: Portfolio, performance_stats: Dict[str, Any]):
-        """检查风险警告"""
+        """检查风险警告:NaN/Inf 输入未评估,不显无警告假正常(iter222B)。"""
         warnings = []
-
-        # 检查持仓数量
+        _unknown = False
         if len(portfolio.positions) > 10:
             warnings.append("持仓数量超过本地参考阈值10（非真实限额）")
-
-        # 检查单仓位比例
-        total_value = portfolio.total_assets
+        total_value = _finite_num(portfolio.total_assets)
+        if total_value is None or total_value <= 0:
+            _unknown = True
         for position in portfolio.positions:
-            position_pct = (position.market_value / total_value) * 100 if total_value > 0 else 0
+            _mv = _finite_num(position.market_value)
+            if _mv is None or total_value is None or total_value <= 0:
+                _unknown = True
+                continue
+            position_pct = (_mv / total_value) * 100
             if position_pct > 30:
                 warnings.append(f"{position.symbol} 仓位过重 ({position_pct:.1f}%, 本地参考阈值30%)")
-
-        # 检查日损失
-        daily_pnl_pct = portfolio.total_profit_loss_pct
-        if daily_pnl_pct < -5:
+        daily_pnl_pct = _finite_num(portfolio.total_profit_loss_pct)
+        if daily_pnl_pct is None:
+            _unknown = True
+        elif daily_pnl_pct < -5:
             warnings.append(f"日损失超过本地参考阈值5% ({daily_pnl_pct:.1f}%)")
-
-        # 检查可用资金
-        cash_ratio = (portfolio.available_cash / portfolio.total_assets) * 100 if portfolio.total_assets > 0 else 0
-        if cash_ratio < 5:
-            warnings.append(f"可用资金不足 ({cash_ratio:.1f}%)")
-
-        # 更新警告列表
+        _cash = _finite_num(portfolio.available_cash)
+        if _cash is None or total_value is None or total_value <= 0:
+            _unknown = True
+        else:
+            cash_ratio = (_cash / total_value) * 100
+            if cash_ratio < 5:
+                warnings.append(f"可用资金不足 ({cash_ratio:.1f}%)")
         self.warning_list.clear()
         for warning in warnings:
             item = QListWidgetItem(warning)
-            item.setBackground(QColor(255, 182, 193))  # 浅红色背景
+            item.setBackground(QColor(255, 182, 193))
             self.warning_list.addItem(item)
-
-        if not warnings:
+        if _unknown:
+            item = QListWidgetItem("风险未评估（数据缺失/非有限）")
+            item.setBackground(QColor(255, 255, 224))
+            self.warning_list.addItem(item)
+        elif not warnings:
             item = QListWidgetItem("无风险警告")
-            item.setBackground(QColor(144, 238, 144))  # 浅绿色背景
+            item.setBackground(QColor(144, 238, 144))
             self.warning_list.addItem(item)
 
 class PerformanceAnalysisWidget(QWidget):
@@ -754,9 +786,12 @@ class PerformanceAnalysisWidget(QWidget):
     def update_performance_data(self, portfolio: Portfolio, trade_history: List[TradeRecord]):
         """更新性能数据:本金/天数取真实口径,缺失显--不假设编造"""
         # 总收益:盈亏/(总资产-盈亏)=盈亏/投入本金,分母非正未评估
-        _pnl = float(portfolio.total_profit_loss)
-        _base = float(portfolio.total_assets) - _pnl
-        total_return = (_pnl / _base * 100) if _base > 0 else None
+        _pnl = _finite_num(portfolio.total_profit_loss)
+        _assets = _finite_num(portfolio.total_assets)
+        _base = (_assets - _pnl) if _pnl is not None and _assets is not None else None
+        total_return = (_pnl / _base * 100) if _base is not None and _base > 0 else None
+        if total_return is not None and _finite_num(total_return) is None:
+            total_return = None
         self.total_return_label.setText(f"{total_return:.2f}%" if total_return is not None else "--")
         # 年化/月/日:以最早交易到现在的真实天数复利折算,不足1天未评估
         _days = None
@@ -767,7 +802,8 @@ class PerformanceAnalysisWidget(QWidget):
         def _fold(period_days):
             if total_return is None or not _days or _days < 1 or total_return <= -100:
                 return None
-            return ((1 + total_return / 100.0) ** (period_days / _days) - 1) * 100
+            _folded = ((1 + total_return / 100.0) ** (period_days / _days) - 1) * 100
+            return _folded if _finite_num(_folded) is not None else None
         for _lab, _pd in ((self.annual_return_label, 365), (self.monthly_return_label, 30),
                           (self.daily_return_label, 1)):
             _v = _fold(_pd)
@@ -797,7 +833,11 @@ class PerformanceAnalysisWidget(QWidget):
                     while _rem > 0 and _q:
                         _lot = _q[0]
                         _take = min(_rem, _lot[0])
-                        _profits.append((_t.price - _lot[1]) * _take)
+                        _profit = (_finite_num(_t.price) - _finite_num(_lot[1])) * _take \
+                            if _finite_num(_t.price) is not None and _finite_num(_lot[1]) is not None \
+                            and _finite_num(_take) is not None else None
+                        if _profit is not None and _finite_num(_profit) is not None:
+                            _profits.append(_profit)
                         _lot[0] -= _take; _rem -= _take
                         if _lot[0] <= 0:
                             _q.popleft()
@@ -890,7 +930,7 @@ class EnhancedTradingMonitorWidget(QWidget):
         self.total_assets_label = QLabel("--")  # 未接入不编造资产 (迭代112)
         self.available_cash_label = QLabel("--")  # 未接入不编造资产 (迭代112)
         self.market_value_label = QLabel("--")  # 未接入不编造资产 (迭代112)
-        self.total_pnl_label = QLabel("0.00")
+        self.total_pnl_label = QLabel("--")
 
         overview_layout.addWidget(QLabel("总资产:"), 0, 0)
         overview_layout.addWidget(self.total_assets_label, 0, 1)
@@ -996,12 +1036,12 @@ class EnhancedTradingMonitorWidget(QWidget):
                 return
 
             # 更新总览信息
-            self.total_assets_label.setText(f"{portfolio.total_assets:,.2f}")
-            self.available_cash_label.setText(f"{portfolio.available_cash:,.2f}")
-            self.market_value_label.setText(f"{portfolio.market_value:,.2f}")
+            self.total_assets_label.setText(_fmt_num(portfolio.total_assets, comma=True))
+            self.available_cash_label.setText(_fmt_num(portfolio.available_cash, comma=True))
+            self.market_value_label.setText(_fmt_num(portfolio.market_value, comma=True))
 
-            # 设置盈亏颜色(NaN未评估不显假零)
-            if portfolio.total_profit_loss != portfolio.total_profit_loss:
+            # 设置盈亏颜色(NaN/Inf未评估不显假零)
+            if _finite_num(portfolio.total_profit_loss) is None:
                 self.total_pnl_label.setStyleSheet("color: gray;")
                 self.total_pnl_label.setText("--")
             elif portfolio.total_profit_loss > 0:

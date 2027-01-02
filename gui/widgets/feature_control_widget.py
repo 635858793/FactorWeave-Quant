@@ -125,6 +125,7 @@ class FeatureConfigDialog(QDialog):
         scroll_layout = QVBoxLayout(scroll_content)
 
         form_layout = QFormLayout()
+        self.config_widgets = {}
 
         for key, value in self.feature_config.config.items():
             if isinstance(value, bool):
@@ -132,16 +133,39 @@ class FeatureConfigDialog(QDialog):
                 widget.setChecked(value)
                 widget.stateChanged.connect(lambda state, k=key: self._on_bool_changed(k, state))
             elif isinstance(value, int):
-                widget = QSpinBox()
-                widget.setRange(0, 10000)
-                widget.setValue(value)
-                widget.valueChanged.connect(lambda v, k=key: self._on_int_changed(k, v))
+                # iter223B: 量程动态覆盖真实值,neg-5/big99999 不钳制假显
+                if -2147483648 <= value <= 2147483647:
+                    widget = QSpinBox()
+                    widget.setRange(min(0, value), max(10000, value))
+                    widget.setValue(value)
+                    widget.valueChanged.connect(lambda v, k=key: self._on_int_changed(k, v))
+                else:
+                    # 超 spin 可表示范围明示真值文本,不静默钳制
+                    widget = QLineEdit(str(value))
+                    widget.setToolTip("超出 spin 可表示范围,显示真实值")
+                    widget.textChanged.connect(
+                        lambda t, k=key: self._on_int_text_changed(k, t))
             elif isinstance(value, float):
-                widget = QDoubleSpinBox()
-                widget.setRange(0.0, 10000.0)
-                widget.setValue(value)
-                widget.setSingleStep(0.1)
-                widget.valueChanged.connect(lambda v, k=key: self._on_float_changed(k, v))
+                import math as _math223
+                if not _math223.isfinite(value):
+                    widget = QLabel(f"{value}（异常:非有限）")
+                else:
+                    from decimal import Decimal as _Dec223
+                    _exp = _Dec223(str(value)).as_tuple().exponent
+                    _decimals = max(2, -_exp) if _exp < 0 else 2
+                    if _decimals > 10:
+                        # 精度 spin 覆盖不了明示真值,不截断假显
+                        widget = QLineEdit(repr(value))
+                        widget.setToolTip("精度超出 spin 显示范围,显示真实值")
+                        widget.textChanged.connect(
+                            lambda t, k=key: self._on_float_text_changed(k, t))
+                    else:
+                        widget = QDoubleSpinBox()
+                        widget.setDecimals(_decimals)
+                        widget.setRange(min(0.0, value), max(10000.0, value))
+                        widget.setSingleStep(10 ** (-_decimals))
+                        widget.setValue(value)
+                        widget.valueChanged.connect(lambda v, k=key: self._on_float_changed(k, v))
             elif isinstance(value, str):
                 widget = QLineEdit()
                 widget.setText(str(value))
@@ -149,6 +173,7 @@ class FeatureConfigDialog(QDialog):
             else:
                 widget = QLabel(str(value))
 
+            self.config_widgets[key] = widget
             form_layout.addRow(key.replace("_", " ").title(), widget)
 
         scroll_layout.addLayout(form_layout)
@@ -171,6 +196,23 @@ class FeatureConfigDialog(QDialog):
     def _on_int_changed(self, key: str, value: int):
         """整数值变化"""
         self.config_updates[key] = value
+
+    def _on_int_text_changed(self, key: str, text: str):
+        try:
+            self.config_updates[key] = int(text.strip())
+        except (ValueError, AttributeError):
+            self.config_updates.pop(key, None)
+
+    def _on_float_text_changed(self, key: str, text: str):
+        import math as _math223
+        try:
+            _v = float(text.strip())
+        except (ValueError, AttributeError):
+            self.config_updates.pop(key, None); return
+        if _math223.isfinite(_v):
+            self.config_updates[key] = _v
+        else:
+            self.config_updates.pop(key, None)
 
     def _on_float_changed(self, key: str, value: float):
         """浮点数值变化"""

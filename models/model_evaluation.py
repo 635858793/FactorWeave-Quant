@@ -111,6 +111,16 @@ def analyze_feature_importance(model, feature_names, top_n=20, plot_path=None):
         logger.info("该模型不支持直接提取特征重要性")
         return None
 
+    # 非有限重要性不得假排名:NaN 排序会冒充第一/末位,整批未评估拒绝
+    if importances.ndim != 1 or len(importances) != len(feature_names):
+        raise ValueError(
+            f'特征重要性长度/维度与特征名不一致: {importances.shape} vs '
+            f'{len(feature_names)}')
+    if not np.all(np.isfinite(importances)):
+        _bad = [str(feature_names[i]) for i in range(len(importances))
+                if not np.isfinite(importances[i])]
+        raise ValueError(f'特征重要性含非有限值未评估,拒绝排名: {_bad}')
+
     # 创建特征重要性DataFrame
     feature_importance = pd.DataFrame({
         'feature': feature_names,

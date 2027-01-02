@@ -41,6 +41,26 @@ class TaskCenterPanel(QWidget):
         lay.addWidget(self.empty_label)
 
     MAX_ITEMS = 500
+    _STATUS_ALIASES = {
+        '完成': '完成', '已完成': '完成', '成功': '完成', 'completed': '完成',
+        'complete': '完成', 'success': '完成', 'succeeded': '完成',
+        'done': '完成', 'ok': '完成', 'finished': '完成',
+        '失败': '失败', '已失败': '失败', '错误': '失败', 'failed': '失败',
+        'failure': '失败', 'error': '失败',
+        '已取消': '已取消', '取消': '已取消', 'cancelled': '已取消',
+        'canceled': '已取消', 'cancel': '已取消',
+        '运行': '运行', '运行中': '运行', '进行中': '运行',
+        'running': '运行', 'in_progress': '运行', 'processing': '运行',
+        '等待': '等待', '排队': '等待', 'pending': '等待', 'queued': '等待',
+        '暂停': '暂停', '已暂停': '暂停', 'paused': '暂停',
+    }
+
+    @classmethod
+    def _normalize_status(cls, status):
+        """status strip+终态同义归一:' 完成 '/'completed'同为终态。"""
+        _s = str(status).strip() if status is not None else ''
+        return cls._STATUS_ALIASES.get(_s.lower(), _s)
+
     def register_handler(self, tid, pause=None, cancel=None):
         self._handlers[str(tid)]=(pause,cancel)
         while len(self._handlers) > self.MAX_ITEMS:
@@ -81,11 +101,16 @@ class TaskCenterPanel(QWidget):
             self._refresh_summary()
 
     def upsert(self, tid, title, progress=0, status="运行", eta="", detail=""):
-        # 进度钳位 0-100 并取整 (此前 150% / 33.333% 原样显示)
-        try:
-            _pf = float(progress)
-            progress = int(round(_pf)) if _pf == _pf and abs(_pf) != float('inf') else None
-        except (TypeError, ValueError, OverflowError): progress = None
+        status = self._normalize_status(status)
+        # 进度拒bool/字符串(True/'50'不冒充50%),钳位0-100并取整
+        if isinstance(progress, bool) or isinstance(progress, (str, bytes)):
+            progress = None
+        else:
+            try:
+                _pf = float(progress)
+                progress = int(round(_pf)) if _pf == _pf and abs(_pf) != float('inf') else None
+            except (TypeError, ValueError, OverflowError):
+                progress = None
         _prog_txt = f"{max(0, min(100, progress))}%" if progress is not None else "—"
         progress = max(0, min(100, progress)) if progress is not None else 0
         it = self._items.get(tid)

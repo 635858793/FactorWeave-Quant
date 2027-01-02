@@ -354,11 +354,17 @@ class TdxServerManagerWidget(QWidget):
         """更新服务器表格"""
         self.server_table.setRowCount(len(server_list))
 
+        from core.bool_parsing import strict_bool as _sb223
         for row, server in enumerate(server_list):
+            # iter223B: "false" 字符串不得真值显★使用中
+            _available = _sb223(server.get('available'))
+            _is_current = _sb223(server.get('is_current'))
+            server = {**server, 'available': _available,
+                      'is_current': _is_current}
             # 状态指示器
             status_item = QTableWidgetItem()
-            if server['available']:
-                if server['is_current']:
+            if _available:
+                if _is_current:
                     status_item.setText("★使用中")
                     status_item.setBackground(QColor(144, 238, 144))  # 浅绿色
                 else:
@@ -381,9 +387,14 @@ class TdxServerManagerWidget(QWidget):
             port_item.setTextAlignment(Qt.AlignCenter)
             self.server_table.setItem(row, 2, port_item)
 
-            # 响应时间
-            if server['response_time_ms'] < 9999:
-                response_text = f"{server['response_time_ms']}ms"
+            # 响应时间:有限非负才显数值,负/NaN/bool 显未评估不显 -5ms
+            import math as _math223
+            _rt = server.get('response_time_ms')
+            if (isinstance(_rt, bool) or not isinstance(_rt, (int, float))
+                    or not _math223.isfinite(_rt) or _rt < 0):
+                response_text = "未评估"
+            elif _rt < 9999:
+                response_text = f"{_rt}ms"
             else:
                 response_text = "超时"
             response_item = QTableWidgetItem(response_text)
@@ -399,10 +410,21 @@ class TdxServerManagerWidget(QWidget):
             last_test = server.get('last_test', '')
             if last_test:
                 try:
-                    dt = datetime.fromisoformat(last_test.replace('Z', '+00:00'))
-                    test_text = dt.strftime('%H:%M:%S')
+                    _lt = last_test if isinstance(last_test, datetime) else datetime.fromisoformat(str(last_test).replace('Z', '+00:00'))
+                    from datetime import timezone as _tz223
+                    _now = datetime.now(_tz223.utc) if _lt.tzinfo else datetime.now()
+                    _cmp = _lt.astimezone(_tz223.utc) if _lt.tzinfo else _lt
+                    if _cmp > _now:
+                        # 未来时间标异常并显完整日期,不只显时分冒充刚测
+                        test_text = f"异常(未来) {_lt.strftime('%Y-%m-%d %H:%M:%S')}"
+                    elif _lt.date() != _now.date() and not _lt.tzinfo:
+                        test_text = _lt.strftime('%Y-%m-%d %H:%M:%S')
+                    elif _lt.tzinfo and _lt.astimezone().date() != datetime.now().date():
+                        test_text = _lt.strftime('%Y-%m-%d %H:%M:%S')
+                    else:
+                        test_text = _lt.strftime('%H:%M:%S')
                 except Exception:
-                    test_text = last_test
+                    test_text = str(last_test)
             else:
                 test_text = "未测试"
 
@@ -572,7 +594,8 @@ class TdxServerManagerWidget(QWidget):
         self.status_label.setText("测试完成")
 
         # 统计可用服务器数量
-        available_count = sum(1 for s in server_list if s['available'])
+        from core.bool_parsing import strict_bool as _sb223b
+        available_count = sum(1 for s in server_list if _sb223b(s.get('available')))
         total_count = len(server_list)
 
         self.status_label.setText(

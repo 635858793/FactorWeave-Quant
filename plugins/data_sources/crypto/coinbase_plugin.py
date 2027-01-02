@@ -238,6 +238,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
         Returns:
             List[Dict]: 交易产品信息列表
         """
+        force_refresh = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force_refresh, default=False)  # "false"/垃圾值不强制刷新
         try:
             # 检查缓存
             current_time = time.time()
@@ -526,9 +527,8 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                     _bid,_ask=_f('bid'),_f('ask')
                     if (_bid is not None and _bid<=0) or (_ask is not None and _ask<=0) or (_bid and _ask and _bid>=_ask):
                         _failed.append(symbol); continue
-                    _ts_cb=next((response.get(_k) for _k in ('time','timestamp') if response.get(_k) not in (None,'')), None)
-                    from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf_cb
-                    _fl=_dtf_cb(_ts_cb)
+                    from plugins.data_sources.crypto._kline_validation import depth_alias_flags as _daf_cb
+                    _fl,_ts_cb,_ts_conflict_cb=_daf_cb(response, ('time','timestamp','ts'))
                     prices_data.append({'symbol':symbol,'price':_price,'volume_24h':_f('volume'),'bid':_bid,'ask':_ask,'size':_f('size'),'timestamp':_ts_cb,'stale':_fl['stale'],'stale_unknown':_fl['stale_unknown'],'timestamp_status':_fl['timestamp_status'],'degraded':_fl['degraded']})
                 else: _failed.append(symbol)
               except Exception as _e:
@@ -596,18 +596,26 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if _bp != sorted(_bp, reverse=True) or _ap != sorted(_ap) or len(set(_bp)) != len(_bp) or len(set(_ap)) != len(_ap):
                 self.last_error = 'depth_unordered'
                 return {'error': self.last_error, 'degraded': True}
-            _ts_c = next((response.get(_k) for _k in ('time', 'timestamp')
-                          if response.get(_k) not in (None, '')), None)
-            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf
-            _flags = _dtf(_ts_c)
+            from plugins.data_sources.crypto._kline_validation import (
+                depth_alias_flags as _daf, valid_sequence_id as _vsi)
+            _flags, _ts_c, _ts_conflict = _daf(
+                response, ('time', 'timestamp', 'ts'))
+            _seq_vals = [response[_k] for _k in
+                         ('sequence', 'lastUpdateId', 'last_update_id')
+                         if response.get(_k) is not None]
+            _seqs = [_vsi(v) for v in _seq_vals]
+            _seq_ok = bool(_seqs) and all(v is not None for v in _seqs) \
+                and len(set(_seqs)) == 1
             depth_data = {
                 'symbol': symbol, 'bids': _bids_c, 'asks': _asks_c,
-                'sequence': response.get('sequence'),
+                'sequence': _seqs[0] if _seq_ok else None,
+                'sequence_status': 'ok' if _seq_ok else (
+                    'missing' if not _seq_vals else 'invalid_or_conflict'),
                 'timestamp': _ts_c, 'stale': _flags['stale'],
                 'stale_unknown': _flags['stale_unknown'],
                 'timestamp_status': _flags['timestamp_status'],
                 'timestamp_age_seconds': _flags['timestamp_age_seconds'],
-                'degraded': _flags['degraded'],
+                'degraded': bool(_flags['degraded'] or not _seq_ok),
             }
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
@@ -658,7 +666,7 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
 
             # 数据类型转换
             if 'time' in df.columns:
-                df['datetime'] = pd.to_datetime(df['time'])
+                df['datetime'] = pd.to_datetime(df['time'], errors='coerce', utc=True)
             if 'price' in df.columns:
                 df['price'] = pd.to_numeric(df['price'], errors='coerce')
             if 'size' in df.columns:
@@ -671,6 +679,22 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                 df=df[~_bad].copy(); df.attrs['partial']=True; df.attrs['dropped_bad_rows']=int(_bad.sum())
             if df.empty:
                 return _empty_error_df(self)
+            # 成交时间新鲜度与depth同口径:未来>5s/最新成交超龄60s/
+            # 无戳不可解析标stale/degraded,不冒充新鲜recent trades
+            from plugins.data_sources.crypto._kline_validation import (
+                depth_timestamp_flags as _dtf_trades)
+            if 'datetime' in df.columns and df['datetime'].notna().all():
+                _flags = _dtf_trades(df['datetime'].max().to_pydatetime())
+            else:
+                _flags = _dtf_trades(None)
+            df.attrs.update({
+                'stale': _flags['stale'],
+                'stale_unknown': _flags['stale_unknown'],
+                'timestamp_status': _flags['timestamp_status'],
+                'timestamp_age_seconds': _flags['timestamp_age_seconds'],
+            })
+            if _flags['degraded'] or df.attrs.get('partial'):
+                df.attrs['degraded'] = True
             self.logger.info(f"获取 {symbol} 最近成交成功，共 {len(df)} 条")
             return df
 

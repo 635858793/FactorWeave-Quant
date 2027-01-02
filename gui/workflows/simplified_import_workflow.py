@@ -646,6 +646,7 @@ class ExecutionPage(QWizardPage):
         log_layout = QVBoxLayout(log_group)
 
         self.log_text = QTextEdit()
+        self.log_text.document().setMaximumBlockCount(2000)
         self.log_text.setFont(QFont("Consolas", 9))
 
         log_layout.addWidget(self.log_text)
@@ -898,13 +899,22 @@ class WorkflowManager(QObject):
         try:
             # 记录历史
             _r = result if isinstance(result, dict) else {}
-            _failed = _r.get('failed_records') or _r.get('error_count') or 0
+            def _cnt(v):
+                return v if (not isinstance(v, bool) and isinstance(v, int)
+                             and v >= 0) else None
+            _failed = _cnt(_r.get('failed_records'))
+            if _failed is None:
+                _failed = _cnt(_r.get('error_count'))
+            if _failed is None:
+                _failed = 0 if ('failed_records' not in _r
+                                and 'error_count' not in _r) else -1
             _success = _r.get('success')
             if _success is None:
                 _success = not _failed and not _r.get('error')
+            import copy as _copy
             self.workflow_history.append({
                 'type': 'import',
-                'result': result,
+                'result': _copy.deepcopy(result),
                 'completed_at': datetime.now(),
                 'success': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_success) and not _failed
             })
@@ -914,7 +924,7 @@ class WorkflowManager(QObject):
             # 清理活跃工作流
             self._cleanup_completed_workflow()
 
-            self.workflow_completed.emit(result)
+            self.workflow_completed.emit(_copy.deepcopy(result))
             logger.info("导入工作流已完成")
 
         except Exception as e:
@@ -954,6 +964,11 @@ class WorkflowManager(QObject):
         for workflow_id in completed_workflows:
             del self.active_workflows[workflow_id]
 
+    def get_workflow_history(self) -> List[Dict[str, Any]]:
+        """历史深拷贝,外部改动不回写内部历史。"""
+        import copy as _copy
+        return _copy.deepcopy(self.workflow_history)
+
     def get_template_manager(self) -> TemplateManager:
         """获取模板管理器"""
         return self.template_manager
@@ -970,7 +985,8 @@ class WorkflowManager(QObject):
                 'total_workflows': total_workflows,
                 'successful_workflows': successful_workflows,
                 'cancelled_workflows': cancelled_workflows,
-                'success_rate': successful_workflows / total_workflows if total_workflows > 0 else 0,
+                # 无样本未评估,不假零
+                'success_rate': successful_workflows / total_workflows if total_workflows > 0 else None,
                 'active_workflows': len(self.active_workflows),
                 'available_templates': len(self.template_manager.templates)
             }

@@ -240,12 +240,18 @@ class FactorWeaveQuantApplication:
             if not bootstrap_services():
                 logger.error("服务注册失败")
                 return False
+            from core.services.service_bootstrap import get_bootstrap_report
+            _rep = get_bootstrap_report()
+            if _rep.get('degraded') or _rep.get('failed_services'):
+                logger.warning(
+                    f"服务注册降级(degraded,核心可用继续启动): "
+                    f"失败服务={_rep.get('failed_services')}")
         except Exception as e:
             logger.error(f"服务注册过程中发生错误: {e}")
             logger.error(traceback.format_exc())
             return False
 
-        logger.info("所有服务注册完成")
+        logger.info("服务注册流程完成（降级情况见上方警告）")
 
         # 4. 初始化JIT系统
         logger.info("4. 初始化JIT系统...")

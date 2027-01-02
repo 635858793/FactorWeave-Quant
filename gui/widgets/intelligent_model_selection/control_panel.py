@@ -95,7 +95,7 @@ class IntelligentModelControlPanel(QWidget):
         
         # 当前策略
         status_layout.addWidget(QLabel("当前策略:"), 1, 1)
-        self.strategy_label = QLabel("智能自适应")
+        self.strategy_label = QLabel("--")
         self.strategy_label.setFont(QFont("Microsoft YaHei UI", 9, QFont.Bold))
         status_layout.addWidget(self.strategy_label, 1, 2)
         
@@ -440,31 +440,59 @@ class IntelligentModelControlPanel(QWidget):
         """更新状态显示"""
         try:
             # 从智能选择器获取状态数据
-            if self.intelligent_selector and hasattr(self.intelligent_selector, 'get_status'):
-                status_data = self.intelligent_selector.get_status()
+            _sel = self.intelligent_selector
+            if _sel is not None and callable(getattr(_sel, 'get_status', None)):
+                status_data = _sel.get_status()
+            elif _sel is not None and callable(getattr(_sel, 'get_statistics', None)):
+                _stats = _sel.get_statistics() or {}
+                _init = getattr(_sel, 'initialized_models', None)
+                status_data = {
+                    'is_running': (len(_init) > 0) if isinstance(_init, dict) else None,
+                    'active_models': len(_init) if isinstance(_init, dict) else None,
+                    'predictions_today': None,
+                    'current_strategy': None,
+                    'statistics': _stats,
+                }
             else:
-                status_data = {'is_running': False, 'active_models': 0, 'predictions_today': 0, 'current_strategy': '未接入'}
+                status_data = {'is_running': None, 'active_models': None,
+                               'predictions_today': None,
+                               'current_strategy': '未接入'}
             
             self.status_data = status_data
             self.update_status(status_data)
             
         except Exception as e:
             logger.error(f"更新状态显示失败: {e}")
+            self.update_status({'is_running': None, 'active_models': None,
+                                'predictions_today': None,
+                                'current_strategy': f'状态获取失败: {e}'})
     
     def update_status(self, status_data: Dict[str, Any]):
         """更新状态显示"""
         try:
             # 更新活跃模型数
-            active_models = status_data.get('active_models', 0)
-            self.active_models_lcd.display(active_models)
+            if not isinstance(status_data, dict):
+                status_data = {}
+            def _count(v):
+                return v if (not isinstance(v, bool) and isinstance(v, int)
+                             and v >= 0) else None
+            active_models = _count(status_data.get('active_models'))
+            self.active_models_lcd.display(
+                active_models if active_models is not None else "--")
             
             # 更新预测次数
-            predictions_today = status_data.get('predictions_today', 0)
-            self.predictions_today_lcd.display(predictions_today)
+            predictions_today = _count(status_data.get('predictions_today'))
+            self.predictions_today_lcd.display(
+                predictions_today if predictions_today is not None else "--")
             
             # 更新系统状态
-            is_running = status_data.get('is_running', False)
-            if is_running:
+            from core.bool_parsing import strict_bool, is_valid_bool_value
+            _raw_running = status_data.get('is_running')
+            is_running = strict_bool(_raw_running) \
+                if is_valid_bool_value(_raw_running) else None
+            if is_running is None:
+                self.status_label.setText("⚪ 状态未知/未检测")
+            elif is_running:
                 self.status_label.setText("🟢 运行中")
                 self.status_label.setStyleSheet("""
                     QLabel {
@@ -492,9 +520,12 @@ class IntelligentModelControlPanel(QWidget):
                 """)
             
             # 更新当前策略
-            current_strategy = status_data.get('current_strategy', '智能自适应')
-            strategy_icon = "📊" if "智能" in current_strategy else "⚙️"
-            self.strategy_label.setText(f"{strategy_icon} {current_strategy}")
+            current_strategy = status_data.get('current_strategy')
+            if not isinstance(current_strategy, str) or not current_strategy.strip():
+                self.strategy_label.setText("--")
+            else:
+                strategy_icon = "📊" if "智能" in current_strategy else "⚙️"
+                self.strategy_label.setText(f"{strategy_icon} {current_strategy}")
             
         except Exception as e:
             logger.error(f"更新状态显示失败: {e}")
@@ -537,36 +568,51 @@ class IntelligentModelControlPanel(QWidget):
             logger.error(f"配置导入失败: {e}")
     
     def _apply_config_to_ui(self, config: Dict[str, Any]):
-        """将配置应用到UI控件"""
-        try:
-            market_config = config.get('market_detector', {})
-            if market_config:
-                self.high_vol_threshold.setValue(market_config.get('high_volatility_threshold', 0.30))
-                self.low_vol_threshold.setValue(market_config.get('low_volatility_threshold', 0.10))
-                self.high_trend_threshold.setValue(market_config.get('strong_trend_threshold', 0.70))
-                self.low_trend_threshold.setValue(market_config.get('weak_trend_threshold', 0.30))
-            
-            performance_config = config.get('performance_evaluator', {})
-            if performance_config:
-                self.min_samples.setValue(performance_config.get('min_samples', 100))
-                
-                weights = performance_config.get('weights', {})
-                if weights:
-                    self.accuracy_weight.setValue(int(weights.get('accuracy', 0.3) * 100))
-                    self.speed_weight.setValue(int(weights.get('speed', 0.2) * 100))
-                    self.stability_weight.setValue(int(weights.get('stability', 0.3) * 100))
-                    self.market_match_weight.setValue(int(weights.get('market_match', 0.2) * 100))
-            
-            strategy_config = config.get('selection_strategy', {})
-            if strategy_config:
-                self.max_models.setValue(strategy_config.get('max_models', 3))
-                self.max_latency.setValue(strategy_config.get('max_latency_ms', 1000))
-                self.min_accuracy.setValue(strategy_config.get('min_accuracy', 0.60))
-                self.memory_limit.setValue(strategy_config.get('memory_limit_mb', 2048))
-                
-        except Exception as e:
-            logger.error(f"应用配置到UI失败: {e}")
-    
+        """将配置应用到UI控件:逐字段校验,坏字段保留现值并明示。"""
+        from gui.config_fill import fill_spin_fields, set_spin_validated
+        errors = []
+        if not isinstance(config, dict):
+            self._config_fill_errors = ['config']
+            logger.error("应用配置到UI失败: config 非 dict")
+            return
+        market_config = config.get('market_detector', {})
+        if market_config:
+            errors += fill_spin_fields([
+                ('high_volatility_threshold', self.high_vol_threshold, market_config, 'high_volatility_threshold'),
+                ('low_volatility_threshold', self.low_vol_threshold, market_config, 'low_volatility_threshold'),
+                ('strong_trend_threshold', self.high_trend_threshold, market_config, 'strong_trend_threshold'),
+                ('weak_trend_threshold', self.low_trend_threshold, market_config, 'weak_trend_threshold')])
+        performance_config = config.get('performance_evaluator', {})
+        if performance_config:
+            errors += fill_spin_fields([
+                ('min_samples', self.min_samples, performance_config, 'min_samples')])
+            weights = performance_config.get('weights', {}) \
+                if isinstance(performance_config, dict) else {}
+            if weights:
+                for _label, _widget in [
+                        ('accuracy', self.accuracy_weight),
+                        ('speed', self.speed_weight),
+                        ('stability', self.stability_weight),
+                        ('market_match', self.market_match_weight)]:
+                    _v = weights.get(_label) if isinstance(weights, dict) else None
+                    # 权重为 [0,1] 小数,控件为百分比整数;非法不 int() 截断冒充
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not (0 <= float(_v) <= 1) \
+                            or not set_spin_validated(_widget, round(float(_v) * 100)):
+                        errors.append(f'weights.{_label}')
+        strategy_config = config.get('selection_strategy', {})
+        if strategy_config:
+            errors += fill_spin_fields([
+                ('max_models', self.max_models, strategy_config, 'max_models'),
+                ('max_latency_ms', self.max_latency, strategy_config, 'max_latency_ms'),
+                ('min_accuracy', self.min_accuracy, strategy_config, 'min_accuracy'),
+                ('memory_limit_mb', self.memory_limit, strategy_config, 'memory_limit_mb')])
+        self._config_fill_errors = errors
+        if errors:
+            logger.error(f"应用配置字段非法/缺失,已保留现值: {errors}")
+            self.status_label.setText(
+                f"⚠️ 配置字段非法/缺失,已保留现值: {', '.join(errors)}")
+
     def closeEvent(self, event):
         """窗口关闭事件"""
         try:
