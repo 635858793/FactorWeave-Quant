@@ -102,10 +102,16 @@ def test_confirmation_position_lookup_signature():
                    'max_single_position_ratio': Decimal('0.5'),
                    'min_cash_ratio': Decimal('0.05'),
                    'enable_risk_check': True, 'enable_position_limit': True}
-    pos = SimpleNamespace(available_quantity=500, market_value=5000.0)
+    # iter224a:fake 补真实模型身份字段(account/position 互核门)
+    from datetime import datetime as _dt85
+    pos = SimpleNamespace(position_id='p1', account_id='a1',
+                          stock_code='600519',
+                          available_quantity=500, market_value=5000.0)
     svc._account_manager = SimpleNamespace(
         last_query_error=None,
-        get_account=lambda aid: SimpleNamespace(available_balance=100000.0, total_assets=200000.0),
+        get_account=lambda aid: SimpleNamespace(
+            account_id='a1', status='active', update_time=_dt85.now(),
+            available_balance=100000.0, total_assets=200000.0),
         query_positions=lambda q: [pos] if q.stock_code == '600519' else [])
     sell = TradingOrder(order_id='s1', symbol='600519', symbol_name='茅台',
                         order_type=OrderType.LIMIT, side=OrderSide.SELL,
