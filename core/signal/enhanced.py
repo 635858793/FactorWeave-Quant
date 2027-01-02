@@ -496,10 +496,32 @@ class EnhancedSignal(BaseSignal):
         except Exception:
             return False
 
+    @staticmethod
+    def _attrs_degraded_reason(data):
+        """data.attrs 降级披露(迭代212):degraded/assessed=False/
+        coverage<1/partial 等命中返原因串,信号须标 degraded/
+        partial 不得冒充干净数据出信号。"""
+        try:
+            from core.cache_freshness import attrs_degraded_reason
+            return attrs_degraded_reason(getattr(data, 'attrs', None))
+        except Exception:
+            return 'attrs_unverifiable'
+
+    def _apply_attrs_degraded(self, data):
+        _reason = self._attrs_degraded_reason(data)
+        self._last_attrs_degraded = _reason
+        if _reason:
+            self.degraded = True
+            self.partial = True
+            if not getattr(self, 'last_error', None):
+                self.last_error = f'attrs_degraded:{_reason}'
+        return _reason
+
     def _entry_guard(self, data, symbol=""):
         """入口守卫:身份唯一确定+全身份列互核+时间轴可解析/单调/无重复/不未来。
         返回(symbol, error);error非None时调用方须降级拒发。换标的重置状态防串号。"""
         self.last_error = None; self.degraded = False; self.partial = False
+        self._last_attrs_degraded = None
         self._refresh_ml_degraded()
         if data is None or len(data) == 0:
             return symbol, 'insufficient_data'
@@ -532,9 +554,8 @@ class EnhancedSignal(BaseSignal):
             for _ax in _axes:
                 if _ax.isna().any() or _ax.duplicated().any() or not _ax.is_monotonic_increasing:
                     return symbol, 'datetime_axis_invalid'
-                _mx = _pd.Timestamp(_ax.max())
-                _now = _pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else _pd.Timestamp.now()
-                if _mx > _now + _pd.Timedelta(hours=1):
+                from core.future_gate import axis_has_future as _ahf221
+                if _ahf221(_ax):
                     return symbol, 'future_timestamp'
             from core.symbol_identity import validate_identity_columns
             validate_identity_columns(data, expected=symbol)
@@ -542,31 +563,37 @@ class EnhancedSignal(BaseSignal):
             return symbol, f'entry_guard:{_e}'
         return symbol, None
 
+    @staticmethod
+    def _is_stale_data(data) -> bool:
+        """陈旧判定(单入口/批量同口径):全时间轴末根超7天或不可解析
+        即陈旧,标 degraded/stale_data 不冒充新鲜(值仍返回供回测
+        等价性,下游须认 degraded)。"""
+        try:
+            import pandas as _pd
+            _lasts = []
+            if isinstance(data.index, _pd.DatetimeIndex):
+                _lasts.append(_pd.Timestamp(data.index.max()))
+            for _dc in ('timestamp', 'datetime', 'date', 'trade_date'):
+                if _dc in data.columns:
+                    _lasts.append(_pd.Timestamp(_parse_axis(data, _dc).max()))
+            if not _lasts:
+                return True
+            for _last in _lasts:
+                if _pd.isna(_last):
+                    return True
+                _now = _pd.Timestamp.now(tz=_last.tzinfo) \
+                    if _last.tzinfo is not None else _pd.Timestamp.now()
+                if _now - _last > _pd.Timedelta(days=7):
+                    return True
+            return False
+        except Exception:
+            return True
+
     def calculate_signal(self, data: pd.DataFrame, symbol: str = "") -> Dict[str, Any]:
         if data is None or data.empty:
             raise ValueError("EnhancedSignal: empty data")
         symbol, _err = self._entry_guard(data, symbol)
-        _stale = False
-        if _err is None:
-            # 实时入口陈旧披露:末根超7天标degraded/stale_data不冒充新鲜
-            # (值仍返回供回测等价性,下游须认degraded;未来/panel/无身份才是硬拒)
-            try:
-                import pandas as _pd
-                # 全时间轴统一_parse_axis(数值YYYYMMDD不裸解析成1970),取最差
-                _lasts = []
-                if isinstance(data.index, _pd.DatetimeIndex):
-                    _lasts.append(_pd.Timestamp(data.index.max()))
-                for _dc in ('timestamp', 'datetime', 'date', 'trade_date'):
-                    if _dc in data.columns:
-                        _lasts.append(_pd.Timestamp(_parse_axis(data, _dc).max()))
-                for _last in _lasts:
-                    if _pd.isna(_last):
-                        _stale = True; continue
-                    _now = _pd.Timestamp.now(tz=_last.tzinfo) if _last.tzinfo is not None else _pd.Timestamp.now()
-                    if _now - _last > _pd.Timedelta(days=7):
-                        _stale = True
-            except Exception:
-                _stale = True
+        _stale = self._is_stale_data(data) if _err is None else False
         if _err is not None:
             self.degraded = True; self.last_error = _err
             return {"signal": 0.0, "degraded": True, "last_error": _err,
@@ -594,6 +621,7 @@ class EnhancedSignal(BaseSignal):
             self.degraded = True
             if not self.last_error:
                 self.last_error = 'stale_data'
+        self._apply_attrs_degraded(data)
         return {"signal": value, "degraded": bool(getattr(self, 'degraded', False)),
                 "partial": bool(getattr(self, 'partial', False)),
                 "last_error": getattr(self, 'last_error', None),
@@ -618,6 +646,12 @@ class EnhancedSignal(BaseSignal):
             return np.zeros(len(data), dtype=np.float64)
         _out = self._signal_series(data)
         self._refresh_ml_degraded()
+        # 批量同等陈旧披露:陈旧数据出非零信号须标 degraded/stale_data
+        if self._is_stale_data(data):
+            self.degraded = True
+            if not self.last_error:
+                self.last_error = 'stale_data'
+        self._apply_attrs_degraded(data)
         return _out
 
     def calculate(self, data: pd.DataFrame, symbol: str = ""):
@@ -661,9 +695,8 @@ class EnhancedSignal(BaseSignal):
                 if _ax.isna().any() or _ax.duplicated().any() or not _ax.is_monotonic_increasing:
                     self.last_error = 'datetime_axis_invalid'; self.degraded = True
                     return []
-                _mx = _pd.Timestamp(_ax.max())
-                _now = _pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else _pd.Timestamp.now()
-                if _mx > _now + _pd.Timedelta(hours=1):
+                from core.future_gate import axis_has_future as _ahf221
+                if _ahf221(_ax):
                     self.last_error = 'future_timestamp'; self.degraded = True
                     return []
         except Exception as _te:
@@ -708,6 +741,7 @@ class EnhancedSignal(BaseSignal):
             self.degraded = True
             if not self.last_error:
                 self.last_error = 'stale_data'
+        _attrs_reason = self._apply_attrs_degraded(data)
         out, state = [], 0
         for i, v in enumerate(series):
             if v is None or not _m.isfinite(float(v)):
@@ -722,7 +756,11 @@ class EnhancedSignal(BaseSignal):
                                   confidence_calibrated=False,
                                   confidence_source='strength_uncalibrated',
                                   metadata={'confidence_source': 'strength_uncalibrated',
-                                            'confidence_calibrated': False},
+                                            'confidence_calibrated': False,
+                                            **({'degraded': True,
+                                                'partial': True,
+                                                'data_degraded': _attrs_reason}
+                                               if _attrs_reason else {})},
                                   reason='EnhancedSignal state transition'))
             state = cur
         return out

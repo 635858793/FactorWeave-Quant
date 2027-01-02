@@ -280,6 +280,27 @@ class PluginService(BaseService):
             logger.error(f"Failed to setup search paths: {e}")
             raise
 
+    _MAX_PLUGIN_JSON_BYTES = 1024 * 1024
+    _MAX_DISCOVERY_ENTRIES = 2000
+    _MAX_PLUGIN_LIST_ITEMS = 256
+
+    @classmethod
+    def _read_json_bounded(cls, path):
+        """bounded read + strict_json重复键/非有限拒绝。"""
+        with open(path, 'rb') as _f:
+            _raw = _f.read(cls._MAX_PLUGIN_JSON_BYTES + 1)
+        if len(_raw) > cls._MAX_PLUGIN_JSON_BYTES:
+            raise ValueError(f'插件JSON超上限{cls._MAX_PLUGIN_JSON_BYTES}: {path}')
+        from core.strict_json import strict_json_loads
+        return strict_json_loads(_raw.decode('utf-8'))
+
+    def _mark_load_bad(self, reason):
+        self.__dict__['_load_bad_count'] = \
+            self.__dict__.get('_load_bad_count', 0) + 1
+        self.__dict__['_load_degraded'] = True
+        self.__dict__['degraded'] = True
+        logger.warning(f"PluginService load degraded: {reason}")
+
     def _load_plugin_configs(self) -> None:
         """加载插件配置"""
         try:
@@ -291,12 +312,14 @@ class PluginService(BaseService):
                     config_path = search_path / config_file
                     if config_path.exists():
                         try:
-                            with open(config_path, 'r', encoding='utf-8') as f:
-                                config_data = json.load(f)
-                                self._config.update(config_data.get('global', {}))
-                                logger.info(f"✓ Loaded plugin config from {config_path}")
+                            config_data = self._read_json_bounded(config_path)
+                            if not isinstance(config_data, dict) \
+                                    or not isinstance(config_data.get('global', {}), dict):
+                                raise ValueError('plugin config须对象/global须对象')
+                            self._config.update(config_data.get('global', {}))
+                            logger.info(f"✓ Loaded plugin config from {config_path}")
                         except Exception as e:
-                            logger.warning(f"Failed to load config from {config_path}: {e}")
+                            self._mark_load_bad(f"config {config_path}: {e}")
 
         except Exception as e:
             logger.error(f"Failed to load plugin configs: {e}")
@@ -329,14 +352,22 @@ class PluginService(BaseService):
         discovered_count = 0
 
         try:
+            _entries = 0
             for item in search_path.iterdir():
+                _entries += 1
+                if _entries > self._MAX_DISCOVERY_ENTRIES:
+                    self._mark_load_bad(
+                        f"discovery entries>{self._MAX_DISCOVERY_ENTRIES} in {search_path}")
+                    break
                 if item.is_dir() and not item.name.startswith('.'):
                     # 检查是否是插件目录
                     if self._is_plugin_directory(item):
                         plugin_metadata = self._create_plugin_metadata(item)
                         if plugin_metadata:
+                            _before = len(self._plugins)
                             self._register_plugin(plugin_metadata)
-                            discovered_count += 1
+                            if len(self._plugins) > _before:
+                                discovered_count += 1
 
         except Exception as e:
             logger.error(f"Error discovering plugins in {search_path}: {e}")
@@ -365,6 +396,8 @@ class PluginService(BaseService):
 
             # 加载插件信息
             plugin_info = self._load_plugin_info(plugin_path)
+            if plugin_info is None:
+                return None
 
             # 创建元数据
             metadata = PluginMetadata(
@@ -380,8 +413,18 @@ class PluginService(BaseService):
                 config=plugin_info.get('config', {})
             )
 
-            # 解析依赖
+            # 解析依赖(列表上限/类型校验,超限计bad不静默截断)
             deps_data = plugin_info.get('dependencies', [])
+            for _lk in ('dependencies', 'supported_assets', 'supported_data_types'):
+                _lv = plugin_info.get(_lk, [])
+                if not isinstance(_lv, list) \
+                        or len(_lv) > self._MAX_PLUGIN_LIST_ITEMS:
+                    self._mark_load_bad(
+                        f"{plugin_id} {_lk}须list且<={self._MAX_PLUGIN_LIST_ITEMS}")
+                    return None
+            if not isinstance(plugin_info.get('config', {}), dict):
+                self._mark_load_bad(f"{plugin_id} config须对象")
+                return None
             metadata.dependencies = [
                 PluginDependency(
                     name=dep if isinstance(dep, str) else dep.get('name'),
@@ -417,17 +460,25 @@ class PluginService(BaseService):
             info_path = plugin_path / info_file
             if info_path.exists():
                 try:
-                    with open(info_path, 'r', encoding='utf-8') as f:
-                        return json.load(f)
+                    _info = self._read_json_bounded(info_path)
+                    if not isinstance(_info, dict):
+                        raise ValueError('plugin info须JSON对象')
+                    return _info
                 except Exception as e:
-                    logger.warning(f"Failed to load {info_path}: {e}")
+                    # 坏信息文件(重复键/超限)计bad拒绝,不回退__init__掩盖
+                    self._mark_load_bad(f"plugin info {info_path}: {e}")
+                    return None
 
-        # 如果没有找到信息文件，尝试从__init__.py中提取
+        # 如果没有找到信息文件，尝试从__init__.py中提取(bounded read)
         init_path = plugin_path / "__init__.py"
         if init_path.exists():
             try:
-                with open(init_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
+                with open(init_path, 'rb') as f:
+                    _raw = f.read(self._MAX_PLUGIN_JSON_BYTES + 1)
+                if len(_raw) > self._MAX_PLUGIN_JSON_BYTES:
+                    raise ValueError('__init__.py超上限')
+                content = _raw.decode('utf-8')
+                if True:
                     # 提取常见的插件元数据字段
                     info = {}
                     for line in content.split('\n'):
@@ -491,13 +542,15 @@ class PluginService(BaseService):
             with self._plugin_lock:
                 plugin_id = metadata.plugin_id
 
-                # 检查是否已经注册:终态/停用不得被重注册覆盖复活
+                # 重复身份计bad置degraded,保留首个不后值覆盖;
+                # 终态/停用更不得被重注册覆盖复活
                 if plugin_id in self._plugins:
-                    _old_state = getattr(self._plugins[plugin_id],'state',None)
-                    if str(getattr(_old_state,'value',_old_state)).lower() in ('failed','deactivated','removed','inactive'):
-                        logger.warning(f"Plugin {plugin_id} 终态拒绝重注册复活: {_old_state}")
-                        return
-                    logger.warning(f"Plugin {plugin_id} already registered, updating...")
+                    _old_state = getattr(self._plugins[plugin_id], 'state', None)
+                    self._mark_load_bad(f"duplicate plugin_id {plugin_id}")
+                    logger.warning(
+                        f"Plugin {plugin_id} duplicate identity rejected "
+                        f"(state={_old_state}), keeping first")
+                    return
 
                 # 注册插件
                 self._plugins[plugin_id] = metadata

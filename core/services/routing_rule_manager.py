@@ -85,33 +85,62 @@ class RuleCondition:
             return False
 
     def _compare_values(self, actual: Any, operator: RuleOperator, expected: Any) -> bool:
-        """比较两个值"""
+        """比较:类型互核fail-closed。bool只与bool等值,不与数值1/0混同;
+        数值比较须双方有限非bool数值;CONTAINS期望须非空字符串且实际为字符串。"""
+        import math as _m
+        def _num(v):
+            if isinstance(v, bool):
+                return None
+            try:
+                from decimal import Decimal as _D
+                if isinstance(v, (int, float, _D)):
+                    f = float(v)
+                    return f if _m.isfinite(f) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return None
+        def _typed_eq(a, b):
+            if isinstance(a, bool) or isinstance(b, bool):
+                return isinstance(a, bool) and isinstance(b, bool) and a == b
+            _na, _nb = _num(a), _num(b)
+            if _na is not None or _nb is not None:
+                return _na is not None and _nb is not None and _na == _nb
+            return type(a) is type(b) and a == b
         try:
             if operator == RuleOperator.EQUALS:
-                return actual == expected
-            elif operator == RuleOperator.NOT_EQUALS:
-                return actual != expected
-            elif operator == RuleOperator.GREATER_THAN:
-                return float(actual) > float(expected)
-            elif operator == RuleOperator.LESS_THAN:
-                return float(actual) < float(expected)
-            elif operator == RuleOperator.GREATER_EQUAL:
-                return float(actual) >= float(expected)
-            elif operator == RuleOperator.LESS_EQUAL:
-                return float(actual) <= float(expected)
-            elif operator == RuleOperator.CONTAINS:
-                return str(expected) in str(actual)
-            elif operator == RuleOperator.NOT_CONTAINS:
-                return str(expected) not in str(actual)
-            elif operator == RuleOperator.REGEX_MATCH:
-                return bool(re.match(str(expected), str(actual)))
-            elif operator == RuleOperator.IN_LIST:
-                return actual in expected if isinstance(expected, (list, tuple)) else False
-            elif operator == RuleOperator.NOT_IN_LIST:
-                return actual not in expected if isinstance(expected, (list, tuple)) else False  # 非法配置fail-closed
-            else:
-                return False
-
+                return _typed_eq(actual, expected)
+            if operator == RuleOperator.NOT_EQUALS:
+                # 类型不可比(bool/数值、数值/字符串)不放行冒充"不相等"
+                if isinstance(actual, bool) != isinstance(expected, bool):
+                    return False
+                if (_num(actual) is None) != (_num(expected) is None) and \
+                        (isinstance(actual, (int, float)) or isinstance(expected, (int, float))):
+                    return False
+                return not _typed_eq(actual, expected)
+            if operator in (RuleOperator.GREATER_THAN, RuleOperator.LESS_THAN,
+                            RuleOperator.GREATER_EQUAL, RuleOperator.LESS_EQUAL):
+                _a, _e = _num(actual), _num(expected)
+                if _a is None or _e is None:
+                    return False
+                return {RuleOperator.GREATER_THAN: _a > _e,
+                        RuleOperator.LESS_THAN: _a < _e,
+                        RuleOperator.GREATER_EQUAL: _a >= _e,
+                        RuleOperator.LESS_EQUAL: _a <= _e}[operator]
+            if operator in (RuleOperator.CONTAINS, RuleOperator.NOT_CONTAINS):
+                if not isinstance(expected, str) or not expected or not isinstance(actual, str):
+                    return False
+                return (expected in actual) if operator == RuleOperator.CONTAINS \
+                    else (expected not in actual)
+            if operator == RuleOperator.REGEX_MATCH:
+                if not isinstance(expected, str) or not expected or not isinstance(actual, str):
+                    return False
+                return bool(re.match(expected, actual))
+            if operator in (RuleOperator.IN_LIST, RuleOperator.NOT_IN_LIST):
+                if not isinstance(expected, (list, tuple)):
+                    return False
+                _hit = any(_typed_eq(actual, x) for x in expected)
+                return _hit if operator == RuleOperator.IN_LIST else not _hit
+            return False
         except Exception as e:
             logger.error(f"比较值失败: {e}")
             return False
@@ -235,6 +264,8 @@ class RoutingRuleManager:
         # 规则存储
         self.rules: Dict[str, RoutingRuleConfig] = {}
         self.templates: Dict[str, RuleTemplate] = {}
+        self.last_error: Optional[str] = None
+        self.last_load_errors: List[str] = []
 
         # 规则缓存
         from collections import OrderedDict as _OD
@@ -344,18 +375,36 @@ class RoutingRuleManager:
             logger.error(f"初始化默认模板失败: {e}")
 
     def _load_rules_from_config(self):
-        """从配置服务加载规则"""
+        """从配置服务加载规则:逐条 validate_rule,不过拒绝加载并披露。
+
+        NaN min_quality_score 会让下游质量门 score<NaN 恒 False 放行劣质源,
+        负权重/字符串源/字符串 priority 同理不得靠加载路径绕过校验。
+        """
+        self.last_load_errors = []
+        self.last_error = None
         try:
             config_data = __import__("copy").deepcopy(self.config_service.get("routing_rules", {}))
             if not isinstance(config_data, dict):
-                logger.error("routing_rules配置非dict,拒绝加载")
+                self.last_error = "routing_rules配置非dict,拒绝加载"
+                self.last_load_errors = [self.last_error]
+                logger.error(self.last_error)
                 return
 
             for rule_id, rule_data in config_data.items():
                 try:
+                    if not isinstance(rule_data, dict):
+                        raise ValueError(f"规则配置须dict: {type(rule_data).__name__}")
+                    _conds_raw = rule_data.get('conditions', [])
+                    if not isinstance(_conds_raw, list) or not all(
+                            isinstance(c, dict) for c in _conds_raw):
+                        raise ValueError("conditions须dict列表")
+                    if 'enabled' in rule_data:
+                        from core.bool_parsing import is_valid_bool_value as _ivb
+                        if not _ivb(rule_data.get('enabled')):
+                            raise ValueError(f"enabled须布尔值: {rule_data.get('enabled')!r}")
                     # 转换条件
                     conditions = []
-                    for cond_data in rule_data.get('conditions', []):
+                    for cond_data in _conds_raw:
                         condition = RuleCondition(
                             condition_type=RuleConditionType(cond_data['condition_type']),
                             operator=RuleOperator(cond_data['operator']),
@@ -384,15 +433,25 @@ class RoutingRuleManager:
                         enabled=(rule_data.get('enabled') is True or rule_data.get('enabled') == 1 or str(rule_data.get('enabled')).lower() in ('true','1'))
                     )
 
+                    _validation = self.validate_rule(rule_config)
+                    if not _validation.get('is_valid'):
+                        raise ValueError(
+                            f"规则校验未过拒绝加载: {_validation.get('errors')}")
                     self.rules[rule_id] = rule_config
 
                 except Exception as e:
-                    logger.error(f"加载规则失败 {rule_id}: {e}")
+                    _msg = f"加载规则失败 {rule_id}: {e}"
+                    self.last_load_errors.append(_msg)
+                    logger.error(_msg)
 
+            if self.last_load_errors:
+                self.last_error = '; '.join(self.last_load_errors)
             logger.info(f"从配置加载了 {len(self.rules)} 个路由规则")
 
         except Exception as e:
-            logger.error(f"从配置加载规则失败: {e}")
+            self.last_error = f"从配置加载规则失败: {e}"
+            self.last_load_errors.append(self.last_error)
+            logger.error(self.last_error)
 
     def create_rule(self, rule_config: RoutingRuleConfig) -> bool:
         """创建新的路由规则"""
@@ -403,13 +462,17 @@ class RoutingRuleManager:
                     return False
 
                 import copy as _cp; rule_config=_cp.deepcopy(rule_config)
-                from core.bool_parsing import strict_bool as _sb
-                try: rule_config.enabled=_sb(rule_config.enabled)
-                except Exception: return False
+                from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+                if not _ivb(rule_config.enabled): return False
+                rule_config.enabled=_sb(rule_config.enabled)
                 import math as _m
                 for _f in ('priority','min_success_rate','quality_weight','speed_weight','availability_weight'):
                     _v=getattr(rule_config,_f,None)
                     if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)): return False
+                _validation = self.validate_rule(rule_config)
+                if not _validation.get('is_valid'):
+                    logger.warning(f"规则校验未过拒绝创建: {_validation.get('errors')}")
+                    return False
                 rule_config.created_at = datetime.now()
                 rule_config.updated_at = datetime.now()
 
@@ -429,49 +492,52 @@ class RoutingRuleManager:
             return False
 
     def update_rule(self, rule_id: str, updates: Dict[str, Any]) -> bool:
-        """更新路由规则"""
+        """更新路由规则:候选副本先validate_rule,不过返False且原规则不动。"""
         try:
             with self._lock:
                 if rule_id not in self.rules:
                     logger.warning(f"规则不存在: {rule_id}")
                     return False
-
-                rule_config = self.rules[rule_id]
+                if not isinstance(updates, dict):
+                    return False
                 import copy as _copy
-                _snapshot = _copy.deepcopy(rule_config)
+                _snapshot = self.rules[rule_id]
+                rule_config = _copy.deepcopy(_snapshot)
                 _allowed={'name','description','enabled','priority','conditions','condition_logic','preferred_sources','fallback_sources','strategy','min_quality_score','max_response_time','min_success_rate','quality_weight','speed_weight','availability_weight'}
                 for field, value in updates.items():
                     if field not in _allowed:
-                        self.rules[rule_id]=_snapshot; return False
+                        return False
                     if field=='enabled':
-                        from core.bool_parsing import strict_bool as _sb
-                        try: value=_sb(value)
-                        except Exception: self.rules[rule_id]=_snapshot; return False
+                        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+                        if not _ivb(value):
+                            return False
+                        value=_sb(value)
                     if isinstance(value,float) and not __import__('math').isfinite(value):
-                        self.rules[rule_id]=_snapshot; return False
+                        return False
                     if field=='condition_logic':
                         if not isinstance(value,str) or value.strip().upper() not in ('AND','OR'):
-                            self.rules[rule_id]=_snapshot; return False
+                            return False
                         value=value.strip().upper()
                     if field in ('priority','min_success_rate','quality_weight','speed_weight','availability_weight','min_quality_score','max_response_time') and (isinstance(value,bool) or not isinstance(value,(int,float))):
-                        self.rules[rule_id]=_snapshot; return False
+                        return False
                     if field in ('preferred_sources','fallback_sources') and (not isinstance(value,list) or not all(isinstance(x,str) and x for x in value)):
-                        self.rules[rule_id]=_snapshot; return False
+                        return False
                     if field=='strategy':
                         try: value=RoutingStrategy(value)
-                        except Exception: self.rules[rule_id]=_snapshot; return False
-                    setattr(rule_config, field, __import__('copy').deepcopy(value))
+                        except Exception: return False
+                    setattr(rule_config, field, _copy.deepcopy(value))
+                _validation = self.validate_rule(rule_config)
+                if not _validation.get('is_valid'):
+                    logger.warning(f"规则校验未过拒绝更新: {_validation.get('errors')}")
+                    return False
                 rule_config.updated_at = datetime.now()
+                self.rules[rule_id] = rule_config
                 if not self._save_rule_to_config(rule_config):
                     self.rules[rule_id] = _snapshot
                     return False
-
-                # 清除缓存
                 self._clear_cache()
-
                 logger.info(f"路由规则已更新: {rule_id}")
                 return True
-
         except Exception as e:
             logger.error(f"更新路由规则失败: {e}")
             return False
@@ -691,6 +757,17 @@ class RoutingRuleManager:
                         errors.append("条件列表值须有限")
                     if _c.field_name is not None and not isinstance(_c.field_name, str):
                         errors.append("field_name须字符串或None")
+                    if _c.operator in (RuleOperator.CONTAINS, RuleOperator.NOT_CONTAINS,
+                                       RuleOperator.REGEX_MATCH):
+                        if not isinstance(_val, str) or not _val:
+                            errors.append("contains/regex条件期望须非空字符串")
+                    if _c.operator in (RuleOperator.GREATER_THAN, RuleOperator.LESS_THAN,
+                                       RuleOperator.GREATER_EQUAL, RuleOperator.LESS_EQUAL):
+                        if not _finite(_val):
+                            errors.append("数值比较条件期望须有限非bool数值")
+                    if _c.operator in (RuleOperator.IN_LIST, RuleOperator.NOT_IN_LIST):
+                        if not isinstance(_val, (list, tuple)):
+                            errors.append("in_list条件期望须列表")
             for _f, _lo, _hi in (('min_quality_score', 0, 1),
                                  ('min_success_rate', 0, 1),
                                  ('quality_weight', 0, 1),
@@ -955,7 +1032,7 @@ class RoutingRuleManager:
                 stats['rule_usage'][rule_id] = {
                     'match_count': rule.match_count,
                     'success_count': rule.success_count,
-                    'success_rate': rule.success_count / rule.match_count if rule.match_count > 0 else 0.0
+                    'success_rate': rule.success_count / rule.match_count if rule.match_count > 0 else None  # 无样本未评估,不报0%
                 }
 
             return stats

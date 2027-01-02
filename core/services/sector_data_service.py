@@ -599,6 +599,8 @@ class SectorDataService:
                     return {"success": False, "status": "degraded",
                             "error": f"直连源仅今日快照({_today}), 请求 end_date={_end} 历史区间无真实历史数据, 拒绝落库",
                             "processed_count": 0, "failed_count": 1,
+                            "source": source,
+                            "date_range": f"{start_date} to {end_date}",
                             "actual_date": _today}
                 from plugins.data_sources.stock.akshare_plugin import AKSharePlugin
                 from core.plugin_types import AssetType
@@ -637,7 +639,9 @@ class SectorDataService:
                     "error": None if total_processed > 0 else "未获取到任何数据",
                     "processed_count": total_processed,
                     "failed_count": len(_failed_periods),
-                    "failed_periods": _failed_periods
+                    "failed_periods": _failed_periods,
+                    "source": source,
+                    "date_range": f"{start_date} to {end_date}"
                 }
 
             else:
@@ -702,7 +706,8 @@ class SectorDataService:
         try:
             if end_date:
                 _ed = pd.to_datetime(end_date, errors='coerce')
-                if pd.isna(_ed) or _ed > pd.Timestamp.now() + pd.Timedelta(days=1):
+                from core.future_gate import moment_is_future as _mif221
+                if pd.isna(_ed) or _mif221(_ed, date_only=True):
                     logger.error(f'板块数据end_date非法/未来拒绝落库: {end_date!r}')
                     return pd.DataFrame()
             # 创建标准化数据框
@@ -797,9 +802,23 @@ class SectorDataService:
         Returns:
             int: 成功插入的记录数
         """
+        _MAX_ROWS214 = 500000
+        def _reject214(reason):
+            self.last_batch_insert_error = reason
+            logger.error(f'板块批量落库整批拒绝: {reason}')
+            return 0
         try:
+            self.last_batch_insert_error = None
+            if data is None or not isinstance(data, pd.DataFrame):
+                return _reject214('data非DataFrame')
             if data.empty:
                 return 0
+            if len(data) > _MAX_ROWS214:
+                return _reject214(
+                    f'行数{len(data)}超封顶{_MAX_ROWS214},拒绝全量物化落库(truncated=False,未部分插入)')
+            if data.columns.duplicated().any():
+                return _reject214('存在重复列名')
+            data = data.copy()  # 不篡改调用方帧
 
             if not self.duckdb_manager:
                 logger.warning("DuckDB管理器不可用，无法插入数据")
@@ -809,17 +828,6 @@ class SectorDataService:
             table_name = "sector_fund_flow_daily"
 
             # ===== 列名对齐（P0-2 修复）=====
-            # 权威列定义见 core/database/table_manager.py 的 SECTOR_FUND_FLOW_DAILY 表。
-            # 原实现插入列（date/period/main_net_inflow_ratio/super_large_net_inflow 等）
-            # 在表结构中不存在，导致 executemany 抛异常被吞掉、导入恒失败。
-            # 修复策略（表结构为权威，改插入列名）：
-            #   1) 数据源列 → 表列映射：
-            #      date→trade_date, change_percent→avg_change_pct, amount→total_turnover
-            #   2) 以下数据源列在表中无对应列，直接丢弃：
-            #      period, main_net_inflow_ratio, super_large_net_inflow,
-            #      large_net_inflow, medium_net_inflow, small_net_inflow,
-            #      turnover_rate, volume
-            #   3) 表结构必填列（sector_id/data_source）若数据源未提供则自动补齐
             if 'date' in data.columns and 'trade_date' not in data.columns:
                 data = data.rename(columns={'date': 'trade_date'})
             if 'change_percent' in data.columns and 'avg_change_pct' not in data.columns:
@@ -827,20 +835,92 @@ class SectorDataService:
             if 'amount' in data.columns and 'total_turnover' not in data.columns:
                 data = data.rename(columns={'amount': 'total_turnover'})
 
+            for _req in ('sector_name', 'trade_date', 'main_net_inflow'):
+                if _req not in data.columns:
+                    return _reject214(f'缺必填列{_req}')
+            # 身份列原始类型:须字符串/空, bool/数值不得 str() 洗成身份
+            for _idc in ('sector_id', 'sector_code', 'sector_name', 'data_source'):
+                if _idc in data.columns:
+                    for _v in data[_idc].tolist():
+                        if _v is None or (isinstance(_v, float) and _v != _v):
+                            continue
+                        if not isinstance(_v, str):
+                            return _reject214(f'{_idc}含非字符串身份值{_v!r}')
+            _names = data['sector_name'].fillna('').astype(str).str.strip()
+            if (_names == '').any() or _names.str.lower().isin(
+                    ['nan', 'none', 'null']).any():
+                return _reject214('sector_name为空/非法')
+            data['sector_name'] = _names
+            _codes = (data['sector_code'].fillna('').astype(str).str.strip()
+                      if 'sector_code' in data.columns
+                      else pd.Series('', index=data.index))
+            if 'sector_code' in data.columns:
+                data['sector_code'] = _codes
             if 'sector_id' not in data.columns:
                 data['sector_id'] = ''
             _sid = data['sector_id'].fillna('').astype(str).str.strip()
-            _fallback = (data['sector_code'].fillna('').astype(str).str.strip()
-                         if 'sector_code' in data.columns else _sid)
-            _name_fb = (data['sector_name'].fillna('').astype(str).str.strip()
-                        if 'sector_name' in data.columns else _sid)
-            data['sector_id'] = _sid.where(_sid != '', _fallback).where(
-                lambda s: s != '', _name_fb)
+            # 身份互核:显式 sector_id 须等于 sector_code 或 sector_name
+            # (无代码时以名称为身份);三者各说各话整批拒绝
+            _explicit = _sid != ''
+            _id_ok = (_sid == _codes) | (_sid == _names)
+            if bool((_explicit & ~_id_ok).any()):
+                _bad = data.loc[_explicit & ~_id_ok,
+                                [c for c in ('sector_id', 'sector_code',
+                                             'sector_name') if c in data.columns]]
+                return _reject214(f'sector_id/code/name身份冲突: {_bad.head(3).to_dict("records")}')
+            data['sector_id'] = _sid.where(_explicit, _codes).where(
+                lambda s: s != '', _names)
             if (data['sector_id'].astype(str).str.strip() == '').any():
-                logger.error('板块数据sector_id身份为空拒绝整批落库')
-                return 0
+                return _reject214('sector_id身份为空')
+            # 批内身份一致:同 id 不得对应多 code/name,同 code 不得对应多 name
+            _ident = pd.DataFrame({'sid': data['sector_id'], 'code': _codes,
+                                   'name': _names})
+            for _key, _others in (('sid', ('code', 'name')), ('code', ('name',))):
+                _sub = _ident[_ident[_key] != '']
+                for _o in _others:
+                    _nuniq = _sub.groupby(_key)[_o].nunique()
+                    if bool((_nuniq > 1).any()):
+                        return _reject214(f'批内{_key}对应多个{_o}身份冲突')
             if 'data_source' not in data.columns:
                 data['data_source'] = 'unknown'  # 来源未知不冒充 akshare
+            _srcs = data['data_source'].fillna('').astype(str).str.strip()
+            if (_srcs == '').any():
+                return _reject214('data_source为空')
+            data['data_source'] = _srcs
+            # 日期:可解析且不未来(纯日期>今天),垃圾/2999整批拒绝
+            _dates = pd.to_datetime(data['trade_date'], errors='coerce')
+            if _dates.isna().any():
+                return _reject214('trade_date含不可解析值')
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_dates, date_only=True):
+                return _reject214('trade_date含未来日期')
+            data['trade_date'] = _dates.dt.strftime('%Y-%m-%d')
+            if 'created_at' in data.columns:
+                _ca = pd.to_datetime(data['created_at'], errors='coerce')
+                if _ca.isna().any() or _ahf221(_ca):
+                    return _reject214('created_at不可解析/未来')
+            # 数值:main 必有限非 bool;可选列 bool/inf 拒绝,NaN 视为缺失转 None
+            import math as _math214
+            for _nc in ('main_net_inflow', 'avg_change_pct', 'total_turnover'):
+                if _nc not in data.columns:
+                    continue
+                _vals = []
+                for _v in data[_nc].tolist():
+                    if isinstance(_v, bool) or type(_v).__name__ == 'bool_':
+                        return _reject214(f'{_nc}含bool数值')
+                    try:
+                        _f = float(_v) if _v is not None else float('nan')
+                    except (TypeError, ValueError):
+                        return _reject214(f'{_nc}含非数值{_v!r}')
+                    if _math214.isinf(_f):
+                        return _reject214(f'{_nc}含inf')
+                    if _math214.isnan(_f):
+                        if _nc == 'main_net_inflow':
+                            return _reject214('main_net_inflow含NaN/缺失')
+                        _vals.append(None)
+                    else:
+                        _vals.append(_f)
+                data[_nc] = _vals
 
             # 最终插入列（全部为表结构真实存在的列）
             columns = [

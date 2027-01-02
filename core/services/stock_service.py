@@ -594,17 +594,62 @@ class StockService(CacheableService, ConfigurableService):
             return Path(env)
         return Path(__file__).resolve().parents[2] / 'config' / 'favorites.json'
 
+    _FAVORITES_MAX_BYTES = 1024 * 1024
+    _FAVORITES_MAX_ITEMS = 10000
+
+    @classmethod
+    def _validate_favorites(cls, favorites_list):
+        """收藏须list、元素身份合法、身份不重复;非法整批拒绝。"""
+        if not isinstance(favorites_list, list):
+            raise ValueError(f'favorites须list: {type(favorites_list).__name__}')
+        if len(favorites_list) > cls._FAVORITES_MAX_ITEMS:
+            raise ValueError(f'favorites超上限{cls._FAVORITES_MAX_ITEMS}')
+        from core.symbol_identity import (
+            is_valid_identity_value, canonical_key, symbols_match)
+        _by_bare = {}
+        _out = []
+        for _item in favorites_list:
+            if not is_valid_identity_value(_item) or _item != _item.strip() \
+                    or len(_item) > 64:
+                raise ValueError(f'favorites元素身份非法: {_item!r}')
+            _key = canonical_key(_item) or _item.strip().upper()
+            _bare = _key.split('.')[0]
+            # 同裸码组内互核:600000 vs 600000.SH重复;
+            # 000001.SH vs 000001.SZ市场不同不误杀
+            if any(symbols_match(_item, _prev)
+                   for _prev in _by_bare.get(_bare, [])):
+                raise ValueError(f'favorites身份重复: {_item!r}')
+            _by_bare.setdefault(_bare, []).append(_item)
+            _out.append(_item)
+        return _out
+
     def _load_favorites(self) -> None:
         """加载收藏列表:优先落盘文件,其次启动配置。此前只读内存
-        config dict,保存也只写内存,重启即丢却报保存成功。"""
+        config dict,保存也只写内存,重启即丢却报保存成功。
+        文件bounded read+strict_json重复键拒绝;非法标load_failed禁覆盖。"""
         try:
             f = self._favorites_file()
             if f.exists():
-                data = json.loads(f.read_text(encoding='utf-8'))
-                favorites_list = data.get('favorites', []) if isinstance(data, dict) else data
+                with open(f, 'rb') as _fh:
+                    _raw = _fh.read(self._FAVORITES_MAX_BYTES + 1)
+                if len(_raw) > self._FAVORITES_MAX_BYTES:
+                    raise ValueError(
+                        f'favorites文件超上限{self._FAVORITES_MAX_BYTES}字节')
+                from core.strict_json import strict_json_loads
+                data = strict_json_loads(_raw.decode('utf-8'))
+                if isinstance(data, dict):
+                    if 'favorites' not in data:
+                        raise ValueError('favorites文件缺favorites键')
+                    favorites_list = data['favorites']
+                else:
+                    favorites_list = data
             else:
                 favorites_list = self.get_config_value('favorites', [])
-            self._favorites = set(favorites_list or [])
+                if favorites_list is None:
+                    favorites_list = []
+            favorites_list = self._validate_favorites(favorites_list)
+            self._favorites = set(favorites_list)
+            self._favorites_load_failed = False
             if self._stock_manager is not None:
                 self._stock_manager._favorites = set(self._favorites)
             logger.debug(f"Loaded {len(self._favorites)} favorites")

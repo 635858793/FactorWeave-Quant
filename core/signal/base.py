@@ -45,10 +45,8 @@ class Signal:
             raise ValueError("Signal metadata须dict")
         import copy as _cp
         self.metadata = _cp.deepcopy(self.metadata)  # 外部活引用不毒化
-        from datetime import datetime as _dt, timedelta as _td
-        _ts = self.timestamp if isinstance(self.timestamp, _dt) else _dt(self.timestamp.year, self.timestamp.month, self.timestamp.day)
-        _now = _dt.now(_ts.tzinfo) if _ts.tzinfo else _dt.now()
-        if _ts > _now + _td(days=1):
+        from core.future_gate import moment_is_future as _mif_sig
+        if _mif_sig(self.timestamp):
             raise ValueError(f"Signal timestamp未来拒绝: {self.timestamp!r}")
         _md_syms = [self.metadata[k] for k in ('symbol','stock_code','code','ts_code') if self.metadata.get(k)]
         if _md_syms:
@@ -361,17 +359,29 @@ class BaseSignal:
         """检查卖出信号条件 - 默认返回空，子类可重写"""
         return None
 
+    _MAX_SIGNAL_RECORDS = 10000  # 信号表/时间表容量上限(防无界物化)
+
+    def _append_capped(self, table, item):
+        """容量上限:超限淘汰最旧并计数披露(_signal_records_evicted),
+        不无界增长;与仓内缓存淘汰最旧惯例一致,不抛错打断长回测。"""
+        table.append(item)
+        _overflow = len(table) - self._MAX_SIGNAL_RECORDS
+        if _overflow > 0:
+            del table[:_overflow]
+            self._signal_records_evicted = getattr(
+                self, '_signal_records_evicted', 0) + _overflow
+
     def _record_signals(self, signals: List[Signal]):
         """记录信号到内部存储"""
         for signal in signals:
             # 深拷贝记录:与返回对象共享活引用会被调用方改写历史
             _rec = __import__('copy').deepcopy(signal)
             if _rec.signal_type == 'buy':
-                self._buy_signals.append(_rec)
-                self._buy_signal_times.append(_rec.timestamp)
+                self._append_capped(self._buy_signals, _rec)
+                self._append_capped(self._buy_signal_times, _rec.timestamp)
             elif _rec.signal_type == 'sell':
-                self._sell_signals.append(_rec)
-                self._sell_signal_times.append(_rec.timestamp)
+                self._append_capped(self._sell_signals, _rec)
+                self._append_capped(self._sell_signal_times, _rec.timestamp)
 
     # 参数管理方法
     def set_param(self, name: str, value: Any):
@@ -429,22 +439,36 @@ class BaseSignal:
         _times_attr = f'_{kind}_signal_times'
         if not hasattr(self, _times_attr):
             setattr(self, _times_attr, [])
-        # 未来时间戳入表拒绝(iter190):Signal构造后被改时间同样拦截;
-        # 容忍1天时区/盘后口径与Signal.__post_init__一致
-        from datetime import datetime as _dt190, timedelta as _td190
+        if not hasattr(self, f'_{kind}_signals'):
+            setattr(self, f'_{kind}_signals', [])
+        # 未来时间戳入表拒绝(iter190/218):Signal构造后被改时间
+        # 同样拦截;统一未来门与Signal.__post_init__一致
+        from core.future_gate import moment_is_future as _mif_add
         _ts190 = when.timestamp if isinstance(when, Signal) else when
-        if isinstance(_ts190, _date):
-            _ts_dt = _ts190 if isinstance(_ts190, _dt190) else _dt190(
-                _ts190.year, _ts190.month, _ts190.day)
-            _now190 = _dt190.now(_ts_dt.tzinfo) if _ts_dt.tzinfo else _dt190.now()
-            if _ts_dt > _now190 + _td190(days=1):
-                raise ValueError(f"add_{kind}_signal 未来时间戳拒绝入表: {_ts190!r}")
+        if isinstance(_ts190, _date) and _mif_add(_ts190):
+            raise ValueError(f"add_{kind}_signal 未来时间戳拒绝入表: {_ts190!r}")
         if isinstance(when, Signal):
-            if when.signal_type != kind:
-                raise ValueError(f"add_{kind}_signal 收到 {when.signal_type} 信号,方向冲突拒绝记录")
-            getattr(self, f'_{kind}_signals').append(__import__('copy').deepcopy(when))
+            # 入表前全字段域校验:构造后被改坏的 Signal(symbol=''/
+            # price<0/strength>1/confidence=NaN 等)重构触发
+            # __post_init__ 全校验,坏信号拒绝入表不冒充真记录
+            try:
+                _rec = Signal(
+                    symbol=when.symbol, timestamp=when.timestamp,
+                    signal_type=when.signal_type, price=when.price,
+                    strength=when.strength, confidence=when.confidence,
+                    metadata=__import__('copy').deepcopy(when.metadata),
+                    reason=when.reason,
+                    confidence_calibrated=when.confidence_calibrated,
+                    confidence_source=when.confidence_source)
+            except Exception as _ve:
+                raise ValueError(
+                    f"add_{kind}_signal 信号字段域校验失败拒绝入表: {_ve}")
+            if _rec.signal_type != kind:
+                raise ValueError(f"add_{kind}_signal 收到 {_rec.signal_type} 信号,方向冲突拒绝记录")
+            self._append_capped(getattr(self, f'_{kind}_signals'), _rec)
+            self._append_capped(getattr(self, _times_attr), _rec.timestamp)
         elif isinstance(when, _date):
-            getattr(self, _times_attr).append(when)
+            self._append_capped(getattr(self, _times_attr), when)
         else:
             raise TypeError(f"add_{kind}_signal 须 Signal 或日期时间,收到: {when!r}")
 

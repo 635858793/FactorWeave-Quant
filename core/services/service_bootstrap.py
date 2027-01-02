@@ -168,6 +168,16 @@ class ServiceBootstrap:
         self._instance_registered_services.add(service_type)
         logger.debug(f"服务已标记为已注册: {service_type.__name__}")
 
+    def _record_failure(self, service_name) -> None:
+        """统一登记注册/初始化失败服务名(去重保序),供 report 披露 degraded。"""
+        _name = str(service_name).strip() if service_name else 'unknown_service'
+        _lst = getattr(self, 'failed_services', None)
+        if _lst is None:
+            _lst = []
+            self.failed_services = _lst
+        if _name not in _lst:
+            _lst.append(_name)
+
     def _safe_register_service(self, service_type: Type, implementation=None, scope=ServiceScope.SINGLETON, name="") -> bool:
         """
         安全注册服务，包含重复检测和防护
@@ -291,13 +301,20 @@ class ServiceBootstrap:
             _missing = [c.__name__ for c in _core
                         if not self.service_container.is_registered(c)]
             if _missing:
-                self.failed_services.extend(_missing)
+                for _m in _missing:
+                    self._record_failure(_m)
                 logger.error(f"[BOOTSTRAP] 核心服务未注册: {_missing},引导失败不报成功")
-                _set_bootstrap_report(False, list(dict.fromkeys(self.failed_services)))
+                _set_bootstrap_report(False, list(dict.fromkeys(self.failed_services)),
+                                      degraded=True, core_missing=_missing)
                 return False
             if self.failed_services:
+                # 部分失败:核心可用可继续启动(return True),但 report ok=False
+                # +degraded 披露,调用方(main/api)据 report 明示,不报假成功
                 logger.warning(f"[BOOTSTRAP] 部分服务注册失败(degraded): {self.failed_services}")
-            _set_bootstrap_report(True, list(dict.fromkeys(self.failed_services)))
+                _set_bootstrap_report(False, list(dict.fromkeys(self.failed_services)),
+                                      degraded=True, core_missing=[])
+                return True
+            _set_bootstrap_report(True, [], degraded=False, core_missing=[])
             logger.info("Service bootstrap completed successfully")
             return True
         except Exception as e:
@@ -495,6 +512,7 @@ class ServiceBootstrap:
             router = self.service_container.resolve(DataSourceRouter)
             logger.info("数据源路由器注册完成")
         except Exception as e:
+            self._record_failure('数据源路由器')
             logger.warning(f" 数据源路由器注册失败: {e}")
 
         # 注册数据库服务（在其他业务服务之前）
@@ -512,6 +530,7 @@ class ServiceBootstrap:
             database_service.initialize()
             logger.info("数据库服务注册完成")
         except Exception as e:
+            self._record_failure('数据库服务')
             logger.error(f"❌ 数据库服务注册失败: {e}")
             logger.error(traceback.format_exc())
             raise  # 数据库服务是核心服务，必须成功注册
@@ -536,6 +555,7 @@ class ServiceBootstrap:
 
         except Exception as e:
 
+            self._record_failure('Failed to initialize UnifiedDataManager')
             logger.error(f"Failed to initialize UnifiedDataManager: {e}")
 
             # 提供回退机制
@@ -568,8 +588,10 @@ class ServiceBootstrap:
                 WebGPUChartRenderer, webgpu_renderer)
             logger.info("WebGPU图表渲染器注册完成")
         except ImportError as e:
+            self._record_failure('WebGPU图表渲染器')
             logger.warning(f"WebGPU图表渲染器不可用: {e}")
         except Exception as e:
+            self._record_failure('WebGPU图表渲染器')
             logger.error(f"WebGPU图表渲染器注册失败: {e}")
 
         # 分析服务
@@ -591,6 +613,7 @@ class ServiceBootstrap:
             industry_service.initialize()
             logger.info("行业服务注册完成")
         except Exception as e:
+            self._record_failure('行业服务')
             logger.error(f" 行业服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -603,6 +626,7 @@ class ServiceBootstrap:
             ai_prediction_service = self.service_container.resolve(AIPredictionService)
             logger.info("AI预测服务注册完成")
         except Exception as e:
+            self._record_failure('AI预测服务')
             logger.error(f" AI预测服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -620,6 +644,7 @@ class ServiceBootstrap:
                 enhanced_indicator_service.initialize()
             logger.info("增强指标服务注册完成")
         except Exception as e:
+            self._record_failure('增强指标服务')
             logger.error(f"❌ 增强指标服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -635,6 +660,7 @@ class ServiceBootstrap:
             smart_recommendation_engine = self.service_container.resolve(SmartRecommendationEngine)
             logger.info("智能推荐引擎注册完成")
         except Exception as e:
+            self._record_failure('智能推荐引擎')
             logger.error(f"❌ 智能推荐引擎注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -654,6 +680,7 @@ class ServiceBootstrap:
                 ai_explainability_service.initialize()
             logger.info("AI可解释性服务注册完成")
         except Exception as e:
+            self._record_failure('AI可解释性服务')
             logger.error(f"❌ AI可解释性服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -668,6 +695,7 @@ class ServiceBootstrap:
                 )
             logger.info("推荐理由生成器注册完成")
         except Exception as e:
+            self._record_failure('推荐理由生成器')
             logger.error(f"❌ 推荐理由生成器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -682,6 +710,7 @@ class ServiceBootstrap:
                 )
             logger.info("持续学习管理器注册完成")
         except Exception as e:
+            self._record_failure('持续学习管理器')
             logger.error(f"❌ 持续学习管理器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -700,6 +729,7 @@ class ServiceBootstrap:
                 )
             logger.info("推荐模型训练器注册完成")
         except Exception as e:
+            self._record_failure('推荐模型训练器')
             logger.error(f"❌ 推荐模型训练器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -711,6 +741,7 @@ class ServiceBootstrap:
                 smart_recommendation_engine.set_explanation_generator(explanation_generator)
                 logger.info("推荐理由生成器已设置到推荐引擎")
         except Exception as e:
+            self._record_failure('设置推荐理由生成器到推荐引擎')
             logger.error(f"❌ 设置推荐理由生成器到推荐引擎失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -731,6 +762,7 @@ class ServiceBootstrap:
                 llm_config_service.initialize()
             logger.info("LLM配置服务注册完成")
         except Exception as e:
+            self._record_failure('LLM配置服务')
             logger.error(f"❌ LLM配置服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -750,6 +782,7 @@ class ServiceBootstrap:
                 ai_selection_service.initialize()
             logger.info("AI选股集成服务注册完成")
         except Exception as e:
+            self._record_failure('AI选股集成服务')
             logger.error(f"❌ AI选股集成服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -771,6 +804,7 @@ class ServiceBootstrap:
                 ai_backtest_service.initialize()
             logger.info("AI选股回测服务注册完成")
         except Exception as e:
+            self._record_failure('AI选股回测服务')
             logger.error(f"❌ AI选股回测服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -786,6 +820,7 @@ class ServiceBootstrap:
             backtest_result_manager = self.service_container.resolve(BacktestResultManager)
             logger.info("回测结果管理器注册完成")
         except Exception as e:
+            self._record_failure('回测结果管理器')
             logger.error(f"❌ 回测结果管理器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -810,6 +845,7 @@ class ServiceBootstrap:
                 ai_risk_control_service.initialize()
             logger.info("AI选股风险控制服务注册完成")
         except Exception as e:
+            self._record_failure('AI选股风险控制服务')
             logger.error(f"❌ AI选股风险控制服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -828,6 +864,7 @@ class ServiceBootstrap:
             else:
                 logger.debug("BettaFishAgent 已注册，跳过")
         except Exception as e:
+            self._record_failure('BettaFishAgent')
             logger.error(f"❌ BettaFishAgent 注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -847,6 +884,7 @@ class ServiceBootstrap:
                 run_async_safe(hybrid_recommendation_engine.initialize())
             logger.info("混合推荐引擎注册完成")
         except Exception as e:
+            self._record_failure('混合推荐引擎')
             logger.error(f"❌ 混合推荐引擎注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -860,6 +898,7 @@ class ServiceBootstrap:
             model_training_service.initialize()
             logger.info("模型训练服务注册完成")
         except Exception as e:
+            self._record_failure('模型训练服务')
             logger.error(f" 模型训练服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -873,6 +912,7 @@ class ServiceBootstrap:
             prediction_tracking_service.initialize()
             logger.info("预测跟踪服务注册完成")
         except Exception as e:
+            self._record_failure('预测跟踪服务')
             logger.error(f" 预测跟踪服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -891,6 +931,7 @@ class ServiceBootstrap:
             asset_service = self.service_container.resolve(AssetService)
             logger.info("资产服务注册完成")
         except Exception as e:
+            self._record_failure('资产服务')
             logger.error(f" 资产服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -928,6 +969,7 @@ class ServiceBootstrap:
                     else:
                         logger.warning("统一数据管理器未注册")
                 except Exception as e:
+                    self._record_failure('统一数据管理器')
                     logger.warning(f" 统一数据管理器获取失败: {e}")
 
                 # 创建服务
@@ -950,6 +992,7 @@ class ServiceBootstrap:
 
             logger.info("板块资金流服务注册完成")
         except Exception as e:
+            self._record_failure('板块资金流服务')
             logger.error(f" 板块资金流服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -964,6 +1007,7 @@ class ServiceBootstrap:
                 )
             logger.info("板块数据服务注册完成")
         except Exception as e:
+            self._record_failure('板块数据服务')
             logger.error(f" 板块数据服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -978,6 +1022,7 @@ class ServiceBootstrap:
                 )
             logger.info("外部告警渠道服务注册完成")
         except Exception as e:
+            self._record_failure('外部告警渠道服务')
             logger.error(f"❌ 外部告警渠道服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -1032,8 +1077,10 @@ class ServiceBootstrap:
                         ai_selection_service.initialize()
                     logger.info("AISelectionIntegrationService初始化完成")
             except ImportError as e:
+                self._record_failure('AISelectionIntegrationService')
                 logger.warning(f"AISelectionIntegrationService未找到: {e}")
             except Exception as e:
+                self._record_failure('AISelectionIntegrationService')
                 logger.error(f"AISelectionIntegrationService初始化失败: {e}")
 
             try:
@@ -1044,8 +1091,10 @@ class ServiceBootstrap:
                         ai_explain_service.initialize()
                     logger.info("AIExplainabilityService初始化完成")
             except ImportError as e:
+                self._record_failure('AIExplainabilityService')
                 logger.warning(f"AIExplainabilityService未找到: {e}")
             except Exception as e:
+                self._record_failure('AIExplainabilityService')
                 logger.error(f"AIExplainabilityService初始化失败: {e}")
 
             try:
@@ -1056,13 +1105,16 @@ class ServiceBootstrap:
                         ai_backtest_service.initialize()
                     logger.info("AISelectionBacktestService初始化完成")
             except ImportError as e:
+                self._record_failure('AISelectionBacktestService')
                 logger.warning(f"AISelectionBacktestService未找到: {e}")
             except Exception as e:
+                self._record_failure('AISelectionBacktestService')
                 logger.error(f"AISelectionBacktestService初始化失败: {e}")
 
             logger.info("分阶段初始化完成")
 
         except Exception as e:
+            self._record_failure('ERROR] 分阶段')
             logger.error(f"[ERROR] 分阶段初始化失败: {e}")
             raise
 
@@ -1093,6 +1145,7 @@ class ServiceBootstrap:
                 type(fallback_manager), fallback_manager, name='unified_data_manager')
             logger.info("回退数据管理器注册完成")
         except Exception as e:
+            self._record_failure('Failed to initialize fallback data manager')
             logger.error(f"Failed to initialize fallback data manager: {e}")
             # 创建最小可用的数据管理器
 
@@ -1150,6 +1203,7 @@ class ServiceBootstrap:
                     PerformanceDataBridge, performance_bridge)
                 logger.info("性能数据桥接器(PerformanceDataBridge)初始化完成")
             except Exception as e:
+                self._record_failure('性能数据桥接器')
                 logger.error(f"性能数据桥接器初始化失败: {e}")
 
             # R243-B-002 (2026-08-04): 初始化统一资源监控器 (发布端接线)
@@ -1165,6 +1219,7 @@ class ServiceBootstrap:
                     monitor_interval=5.0, event_bus=self.event_bus)
                 logger.info("统一资源监控器(UnifiedResourceMonitor)接线完成")
             except Exception as e:
+                self._record_failure('统一资源监控器')
                 logger.error(f"统一资源监控器初始化失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -1174,6 +1229,7 @@ class ServiceBootstrap:
                 register_alert_handlers(self.event_bus)
                 logger.info("告警事件处理器注册完成")
             except Exception as e:
+                self._record_failure('告警事件处理器')
                 logger.error(f" 告警事件处理器注册失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -1183,6 +1239,7 @@ class ServiceBootstrap:
                 get_resource_monitor().start()
                 logger.info("统一资源监控器(UnifiedResourceMonitor)启动完成")
             except Exception as e:
+                self._record_failure('统一资源监控器')
                 logger.error(f"统一资源监控器启动失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -1192,6 +1249,7 @@ class ServiceBootstrap:
                 alert_db = get_alert_config_database()
                 logger.info("告警数据库初始化完成")
             except Exception as e:
+                self._record_failure('告警数据库')
                 logger.error(f" 告警数据库初始化失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -1207,6 +1265,7 @@ class ServiceBootstrap:
                 dedup_service = initialize_alert_deduplication_service()
                 logger.info("告警去重服务注册并初始化完成")
             except Exception as e:
+                self._record_failure('告警去重服务')
                 logger.error(f" 告警去重服务注册失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -1230,6 +1289,7 @@ class ServiceBootstrap:
                 alert_engine.start()
                 logger.info("告警规则引擎服务注册并启动完成")
             except Exception as e:
+                self._record_failure('告警规则引擎服务')
                 logger.error(f" 告警规则引擎服务注册失败: {e}")
 
             #  新增：注册并启动告警规则热加载服务
@@ -1251,13 +1311,16 @@ class ServiceBootstrap:
                     hot_loader.add_update_callback(alert_engine.reload_rules_sync)
                     logger.info("告警引擎与热加载服务关联完成")
                 except Exception as e:
+                    self._record_failure('告警引擎')
                     logger.warning(f"告警引擎关联失败（非致命）: {e}")
 
                 logger.info("告警规则热加载服务注册并启动完成")
             except Exception as e:
+                self._record_failure('告警规则热加载服务')
                 logger.error(f" 告警规则热加载服务注册失败: {e}")
 
         except Exception as e:
+            self._record_failure('监控服务')
             logger.error(f" 监控服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -1358,6 +1421,7 @@ class ServiceBootstrap:
                 scheduler.start_scheduler()
                 logger.info("增量更新调度器已自动启动")
             except Exception as start_e:
+                self._record_failure('增量更新调度器自动')
                 logger.warning(f"增量更新调度器自动启动失败: {start_e}")
 
             # 6. 注册断点续传管理器
@@ -1371,6 +1435,7 @@ class ServiceBootstrap:
             logger.info("断点续传管理器注册完成")
 
         except Exception as e:
+            self._record_failure('增量下载服务')
             logger.error(f" 增量下载服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -1433,6 +1498,7 @@ class ServiceBootstrap:
                 from core.strategy.strategy_registry import process_pending_registrations
                 process_pending_registrations()
             except Exception as e:
+                self._record_failure('处理待注册策略')
                 logger.warning(f"处理待注册策略失败: {e}")
 
             if not self._is_service_registered(StrategyFactory):
@@ -1487,6 +1553,7 @@ class ServiceBootstrap:
             logger.debug("情绪数据服务初始化已跳过（服务已移除）")
 
         except Exception as e:
+            self._record_failure('插件管理器服务')
             logger.error(f" 插件管理器服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -1580,6 +1647,7 @@ class ServiceBootstrap:
                     )
                     logger.info("增强风控监控器注册完成")
             except Exception as e:
+                self._record_failure('增强风控监控器')
                 logger.error(f"增强风控监控器注册失败(降级, 增强风控不可用): {e}")
 
             # R273-A (2026-08-09): 注册高级风险控制服务。
@@ -1602,6 +1670,7 @@ class ServiceBootstrap:
                     )
                     logger.info("高级风险控制服务注册完成")
             except Exception as e:
+                self._record_failure('高级风险控制服务')
                 logger.error(f"高级风险控制服务注册失败(降级, 高级风险控制不可用): {e}")
 
             # R269-D2 (2026-08-09): 接线风险事件订阅器 —— 生产侧启动即初始化。
@@ -1615,6 +1684,7 @@ class ServiceBootstrap:
                 get_risk_event_subscriber()
                 logger.info("风险事件订阅器初始化完成 (风控预警自动响应已启用)")
             except Exception as e:
+                self._record_failure('风险事件订阅器')
                 logger.error(f"风险事件订阅器初始化失败(降级, 预警自动响应不可用): {e}")
 
             # R269-D3 (2026-08-09): 注册持仓风控执行器。
@@ -1635,6 +1705,7 @@ class ServiceBootstrap:
                     )
                     logger.info("持仓风控执行器注册完成")
             except Exception as e:
+                self._record_failure('持仓风控执行器')
                 logger.error(f"持仓风控执行器注册失败(降级, 动态止损/止盈不可用): {e}")
 
             # 注册任务调度器
@@ -1702,14 +1773,17 @@ class ServiceBootstrap:
                         trading_service.initialize()
                         logger.info("TradingService 初始化成功")
                     except Exception as init_error:
+                        self._record_failure('TradingService')
                         logger.warning(f"TradingService 初始化失败: {init_error}, 使用未初始化状态")
                 logger.info("交易服务（TradingService）注册完成")
 
             except ImportError as e:
+                self._record_failure('TradingService')
                 logger.warning(f"❌ TradingService 导入失败: {e}，实盘交易功能不可用")
                 logger.warning(traceback.format_exc())
                 # 降级处理：TradingService 不可用不阻断启动，继续注册后续服务
             except Exception as e:
+                self._record_failure('交易服务（TradingService）')
                 logger.warning(f"❌ 交易服务（TradingService）注册失败: {e}，实盘交易功能不可用")
                 logger.warning(traceback.format_exc())
                 # 降级处理：TradingService 不可用不阻断启动，继续注册后续服务
@@ -1761,9 +1835,11 @@ class ServiceBootstrap:
                     else:
                         logger.warning("DatabaseService未就绪，无法注册StrategyDatabaseManager")
                 except Exception as e:
+                    self._record_failure('StrategyDatabaseManager')
                     logger.warning(f"StrategyDatabaseManager注册失败: {e}")
 
             except Exception as e:
+                self._record_failure('策略服务')
                 logger.warning(f" 策略服务注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
@@ -1783,6 +1859,7 @@ class ServiceBootstrap:
                 logger.info("交易引擎注册完成")
 
             except Exception as e:
+                self._record_failure('交易引擎')
                 logger.warning(f" 交易引擎注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
@@ -1801,6 +1878,7 @@ class ServiceBootstrap:
                 logger.info("交易控制器注册完成")
 
             except Exception as e:
+                self._record_failure('交易控制器')
                 logger.warning(f" 交易控制器注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
@@ -1824,6 +1902,7 @@ class ServiceBootstrap:
                     data_masking_service.initialize()
                     logger.info("数据脱敏服务注册完成")
             except Exception as e:
+                self._record_failure('数据脱敏服务')
                 logger.warning(f"数据脱敏服务注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
@@ -1844,6 +1923,7 @@ class ServiceBootstrap:
                     funding_rate_service.initialize()
                     logger.info("资金费率分析服务注册完成")
             except Exception as e:
+                self._record_failure('资金费率分析服务')
                 logger.warning(f"资金费率分析服务注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
@@ -1864,12 +1944,14 @@ class ServiceBootstrap:
                     trading_confirmation_service.initialize()
                     logger.info("交易确认与风控服务注册完成")
             except Exception as e:
+                self._record_failure('交易确认与风控服务')
                 logger.warning(f"交易确认与风控服务注册失败: {e}")
                 logger.warning(traceback.format_exc())
 
             logger.info("交易服务注册完成")
 
         except Exception as e:
+            self._record_failure('交易服务')
             logger.error(f" 交易服务注册失败: {e}")
             logger.error(traceback.format_exc())
             raise  # 重新抛出异常，让调用方知道服务注册失败
@@ -1943,6 +2025,7 @@ class ServiceBootstrap:
             logger.info("异步插件发现服务已启动")
 
         except Exception as e:
+            self._record_failure('启动异步插件发现')
             logger.error(f" 启动异步插件发现失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -1988,6 +2071,7 @@ class ServiceBootstrap:
                 logger.warning("UnifiedDataManager未注册")
 
         except Exception as e:
+            self._record_failure('同步插件发现')
             logger.error(f" 同步插件发现失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2014,8 +2098,10 @@ class ServiceBootstrap:
             logger.info("GPU加速服务注册完成")
 
         except ImportError:
+            self._record_failure('GPU加速模块')
             logger.warning("GPU加速模块不可用，跳过注册")
         except Exception as e:
+            self._record_failure('GPU加速服务')
             logger.error(f" GPU加速服务注册失败: {e}")
             logger.error(traceback.format_exc())
         
@@ -2049,8 +2135,10 @@ class ServiceBootstrap:
             logger.info("分布式服务注册完成（类型 + 名称 'distributed_service'）")
             
         except ImportError as e:
+            self._record_failure('分布式服务模块')
             logger.warning(f"分布式服务模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('分布式服务')
             logger.error(f"❌ 分布式服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2067,8 +2155,10 @@ class ServiceBootstrap:
             )
             logger.info("BettaFish监控服务注册完成")
         except ImportError as e:
+            self._record_failure('BettaFish监控服务模块')
             logger.warning(f"BettaFish监控服务模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('BettaFish监控服务')
             logger.error(f"BettaFish监控服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2088,8 +2178,10 @@ class ServiceBootstrap:
             else:
                 logger.info("IndicatorService已注册，跳过")
         except ImportError as e:
+            self._record_failure('IndicatorService模块')
             logger.warning(f"IndicatorService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('IndicatorService')
             logger.error(f"IndicatorService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2109,8 +2201,10 @@ class ServiceBootstrap:
             else:
                 logger.info("PerformanceService已注册，跳过")
         except ImportError as e:
+            self._record_failure('PerformanceService模块')
             logger.warning(f"PerformanceService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('PerformanceService')
             logger.error(f"PerformanceService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2130,8 +2224,10 @@ class ServiceBootstrap:
             else:
                 logger.info("LifecycleService已注册，跳过")
         except ImportError as e:
+            self._record_failure('LifecycleService模块')
             logger.warning(f"LifecycleService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('LifecycleService')
             logger.error(f"LifecycleService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2151,8 +2247,10 @@ class ServiceBootstrap:
             else:
                 logger.info("EnvironmentService已注册，跳过")
         except ImportError as e:
+            self._record_failure('EnvironmentService模块')
             logger.warning(f"EnvironmentService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('EnvironmentService')
             logger.error(f"EnvironmentService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2185,8 +2283,10 @@ class ServiceBootstrap:
             logger.info("深度分析框架注册完成（类型 + 名称 'deep_analysis_framework'）")
             
         except ImportError as e:
+            self._record_failure('深度分析框架模块')
             logger.warning(f"深度分析框架模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('深度分析框架')
             logger.error(f"❌ 深度分析框架注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2206,8 +2306,10 @@ class ServiceBootstrap:
             else:
                 logger.info("DeepAnalysisService已注册，跳过")
         except ImportError as e:
+            self._record_failure('DeepAnalysisService模块')
             logger.warning(f"DeepAnalysisService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('DeepAnalysisService')
             logger.error(f"DeepAnalysisService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2227,8 +2329,10 @@ class ServiceBootstrap:
             else:
                 logger.info("PluginDatabaseService已注册，跳过")
         except ImportError as e:
+            self._record_failure('PluginDatabaseService模块')
             logger.warning(f"PluginDatabaseService模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('PluginDatabaseService')
             logger.error(f"PluginDatabaseService注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2259,6 +2363,7 @@ class ServiceBootstrap:
                 data_quality_risk_manager = self.service_container.resolve(DataQualityRiskManager)
                 logger.info("数据质量风险管理器注册完成")
             except Exception as e:
+                self._record_failure('数据质量风险管理器')
                 logger.error(f"❌ 数据质量风险管理器注册失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -2289,9 +2394,11 @@ class ServiceBootstrap:
                         enhanced_data_quality_monitor.start_monitoring()
                         logger.info("增强数据质量监控器已启动（后台监控循环）")
                 except Exception as start_error:
+                    self._record_failure('增强数据质量监控器')
                     logger.warning(f"增强数据质量监控器启动失败: {start_error}")
                 logger.info("增强数据质量监控器注册完成")
             except Exception as e:
+                self._record_failure('增强数据质量监控器')
                 logger.error(f"❌ 增强数据质量监控器注册失败: {e}")
                 logger.error(traceback.format_exc())
 
@@ -2310,12 +2417,14 @@ class ServiceBootstrap:
                 quality_report_generator = self.service_container.resolve(QualityReportGenerator)
                 logger.info("质量报告生成器注册完成")
             except Exception as e:
+                self._record_failure('质量报告生成器')
                 logger.error(f"❌ 质量报告生成器注册失败: {e}")
                 logger.error(traceback.format_exc())
 
             logger.info("数据质量服务注册完成")
 
         except Exception as e:
+            self._record_failure('数据质量服务')
             logger.error(f"❌ 数据质量服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2342,6 +2451,7 @@ class ServiceBootstrap:
             logger.info("5个深度优化功能模块注册完成")
             
         except Exception as e:
+            self._record_failure('深度优化模块')
             logger.error(f"❌ 深度优化模块注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2380,8 +2490,10 @@ class ServiceBootstrap:
             logger.info("统一缓存管理器注册完成（CacheService）")
             
         except ImportError as e:
+            self._record_failure('统一缓存模块')
             logger.warning(f"统一缓存模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('统一缓存管理器')
             logger.error(f"❌ 统一缓存管理器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2413,8 +2525,10 @@ class ServiceBootstrap:
             logger.info("组件虚拟化注册完成（类型 + 名称 'component_virtualization'）")
             
         except ImportError as e:
+            self._record_failure('组件虚拟化模块')
             logger.warning(f"组件虚拟化模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('组件虚拟化')
             logger.error(f"❌ 组件虚拟化注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2454,8 +2568,10 @@ class ServiceBootstrap:
             logger.info("WebSocket客户端注册完成（类型 + 名称 'websocket_client' + 'ws_client'）")
             
         except ImportError as e:
+            self._record_failure('WebSocket客户端模块')
             logger.warning(f"WebSocket客户端模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('WebSocket客户端')
             logger.error(f"❌ WebSocket客户端注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2495,8 +2611,10 @@ class ServiceBootstrap:
             logger.info("智能图表推荐器注册完成（类型 + 名称 'smart_chart_recommender' + 'chart_recommender'）")
             
         except ImportError as e:
+            self._record_failure('智能图表推荐器模块')
             logger.warning(f"智能图表推荐器模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('智能图表推荐器')
             logger.error(f"❌ 智能图表推荐器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2536,8 +2654,10 @@ class ServiceBootstrap:
             logger.info("响应式界面适配器注册完成（类型 + 名称 'responsive_adapter' + 'ui_adapter'）")
             
         except ImportError as e:
+            self._record_failure('响应式界面适配器模块')
             logger.warning(f"响应式界面适配器模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('响应式界面适配器')
             logger.error(f"❌ 响应式界面适配器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2599,8 +2719,10 @@ class ServiceBootstrap:
             logger.info("统一优化服务接口注册完成（类型 + 名称 'unified_optimization_service' + 'optimization_service'）")
             
         except ImportError as e:
+            self._record_failure('统一优化服务模块')
             logger.warning(f"统一优化服务模块不可用，跳过注册: {e}")
         except Exception as e:
+            self._record_failure('统一优化服务接口')
             logger.error(f"❌ 统一优化服务接口注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2643,6 +2765,7 @@ class ServiceBootstrap:
             logger.info("插件管理器提前注册完成")
 
         except Exception as e:
+            self._record_failure('插件管理器提前')
             logger.error(f"插件管理器提前注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2697,6 +2820,7 @@ class ServiceBootstrap:
             logger.info("统一插件数据管理器注册完成")
 
         except Exception as e:
+            self._record_failure('统一插件数据管理器')
             logger.error(f"统一插件数据管理器注册失败: {e}")
             logger.error(traceback.format_exc())
 
@@ -2720,17 +2844,27 @@ class ServiceBootstrap:
             logger.info("全局通知服务实例初始化完成")
 
         except Exception as e:
+            self._record_failure('通知服务')
             logger.error(f"❌ 通知服务注册失败: {e}")
             logger.error(traceback.format_exc())
 
 
-_last_bootstrap_report = {'ok': None, 'failed_services': []}
-def _set_bootstrap_report(ok, failed):
+_last_bootstrap_report = {'ok': None, 'failed_services': [],
+                          'degraded': False, 'core_missing': []}
+def _set_bootstrap_report(ok, failed, degraded=None, core_missing=None):
     global _last_bootstrap_report
-    _last_bootstrap_report = {'ok': ok, 'failed_services': list(failed)}
+    _failed = list(dict.fromkeys(failed or []))
+    _last_bootstrap_report = {
+        'ok': bool(ok) and not _failed,
+        'failed_services': _failed,
+        'degraded': bool(_failed) if degraded is None else bool(degraded),
+        'core_missing': list(core_missing or []),
+    }
 def get_bootstrap_report():
     return {'ok': _last_bootstrap_report['ok'],
-            'failed_services': list(_last_bootstrap_report['failed_services'])}
+            'failed_services': list(_last_bootstrap_report['failed_services']),
+            'degraded': _last_bootstrap_report.get('degraded', False),
+            'core_missing': list(_last_bootstrap_report.get('core_missing', []))}
 
 def bootstrap_services() -> bool:
     """

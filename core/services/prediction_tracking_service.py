@@ -28,6 +28,44 @@ class PredictionType(Enum):
     SENTIMENT = "sentiment" # 情绪预测
 
 
+
+def _pt_parse_time(v, name, *, required=False):
+    if v is None or (isinstance(v, str) and not v.strip()):
+        if required:
+            raise ValueError(f'{name}缺失拒绝')
+        return None
+    _dt = v
+    if isinstance(v, str):
+        try:
+            _dt = datetime.fromisoformat(v.replace('Z', '+00:00'))
+        except ValueError as _e:
+            raise ValueError(f'{name}时间非法: {v!r}') from _e
+    if not isinstance(_dt, datetime):
+        raise ValueError(f'{name}须datetime/ISO字符串: {v!r}')
+    from datetime import timezone as _tz
+    _now = datetime.now(_tz.utc) if _dt.tzinfo else datetime.now()
+    _vv = _dt.astimezone(_tz.utc) if _dt.tzinfo else _dt
+    if (_vv - _now).total_seconds() > 300:
+        raise ValueError(f'{name}不得为未来: {v!r}')
+    return _dt
+
+def _pt_strict_dict(v, name):
+    from core.strict_json import strict_json_loads as _sj, reject_nonfinite_values as _rnf
+    if v is None or (isinstance(v, str) and not v.strip()):
+        raise ValueError(f'{name}缺失/空JSON拒绝')
+    _out = _sj(v) if isinstance(v, str) else v
+    if not isinstance(_out, dict):
+        raise ValueError(f'{name}须dict')
+    _rnf(_out)
+    return __import__('copy').deepcopy(_out)
+
+def _pt_unit(v, name):
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not _m.isfinite(v) or not (0.0 <= v <= 1.0):
+        raise ValueError(f'{name}须有限非bool [0,1]: {v!r}')
+    return float(v)
+
 class PredictionTrackingService(BaseService):
     """预测准确性跟踪服务"""
 
@@ -183,49 +221,77 @@ class PredictionTrackingService(BaseService):
         return '|'.join(f"{len(x)}:{x}" for x in _parts)  # 长度前缀防下划线拼接串号
 
     def _load_existing_statistics(self) -> None:
-        """加载现有的准确性统计"""
+        """加载准确性统计:域/勾稽校验坏行隔离,LIMIT探截断标degraded。"""
+        self._statistics_truncated = False
+        self._statistics_dropped = 0
+        self._statistics_degraded = False
         try:
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
                     cursor.execute("SELECT * FROM accuracy_statistics LIMIT 10001")
                     rows = cursor.fetchall()
-                    self._statistics_truncated=len(rows)>10000
-                    rows=rows[:10000]
-
+                    self._statistics_truncated = len(rows) > 10000
+                    self._statistics_degraded = self._statistics_truncated
+                    rows = rows[:10000]
+                    _types = {e.value for e in PredictionType}
                     for row in rows:
-                        stat_id = row[0]
-                        model_version_id = row[1]
-                        prediction_type = row[2]
-                        time_period = row[3]
-                        stat_key = self._make_stat_key(model_version_id, prediction_type, time_period)
-                        if stat_key in self._accuracy_statistics:
-                            logger.warning(f"准确性统计重复键保留首行: {stat_key}"); continue
-                        import math as _m
-                        def _fin(v):
-                            return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else None
-                        self._accuracy_statistics[stat_key] = {
-                            'stat_id': stat_id,
-                            'model_version_id': model_version_id,
-                            'prediction_type': prediction_type,
-                            'time_period': time_period,
-                            'total_predictions': row[4] if isinstance(row[4],int) and not isinstance(row[4],bool) and row[4]>=0 else None,
-                            'correct_predictions': row[5] if isinstance(row[5],int) and not isinstance(row[5],bool) and row[5]>=0 else None,
-                            'accuracy_rate': _fin(row[6]),
-                            'avg_confidence': _fin(row[7]),
-                            'calculated_at': row[8]
-                        }
+                        try:
+                            if len(row) < 9:
+                                raise ValueError('统计行列数不足')
+                            for _idx, _name in ((0, 'stat_id'), (1, 'model_version_id'),
+                                                (3, 'time_period')):
+                                if not isinstance(row[_idx], str) or not row[_idx].strip():
+                                    raise ValueError(f'{_name}须非空字符串')
+                            if row[2] not in _types:
+                                raise ValueError(f'prediction_type非法: {row[2]!r}')
+                            for _idx, _name in ((4, 'total_predictions'),
+                                                (5, 'correct_predictions')):
+                                if isinstance(row[_idx], bool) \
+                                        or not isinstance(row[_idx], int) or row[_idx] < 0:
+                                    raise ValueError(f'{_name}须非负整数: {row[_idx]!r}')
+                            if row[5] > row[4]:
+                                raise ValueError('correct_predictions超过total_predictions')
+                            _acc = _pt_unit(row[6], 'accuracy_rate')
+                            if row[4] > 0 and abs(_acc - row[5] / row[4]) > 1e-6:
+                                raise ValueError('accuracy_rate与correct/total不一致')
+                            if row[4] == 0 and _acc != 0.0:
+                                raise ValueError('零样本accuracy_rate须0')
+                            _conf = _pt_unit(row[7], 'avg_confidence')
+                            _pt_parse_time(row[8], 'calculated_at')
+                            stat_key = self._make_stat_key(row[1], row[2], row[3])
+                            if stat_key in self._accuracy_statistics:
+                                raise ValueError(f'准确性统计重复键: {stat_key}')
+                            self._accuracy_statistics[stat_key] = {
+                                'stat_id': row[0],
+                                'model_version_id': row[1],
+                                'prediction_type': row[2],
+                                'time_period': row[3],
+                                'total_predictions': row[4],
+                                'correct_predictions': row[5],
+                                'accuracy_rate': _acc,
+                                'avg_confidence': _conf,
+                                'calculated_at': row[8]
+                            }
+                        except Exception as _e:
+                            self._statistics_dropped += 1
+                            self._statistics_degraded = True
+                            logger.warning(f"准确性统计坏行隔离: {_e}")
             else:
                 logger.error("DatabaseService不可用，无法加载准确性统计")
                 raise RuntimeError("DatabaseService不可用，无法加载准确性统计")
-
             logger.info(f"加载了 {len(self._accuracy_statistics)} 个现有准确性统计")
         except Exception as e:
-            self._statistics_load_failed=True; logger.warning(f"加载现有准确性统计失败: {e}")
+            self._statistics_load_failed = True
+            logger.warning(f"加载现有准确性统计失败: {e}")
 
     def _load_existing_records(self, limit: int = 500) -> None:
+        """加载预测记录:strict JSON+域/时间/结算一致性,坏行隔离,
+        LIMIT+1探截断标truncated/degraded不静默截断。"""
         limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
-        """加载近期的预测记录以便UI可以立即显示历史数据"""
+        self._records_truncated = False
+        self._records_dropped = 0
+        self._records_degraded = False
         try:
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
@@ -236,30 +302,73 @@ class PredictionTrackingService(BaseService):
                         FROM prediction_records
                         ORDER BY prediction_time DESC
                         LIMIT ?
-                    """, (limit,))
+                    """, (limit + 1,))
                     rows = cursor.fetchall()
             else:
                 logger.error("DatabaseService不可用，无法加载历史预测记录")
                 raise RuntimeError("DatabaseService不可用，无法加载历史预测记录")
-
+            self._records_truncated = len(rows) > limit
+            self._records_degraded = self._records_truncated
+            rows = rows[:limit]
+            _types = {e.value for e in PredictionType}
             with self._record_lock:
                 for row in rows:
-                    record_id = row[0]
-                    self._prediction_records[record_id] = {
-                        'record_id': record_id,
-                        'model_version_id': row[1],
-                        'prediction_type': row[2],
-                        'prediction_time': row[3],
-                        'prediction_result': json.loads(row[4]) if row[4] else {},
-                        'confidence': row[5] or 0.0,
-                        'actual_result': json.loads(row[6]) if row[6] else None,
-                        'accuracy': row[7],
-                        'calculated_at': row[8]
-                    }
-
+                    try:
+                        if len(row) < 9:
+                            raise ValueError('预测记录行列数不足')
+                        record_id = row[0]
+                        if not isinstance(record_id, str) or not record_id.strip():
+                            raise ValueError(f'record_id非法: {record_id!r}')
+                        if record_id in self._prediction_records:
+                            raise ValueError(f'预测记录重复id: {record_id}')
+                        if not isinstance(row[1], str) or not row[1].strip():
+                            raise ValueError(f'model_version_id非法: {row[1]!r}')
+                        if row[2] not in _types:
+                            raise ValueError(f'prediction_type非法: {row[2]!r}')
+                        _pred_time = _pt_parse_time(row[3], 'prediction_time', required=True)
+                        _pred = _pt_strict_dict(row[4], 'prediction_result')
+                        _conf = _pt_unit(row[5], 'confidence')
+                        _actual = None
+                        if row[6] is not None:
+                            _actual = _pt_strict_dict(row[6], 'actual_result')
+                        _acc = None if row[7] is None else _pt_unit(row[7], 'accuracy')
+                        _calc = _pt_parse_time(row[8], 'calculated_at')
+                        if _actual is None:
+                            if _acc is not None or _calc is not None:
+                                raise ValueError('未结算不得带accuracy/calculated_at')
+                        else:
+                            if _calc is None:
+                                raise ValueError('已结算须calculated_at')
+                            if (_calc.tzinfo is None) != (_pred_time.tzinfo is None) \
+                                    or _calc < _pred_time:
+                                raise ValueError('calculated_at早于prediction_time')
+                            _p_ids = [_pred[k] for k in ('symbol', 'code', 'stock_code', 'ts_code')
+                                      if _pred.get(k) is not None]
+                            _a_ids = [_actual[k] for k in ('symbol', 'code', 'stock_code', 'ts_code')
+                                      if _actual.get(k) is not None]
+                            if _p_ids and _a_ids:
+                                from core.symbol_identity import identity_conflict as _idc
+                                if _idc(_p_ids + _a_ids):
+                                    raise ValueError('prediction/actual身份串号')
+                        self._prediction_records[record_id] = {
+                            'record_id': record_id,
+                            'model_version_id': row[1],
+                            'prediction_type': row[2],
+                            'prediction_time': row[3],
+                            'prediction_result': _pred,
+                            'confidence': _conf,
+                            'actual_result': _actual,
+                            'accuracy': _acc,
+                            'calculated_at': row[8]
+                        }
+                    except Exception as _e:
+                        self._records_dropped += 1
+                        self._records_degraded = True
+                        logger.warning(f"预测记录坏行隔离: {_e}")
             logger.info(f"加载了 {len(self._prediction_records)} 条历史预测记录")
         except Exception as e:
-            self._records_load_failed=True; logger.warning(f"加载历史预测记录失败: {e}")
+            self._records_load_failed = True
+            logger.warning(f"加载历史预测记录失败: {e}")
 
     def record_prediction(self, model_version_id: str, prediction_type: str,
                          prediction_result: Dict[str, Any],
@@ -281,6 +390,9 @@ class PredictionTrackingService(BaseService):
             raise ValueError('model/type/result非法')
         if isinstance(confidence,bool) or not isinstance(confidence,(int,float)) or not _m.isfinite(confidence) or not (0<=confidence<=1):
             raise ValueError('confidence须有限[0,1]')
+        if prediction_type not in {e.value for e in PredictionType}:
+            raise ValueError(f'prediction_type非法: {prediction_type!r}')
+        __import__('core.strict_json', fromlist=['reject_nonfinite_values']).reject_nonfinite_values(prediction_result)
         try:
             import uuid
             record_id = str(uuid.uuid4())
@@ -337,9 +449,9 @@ class PredictionTrackingService(BaseService):
                         record_data['model_version_id'],
                         record_data['prediction_type'],
                         record_data['prediction_time'],
-                        json.dumps(record_data['prediction_result']),
+                        json.dumps(record_data['prediction_result'], allow_nan=False),
                         record_data['confidence'],
-                        json.dumps(record_data['actual_result']) if record_data['actual_result'] else None,
+                        json.dumps(record_data['actual_result'], allow_nan=False) if record_data['actual_result'] is not None else None,
                         record_data['accuracy'],
                         record_data['calculated_at']
                     ))
@@ -467,7 +579,7 @@ class PredictionTrackingService(BaseService):
                         SET actual_result_json = ?, accuracy = ?, calculated_at = ?
                         WHERE record_id = ? AND actual_result_json IS NULL
                     """, (
-                        json.dumps(actual_result),
+                        json.dumps(actual_result, allow_nan=False),
                         accuracy,
                         datetime.now().isoformat(),
                         record_id

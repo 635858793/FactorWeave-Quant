@@ -173,6 +173,130 @@ class MarketMetrics:
     last_update: datetime = field(default_factory=datetime.now)
 
 
+
+_MARKET_ALIASES = {
+    'SH': MarketType.SHANGHAI, 'SHANGHAI': MarketType.SHANGHAI,
+    '上海': MarketType.SHANGHAI, 'SSE': MarketType.SHANGHAI,
+    'SZ': MarketType.SHENZHEN, 'SHENZHEN': MarketType.SHENZHEN,
+    '深圳': MarketType.SHENZHEN, 'SZSE': MarketType.SHENZHEN,
+    'BJ': MarketType.BEIJING, 'BEIJING': MarketType.BEIJING,
+    '北京': MarketType.BEIJING, 'BSE': MarketType.BEIJING,
+}
+_MARKET_SUFFIX = {MarketType.SHANGHAI: 'SH', MarketType.SHENZHEN: 'SZ',
+                  MarketType.BEIJING: 'BJ'}
+
+
+def _parse_stock_pool_rows(stock_list, industries=None):
+    """股票池行解析(iter221B):身份/市场/活跃别名全互核,冲突整行拒绝。
+
+    返回 (stocks, industry_map, rejected_count, reject_reasons)。
+    代码后缀 SH 与 market=SZ 冲突拒绝;is_active/active/status 三别名
+    不一致拒绝;重复身份冲突整组剔除(不静默后覆盖),完全相同重复
+    保留首行并计数披露。
+    """
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    from core.symbol_identity import identity_conflict as _icf, parse_symbol as _ps
+    industries = industries or {}
+    stocks, industry_map, reasons = {}, {}, {}
+    _poisoned = set()
+
+    def _reject(reason):
+        reasons[reason] = reasons.get(reason, 0) + 1
+
+    for row in stock_list or []:
+        if not isinstance(row, dict):
+            _reject('not_dict'); continue
+        _ids = [row[k] for k in ('code', 'symbol', 'stock_code', 'ts_code')
+                if row.get(k) not in (None, '')]
+        if not _ids:
+            _reject('missing_code'); continue
+        if any(isinstance(v, bool) or isinstance(v, float) for v in _ids):
+            _reject('bad_code_type'); continue
+        _ids = [f'{v:06d}' if isinstance(v, int) else str(v).strip()
+                for v in _ids]
+        if any(not v for v in _ids) or _icf(_ids):
+            _reject('identity_conflict'); continue
+        _mkts = []
+        for _k in ('market', 'market_type', 'exchange'):
+            if row.get(_k) not in (None, ''):
+                _m = _MARKET_ALIASES.get(str(row[_k]).strip().upper()) \
+                    or _MARKET_ALIASES.get(str(row[_k]).strip())
+                if _m is None:
+                    _mkts = None; break
+                _mkts.append(_m)
+        if not _mkts:
+            _reject('unknown_market'); continue
+        if len(set(_mkts)) > 1:
+            _reject('market_alias_conflict'); continue
+        market = _mkts[0]
+        _suffix = _MARKET_SUFFIX[market]
+        _code = _ids[0].upper()
+        _explicit_mkt, _bare = _ps(_code)
+        if _explicit_mkt == 'CONFLICT' or (
+                _explicit_mkt in ('SH', 'SZ', 'BJ')
+                and _explicit_mkt != _suffix):
+            _reject('code_market_conflict'); continue
+        _canon = f'{_bare}.{_suffix}' if _bare else _code
+        if '.' not in _canon:
+            _canon = f'{_canon}.{_suffix}'
+        # 活跃三别名互核
+        _act_vals = []
+        _bad_act = False
+        for _k in ('is_active', 'active'):
+            if row.get(_k) is not None:
+                if not _ivb(row[_k]):
+                    _bad_act = True; break
+                _act_vals.append(_sb(row[_k]))
+        if _bad_act:
+            _reject('bad_active_value'); continue
+        if row.get('status') is not None and str(row['status']).strip() != '':
+            _st = str(row['status']).strip().lower()
+            if _st in ('active', 'trading', 'listed', '1', 'true'):
+                _act_vals.append(True)
+            elif _st in ('inactive', 'delisted', 'suspended', 'halted',
+                         'disabled', '0', 'false'):
+                _act_vals.append(False)
+            else:
+                _reject('unknown_status'); continue
+        if row.get('delisting_date'):
+            _act_vals.append(False)
+        if len(set(_act_vals)) > 1:
+            _reject('active_alias_conflict'); continue
+        is_active = _act_vals[0] if _act_vals else False
+        industry_code = row.get('industry_code')
+        if industry_code is not None and (
+                isinstance(industry_code, bool)
+                or not isinstance(industry_code, (str, int))):
+            _reject('bad_industry_code'); continue
+        name = row.get('name', '')
+        if not isinstance(name, str):
+            _reject('bad_name'); continue
+        stock = StockInfo(
+            symbol=_canon, is_active=is_active, name=name, market=market,
+            stock_type=StockType.STOCK, industry_code=industry_code,
+            industry_name=(industries[industry_code].industry_name
+                           if industry_code in industries else None))
+        if _canon in _poisoned:
+            _reject('duplicate_conflict'); continue
+        if _canon in stocks:
+            _old = stocks[_canon]
+            if (_old.name, _old.market, _old.is_active,
+                    _old.industry_code) == (name, market, is_active,
+                                            industry_code):
+                _reject('duplicate_identical'); continue
+            # 冲突重复:整组剔除,不留先到者冒充权威
+            del stocks[_canon]
+            if _old.industry_code in industry_map:
+                industry_map[_old.industry_code].discard(_canon)
+            _poisoned.add(_canon)
+            _reject('duplicate_conflict'); _reject('duplicate_conflict')
+            continue
+        stocks[_canon] = stock
+        if industry_code:
+            industry_map.setdefault(industry_code, set()).add(_canon)
+    return stocks, industry_map, sum(reasons.values()), reasons
+
+
 class MarketService(BaseService):
     """
     统一市场服务 - 架构精简重构版本
@@ -245,6 +369,10 @@ class MarketService(BaseService):
                 "afternoon_end": "15:00"
             }
         }
+
+        self.last_stock_pool_rejected = 0
+        self.last_stock_pool_reject_reasons = {}
+        self.last_stock_pool_degraded = False
 
         # 服务指标
         self._market_metrics = MarketMetrics()
@@ -356,57 +484,24 @@ class MarketService(BaseService):
                 stock_list = provider.get_real_stock_list()
                 
                 if stock_list:
-                    _new_stocks = {}
-                    _new_industry = {}
+                    _new_stocks, _new_industry, _rej, _reasons = \
+                        _parse_stock_pool_rows(stock_list, self._industries)
+                    self.last_stock_pool_rejected = _rej
+                    self.last_stock_pool_reject_reasons = _reasons
+                    self.last_stock_pool_degraded = bool(_rej)
+                    if _rej:
+                        logger.warning(f"股票池拒绝{_rej}行(身份/别名冲突等): {_reasons}")
                     with self._stock_lock:
-                        for stock_data in stock_list:
-                            code = stock_data.get('code', '')
-                            name = stock_data.get('name', '')
-                            market_str = stock_data.get('market', '')
-                            
-                            if market_str in ('SH', 'sh', '上海', 'SHANGHAI'):
-                                market = MarketType.SHANGHAI
-                            elif market_str in ('SZ', 'sz', '深圳', 'SHENZHEN'):
-                                market = MarketType.SHENZHEN
-                            elif market_str in ('BJ', 'bj', '北京', 'BEIJING'):
-                                market = MarketType.BEIJING
-                            else:
-                                continue  # 未知市场不默认沪市
-                            if not code:
-                                continue
-                            
-                            industry_code = stock_data.get('industry_code', None)
-                            _mkt_suffix = {'SHANGHAI':'SH','SHENZHEN':'SZ','BEIJING':'BJ'}.get(market.name, market.value)
-                            _canon = code if '.' in str(code) else f"{code}.{_mkt_suffix}"
-                            from core.bool_parsing import strict_bool as _sb_act
-                            _act_raw = stock_data.get('is_active', stock_data.get('active', None))
-                            if _act_raw is None and stock_data.get('status') is not None:
-                                _act_raw = str(stock_data.get('status')).lower() in ('active','trading','listed','1','true')
-                            if _act_raw is None and stock_data.get('delisting_date'):
-                                _act_raw = False
-                            stock = StockInfo(
-                                symbol=_canon,
-                                is_active=_sb_act(_act_raw) if _act_raw is not None else False,
-                                name=name,
-                                market=market,
-                                stock_type=StockType.STOCK,
-                                industry_code=industry_code,
-                                industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
-                            )
-                            _new_stocks[_canon] = stock
-                            
-                            pass  # 行业映射在整表替换时统一重建,防幽灵键
-                        
                         if _new_stocks:
                             self._stocks = _new_stocks
-                            self._industry_stocks = defaultdict(set)
-                            for _c,_s in _new_stocks.items():
-                                if _s.industry_code:
-                                    self._industry_stocks[_s.industry_code].add(_c)
+                            self._industry_stocks = defaultdict(
+                                set, {k: set(v) for k, v in _new_industry.items()})
                             self._market_metrics.total_stocks = len(self._stocks)
                             self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', False) is True)
-                        logger.info(f"真实数据路径: 加载 {len(_new_stocks)} 只股票成功")
+                    if _new_stocks:
+                        logger.info(f"真实数据路径: 加载 {len(_new_stocks)} 只股票成功, 拒绝{_rej}行")
                         return
+                    logger.warning("股票池全行被拒绝,未加载")
                 
                 logger.warning("RealDataProvider 返回空列表")
                     
@@ -873,48 +968,13 @@ class MarketService(BaseService):
                     if len(self._stocks) > 100 and len(stock_list) < len(self._stocks) * 0.5:
                         logger.warning("刷新列表疑似截断,保留旧池不覆盖")
                         return False
-                    _new_stocks = {}
-                    _new_industry = {}
-                    with self._stock_lock:
-                        for stock_data in stock_list:
-                            code = stock_data.get('code', '')
-                            name = stock_data.get('name', '')
-                            market_str = stock_data.get('market', '')
-                            
-                            if market_str in ('SH', 'sh', '上海', 'SHANGHAI'):
-                                market = MarketType.SHANGHAI
-                            elif market_str in ('SZ', 'sz', '深圳', 'SHENZHEN'):
-                                market = MarketType.SHENZHEN
-                            elif market_str in ('BJ', 'bj', '北京', 'BEIJING'):
-                                market = MarketType.BEIJING
-                            else:
-                                continue  # 未知市场不默认沪市
-                            if not code:
-                                continue
-                            
-                            industry_code = stock_data.get('industry_code', None)
-                            _mkt_suffix = {'SHANGHAI':'SH','SHENZHEN':'SZ','BEIJING':'BJ'}.get(market.name, market.value)
-                            _canon = code if '.' in str(code) else f"{code}.{_mkt_suffix}"
-                            from core.bool_parsing import strict_bool as _sb_act
-                            _act_raw = stock_data.get('is_active', stock_data.get('active', None))
-                            if _act_raw is None and stock_data.get('status') is not None:
-                                _act_raw = str(stock_data.get('status')).lower() in ('active','trading','listed','1','true')
-                            if _act_raw is None and stock_data.get('delisting_date'):
-                                _act_raw = False
-                            stock = StockInfo(
-                                symbol=_canon,
-                                is_active=_sb_act(_act_raw) if _act_raw is not None else False,
-                                name=name,
-                                market=market,
-                                stock_type=StockType.STOCK,
-                                industry_code=industry_code,
-                                industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
-                            )
-                            _new_stocks[_canon] = stock
-                            
-                            if industry_code:
-                                _new_industry.setdefault(industry_code, set()).add(_canon)
-                    
+                    _new_stocks, _new_industry, _rej, _reasons = \
+                        _parse_stock_pool_rows(stock_list, self._industries)
+                    self.last_stock_pool_rejected = _rej
+                    self.last_stock_pool_reject_reasons = _reasons
+                    self.last_stock_pool_degraded = bool(_rej)
+                    if _rej:
+                        logger.warning(f"股票池刷新拒绝{_rej}行: {_reasons}")
                     if not _new_stocks:
                         return False
                     with self._stock_lock:
@@ -924,7 +984,7 @@ class MarketService(BaseService):
                     self._market_metrics.data_refresh_count += 1
                     self._market_metrics.total_stocks = len(self._stocks)
                     self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', False) is True)
-                    logger.info(f"真实数据路径: 市场数据刷新完成, 共 {len(self._stocks)} 只股票")
+                    logger.info(f"真实数据路径: 市场数据刷新完成, 共 {len(self._stocks)} 只股票, 拒绝{_rej}行")
                     return True
                 
                 logger.warning("降级路径: RealDataProvider 返回空, 数据刷新未执行")

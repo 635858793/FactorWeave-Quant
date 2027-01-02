@@ -61,6 +61,14 @@ class SignalFactory:
         Raises:
             ValueError: 当不支持的信号系统类型时抛出
         """
+        if not isinstance(signal_type, str) or not signal_type.strip():
+            raise ValueError(f"信号系统类型须非空字符串: {signal_type!r}")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError(
+                f"信号系统参数须dict或None: {type(params).__name__}")
+        if name is not None and (not isinstance(name, str)
+                                 or not name.strip()):
+            raise ValueError(f"信号系统名称须非空字符串: {name!r}")
         if signal_type not in SignalFactory.SIGNAL_REGISTRY:
             available_types = list(SignalFactory.SIGNAL_REGISTRY.keys())
             raise ValueError(
@@ -170,9 +178,13 @@ class SignalFactory:
 
     @staticmethod
     def get_signal_info(signal_type: str) -> Dict[str, Any]:
-        """获取信号系统信息"""
-        if signal_type not in SignalFactory.SIGNAL_REGISTRY:
-            return {}
+        """获取信号系统信息;未知类型明确 available=False,不返裸{}冒充"""
+        if not isinstance(signal_type, str) \
+                or signal_type not in SignalFactory.SIGNAL_REGISTRY:
+            return {'type': signal_type, 'available': False,
+                    'error': f'未知信号系统类型: {signal_type!r}',
+                    'available_types': list(
+                        SignalFactory.SIGNAL_REGISTRY.keys())}
             
         signal_class = SignalFactory.SIGNAL_REGISTRY[signal_type]
         
