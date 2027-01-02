@@ -15,6 +15,7 @@ import time
 import hashlib
 import pickle
 import json
+import math
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
@@ -501,6 +502,7 @@ class DiskCache:
         self._lock = threading.RLock()
         self._stats = CacheStats()
         self._index: Dict[str, Dict[str, Any]] = {}
+        self._index_deleted: Dict[str, float] = {}
         self._load_index()
 
     def _get_cache_path(self, key: str) -> Path:
@@ -509,24 +511,122 @@ class DiskCache:
         hash_key = hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()
         return self.cache_dir / f"{hash_key}.cache"
 
+    # iter220B: 索引/墓碑上限披露:索引 64MiB/20万条,墓碑 16MiB/5万条
+    _INDEX_MAX_BYTES = 64 * 1024 * 1024
+    _INDEX_MAX_ENTRIES = 200000
+    _TOMBSTONE_MAX_BYTES = 16 * 1024 * 1024
+    _TOMBSTONE_MAX_ENTRIES = 50000
+
+    def _tombstone_path(self) -> Path:
+        return self.cache_dir / "index_tombstones.json"
+
+    def _mark_deleted(self, key) -> None:
+        """内存墓碑 dict key->删除时刻,落盘后跨实例对账防幽灵复活。"""
+        _d = self.__dict__.setdefault('_index_deleted', {})
+        if isinstance(_d, set):  # 旧实例兼容
+            _d = {k: time.time() for k in _d}
+            self._index_deleted = _d
+        _d[key] = time.time()
+
+    def _unmark_deleted(self, key) -> None:
+        _d = self.__dict__.setdefault('_index_deleted', {})
+        if isinstance(_d, dict):
+            _d.pop(key, None)
+        elif isinstance(_d, set):
+            _d.discard(key)
+
+    def _load_tombstones(self):
+        """读持久墓碑:缺失={},损坏/超限/重复键=None(fail-closed)。"""
+        _path = self._tombstone_path()
+        if not _path.exists():
+            return {}
+        try:
+            from core.strict_json import strict_json_load_file
+            _loaded = strict_json_load_file(_path, self._TOMBSTONE_MAX_BYTES)
+            if not isinstance(_loaded, dict) \
+                    or len(_loaded) > self._TOMBSTONE_MAX_ENTRIES:
+                return None
+            _out = {}
+            for _k, _v in _loaded.items():
+                if not isinstance(_k, str) or isinstance(_v, bool) \
+                        or not isinstance(_v, (int, float)) \
+                        or not math.isfinite(float(_v)) or float(_v) <= 0:
+                    return None
+                _out[_k] = float(_v)
+            return _out
+        except Exception as e:
+            logger.warning(f"DiskCache墓碑读取失败: {e}")
+            return None
+
+    @staticmethod
+    def _entry_created_ts(info) -> float:
+        try:
+            return datetime.fromisoformat(info['created_at']).timestamp()
+        except Exception:
+            return 0.0
+
+    def _apply_tombstones(self, index, tombstones):
+        """删除时刻不早于条目创建时刻的键为幽灵,剔除;更新的条目为合法重写,
+        对应墓碑作废。原地修改 index/tombstones,返回剔除数。"""
+        _dropped = 0
+        for _k in list(tombstones):
+            _info = index.get(_k)
+            if _info is None:
+                continue
+            if tombstones[_k] >= self._entry_created_ts(_info):
+                del index[_k]
+                _dropped += 1
+            else:
+                del tombstones[_k]
+        return _dropped
+
+    def _reconcile_tombstones_if_changed(self) -> None:
+        """墓碑文件被其他实例更新时对账内存索引(iter220B)。"""
+        try:
+            _path = self._tombstone_path()
+            _mtime = _path.stat().st_mtime if _path.exists() else None
+            if _mtime == getattr(self, '_tombstone_mtime', None):
+                return
+            _tombstones = self._load_tombstones()
+            if _tombstones is None:
+                return
+            self._tombstone_mtime = _mtime
+            _mem = getattr(self, '_index_deleted', {})
+            if isinstance(_mem, dict):
+                for _k, _v in _mem.items():
+                    _tombstones[_k] = max(float(_v),
+                                          _tombstones.get(_k, 0.0))
+            self._index_deleted = _tombstones
+            if self._apply_tombstones(self._index, self._index_deleted):
+                self._stats.entry_count = len(self._index)
+        except Exception:
+            pass
+
     def _load_index(self) -> None:
-        """加载索引"""
+        """加载索引(iter220B:strict json+capped read+墓碑对账)"""
         index_path = self.cache_dir / "index.json"
         try:
+            _tombstones = self._load_tombstones()
+            if _tombstones is None:
+                raise ValueError('disk cache tombstones corrupt')
+            self._index_deleted = dict(_tombstones)
             if index_path.exists():
-                if index_path.stat().st_size > 64 * 1024 * 1024:
-                    raise ValueError('disk cache index too large')
-                with open(index_path, 'r') as f:
-                    _loaded = json.load(f)
-                if isinstance(_loaded, dict) and len(_loaded) > 200000:
+                from core.strict_json import strict_json_load_file
+                _loaded = strict_json_load_file(
+                    index_path, self._INDEX_MAX_BYTES)
+                if isinstance(_loaded, dict) \
+                        and len(_loaded) > self._INDEX_MAX_ENTRIES:
                     raise ValueError('disk cache index too many entries')
                 # 毒化索引自愈(迭代102): 非dict条目隔离丢弃,不整盘失效
                 if isinstance(_loaded, dict):
                     self._index = {k: v for k, v in _loaded.items()
                                    if isinstance(k, str) and isinstance(v, dict)}
-                    if len(self._index) != len(_loaded):
+                    _dropped = self._apply_tombstones(
+                        self._index, self._index_deleted)
+                    if len(self._index) != len(_loaded) or _dropped:
                         logger.warning(
-                            f"DiskCache索引坏条目丢弃 {len(_loaded)-len(self._index)} 条")
+                            f"DiskCache索引坏条目/幽灵丢弃 "
+                            f"{len(_loaded)-len(self._index)} 条")
                         self._save_index()
                 else:
                     self._index = {}
@@ -538,25 +638,86 @@ class DiskCache:
             self._index_corrupt = True
 
     def _save_index(self) -> bool:
-        """保存索引,返回是否真落盘(失败不得报成功,重启会丢/复活)"""
+        """保存索引+墓碑,返回是否真落盘(失败不得报成功,重启会丢/复活)。
+
+        iter220B: 磁盘索引 strict+capped 读合并;持久墓碑跨实例对账,
+        陈旧实例内存中的已删键不得在保存时复活;本实例索引同步剔除幽灵。
+        """
         index_path = self.cache_dir / "index.json"
         try:
+            _tombstones = self._load_tombstones()
+            if _tombstones is None:
+                logger.error("DiskCache墓碑损坏,拒绝保存索引防幽灵复活")
+                return False
+            _mem = getattr(self, '_index_deleted', {})
+            if isinstance(_mem, set):
+                _mem = {k: time.time() for k in _mem}
+            for _k, _v in (_mem or {}).items():
+                _tombstones[_k] = max(float(_v), _tombstones.get(_k, 0.0))
             _merged = {}
-            try:
-                if index_path.exists():
-                    _disk = json.load(open(index_path))
-                    if isinstance(_disk,dict):
-                        _merged = {k:v for k,v in _disk.items() if isinstance(v,dict)}
-            except Exception:
-                _merged = {}
-            for _dk in getattr(self,'_index_deleted',set()):
-                _merged.pop(_dk,None)
+            if index_path.exists():
+                try:
+                    from core.strict_json import strict_json_load_file
+                    _disk = strict_json_load_file(
+                        index_path, self._INDEX_MAX_BYTES)
+                    if isinstance(_disk, dict) \
+                            and len(_disk) <= self._INDEX_MAX_ENTRIES:
+                        _merged = {k: v for k, v in _disk.items()
+                                   if isinstance(k, str)
+                                   and isinstance(v, dict)}
+                    else:
+                        raise ValueError('disk cache index invalid')
+                except Exception as _e:
+                    # 损坏索引留副本后以墓碑对账过的内存索引恢复,
+                    # 不裸 json 合并毒化/重复键索引
+                    logger.warning(f"DiskCache磁盘索引损坏待恢复: {_e}")
+                    try:
+                        index_path.replace(
+                            index_path.with_suffix('.json.corrupt'))
+                    except Exception:
+                        pass
+                    _merged = {}
             _merged.update(self._index)
-            _tmp=index_path.with_name(f'index.json.{__import__("os").getpid()}.tmp')
-            with open(_tmp,'w') as f: json.dump(_merged,f)
-            _tmp.replace(index_path)
-            if hasattr(self, '_index_deleted'):
-                self._index_deleted.clear()  # 落盘后墓碑已对账,不无界保留
+            self._apply_tombstones(_merged, _tombstones)
+            # 本实例内存同步对账:已删幽灵不再留在内存冒充命中
+            _ghost = [k for k in self._index if k not in _merged
+                      and k in _tombstones]
+            for _k in _ghost:
+                del self._index[_k]
+            if _ghost:
+                self._stats.entry_count = len(self._index)
+            # 墓碑容量封顶:超限淘汰最旧(披露上限,防无界增长)
+            if len(_tombstones) > self._TOMBSTONE_MAX_ENTRIES:
+                for _k in sorted(_tombstones, key=_tombstones.get)[
+                        :len(_tombstones) - self._TOMBSTONE_MAX_ENTRIES]:
+                    del _tombstones[_k]
+            import uuid as _uuid
+            _suffix = f'.{os.getpid()}.{_uuid.uuid4().hex}.tmp'
+            # 先落墓碑再落索引:任一失败都不报成功
+            _tpath = self._tombstone_path()
+            _ttmp = _tpath.with_name(_tpath.name + _suffix)
+            try:
+                with open(_ttmp, 'w', encoding='utf-8') as f:
+                    json.dump(_tombstones, f, allow_nan=False)
+                    f.flush(); os.fsync(f.fileno())
+                _ttmp.replace(_tpath)
+            finally:
+                try: _ttmp.unlink(missing_ok=True)
+                except Exception: pass
+            _tmp = index_path.with_name(index_path.name + _suffix)
+            try:
+                with open(_tmp, 'w', encoding='utf-8') as f:
+                    json.dump(_merged, f, allow_nan=False)
+                    f.flush(); os.fsync(f.fileno())
+                _tmp.replace(index_path)
+            finally:
+                try: _tmp.unlink(missing_ok=True)
+                except Exception: pass
+            self._index_deleted = dict(_tombstones)
+            try:
+                self._tombstone_mtime = self._tombstone_path().stat().st_mtime
+            except Exception:
+                self._tombstone_mtime = None
             return True
         except Exception as e:
             logger.error(f"Failed to save disk cache index: {e}")
@@ -565,6 +726,7 @@ class DiskCache:
     def get(self, key: str) -> Optional[Any]:
         """获取缓存值"""
         with self._lock:
+            self._reconcile_tombstones_if_changed()
             if key not in self._index:
                 self._stats.misses += 1
                 return None
@@ -598,6 +760,7 @@ class DiskCache:
             try:
                 if not cache_path.exists():
                     del self._index[key]
+                    self._mark_deleted(key)  # iter220B 墓碑跨实例防复活
                     self._save_index()  # 幽灵键清理落盘,重启不复活
                     self._stats.misses += 1
                     return None
@@ -632,14 +795,14 @@ class DiskCache:
                 return True
             # 无旧值或旧字节不可恢复: 删除索引+文件,不交付新值
             self._index.pop(key, None)
-            self.__dict__.setdefault('_index_deleted', set()).add(key)
+            self._mark_deleted(key)
             try: cache_path.unlink()
             except Exception: pass
             return old_info is None
         except Exception as e:
             logger.error(f"磁盘缓存回滚失败失效条目 {key}: {e}")
             self._index.pop(key, None)
-            self.__dict__.setdefault('_index_deleted', set()).add(key)
+            self._mark_deleted(key)
             try: cache_path.unlink()
             except Exception: pass
             return False
@@ -687,7 +850,7 @@ class DiskCache:
                 # 获取文件大小
                 size = cache_path.stat().st_size
 
-                self.__dict__.setdefault('_index_deleted',set()).discard(key)
+                self._unmark_deleted(key)
                 self._index[key] = {
                     'created_at': datetime.now().isoformat(),
                     'last_accessed': datetime.now().isoformat(),
@@ -738,7 +901,7 @@ class DiskCache:
                         self.last_set_degraded = True
                 except Exception:
                     self._index.pop(key, None)
-                    self.__dict__.setdefault('_index_deleted', set()).add(key)
+                    self._mark_deleted(key)
                 return False
 
     def delete(self, key: str) -> bool:
@@ -761,7 +924,7 @@ class DiskCache:
                 self._stats.deletes += 1
 
                 del self._index[key]
-                self.__dict__.setdefault('_index_deleted',set()).add(key)
+                self._mark_deleted(key)
                 self._stats.entry_count = len(self._index)
 
                 if not self._save_index():
@@ -791,7 +954,7 @@ class DiskCache:
             if not _ok:
                 # 有文件没删掉:保留索引与文件一致,不清内存冒充已清空
                 return False
-            self.__dict__.setdefault('_index_deleted',set()).update(_old_index.keys())
+            for _dk in _old_index: self._mark_deleted(_dk)
             self._index.clear()
             if not self._save_index():
                 # 索引未落盘:恢复内存索引待对账(get 时文件缺失自清理),不报成功

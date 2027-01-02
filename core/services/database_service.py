@@ -462,6 +462,163 @@ class DuckDBCursorWrapper:
         pass
 
 
+
+# ---- AI策略共用schema(create/update/get同口径,裸JSON洗NaN/重复键封堵) ----
+_AI_STRATEGY_TYPES = frozenset({
+    'technical', 'momentum', 'value', 'growth', 'quality', 'dividend',
+    'quantitative', 'hybrid', 'comprehensive', 'mean_reversion',
+    'trend_following', 'arbitrage', 'statistical', 'custom'})
+_AI_STRATEGY_STATUSES = frozenset({
+    'draft', 'active', 'inactive', 'paused', 'archived', 'disabled',
+    'stopped', 'running'})
+_AI_CONFIG_FIELDS = ('parameters', 'weight_config', 'risk_config',
+                     'performance_metrics')
+_AI_WRITABLE_FIELDS = frozenset({
+    'name', 'description', 'strategy_type', 'parameters', 'weight_config',
+    'risk_config', 'performance_metrics', 'created_by', 'tags', 'status'})
+_AI_ROW_FIELDS = _AI_WRITABLE_FIELDS | {
+    'id', 'is_active', 'version', 'created_at', 'updated_at'}
+
+def _ai_finite_nonbool(v) -> bool:
+    import math as _m
+    return (not isinstance(v, bool) and isinstance(v, (int, float))
+            and _m.isfinite(v))
+
+def _validate_ai_config(field, value):
+    if not isinstance(value, dict):
+        raise ValueError(f'AI策略{field}须dict: {type(value).__name__}')
+    from core.strict_json import reject_nonfinite_values as _rnf
+    _rnf(value)
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as _e:
+        raise ValueError(f'AI策略{field}不可JSON落盘: {_e}') from _e
+    if field == 'risk_config':
+        for _k in ('max_position_size', 'max_drawdown', 'volatility_limit',
+                   'max_single_position', 'stop_loss'):
+            if _k in value and (not _ai_finite_nonbool(value[_k])
+                                or not (0 < value[_k] <= 1)):
+                raise ValueError(f'AI策略risk_config.{_k}须有限非bool (0,1]: {value[_k]!r}')
+    if field == 'weight_config':
+        from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+        _equal = value.get('equal_weight', True)
+        if 'equal_weight' in value and not _ivb(_equal):
+            raise ValueError(f'AI策略weight_config.equal_weight须布尔: {_equal!r}')
+        _equal = _sb(_equal, default=True)
+        _custom = value.get('custom_weights')
+        if _custom is not None:
+            if not isinstance(_custom, dict):
+                raise ValueError('AI策略weight_config.custom_weights须dict')
+            if _custom:
+                if _equal:
+                    raise ValueError('AI策略equal_weight与custom_weights冲突')
+                _total = 0.0
+                for _k, _v in _custom.items():
+                    if not isinstance(_k, str) or not _k.strip():
+                        raise ValueError(f'AI策略权重键须非空字符串: {_k!r}')
+                    if not _ai_finite_nonbool(_v) or _v < 0:
+                        raise ValueError(f'AI策略权重{_k}须有限非bool非负: {_v!r}')
+                    _total += float(_v)
+                if abs(_total - 1.0) > 0.01:
+                    raise ValueError(f'AI策略权重总和须为1.0: {_total:.4f}')
+            elif not _equal:
+                raise ValueError('AI策略非等权时custom_weights不能为空')
+        elif not _equal:
+            raise ValueError('AI策略非等权时须提供custom_weights')
+    return copy.deepcopy(value)
+
+def _validate_ai_strategy_data(data, *, partial=False):
+    """校验并规范化AI策略写入数据;partial只校验传入字段。"""
+    if not isinstance(data, dict):
+        raise ValueError('AI策略数据须dict')
+    _allowed = _AI_WRITABLE_FIELDS if partial else _AI_ROW_FIELDS
+    _unknown = set(data) - _allowed
+    if _unknown:
+        raise ValueError(f'AI策略未知字段拒绝假应用: {sorted(_unknown)}')
+    _out = {}
+    if not partial or 'name' in data:
+        _name = data.get('name')
+        if not isinstance(_name, str) or not _name.strip() or len(_name) > 255:
+            raise ValueError(f'AI策略name须非空字符串(<=255): {_name!r}')
+        _out['name'] = _name.strip()
+    if not partial or 'strategy_type' in data:
+        _t = data.get('strategy_type', 'comprehensive')
+        if not isinstance(_t, str) or _t.strip().lower() not in _AI_STRATEGY_TYPES:
+            raise ValueError(f'AI策略strategy_type非法: {_t!r}')
+        _out['strategy_type'] = _t.strip().lower()
+    if not partial or 'status' in data:
+        _st = data.get('status', 'draft')
+        if not isinstance(_st, str) or _st.strip().lower() not in _AI_STRATEGY_STATUSES:
+            raise ValueError(f'AI策略status非法: {_st!r}')
+        _out['status'] = _st.strip().lower()
+    for _f in ('description', 'tags', 'created_by'):
+        if not partial or _f in data:
+            _v = data.get(_f, 'system' if _f == 'created_by' else '')
+            if _v is None:
+                _v = ''
+            if not isinstance(_v, str):
+                raise ValueError(f'AI策略{_f}须字符串: {_v!r}')
+            _out[_f] = _v
+    for _f in _AI_CONFIG_FIELDS:
+        if not partial or _f in data:
+            _out[_f] = _validate_ai_config(_f, data.get(_f) if data.get(_f) is not None else {})
+    return _out
+
+def _parse_ai_strategy_row(row):
+    """回读行strict解析+同schema校验;坏行抛ValueError由调用方隔离。"""
+    if not isinstance(row, dict):
+        raise ValueError('AI策略行须dict')
+    _unknown = set(row) - _AI_ROW_FIELDS
+    if _unknown:
+        raise ValueError(f'AI策略行未知字段: {sorted(_unknown)}')
+    from core.strict_json import strict_json_loads as _sj
+    _data = dict(row)
+    for _f in _AI_CONFIG_FIELDS:
+        _v = _data.get(_f)
+        if isinstance(_v, str):
+            if not _v.strip():
+                raise ValueError(f'AI策略{_f}空JSON拒绝')
+            _v = _sj(_v)  # 重复键/NaN拒绝
+        elif _v is None:
+            _v = {}
+        _data[_f] = _v
+    _validated = _validate_ai_strategy_data(
+        {k: _data.get(k) for k in _AI_WRITABLE_FIELDS}, partial=False)
+    _out = dict(_data)
+    _out.update(_validated)
+    _id = _out.get('id')
+    if not isinstance(_id, str) or not _id.strip() or _id != _id.strip():
+        raise ValueError(f'AI策略id非法: {_id!r}')
+    if 'is_active' in _out and _out['is_active'] is not None:
+        from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+        if not _ivb(_out['is_active']):
+            raise ValueError(f"AI策略is_active须布尔: {_out['is_active']!r}")
+        _out['is_active'] = _sb(_out['is_active'])
+    if 'version' in _out and _out['version'] is not None:
+        if isinstance(_out['version'], bool) or not isinstance(_out['version'], int) \
+                or _out['version'] < 1:
+            raise ValueError(f"AI策略version须正整数: {_out['version']!r}")
+    _times = {}
+    for _f in ('created_at', 'updated_at'):
+        _v = _out.get(_f)
+        if _v is None:
+            continue
+        if isinstance(_v, str):
+            try:
+                _v = datetime.fromisoformat(_v.replace('Z', '+00:00'))
+            except ValueError as _e:
+                raise ValueError(f'AI策略{_f}时间非法: {_v!r}') from _e
+        if not isinstance(_v, datetime):
+            raise ValueError(f'AI策略{_f}须datetime: {_v!r}')
+        _times[_f] = _v
+    if 'created_at' in _times and 'updated_at' in _times:
+        _a, _b = _times['created_at'], _times['updated_at']
+        if (_a.tzinfo is None) != (_b.tzinfo is None):
+            raise ValueError('AI策略created_at/updated_at时区不一致')
+        if _b < _a:
+            raise ValueError('AI策略updated_at早于created_at')
+    return _out
+
 class DatabaseService(BaseService):
     """
     统一数据库服务 - 架构精简重构版本
@@ -2722,44 +2879,72 @@ class DatabaseService(BaseService):
                     logger.warning(f"创建索引失败（可能已存在）: {e}")
 
     def save_trend_alert_config(self, config_key: str, config_value: dict) -> bool:
-        """保存趋势预警配置"""
+        """保存趋势预警配置(iter224B:dict/有限校验,allow_nan=False)。"""
         try:
-            import json
-            value_json = json.dumps(config_value, ensure_ascii=False)
-
-            sql = """
-            REPLACE INTO trend_alert_config (config_key, config_value, is_active, created_at, updated_at)
-            VALUES (?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            """
-
+            if not isinstance(config_key, str) or not config_key.strip():
+                logger.error(f"趋势预警config_key非法: {config_key!r}")
+                return False
+            if not isinstance(config_value, dict):
+                logger.error(f"趋势预警config_value须dict: {type(config_value).__name__}")
+                return False
+            from core.strict_json import reject_nonfinite_values, strict_json_loads
+            reject_nonfinite_values(config_value)
+            value_json = json.dumps(config_value, ensure_ascii=False, allow_nan=False)
+            if strict_json_loads(value_json) != config_value:
+                logger.error("趋势预警配置回读验证不一致拒绝保存")
+                return False
             with self.get_connection("factorweave_system_sqlite") as conn:
-                conn.execute(sql, (config_key, value_json))
-
+                # 表无唯一键:先删后插,防同key多行读时任意翻转
+                conn.execute(
+                    "DELETE FROM trend_alert_config WHERE config_key = ?",
+                    (config_key,))
+                conn.execute(
+                    "INSERT INTO trend_alert_config "
+                    "(config_key, config_value, is_active, created_at, updated_at) "
+                    "VALUES (?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    (config_key, value_json))
             logger.info(f"趋势预警配置已保存: {config_key}")
             return True
         except Exception as e:
             logger.error(f"保存趋势预警配置失败: {e}")
             return False
 
-    def get_trend_alert_config(self, config_key: str) -> dict:
-        """获取趋势预警配置"""
-        try:
-            import json
+    def get_trend_alert_config(self, config_key: str):
+        """获取趋势预警配置(iter224B)。
 
+        无配置返{};DB故障/重复键/NaN/非dict/同key多值返None,
+        与无配置不同形,调用方须标degraded不得冒充默认。
+        """
+        try:
+            if not isinstance(config_key, str) or not config_key.strip():
+                self.last_trend_alert_config_error = f'config_key非法: {config_key!r}'
+                return None
             sql = """
             SELECT config_value FROM trend_alert_config
             WHERE config_key = ? AND is_active = 1
+            ORDER BY updated_at DESC, id DESC
             """
-
             with self.get_connection("factorweave_system_sqlite") as conn:
                 result = conn.execute(sql, (config_key,))
-
-            if result and len(result) > 0:
-                return json.loads(result[0][0])
-            return {}
+            if not result:
+                self.last_trend_alert_config_error = None
+                return {}
+            _values = {row[0] for row in result}
+            if len(_values) > 1:
+                self.last_trend_alert_config_error = f'同key多行配置冲突: {config_key}'
+                logger.error(self.last_trend_alert_config_error)
+                return None
+            from core.strict_json import strict_json_loads
+            _parsed = strict_json_loads(result[0][0])
+            if not isinstance(_parsed, dict):
+                self.last_trend_alert_config_error = f'趋势预警配置须JSON对象: {type(_parsed).__name__}'
+                return None
+            self.last_trend_alert_config_error = None
+            return _parsed
         except Exception as e:
+            self.last_trend_alert_config_error = f'{type(e).__name__}: {e}'
             logger.error(f"获取趋势预警配置失败: {e}")
-            return {}
+            return None
 
     def get_data_source_stats(self) -> dict:
         """获取数据源统计信息"""
@@ -2868,118 +3053,77 @@ class DatabaseService(BaseService):
                     logger.warning(f"创建索引失败（可能已存在）: {e}")
 
     def get_ai_strategy(self, strategy_identifier: str) -> Optional[Dict[str, Any]]:
-        """
-        根据策略类型或策略ID获取AI策略
-        
-        Args:
-            strategy_identifier: 策略类型（如 "technical", "momentum" 等）或策略ID（UUID）
-            
-        Returns:
-            策略配置字典，如果不存在则返回None
-        """
-        # 判断传入的是策略ID（UUID）还是策略类型
-        # 策略ID通常是36字符的UUID，策略类型是简短的字符串
+        """按ID/类型取AI策略;回读strict+schema校验,坏行隔离标degraded。"""
+        self.last_ai_strategy_degraded = False
+        self.last_ai_strategy_error = None
+        if not isinstance(strategy_identifier, str) or not strategy_identifier.strip():
+            self.last_ai_strategy_degraded = True
+            self.last_ai_strategy_error = 'invalid_strategy_identifier'
+            return None
+        strategy_identifier = strategy_identifier.strip()
         if len(strategy_identifier) == 36 and '-' in strategy_identifier:
-            # 传入的是策略ID，使用id字段查询
-            sql = """
-            SELECT * FROM ai_strategies 
-            WHERE id = ? AND is_active = TRUE
-            """
+            sql = "SELECT * FROM ai_strategies WHERE id = ? AND is_active = TRUE"
             params = (strategy_identifier,)
         else:
-            # 传入的是策略类型，使用strategy_type字段查询
-            sql = """
-            SELECT * FROM ai_strategies 
+            sql = """SELECT * FROM ai_strategies
             WHERE strategy_type = ? AND is_active = TRUE
-            ORDER BY 
-                CASE WHEN status = 'active' THEN 0 ELSE 1 END,
-                created_at DESC
-            LIMIT 1
-            """
+            ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                created_at DESC LIMIT 10"""
             params = (strategy_identifier,)
-        
         with self.get_connection("analytics_duckdb") as conn:
             results = conn.execute(sql, params)
-            
-        if results and len(results) > 0:
-            result = results[0]
-            strategy = dict(result)
-            # 解析JSON字段
-            if strategy.get('parameters'):
-                strategy['parameters'] = json.loads(strategy['parameters'])
-            if strategy.get('weight_config'):
-                strategy['weight_config'] = json.loads(strategy['weight_config'])
-            if strategy.get('risk_config'):
-                strategy['risk_config'] = json.loads(strategy['risk_config'])
-            if strategy.get('performance_metrics'):
-                strategy['performance_metrics'] = json.loads(strategy['performance_metrics'])
-            logger.debug(f"返回策略: {strategy['name']} (ID: {strategy['id']}, status: {strategy['status']}, is_active: {strategy['is_active']})")
+        for result in (results or []):
+            try:
+                strategy = _parse_ai_strategy_row(dict(result))
+            except Exception as e:
+                self.last_ai_strategy_degraded = True
+                self.last_ai_strategy_error = str(e)
+                logger.warning(f"AI策略坏行隔离: {e}")
+                continue
+            logger.debug(f"返回策略: {strategy['name']} (ID: {strategy['id']}, status: {strategy['status']})")
             return strategy
-        
-        if len(strategy_identifier) != 36:
-            logger.warning(f"未找到策略类型 '{strategy_identifier}' 的活跃策略(本服务不自动创建默认策略)")
-        else:
-            logger.warning(f"未找到策略ID '{strategy_identifier}'")
-        
+        logger.warning(f"未找到可用AI策略 '{strategy_identifier}'(本服务不自动创建默认策略)")
         return None
 
     def create_ai_strategy(self, strategy_data: Dict[str, Any]) -> str:
-        """
-        创建AI选股策略
-        
-        Args:
-            strategy_data: 策略数据
-            
-        Returns:
-            策略ID
-        """
+        """创建AI策略:共用schema校验后落盘(allow_nan=False)。"""
+        _v = _validate_ai_strategy_data(strategy_data, partial=False)
         strategy_id = str(uuid.uuid4())
-        
         sql = """
         INSERT INTO ai_strategies (
-            id, name, description, strategy_type, parameters, weight_config, 
+            id, name, description, strategy_type, parameters, weight_config,
             risk_config, performance_metrics, created_by, tags, status
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
-        
         params = (
-            strategy_id,
-            strategy_data.get('name', ''),
-            strategy_data.get('description', ''),
-            strategy_data.get('strategy_type', 'comprehensive'),
-            json.dumps(strategy_data.get('parameters', {})),
-            json.dumps(strategy_data.get('weight_config', {})),
-            json.dumps(strategy_data.get('risk_config', {})),
-            json.dumps(strategy_data.get('performance_metrics', {})),
-            strategy_data.get('created_by', 'system'),
-            strategy_data.get('tags', ''),
-            strategy_data.get('status', 'draft')
-        )
-        
+            strategy_id, _v['name'], _v['description'], _v['strategy_type'],
+            json.dumps(_v['parameters'], allow_nan=False),
+            json.dumps(_v['weight_config'], allow_nan=False),
+            json.dumps(_v['risk_config'], allow_nan=False),
+            json.dumps(_v['performance_metrics'], allow_nan=False),
+            _v['created_by'], _v['tags'], _v['status'])
         with self.get_connection("analytics_duckdb") as conn:
             conn.execute(sql, params)
-            
         logger.info(f"Created AI strategy: {strategy_id}")
         return strategy_id
 
     def update_ai_strategy(self, strategy_id: str, strategy_data: Dict[str, Any]) -> bool:
-        """部分更新:只改传入字段,软删(is_active=false)不可改,缺字段不清空"""
-        _fields = {'name':None,'description':None,'strategy_type':None,
-                   'parameters':json.dumps,'weight_config':json.dumps,
-                   'risk_config':json.dumps,'performance_metrics':json.dumps,
-                   'tags':None,'status':None}
-        _sets=[]; _params=[]
-        for _k,_enc in _fields.items():
-            if _k in strategy_data:
-                _sets.append(f"{_k} = ?")
-                _params.append(_enc(strategy_data[_k]) if _enc else strategy_data[_k])
-        if not _sets:
+        """部分更新:传入字段共用schema校验,未知字段拒绝,软删不可改。"""
+        if not isinstance(strategy_id, str) or not strategy_id.strip():
+            raise ValueError(f'AI策略id非法: {strategy_id!r}')
+        _v = _validate_ai_strategy_data(strategy_data, partial=True)
+        if not _v:
             logger.warning(f"AI strategy update no fields: {strategy_id}")
             return False
+        _sets = []; _params = []
+        for _k, _val in _v.items():
+            _sets.append(f"{_k} = ?")
+            _params.append(json.dumps(_val, allow_nan=False)
+                           if _k in _AI_CONFIG_FIELDS else _val)
         sql = (f"UPDATE ai_strategies SET {', '.join(_sets)}, "
                "updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_active = TRUE RETURNING id")
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql, tuple(_params+[strategy_id]))
+            rows = conn.execute(sql, tuple(_params + [strategy_id.strip()]))
         if not rows:
             logger.warning(f"AI strategy not found/inactive, update no-op: {strategy_id}")
             return False
@@ -2987,12 +3131,7 @@ class DatabaseService(BaseService):
         return True
 
     def get_all_ai_strategies(self, limit: int = 1000) -> List[Dict[str, Any]]:
-        """
-        获取所有AI选股策略
-        
-        Returns:
-            策略列表
-        """
+        """获取所有AI策略;坏行隔离计数标degraded,不整表崩/不洗坏值。"""
         from core.limit_validation import validate_limit as _vl
         limit = _vl(limit, max_limit=10000)
         sql = """
@@ -3001,25 +3140,20 @@ class DatabaseService(BaseService):
         ORDER BY created_at DESC
         LIMIT ?
         """
-
         with self.get_connection("analytics_duckdb") as conn:
             results = conn.execute(sql, (limit,))
-            
         strategies = []
-        if results:
-            for result in results:
-                strategy = dict(result)
-                # 解析JSON字段
-                if strategy.get('parameters'):
-                    strategy['parameters'] = json.loads(strategy['parameters'])
-                if strategy.get('weight_config'):
-                    strategy['weight_config'] = json.loads(strategy['weight_config'])
-                if strategy.get('risk_config'):
-                    strategy['risk_config'] = json.loads(strategy['risk_config'])
-                if strategy.get('performance_metrics'):
-                    strategy['performance_metrics'] = json.loads(strategy['performance_metrics'])
-                strategies.append(strategy)
-        
+        self.last_ai_strategy_dropped = 0
+        self.last_ai_strategy_degraded = False
+        self.last_ai_strategy_error = None
+        for result in (results or []):
+            try:
+                strategies.append(_parse_ai_strategy_row(dict(result)))
+            except Exception as e:
+                self.last_ai_strategy_dropped += 1
+                self.last_ai_strategy_degraded = True
+                self.last_ai_strategy_error = str(e)
+                logger.warning(f"AI策略坏行隔离: {e}")
         logger.debug(f"返回 {len(strategies)} 个策略")
         return strategies
 
@@ -3163,40 +3297,26 @@ class DatabaseService(BaseService):
         return True
 
     def get_ai_strategies(self, active_only: bool = True, limit: int = 10000) -> List[Dict[str, Any]]:
+        """获取AI策略列表;回读strict+schema,坏行隔离标degraded。"""
         limit = __import__('core.limit_validation',fromlist=['validate_limit']).validate_limit(limit)
         active_only = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(active_only, default=True)
-        """
-        获取AI策略列表
-        
-        Args:
-            active_only: 是否只获取活跃策略
-            
-        Returns:
-            策略列表
-        """
-        sql = """
-        SELECT * FROM ai_strategies
-        """
-        
-        params = ()
+        sql = "SELECT * FROM ai_strategies"
         if active_only:
             sql += " WHERE is_active = TRUE"
-            
         sql += " ORDER BY created_at DESC LIMIT ?"
-        params = (limit,)
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql, params)
-            
+            rows = conn.execute(sql, (limit,))
         strategies = []
-        for row in rows:
-            strategy = dict(row)
-            # 解析JSON字段
-            strategy['parameters'] = json.loads(strategy['parameters']) if strategy['parameters'] else {}
-            strategy['weight_config'] = json.loads(strategy['weight_config']) if strategy['weight_config'] else {}
-            strategy['risk_config'] = json.loads(strategy['risk_config']) if strategy['risk_config'] else {}
-            strategy['performance_metrics'] = json.loads(strategy['performance_metrics']) if strategy['performance_metrics'] else {}
-            strategies.append(strategy)
-            
+        self.last_ai_strategy_dropped = 0
+        self.last_ai_strategy_degraded = False
+        for row in (rows or []):
+            try:
+                strategies.append(_parse_ai_strategy_row(dict(row)))
+            except Exception as e:
+                self.last_ai_strategy_dropped += 1
+                self.last_ai_strategy_degraded = True
+                self.last_ai_strategy_error = str(e)
+                logger.warning(f"AI策略坏行隔离: {e}")
         return strategies
 
     def get_latest_selection_results(self, strategy_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -3384,36 +3504,26 @@ class DatabaseService(BaseService):
         }
 
     def get_strategy_by_id(self, strategy_id: str) -> Optional[Dict[str, Any]]:
-        """
-        获取策略配置
-        
-        Args:
-            strategy_id: 策略ID
-            
-        Returns:
-            策略配置字典，如果不存在则返回None
-        """
-        sql = """
-        SELECT * FROM ai_strategies 
-        WHERE id = ?
-        """
-        
+        """获取策略配置;回读strict+schema,坏行隔离标degraded返None。"""
+        self.last_ai_strategy_degraded = False
+        if not isinstance(strategy_id, str) or not strategy_id.strip():
+            self.last_ai_strategy_degraded = True
+            return None
+        sql = "SELECT * FROM ai_strategies WHERE id = ?"
         with self.get_connection("analytics_duckdb") as conn:
-            results = conn.execute(sql, (strategy_id,))
-            
-        if results and len(results) > 0:
-            result = results[0]
-            # 解析JSON字段
-            if result.get('parameters'):
-                result['parameters'] = json.loads(result['parameters'])
-            if result.get('weight_config'):
-                result['weight_config'] = json.loads(result['weight_config'])
-            if result.get('risk_config'):
-                result['risk_config'] = json.loads(result['risk_config'])
-            if result.get('performance_metrics'):
-                result['performance_metrics'] = json.loads(result['performance_metrics'])
-            return result
-        
+            results = conn.execute(sql, (strategy_id.strip(),))
+        if results:
+            try:
+                _parsed = _parse_ai_strategy_row(dict(results[0]))
+            except Exception as e:
+                self.last_ai_strategy_degraded = True
+                self.last_ai_strategy_error = str(e)
+                logger.warning(f"AI策略坏行隔离: {e}")
+                return None
+            if _parsed['id'] != strategy_id.strip():
+                self.last_ai_strategy_degraded = True
+                return None
+            return _parsed
         return None
 
     def compare_selection_results(self, result_ids: List[str]) -> Dict[str, Any]:

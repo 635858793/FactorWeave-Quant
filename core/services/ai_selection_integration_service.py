@@ -438,14 +438,21 @@ class AISelectionIntegrationService:
                 response_format={"type": "json_object"}
             )
             
-            # 解析响应
+            # 解析响应(iter224B:strict_json拒重复键/NaN/溢出,
+            # schema白名单/范围/枚举校验,不合规返{}错误形状不透传)
             content = response.choices[0].message.content
-            parsed_result = json.loads(content)
-            
+            if not isinstance(content, str) or not content.strip() \
+                    or len(content) > 100000:
+                raise ValueError('LLM输出须非空JSON文本且<=100000字符')
+            from core.strict_json import strict_json_loads
+            parsed_result = self._validate_parsed_conditions(
+                strict_json_loads(content))
+            self.last_llm_parse_error = None
             logger.info(f"LLM 解析成功: {parsed_result}")
             return parsed_result
-            
+
         except Exception as e:
+            self.last_llm_parse_error = f'{type(e).__name__}: {e}'
             logger.error(f"LLM 解析失败: {e}")
             return {}
     
@@ -616,6 +623,14 @@ class AISelectionIntegrationService:
         import math as _math
         if not isinstance(parsed, dict) or not parsed:
             raise ValueError("LLM 解析结果为空或非对象")
+        _allowed = {'market_cap_min', 'market_cap_max', 'pe_ratio_min',
+                    'pe_ratio_max', 'pb_ratio_min', 'pb_ratio_max',
+                    'roe_min', 'roe_max', 'industries', 'themes',
+                    'risk_level', 'strategy_type', 'technical_indicators',
+                    'fundamental_indicators', 'max_stocks', 'time_period'}
+        _unknown = set(parsed) - _allowed
+        if _unknown:
+            raise ValueError(f"LLM 输出含白名单外字段拒绝透传: {sorted(_unknown)}")
         numeric = ('market_cap_min', 'market_cap_max', 'pe_ratio_min',
                    'pe_ratio_max', 'pb_ratio_min', 'pb_ratio_max',
                    'roe_min', 'roe_max')
@@ -628,6 +643,16 @@ class AISelectionIntegrationService:
                     or not _math.isfinite(float(v)):
                 raise ValueError(f"LLM 字段 {k} 非有限数值: {v!r}")
             out[k] = float(v)
+        _ranges = {'market_cap_min': (0, 1e7), 'market_cap_max': (0, 1e7),
+                   'pe_ratio_min': (-10000, 10000), 'pe_ratio_max': (-10000, 10000),
+                   'pb_ratio_min': (0, 1000), 'pb_ratio_max': (0, 1000),
+                   'roe_min': (-1000, 1000), 'roe_max': (-1000, 1000)}
+        for k, (lo_v, hi_v) in _ranges.items():
+            if k in out and not (lo_v < out[k] <= hi_v if k.startswith(('market_cap', 'pb_'))
+                                 else lo_v <= out[k] <= hi_v):
+                raise ValueError(f"LLM 字段 {k} 越界 ({lo_v},{hi_v}]: {out[k]}")
+            if k.startswith('pe_') and out.get(k) == 0:
+                raise ValueError(f"LLM 字段 {k} 不得为0")
         for lo, hi in (('market_cap_min', 'market_cap_max'),
                        ('pe_ratio_min', 'pe_ratio_max'),
                        ('pb_ratio_min', 'pb_ratio_max'),
@@ -638,10 +663,11 @@ class AISelectionIntegrationService:
             v = parsed.get(k)
             if v is None:
                 continue
-            if not isinstance(v, list) or not all(
-                    isinstance(x, str) for x in v):
-                raise ValueError(f"LLM 字段 {k} 须为字符串数组")
-            out[k] = v
+            if not isinstance(v, list) or len(v) > 50 or not all(
+                    isinstance(x, str) and x.strip() and len(x) <= 100 for x in v) \
+                    or len(set(v)) != len(v):
+                raise ValueError(f"LLM 字段 {k} 须为<=50个不重复非空字符串数组")
+            out[k] = list(v)
         if parsed.get('risk_level') is not None:
             if parsed['risk_level'] not in (
                     'conservative', 'moderate', 'aggressive'):
@@ -659,38 +685,63 @@ class AISelectionIntegrationService:
             if v is None:
                 continue
             if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not _math.isfinite(float(v)) or float(v) != int(float(v)) \
                     or not (lo <= v <= hi):
-                raise ValueError(f"LLM 字段 {k} 超出 [{lo},{hi}]: {v!r}")
+                raise ValueError(f"LLM 字段 {k} 须整数且在 [{lo},{hi}]: {v!r}")
             out[k] = int(v)
         for k in ('technical_indicators', 'fundamental_indicators'):
             v = parsed.get(k) or {}
             if not isinstance(v, dict):
                 raise ValueError(f"LLM 字段 {k} 须为权重字典")
+            if len(v) > 50:
+                raise ValueError(f"LLM 字段 {k} 权重项超上限50")
             weights = {}
             for wk, wv in v.items():
+                if not isinstance(wk, str) or not wk.strip():
+                    raise ValueError(f"LLM 权重键非法: {wk!r}")
                 if isinstance(wv, bool) or not isinstance(wv, (int, float)) \
-                        or not _math.isfinite(float(wv)) or wv < 0:
-                    raise ValueError(f"LLM 权重 {wk} 非法: {wv!r}")
-                weights[cls._WEIGHT_KEY_ALIASES.get(str(wk), str(wk))] = float(wv)
+                        or not _math.isfinite(float(wv)) or not (0 <= wv <= 1):
+                    raise ValueError(f"LLM 权重 {wk} 须在[0,1]: {wv!r}")
+                _wk = cls._WEIGHT_KEY_ALIASES.get(str(wk), str(wk))
+                if _wk in weights and weights[_wk] != float(wv):
+                    raise ValueError(f"LLM 权重别名冲突: {_wk}")
+                weights[_wk] = float(wv)
             out[k] = weights
         return out
 
     @staticmethod
     def _fundamental_value(data, *names):
+        """别名统一解析:主名/别名任一有限值可用;多名同时出现须互核一致,
+        冲突或一有效一垃圾返回 None(未评估/fail-closed),不静默取一。
+        None 视为缺失可由别名补位。"""
         fd = (data or {}).get('fundamental_data') or {}
+        if not isinstance(fd, dict):
+            return None
+        import math as _m
+        values, invalid = [], False
         for n in names:
+            if n not in fd or fd.get(n) is None:
+                continue
             v = fd.get(n)
             if isinstance(v, bool):
+                invalid = True
                 continue
-            if v is not None:
-                try:
-                    import math as _m
-                    fv = float(v)
-                    if _m.isfinite(fv):
-                        return fv
-                except (TypeError, ValueError):
-                    continue
-        return None
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                invalid = True
+                continue
+            if not _m.isfinite(fv):
+                invalid = True
+                continue
+            values.append(fv)
+        if invalid or not values:
+            return None
+        first = values[0]
+        if any(abs(v - first) > 1e-9 * max(1.0, abs(v), abs(first))
+               for v in values[1:]):
+            return None
+        return first
 
     @classmethod
     def _passes_fundamental_filters(cls, data, criteria):
@@ -3297,7 +3348,8 @@ class AISelectionIntegrationService:
                 score = 0.0
                 
                 # PE 估值
-                pe_ratio = self._finite_or_zero(fundamental_data.get('pe_ratio', 0))
+                _pe_val = self._fundamental_value(data, 'pe_ratio', 'pe')
+                pe_ratio = _pe_val if _pe_val is not None else 0
                 pe_score = 0.0
                 if pe_ratio > 0:
                     # PE 越低越好，10-20 为合理区间
@@ -3314,7 +3366,8 @@ class AISelectionIntegrationService:
                 score += pe_score * pe_weight
                 
                 # PB 估值
-                pb_ratio = self._finite_or_zero(fundamental_data.get('pb_ratio', 0))
+                _pb_val = self._fundamental_value(data, 'pb_ratio', 'pb')
+                pb_ratio = _pb_val if _pb_val is not None else 0
                 pb_score = 0.0
                 if pb_ratio > 0:
                     # PB 越低越好，1-3 为合理区间
@@ -3374,9 +3427,9 @@ class AISelectionIntegrationService:
                 def _has(_k):
                     _v=fundamental_data.get(_k)
                     return isinstance(_v,(int,float)) and not isinstance(_v,bool) and _v==_v and abs(_v)!=float('inf')
-                _cov=(pe_weight if _has('pe_ratio') else 0)+(pb_weight if _has('pb_ratio') else 0)\
+                _cov=(pe_weight if _pe_val is not None else 0)+(pb_weight if _pb_val is not None else 0)\
                     +(dividend_weight if _has('dividend_yield') else 0)\
-                    +(industry_pb_weight if (_has('industry_pb') and _has('pb_ratio')) else 0)\
+                    +(industry_pb_weight if (_has('industry_pb') and _pb_val is not None) else 0)\
                     +(fcf_weight if _has('fcf_yield') else 0)
                 _tot=pe_weight+pb_weight+dividend_weight+industry_pb_weight+fcf_weight
                 self.__dict__.setdefault('last_value_coverage',{})[stock_code]=(_cov/_tot if _tot>0 else 0.0)

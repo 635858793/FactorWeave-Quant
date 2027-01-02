@@ -38,7 +38,28 @@ def _assert_node_url_safe(url: str) -> bool:
     return True
 
 from distributed_node.api.models import (
-    TaskType, TaskRequest, TaskResult, NodeHealth, TaskStatus)
+    TaskType, TaskRequest, TaskResult, NodeHealth, TaskStatus, TaskResponse)
+
+
+def _validate_task_ack(body, task_id) -> TaskResponse:
+    """入队ack严格校验:strict JSON对象、task_id一致、status已接受
+    (pending/running)、无error字段;旧任务completed/串号/坏body一律拒绝,
+    调用方按RemoteResultUnknownError处理(POST已发出结果未知)。"""
+    from core.strict_json import strict_json_loads as _sj
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body).decode('utf-8')
+    data = _sj(body)
+    if not isinstance(data, dict):
+        raise ValueError('入队ack非JSON对象')
+    for _k in ('error', 'errors', 'error_message'):
+        if data.get(_k):
+            raise ValueError(f'入队ack带{_k}拒绝: {data.get(_k)!r}')
+    ack = TaskResponse(**data)
+    if ack.task_id != str(task_id):
+        raise ValueError(f'入队ack task_id不符: {ack.task_id}!={task_id}')
+    if ack.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        raise ValueError(f'入队ack状态未接受: {ack.status}')
+    return ack
 
 
 def _downgrade_if_not_saved(result: TaskResult) -> TaskResult:
@@ -86,8 +107,10 @@ def _receipt_contradiction(tr):
     if _st == 'completed':
         if getattr(tr, 'error', None):
             return 'completed_with_error'
-        if isinstance(_res, dict) and str(_res.get('status', '')).lower() in ('failed', 'error', 'cancelled'):
+        if isinstance(_res, dict) and str(_res.get('status', '')).lower() in ('failed', 'error', 'cancelled', 'degraded'):
             return 'inner_failed'
+        if isinstance(_res, dict) and _res.get('degraded') is True:
+            return 'completed_degraded'
     _et = getattr(tr, 'execution_time', 0)
     if isinstance(_et, bool) or not isinstance(_et, (int, float)) or not _m.isfinite(float(_et)) or float(_et) < 0:
         return 'bad_execution_time'
@@ -280,7 +303,8 @@ class DistributedHTTPBridge:
             _parsed={}
             for _c in _datecols:
                 _d=pd.to_datetime(combined_data[_c],errors='coerce')
-                if _d.isna().any() or (_d>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): return False
+                from core.future_gate import axis_has_future as _ahf221
+                if _d.isna().any() or _ahf221(_d, date_only=_c in ('date','trade_date','report_date')): return False
                 _parsed[_c]=_d
             _first=_parsed[_datecols[0]]
             for _c in _datecols[1:]:
@@ -451,6 +475,7 @@ class DistributedHTTPBridge:
                 timeout=max(0.1,_deadline-time.monotonic()))
             if _status >= 400:
                 raise RuntimeError(f'HTTP {_status}')
+            _validate_task_ack(_body, task_id)
             _remain=_deadline-time.monotonic()
             if _remain<=0:
                 raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
@@ -502,6 +527,7 @@ class DistributedHTTPBridge:
                 timeout=max(0.1,_deadline-time.monotonic()))
             if _status >= 400:
                 raise RuntimeError(f'HTTP {_status}')
+            _validate_task_ack(_body, task_id)
             _remain=_deadline-time.monotonic()
             if _remain<=0:
                 raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
@@ -540,9 +566,11 @@ class DistributedHTTPBridge:
                     url, 'GET', self._headers(node), timeout=10.0)
                 if _status >= 400:
                     raise RuntimeError(f'HTTP {_status}')
-                import json as _json
-                result_data = _json.loads(_body.decode('utf-8'))
+                from core.strict_json import strict_json_loads as _sj214
                 try:
+                    result_data = _sj214(_body.decode('utf-8'))
+                    if not isinstance(result_data, dict):
+                        raise ValueError('任务回执非对象')
                     task_result = TaskResult(**result_data)
                 except Exception as _ve:
                     # 矛盾/非法回执直接降级failed,不轮询到超时冒充未知
@@ -551,7 +579,7 @@ class DistributedHTTPBridge:
                                       error=f'回执校验失败降级:{_ve}')
                 if str(task_result.task_id) != str(task_id):
                     raise RuntimeError(f"任务回执task_id不符: {task_result.task_id}!={task_id}")
-                if task_result.status in ["completed", "failed", "cancelled", "timeout_unknown"]:
+                if task_result.status in ["completed", "degraded", "failed", "cancelled", "timeout_unknown"]:
                     _bad = _receipt_contradiction(task_result)
                     if _bad:
                         task_result.status = TaskStatus.FAILED
@@ -590,17 +618,28 @@ class DistributedHTTPBridge:
                 timeout
             )
 
-            if isinstance(result.result, dict):
-                result.result['distributed'] = False  # R5: 本地降级标注
-                result.result['degraded'] = True
             # 本地执行时也需要保存数据到主系统数据库
             if task_type == "data_import" and isinstance(result.result, dict):
                 kdata = result.result.get("kdata", [])
                 result.result["saved_to_db"] = self._save_kdata_to_db(
                     kdata, task_data.get("symbols", []))
                 _downgrade_if_not_saved(result)
+            if not isinstance(result.result, dict):
+                result.result = {'status': str(getattr(result.status, 'value', result.status))}
+            result.result['distributed'] = False  # 本地降级标注
+            result.result['degraded'] = True
+            result.result['degraded_reason'] = 'local_fallback'
+            if result.status == TaskStatus.COMPLETED:
+                # 外层 completed + 内层 degraded=True 矛盾回执:统一降 degraded,
+                # 调用方不得当分布式完整完成消费
+                result.result['inner_status'] = result.result.get('status')
+                result.result['status'] = 'degraded'
+                result.status = TaskStatus.DEGRADED
+                result.error = result.error or 'local_fallback_degraded'
+                if result.completed_at is None:
+                    result.completed_at = datetime.now()
 
-            logger.info(f"本地任务完成: {task_id}")
+            logger.info(f"本地任务完成(降级披露): {task_id} status={result.status}")
             return result
         except Exception as e:
             logger.error(f"本地执行失败: {e}")
@@ -631,6 +670,15 @@ class DistributedHTTPBridge:
             if not health or health.status not in ("healthy", "active", "busy"):
                 continue
             if any(isinstance(getattr(health,f,None),bool) or not isinstance(getattr(health,f,None),(int,float)) for f in ('cpu_percent','memory_percent','active_tasks')):
+                continue
+            # 负载硬门(与routes/NodeHealth阈值对齐):满载节点即使自报
+            # healthy也不选,防100% cpu/mem节点被路由压垮
+            import math as _math_gate
+            if not (_math_gate.isfinite(health.cpu_percent)
+                    and _math_gate.isfinite(health.memory_percent)) \
+                    or health.cpu_percent > 80.0 or health.memory_percent > 90.0 \
+                    or health.cpu_percent < 0 or health.memory_percent < 0 \
+                    or health.active_tasks < 0:
                 continue
 
             # 计算评分（负载越低越好）
@@ -679,8 +727,8 @@ class DistributedHTTPBridge:
                 max_bytes=1024*1024)
             if _status >= 400:
                 raise RuntimeError(f'HTTP {_status}')
-            import json as _json
-            health_data = _json.loads(_body.decode('utf-8'))
+            from core.strict_json import strict_json_loads as _sj214
+            health_data = _sj214(_body.decode('utf-8'))
             health = NodeHealth(**health_data)
             if str(health.node_id) != str(node_id):
                 raise RuntimeError(f"健康回执node_id不符拒绝缓存路由:{health.node_id}!={node_id}")
@@ -722,26 +770,41 @@ class DistributedHTTPBridge:
                     _url, 'POST', self._headers(node), timeout=10.0,
                     max_bytes=1024*1024)
                 if _status == 404:
-                    last = {"cancelled": False, "status": "not_found"}
+                    last = {"task_id": task_id, "cancelled": False, "status": "not_found", "confirmed": False}
                     _results.append(last); continue
                 if _status >= 400:
                     raise RuntimeError(f'HTTP {_status}')
-                import json as _json
-                data = _json.loads(_body.decode('utf-8'))
-                _tid=data.get('task_id') or (data.get('data') or {}).get('task_id') if isinstance(data.get('data'),dict) else data.get('task_id')
-                if _tid is None:
-                    last={"cancelled":False,"status":"result_unknown"}; _results.append(last); continue
-                if str(_tid)!=str(task_id):
-                    last={"cancelled":False,"status":"task_id_mismatch"}; _results.append(last); continue
-                _d = data.get("data")
-                if isinstance(_d, dict) and _d:
-                    _out = dict(_d)
-                    if 'cancelled' in _out:
-                        from core.bool_parsing import strict_bool as _sb
-                        _out['cancelled'] = _sb(_out.get('cancelled'))
-                    _results.append(_out); last=_out; continue
-                from core.bool_parsing import strict_bool as _sb
-                _out={"cancelled": _sb(data.get("success")), "status": "unknown"}
+                from core.strict_json import strict_json_loads as _sj214
+                data = _sj214(_body.decode('utf-8'))
+                if not isinstance(data, dict):
+                    last={"task_id": task_id, "cancelled":False,"status":"result_unknown","confirmed":False}
+                    _results.append(last); continue
+                _d = data.get("data") if isinstance(data.get("data"), dict) else {}
+                _tids = {str(v) for v in (data.get('task_id'), _d.get('task_id'))
+                         if v is not None}
+                if not _tids:
+                    last={"task_id": task_id, "cancelled":False,"status":"result_unknown","confirmed":False}
+                    _results.append(last); continue
+                if _tids != {str(task_id)}:
+                    last={"task_id": task_id, "cancelled":False,"status":"task_id_mismatch","confirmed":False}
+                    _results.append(last); continue
+                from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+                _out = dict(_d) if _d else {}
+                _out['task_id'] = task_id
+                _claim = _sb(_out.get('cancelled')) if 'cancelled' in _out else False
+                _confirmed = _out.get('confirmed') is True
+                _st = str(_out.get('status') or 'unknown').strip().lower()
+                # 已取消须四重互核:cancelled+confirmed+status=cancelled+外层success;
+                # cancelling/confirmed=False 只报未确认,不报已取消
+                _outer_ok = _sb(data.get('success')) if 'success' in data else _confirmed
+                _out['confirmed'] = bool(_confirmed and _claim and _st == 'cancelled' and _outer_ok)
+                _out['cancelled'] = _out['confirmed']
+                if _claim and not _out['cancelled']:
+                    _out['status'] = _st if _st in ('cancelling', 'cancelled') else 'unconfirmed'
+                    if _out['status'] == 'cancelled':
+                        _out['status'] = 'unconfirmed'
+                else:
+                    _out['status'] = _st
                 _results.append(_out); last=_out; continue
             except Exception as e:
                 last = {"cancelled": False, "status": "unconfirmed", "reason": type(e).__name__}

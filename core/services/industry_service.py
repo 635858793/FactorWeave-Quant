@@ -6,6 +6,7 @@ from loguru import logger
 """
 
 from typing import List, Dict, Any, Optional, Set
+import copy as _copy
 import time
 from datetime import datetime
 from .base_service import CacheableService, ConfigurableService
@@ -46,6 +47,8 @@ class IndustryService(CacheableService, ConfigurableService):
         self._industries_cache = {}
         self._last_update_time = None
         self.last_query_error = None  # 查询失败标记, 与真空结果区分
+        self.last_partial = False
+        self.last_truncated_count = 0
 
     def _do_initialize(self) -> None:
         """初始化行业服务。真管理器不可用时保持 None，查询返回空并报错，
@@ -114,14 +117,15 @@ class IndustryService(CacheableService, ConfigurableService):
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             self.last_query_error = None
-            return cached_result
+            self.last_partial = False
+            return _copy.deepcopy(cached_result)
 
         try:
             if self._industry_manager:
                 industries = self._industry_manager.get_industry_list(source)
 
-                if industries:  # 空结果不入缓存, 防负缓存毒化
-                    self.put_to_cache(cache_key, industries)
+                if industries:  # 空结果不入缓存, 防负缓存毒化;存副本防活引用
+                    self.put_to_cache(cache_key, _copy.deepcopy(industries))
                 self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if industries else 'empty_result')
 
                 # 发布数据更新事件
@@ -136,7 +140,7 @@ class IndustryService(CacheableService, ConfigurableService):
                     self.event_bus.publish(event)
                 except Exception as _pe:
                     logger.warning(f"行业事件发布失败不影响取数结果: {_pe}")
-                return industries if industries else []
+                return _copy.deepcopy(industries) if industries else []
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
@@ -164,7 +168,8 @@ class IndustryService(CacheableService, ConfigurableService):
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             self.last_query_error = None
-            return cached_result
+            self.last_partial = False
+            return _copy.deepcopy(cached_result)
 
         try:
             if self._industry_manager:
@@ -172,10 +177,10 @@ class IndustryService(CacheableService, ConfigurableService):
                     industry_code, source)
 
                 if stocks:
-                    self.put_to_cache(cache_key, stocks)
+                    self.put_to_cache(cache_key, _copy.deepcopy(stocks))
                 self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if stocks else 'empty_result')
 
-                return stocks if stocks else []
+                return _copy.deepcopy(stocks) if stocks else []
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
@@ -201,20 +206,30 @@ class IndustryService(CacheableService, ConfigurableService):
         self._ensure_initialized()
 
         if isinstance(industry_codes,(str,bytes)) or not isinstance(industry_codes,(list,tuple)):
-            self.last_query_error='industry_codes须列表'; return {}
-        industry_codes=list(dict.fromkeys(str(c) for c in industry_codes))[:512]
+            self.last_query_error='industry_codes须列表'
+            self.last_partial=True; return {}
+        if any(not isinstance(c, str) or not c.strip() for c in industry_codes):
+            self.last_query_error='industry_codes须非空字符串列表'
+            self.last_partial=True; return {}
+        _all_codes=list(dict.fromkeys(str(c).strip() for c in industry_codes))
+        # 截断披露(iter222B):此前 [:512] 静默丢弃且 last_partial 不置
+        _truncated=_all_codes[512:]
+        industry_codes=_all_codes[:512]
+        self.last_truncated_count=len(_truncated)
         result = {}
         uncached_industries = []
         for industry_code in industry_codes:
             cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
             cached_result = self.get_from_cache(cache_key)
             if cached_result is not None:
-                result[industry_code] = cached_result
+                result[industry_code] = _copy.deepcopy(cached_result)
             else:
                 uncached_industries.append(industry_code)
 
         if not uncached_industries:
-            self.last_query_error=None; self.last_partial=False
+            self.last_partial=bool(_truncated)
+            self.last_query_error=(f'partial_truncated:{len(_truncated)}'
+                                   if _truncated else None)
             return result
 
         try:
@@ -223,27 +238,37 @@ class IndustryService(CacheableService, ConfigurableService):
                 batch_result = self._industry_manager.get_industry_stocks_batch(
                     uncached_industries, source)
 
-                # 缓存结果
-                for industry_code, stocks in batch_result.items():
-                    cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
+                if not isinstance(batch_result, dict):
+                    raise ValueError('行业批量结果须 dict')
+                # 只收请求内行业,管理器多返的串号行业不入结果/缓存
+                _extra=[c for c in batch_result if c not in uncached_industries]
+                for industry_code in uncached_industries:
+                    stocks = batch_result.get(industry_code)
                     if stocks:
-                        self.put_to_cache(cache_key, stocks)
-                    result[industry_code] = stocks
+                        cache_key = f"industry_stocks:{len(str(industry_code))}:{industry_code}:{len(str(source))}:{source}"
+                        self.put_to_cache(cache_key, _copy.deepcopy(stocks))
+                        result[industry_code] = _copy.deepcopy(stocks)
                 _missing = [c for c in uncached_industries if not batch_result.get(c)]
                 for _c in _missing:
                     result.setdefault(_c, [])
-                self.last_partial = bool(_missing)
-                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (f'partial_missing:{_missing}' if _missing else None)
+                self.last_partial = bool(_missing or _truncated or _extra)
+                _parts=[]
+                if _missing: _parts.append(f'partial_missing:{_missing}')
+                if _truncated: _parts.append(f'partial_truncated:{len(_truncated)}')
+                if _extra: _parts.append(f'partial_extra_dropped:{_extra}')
+                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (';'.join(_parts) if _parts else None)
                 return result
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
+                self.last_partial=True
                 return {industry_code: [] for industry_code in industry_codes}
 
         except Exception as e:
             logger.error(
                 f"Failed to get industry stocks batch from {source}: {e}")
             self.last_query_error = str(e)
+            self.last_partial=True
             return {industry_code: [] for industry_code in industry_codes}
 
     def update_industry_data(self, source: str = "eastmoney") -> bool:
@@ -309,7 +334,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
         try:
             if self._industry_manager:
-                return self._industry_manager.get_supported_sources()
+                return _copy.deepcopy(self._industry_manager.get_supported_sources())
             logger.error(f"行业管理器不可用，无法获取支持数据源: {getattr(self, '_manager_error', None)}")
             return []
 
@@ -341,7 +366,7 @@ class IndustryService(CacheableService, ConfigurableService):
             for industry in all_industries:
                 if (keyword_lower in industry.get('name', '').lower() or
                         keyword_lower in industry.get('code', '').lower()):
-                    matched_industries.append(industry)
+                    matched_industries.append(_copy.deepcopy(industry))
 
             return matched_industries
 
@@ -369,7 +394,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
             for industry in industries:
                 if industry.get('code') == industry_code:
-                    return industry
+                    return _copy.deepcopy(industry)
 
             return None
 

@@ -15,13 +15,16 @@ GUI 验证/预览、ScheduledTaskExecutor、TaskScheduler 必须共用本模块�
 from datetime import datetime, timedelta
 
 _RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+MAX_EXPR_LEN = 1024        # 表达式总长封顶,防解析放大
+MAX_FIELD_ITEMS = 64       # 每字段元素数封顶(合法分钟全列60个不误杀)
+MAX_ITEM_LEN = 32
 
 
 def _parse_item(item, lo, hi):
     """返回 (start, end, step) 或抛 ValueError。"""
     item = item.strip()
-    if not item:
-        raise ValueError("空字段元素")
+    if not item or len(item) > MAX_ITEM_LEN:
+        raise ValueError("空字段元素或元素过长")
     if "/" in item:
         base, step_s = item.rsplit("/", 1)
         if not step_s.isdigit() or int(step_s) < 1:
@@ -48,13 +51,20 @@ def _parse_item(item, lo, hi):
 
 def parse(cron_expr):
     """解析为 5 个字段的 [(start,end,step),...] 列表，非法抛 ValueError。"""
-    if not cron_expr or not str(cron_expr).strip():
+    if not cron_expr or not isinstance(cron_expr, str) or not cron_expr.strip():
         raise ValueError("Cron表达式为空")
-    parts = str(cron_expr).strip().split()
+    if len(cron_expr) > MAX_EXPR_LEN:
+        raise ValueError(f"Cron表达式超长>{MAX_EXPR_LEN}")
+    parts = cron_expr.strip().split()
     if len(parts) != 5:
         raise ValueError(f"需要5个字段，当前有{len(parts)}个")
-    return [[_parse_item(it, lo, hi) for it in part.split(",")]
-            for part, (lo, hi) in zip(parts, _RANGES)]
+    fields = []
+    for part, (lo, hi) in zip(parts, _RANGES):
+        items = part.split(",")
+        if len(items) > MAX_FIELD_ITEMS:
+            raise ValueError(f"字段元素超上限{MAX_FIELD_ITEMS}")
+        fields.append([_parse_item(it, lo, hi) for it in items])
+    return fields
 
 
 def is_valid(cron_expr):
@@ -67,7 +77,12 @@ def is_valid(cron_expr):
 
 def field_matches(value, field_expr, lo, hi):
     try:
-        items=[_parse_item(it,lo,hi) for it in str(field_expr).split(',')]
+        if not isinstance(field_expr, str) or len(field_expr) > MAX_EXPR_LEN:
+            return False
+        _parts = field_expr.split(',')
+        if len(_parts) > MAX_FIELD_ITEMS:
+            return False
+        items=[_parse_item(it,lo,hi) for it in _parts]
     except ValueError:
         return False
     return _field_matches(value, items)

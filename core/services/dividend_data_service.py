@@ -34,6 +34,11 @@ class DividendEvent:
     def total_dividend_ratio(self) -> float:
         """送转比例合计（送股+转增；现金分红单位为元/股，不可与比例相加）"""
         bonus = self.stock_dividend + self.stock_split
+        # 别名互核(iter224B):bonus_shares=送股+转增,两边都有且不一致
+        # 不得静默取一边
+        if bonus and self.bonus_shares and abs(bonus - self.bonus_shares) > 1e-9:
+            raise ValueError(
+                f'送转别名冲突: stock_dividend+stock_split={bonus} != bonus_shares={self.bonus_shares}')
         return bonus if bonus else self.bonus_shares
 
 
@@ -106,10 +111,11 @@ class DividendDataService(BaseService):
         Returns:
             分红事件列表
         """
-        if not symbol:
-            return []
-        
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(f'分红symbol须非空字符串: {symbol!r}')
         symbol = self._normalize_symbol(symbol)
+        if not symbol:
+            raise ValueError(f'分红symbol非法/身份冲突拒绝: {symbol!r}')
         if symbol in self._memory_cache:
             cache_time = self._memory_cache_time.get(symbol, 0)
             if is_fresh_ts(cache_time, self._cache_ttl):
@@ -229,6 +235,15 @@ class DividendDataService(BaseService):
                             raise ValueError(f'{k}负数/超界: {v}')
                         return v
                     _vals = {k: _f(k) for k in _bounds}
+                    _bonus_sum = _vals['每股送股比例'] + _vals['每股转增比例']
+                    if _bonus_sum and _vals['送转股比例'] and abs(_bonus_sum - _vals['送转股比例']) > 1e-9:
+                        raise ValueError(f"送转别名冲突: 送股+转增={_bonus_sum} != 送转股比例={_vals['送转股比例']}")
+                    from core.symbol_identity import symbols_match as _sm224
+                    for _icol in ('代码', '股票代码', 'symbol', 'code', 'stock_code', 'ts_code'):
+                        if _icol in row_dict and row_dict.get(_icol) is not None \
+                                and str(row_dict.get(_icol)).strip() \
+                                and not _sm224(row_dict.get(_icol), symbol_clean):
+                            raise ValueError(f'分红行身份列{_icol}串号: {row_dict.get(_icol)!r} != {symbol_clean}')
                     _date_key = (_ann, _div)
                     _full_key = (_ann, _div) + tuple(_vals[k] for k in _required[2:])
                     if _date_key in seen:
@@ -259,25 +274,44 @@ class DividendDataService(BaseService):
         incomplete = f'incomplete_rows={bad_rows}' if bad_rows else None
         return events, incomplete
     
-    def _corp_actions(self, events, prices=None):
+    def _corp_actions(self, events, prices=None, expected_symbol=None):
         """DividendEvents -> CorpActions (single mapping in quant_rules).
 
-        With a price series, ref_close is the last close before each
-        ex-date so cash dividends factor exactly; without prices the cash
-        part cannot be factored and only the share-count part applies.
+        iter224B:别名冲突/身份串号抛错;ref_close按日期取ex-date前
+        最近一根(价格未排序不取列表末尾),同日多价冲突抛错。
         """
         from core.quant_rules import (corp_action_from_dividend_event,
                                       parse_date)
+        import math as _math
         actions = []
         for e in events:
+            if expected_symbol is not None:
+                from core.symbol_identity import symbols_match as _sm224
+                if not _sm224(getattr(e, 'symbol', None), expected_symbol):
+                    raise ValueError(f'分红事件身份串号: {getattr(e, "symbol", None)!r} != {expected_symbol!r}')
+            _bonus_sum = float(getattr(e, 'stock_dividend', 0) or 0) + float(getattr(e, 'stock_split', 0) or 0)
+            _bonus_alias = float(getattr(e, 'bonus_shares', 0) or 0)
+            if _bonus_sum and _bonus_alias and abs(_bonus_sum - _bonus_alias) > 1e-9:
+                raise ValueError(f'送转别名冲突: 送股+转增={_bonus_sum} != bonus_shares={_bonus_alias}')
+            for _f in ('cash_dividend', 'stock_dividend', 'stock_split', 'bonus_shares'):
+                _v = getattr(e, _f, 0)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(float(_v)) or float(_v) < 0:
+                    raise ValueError(f'分红事件{_f}须有限非负: {_v!r}')
             ref = None
             if prices is not None and len(prices):
                 ex = parse_date(getattr(e, 'dividend_date', None)
                                 or e.announcement_date)
-                prior = [float(prices.iloc[i])
-                         for i, d in enumerate(prices.index)
-                         if parse_date(d) < ex]
-                ref = prior[-1] if prior else None
+                _prior = [(parse_date(d), prices.iloc[i])
+                          for i, d in enumerate(prices.index)]
+                _prior = [(d, v) for d, v in _prior if d < ex]
+                if _prior:
+                    _max_d = max(d for d, _v in _prior)
+                    _vals = [float(v) for d, v in _prior if d == _max_d]
+                    if any(isinstance(v, bool) or not _math.isfinite(v) or v <= 0 for v in _vals):
+                        raise ValueError(f'ref_close须有限正数: {_vals!r}')
+                    if len(set(_vals)) > 1:
+                        raise ValueError(f'ref_close同日多价冲突 {_max_d}: {_vals!r}')
+                    ref = _vals[0]
             actions.append(corp_action_from_dividend_event(e, ref_close=ref))
         return actions
 
@@ -290,8 +324,10 @@ class DividendDataService(BaseService):
         re-multiplied every past event on every day: (1+r)^days, keyed to
         announcement date, cash dividends ignored).
         """
-        from core.quant_rules import adjustment_factors
-        events = self.get_dividend_data(symbol)
+        from core.quant_rules import adjustment_factors, parse_date
+        if parse_date(start_date) > parse_date(end_date):
+            raise ValueError(f'复权因子start_date晚于end_date: {start_date} > {end_date}')
+        events = self.get_dividend_data(symbol)  # 空/非法symbol在此抛错,不返假因子1.0
         days = pd.date_range(start=start_date, end=end_date, freq='D')
         _err = self._symbol_error(symbol)
         if _err:
@@ -299,7 +335,7 @@ class DividendDataService(BaseService):
         if not events:
             return pd.Series([1.0] * len(days), index=days)
         factors = adjustment_factors(
-            [d.date() for d in days], self._corp_actions(events), 'hfq')
+            [d.date() for d in days], self._corp_actions(events, expected_symbol=self._normalize_symbol(symbol)), 'hfq')
         return pd.Series(factors, index=days)
 
     def _calculate_factor_from_event(self, event: DividendEvent) -> float:
@@ -326,12 +362,12 @@ class DividendDataService(BaseService):
         if _err:
             raise RuntimeError(f"分红数据获取失败/不完整,拒绝原价/部分事件冒充复权: {_err}")
         if not events or len(prices) == 0:
-            return prices
+            return prices.copy(deep=True)  # 无事件不返活引用
         dates = [parse_date(d) for d in prices.index]
         order = sorted(range(len(dates)), key=lambda i: dates[i])
         sorted_dates = [dates[i] for i in order]
         factors_sorted = adjustment_factors(
-            sorted_dates, self._corp_actions(events, prices), adj_type)
+            sorted_dates, self._corp_actions(events, prices, expected_symbol=self._normalize_symbol(symbol)), adj_type)
         factors = [0.0] * len(dates)
         for pos, idx in enumerate(order):
             factors[idx] = factors_sorted[pos]

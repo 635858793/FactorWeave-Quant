@@ -67,6 +67,62 @@ def _redact_string(s):
     return _USERINFO_RE.sub(r'\g<1>***\g<2>', s)
 
 
+
+# 非凭据PII别名组(iter224B):任一别名被要求脱敏,同组字段一并脱敏;
+# token化匹配覆盖 user_phone/mobile/user_email/id_card_number 等复合名
+_PII_ALIAS_GROUPS = {
+    'phone': {'phone', 'mobile', 'telephone', 'tel', 'cellphone',
+              'mobile_phone', 'phone_number', 'contact_phone', 'user_phone'},
+    'email': {'email', 'mail', 'e_mail', 'user_email', 'email_address',
+              'mail_address', 'contact_email'},
+    'id_card': {'id_card', 'idcard', 'identity_card', 'id_card_number',
+                'id_number', 'identity_number', 'national_id', 'citizen_id'},
+    'bank_account': {'bank_account', 'bank_card', 'bank_card_no',
+                     'bank_account_number', 'account_number', 'bank_no'},
+    'credit_card': {'credit_card', 'credit_card_number', 'card_number',
+                    'bank_card', 'bank_card_no'},
+    'name': {'name', 'full_name', 'real_name', 'customer_name', 'user_name'},
+    'address': {'address', 'home_address', 'user_address', 'addr',
+                'mailing_address', 'contact_address'},
+}
+_PII_META_SUFFIXES = {'count', 'total', 'length', 'len', 'size',
+                      'verified', 'verification', 'status'}
+def _pii_category(key):
+    """字段名->PII类别或None(token/别名组匹配,元数据后缀不误杀)。"""
+    if not isinstance(key, str):
+        return None
+    norm = key.strip().lower()
+    toks = _field_tokens(key)
+    if len(toks) > 1 and toks[-1] in _PII_META_SUFFIXES:
+        return None  # phone_count/email_verified 是元数据,非PII本身
+    # 精确别名优先(bank_card_no 同属 bank/credit,归 bank_account)
+    for _cat in ('phone', 'email', 'id_card', 'bank_account',
+                 'credit_card', 'name', 'address'):
+        if norm in _PII_ALIAS_GROUPS[_cat]:
+            return _cat
+    pairs = set(zip(toks, toks[1:]))
+    joined = ''.join(toks)
+    if any(t in ('phone', 'mobile', 'telephone', 'cellphone', 'tel')
+           for t in toks) or joined.endswith('phone'):
+        return 'phone'
+    if 'email' in toks or joined.endswith('email') or pairs & {('e', 'mail'), ('mail', 'address')} \
+            or (toks and toks[-1] == 'mail'):
+        return 'email'
+    if pairs & {('id', 'card'), ('identity', 'card'), ('id', 'number'),
+                ('identity', 'number'), ('national', 'id'), ('citizen', 'id')} \
+            or 'idcard' in toks or joined.endswith('idcard'):
+        return 'id_card'
+    if pairs & {('bank', 'account'), ('bank', 'card'), ('account', 'number')} \
+            or 'bankaccount' in joined:
+        return 'bank_account'
+    if pairs & {('credit', 'card'), ('card', 'number')} or 'creditcard' in joined:
+        return 'credit_card'
+    if toks and toks[-1] == 'address' or norm == 'addr':
+        return 'address'
+    if toks and toks[-1] == 'name':
+        return 'name'
+    return None
+
 def _field_predicate(fields):
     _req = {str(f).strip().lower() for f in
             ({fields} if isinstance(fields, str) else (fields or []))}
@@ -76,6 +132,9 @@ def _field_predicate(fields):
             _expanded |= _g
     _want_cred = bool(_expanded & set(_CREDENTIAL_WORDS)) or any(
         _is_credential_field(f) for f in _req)
+    _want_pii = {_pii_category(f) for f in _req} - {None}
+    for _cat in _want_pii:
+        _expanded |= _PII_ALIAS_GROUPS[_cat]
     def _match(key):
         if not isinstance(key, str):
             return False
@@ -84,6 +143,8 @@ def _field_predicate(fields):
         # 要求脱敏任一凭据字段时,复合凭据字段名(db_password)一并命中;
         # 未要求凭据脱敏时不擅自扩大范围(普通字段 token_count 等不误杀:
         # 仅当调用方点了凭据字段才启用 token 化匹配)
+        if _want_pii and _pii_category(key) in _want_pii:
+            return True
         return _want_cred and _is_credential_field(key)
     return _match
 from ..events import EventBus
@@ -239,6 +300,10 @@ class DataMaskingService(ConfigurableService):
                 return '***' if value is not None else value
             if _rn in self._masking_rules:
                 return self._masking_rules[_rn](value)
+            _cat = _pii_category(_rn)
+            if _cat in self._masking_rules:
+                return self._masking_rules[_cat](
+                    value if isinstance(value, str) else str(value))
             
             logger.warning(f"未找到脱敏规则(fail-closed全遮): {rule_name}")
             return '***' if value is not None else value
@@ -284,6 +349,10 @@ class DataMaskingService(ConfigurableService):
             if rule_name in field_lower:
                 return rule_func(value)
         
+        _cat = _pii_category(field_name)
+        if _cat in self._masking_rules:
+            return self._masking_rules[_cat](
+                value if isinstance(value, str) else str(value))
         for rule_name, rule_func in self._masking_rules.items():
             if rule_name in field_lower:
                 return rule_func(value if isinstance(value, str) else str(value))

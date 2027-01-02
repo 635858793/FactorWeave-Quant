@@ -35,6 +35,114 @@ except ImportError:
 from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv_assert
 from core.cache_freshness import is_fresh_dt
 
+_BACKTEST_RETURN_CAP = 5000
+
+
+def _distributed_result_state(result):
+    """引擎结果状态:('ok'|'degraded'|'failed', reasons)。iter222B。"""
+    if not isinstance(result, dict) or not result:
+        return 'failed', ['empty_result']
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    _failed, _degraded = [], []
+    for _k in ('error', 'errors', 'error_code', 'error_message'):
+        if result.get(_k) not in (None, '', 0, False, [], {}):
+            _failed.append(_k)
+    for _k in ('success', 'ok', 'passed'):
+        if _k in result and (not _ivb(result.get(_k))
+                             or not _sb(result.get(_k), default=False)):
+            _failed.append(_k)
+    _status = result.get('status')
+    if _status is not None:
+        _s = str(getattr(_status, 'value', _status)).strip().lower() \
+            .replace('-', '_').replace(' ', '_')
+        if _s in ('degraded', 'partial', 'stale', 'incomplete', 'truncated'):
+            _degraded.append(f'status:{_s}')
+        elif _s not in ('ok', 'success', 'succeeded', 'done', 'completed',
+                        'complete', 'active', 'healthy', 'running',
+                        'available', 'valid'):
+            _failed.append(f'status:{_s or "empty"}')
+    for _k in ('degraded', 'partial', 'stale', 'truncated', 'incomplete'):
+        if _k in result and result.get(_k) is not None:
+            if not _ivb(result.get(_k)):
+                _degraded.append(f'{_k}:invalid')
+            elif _sb(result.get(_k)):
+                _degraded.append(_k)
+    if _failed:
+        return 'failed', _failed + _degraded
+    return ('degraded', _degraded) if _degraded else ('ok', [])
+
+
+def _backtest_kdata_gate(kdata, stock_code):
+    """分布式回测 K 线门:身份全列/时间未来重复别名/attrs 标记。
+
+    返回 (error|None, degraded_reasons)。iter222B:此前只查 close,
+    错票/未来/重复/attrs degraded 数据直送引擎并报 completed。
+    """
+    import pandas as _pd
+    _degraded = []
+    _attrs = getattr(kdata, 'attrs', {}) or {}
+    if isinstance(_attrs, dict) and _attrs:
+        from core.bool_parsing import mapping_markers_bad as _mmb
+        if _attrs.get('error') or _attrs.get('errors'):
+            return f"kdata_attrs_error:{_attrs.get('error') or _attrs.get('errors')}", _degraded
+        if _mmb(_attrs):
+            _degraded.append('kdata_attrs_degraded')
+    # 身份全列互核
+    try:
+        from core.symbol_identity import (validate_identity_columns,
+                                          identity_conflict,
+                                          is_valid_identity_value)
+        validate_identity_columns(kdata, expected=stock_code)
+        if 'ticker' in kdata.columns:
+            _raw = list(kdata['ticker'])
+            if any(not is_valid_identity_value(v) for v in _raw):
+                return 'kdata_ticker_identity_invalid', _degraded
+            if identity_conflict(list(dict.fromkeys(
+                    str(v).strip() for v in _raw)) + [stock_code]):
+                return 'kdata_ticker_identity_conflict', _degraded
+    except ValueError as _e:
+        return f'kdata_identity:{_e}', _degraded
+    # 时间轴:索引 + 全别名列互核/未来/重复
+    _axes = []
+    if isinstance(kdata.index, _pd.DatetimeIndex):
+        _axes.append(('index', kdata.index))
+    for _c in ('date', 'datetime', 'timestamp', 'time', 'trade_date'):
+        if _c in kdata.columns:
+            _parsed = _pd.to_datetime(kdata[_c], errors='coerce')
+            if _parsed.isna().any():
+                return f'kdata_time_unparseable:{_c}', _degraded
+            try:
+                _axes.append((_c, _pd.DatetimeIndex(_parsed)))
+            except Exception:
+                return f'kdata_time_tz_mixed:{_c}', _degraded
+    if not _axes:
+        return 'kdata_time_missing', _degraded
+    from core.future_gate import axis_has_future as _ahf
+    for _name, _times in _axes:
+        if _times.isna().any():
+            return f'kdata_time_nat:{_name}', _degraded
+        if _ahf(_times):
+            return f'kdata_time_future:{_name}', _degraded
+        if _times.duplicated().any():
+            return f'kdata_time_duplicate:{_name}', _degraded
+    for _i in range(len(_axes)):
+        for _j in range(_i + 1, len(_axes)):
+            _a, _b = _axes[_i][1], _axes[_j][1]
+            if len(_a) != len(_b) or (_a.tz is None) != (_b.tz is None):
+                return 'kdata_time_alias_conflict', _degraded
+            _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+            _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+            if (_an.normalize() != _bn.normalize()).any():
+                return (f'kdata_time_alias_conflict:'
+                        f'{_axes[_i][0]}vs{_axes[_j][0]}'), _degraded
+            _a_day = bool((_an == _an.normalize()).all()) if len(_an) else True
+            _b_day = bool((_bn == _bn.normalize()).all()) if len(_bn) else True
+            if not _a_day and not _b_day and bool(
+                    (abs((_an - _bn).total_seconds()) > 1).any()):
+                return (f'kdata_time_alias_conflict:'
+                        f'{_axes[_i][0]}vs{_axes[_j][0]}'), _degraded
+    return None, _degraded
+
 
 def _assert_node_url_safe(url: str) -> bool:
     """节点健康检查 URL 安全校验 (R240-P0, L397/473 sink 接入)
@@ -61,7 +169,7 @@ def _node_api_headers(node: "NodeInfo") -> Dict[str, str]:
 def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool:
     """心跳过期降 inactive (原地改 status), 返回是否刚降级。
     无心跳记录的 active/busy 同样不可信, 一并降级。"""
-    if node.status not in ("active", "busy", "overloaded"):
+    if node.status not in ("active", "busy", "overloaded", "degraded", "starting"):
         return False
     now = now or datetime.now()
     hb = node.last_heartbeat
@@ -72,6 +180,88 @@ def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool
     node.status = "inactive"
     node.expired = True  # 过期降级可同端点心跳/重注册复活,区别于告别墓碑
     return True
+
+
+# 节点状态词表(与 distributed_node 健康/注册自报对齐):degraded/starting/
+# unavailable 是合法自报,不得当非法置 inactive;只有 active 可调度。
+NODE_STATUSES = ('active', 'busy', 'overloaded', 'degraded', 'starting',
+                 'unavailable', 'inactive', 'disabled', 'unknown')
+KNOWN_CAPABILITIES = ('data_import', 'analysis', 'backtest', 'optimization',
+                      'data_processing', 'ml_training')
+
+
+def _usage_known(node) -> bool:
+    """cpu/memory 使用率+任务数齐全合理(active 标签口径)。"""
+    import math as _m
+    cpu, mem, tc = node.cpu_usage, node.memory_usage, node.task_count
+    return (isinstance(cpu, (int, float)) and not isinstance(cpu, bool)
+            and _m.isfinite(cpu) and 0 <= cpu <= 100
+            and isinstance(mem, (int, float)) and not isinstance(mem, bool)
+            and _m.isfinite(mem) and 0 <= mem <= 100
+            and isinstance(tc, int) and not isinstance(tc, bool) and tc >= 0)
+
+
+def _metrics_known(node) -> bool:
+    """使用率+任务数+资源总量齐全才算指标已知(调度口径)。
+
+    cpu_count 须整数>=1、memory_total 须有限正数:零资源/总量未知
+    节点不调度、不满足硬性资源要求;active 标签只看使用率,
+    metrics_known/schedulable 字段如实披露总量未知。
+    """
+    import math as _m
+    cc, mt = getattr(node, 'cpu_count', None), getattr(node, 'memory_total', None)
+    return (_usage_known(node)
+            and isinstance(cc, int) and not isinstance(cc, bool) and cc >= 1
+            and isinstance(mt, (int, float)) and not isinstance(mt, bool)
+            and _m.isfinite(mt) and mt > 0)
+
+
+def _node_schedulable(node) -> bool:
+    """可调度: active+指标齐全(含资源总量)+未饱和。"""
+    return (node.status == 'active' and _metrics_known(node)
+            and node.task_count < 5
+            and node.cpu_usage < 100 and node.memory_usage < 100)
+
+
+def _effective_status(status, node) -> str:
+    """active 须使用率齐全且未饱和,否则 unknown/overloaded。
+
+    饱和优先于总量未知:cpu/mem 100% 如实 overloaded。
+    """
+    if status != 'active':
+        return status
+    import math as _m
+    for _v in (node.cpu_usage, node.memory_usage):
+        if isinstance(_v, (int, float)) and not isinstance(_v, bool) \
+                and _m.isfinite(_v) and _v >= 100:
+            return 'overloaded'
+    if not _usage_known(node):
+        return 'unknown'
+    return 'active'
+
+
+def _memory_total_alias(payload):
+    """memory_total(字节)与 memory_total_gb 双别名互核(iter221B)。
+
+    返回 (bytes_float_or_None, ok)。双给且换算不一致(>0.5%且>1MB)
+    判冲突 ok=False,不静默取首;任一非法 ok=False。
+    """
+    import math as _m
+    _mt, _gb = payload.get('memory_total'), payload.get('memory_total_gb')
+    _vals = []
+    for _v, _mult in ((_mt, 1.0), (_gb, float(1024 ** 3))):
+        if _v is None:
+            continue
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _m.isfinite(_v) or _v <= 0:
+            return None, False
+        _vals.append(float(_v) * _mult)
+    if not _vals:
+        return None, True
+    if len(_vals) == 2 and abs(_vals[0] - _vals[1]) > max(
+            1024 * 1024, 0.005 * max(_vals)):
+        return None, False
+    return _vals[0], True
 
 
 @dataclass
@@ -91,6 +281,7 @@ class NodeInfo:
     capabilities: List[str] = None
     created_at: Optional[datetime] = None  # 节点创建时间，用于计算uptime
     expired: bool = False  # 心跳过期/探活失败降级标记(可复活);告别/禁用不置
+    capabilities_retained: bool = False  # 空caps重注册保留旧能力披露(iter221B)
     api_key: Optional[str] = None  # 节点 X-API-Key (健康探测/任务下发用, 不序列化外泄)
 
     def __post_init__(self):
@@ -267,7 +458,8 @@ class NodeDiscovery:
             while self.running and getattr(self,'_generation',0)==getattr(self,'_listen_generation',getattr(self,'_generation',0)):
                 try:
                     data, addr = sock.recvfrom(1024)
-                    message = json.loads(data.decode())
+                    from core.strict_json import strict_json_loads as _sj214
+                    message = _sj214(data.decode())
 
                     if message.get('type') == 'node_info':
                         self._process_node_info(message, addr[0])
@@ -392,7 +584,7 @@ class DistributedTaskScheduler:
                     if (not isinstance(node.node_id, str) or not _re_nid2.fullmatch(r'[A-Za-z0-9_-]{1,128}', node.node_id or '')
                         or not node.ip_address or isinstance(node.port,bool)
                         or not isinstance(node.port,int) or not 1<=node.port<=65535
-                        or node.status not in ('active','busy','overloaded','inactive','unknown',None,'')
+                        or node.status not in NODE_STATUSES + (None, '')
                         or (node.task_count is not None and (isinstance(node.task_count,bool) or not isinstance(node.task_count,int) or node.task_count<0))
                         or (node.cpu_usage is not None and (isinstance(node.cpu_usage,bool) or not _m.isfinite(node.cpu_usage)))
                         or (node.memory_usage is not None and (isinstance(node.memory_usage,bool) or not _m.isfinite(node.memory_usage)))
@@ -420,28 +612,57 @@ class DistributedTaskScheduler:
                         _revive = existing.status == 'inactive' and getattr(existing, 'expired', False)
                         if existing.status in ('inactive','disabled') and not _revive and node.status not in (None,'','unknown',existing.status):
                             return False
+                        _moved = (existing.ip_address, existing.port) != (node.ip_address, node.port)
                         existing.ip_address = node.ip_address
                         existing.port = node.port
                         if node.capabilities:
                             existing.capabilities = list(node.capabilities)
-                        if node.status not in (None,'','unknown'):
-                            existing.status = node.status
-                            if existing.status != 'inactive':
+                        if _moved:
+                            # 换端点:旧 active/心跳/指标是旧端点的,不得继承冒充新端点健康
+                            existing.cpu_usage = existing.memory_usage = existing.task_count = None
+                            existing.last_heartbeat = None
+                            if existing.status not in ('disabled',) and not (
+                                    existing.status == 'inactive' and not _revive):
+                                existing.status = 'unknown'
                                 existing.expired = False
+                        else:
+                            if node.cpu_usage is not None:
+                                existing.cpu_usage = node.cpu_usage
+                            if node.memory_usage is not None:
+                                existing.memory_usage = node.memory_usage
+                            if node.task_count is not None:
+                                existing.task_count = node.task_count
+                            if node.status not in (None, '', 'unknown'):
+                                existing.status = _effective_status(node.status, existing)
+                                if existing.status != 'inactive':
+                                    existing.expired = False
                         if api_key:
                             existing.api_key = api_key
                         return True
 
                     if api_key and not node.api_key:
                         node.api_key = api_key
+                    if node.status:
+                        node.status = _effective_status(node.status, node)
                     self.nodes[node.node_id] = node
                     logger.info(f"添加节点: {node.node_id} ({node.ip_address}:{node.port})")
                 elif node_id and host and port:
                     if node_id in self.nodes:
                         existing = self.nodes[node_id]
+                        _moved = (existing.ip_address, existing.port) != (host, port)
                         existing.ip_address = host
                         existing.port = port
-                        # 地址更新不冒充探活成功:保留旧状态/心跳
+                        if _moved:
+                            # 换端点重置待探活:旧 active/新鲜心跳/指标不继承;
+                            # disabled/告别墓碑不因换址复活
+                            existing.cpu_usage = existing.memory_usage = existing.task_count = None
+                            existing.last_heartbeat = None
+                            _tomb = existing.status == 'disabled' or (
+                                existing.status == 'inactive'
+                                and not getattr(existing, 'expired', False))
+                            if not _tomb:
+                                existing.status = 'unknown'
+                                existing.expired = False
                         if api_key:
                             existing.api_key = api_key
                         logger.info(f"节点重注册更新地址: {node_id} ({host}:{port})")
@@ -457,7 +678,7 @@ class DistributedTaskScheduler:
                         cpu_usage=None,
                         memory_usage=None,
                         task_count=None,
-                        last_heartbeat=datetime.now(),
+                        last_heartbeat=None,  # 未探活不编造心跳
                         capabilities=[],  # 待节点申报, 不编造
                         api_key=api_key
                     )
@@ -476,12 +697,39 @@ class DistributedTaskScheduler:
         """节点注册/重注册 (主控端点调用): 更新地址/能力/心跳。"""
         if not isinstance(payload, dict):
             raise ValueError('payload must be object')
-        node_id = str(payload.get('node_id') or '').strip()
-        host = str(payload.get('host') or payload.get('ip_address') or '').strip()
+        # 身份别名全列互核:host/ip_address/ip、node_id/id/nodeId 任一冲突拒绝,
+        # 不静默取舍串绑到另一端点/节点
+        _ids = {str(payload[k]).strip() for k in ('node_id', 'id', 'nodeId')
+                if payload.get(k) not in (None, '')}
+        if len(_ids) > 1:
+            raise ValueError('node identity alias conflict')
+        node_id = _ids.pop() if _ids else ''
+        _hosts = {str(payload[k]).strip() for k in ('host', 'ip_address', 'ip')
+                  if payload.get(k) not in (None, '')}
+        if len(_hosts) > 1:
+            raise ValueError('node host alias conflict')
+        host = _hosts.pop() if _hosts else ''
         port = payload.get('port')
         _status = str(payload.get('status') or 'unknown').strip().lower()
-        if _status not in ('active','busy','overloaded','unavailable','inactive','disabled','unknown'):
+        if _status not in NODE_STATUSES:
             raise ValueError(f'unknown node status: {_status}')
+        # 可选自报指标:给了须合法(与健康探活同口径),非法整包拒绝不毒化调度
+        import math as _m_reg
+        _metrics = {}
+        for _dst, _keys, _int in (('cpu_usage', ('cpu_usage', 'cpu_percent'), False),
+                                  ('memory_usage', ('memory_usage', 'memory_percent'), False),
+                                  ('task_count', ('task_count', 'active_tasks'), True)):
+            _vals = [payload[k] for k in _keys if payload.get(k) is not None]
+            if not _vals:
+                continue
+            if len(_vals) > 1 and _vals[0] != _vals[1]:
+                raise ValueError(f'node metric alias conflict: {_dst}')
+            _v = _vals[0]
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m_reg.isfinite(_v) or _v < 0 \
+                    or (_int and int(_v) != _v) or (not _int and _v > 100):
+                raise ValueError(f'node metric invalid: {_dst}')
+            _metrics[_dst] = int(_v) if _int else float(_v)
         import re as _re_reg
         if not _re_reg.fullmatch(r'[A-Za-z0-9_-]{1,128}', node_id) \
                 or not host or not isinstance(port, int) \
@@ -489,6 +737,17 @@ class DistributedTaskScheduler:
             raise ValueError('node_id/host/port invalid')
         if any(ch in host for ch in '/@:?#[] \\') or len(host) > 253:
             raise ValueError('host invalid')
+        # 资源总量自报:给了须合法,cpu_count>=1/memory_total>0(或GB换算)
+        if payload.get('cpu_count') is not None:
+            _cc = payload['cpu_count']
+            if isinstance(_cc, bool) or not isinstance(_cc, int) or not 1 <= _cc <= 4096:
+                raise ValueError('node metric invalid: cpu_count')
+            _metrics['cpu_count'] = _cc
+        _mt, _mt_ok = _memory_total_alias(payload)
+        if not _mt_ok:
+            raise ValueError('node metric invalid/conflict: memory_total(_gb)')
+        if _mt is not None:
+            _metrics['memory_total'] = _mt
         caps = payload.get('capabilities') or []
         if not isinstance(caps, list) or len(caps) > 32 or not all(
                 isinstance(c, str) and len(c) <= 64 for c in caps):
@@ -510,29 +769,54 @@ class DistributedTaskScheduler:
                 raise ValueError('node inactive/disabled, heartbeat/register cannot revive')
             node.ip_address = host
             node.port = port
-            _known_caps = ('data_import','analysis','backtest','optimization','data_processing','ml_training')
-            node.capabilities = [c for c in caps if c in _known_caps]
-            node.dropped_capabilities = [c for c in caps if c not in _known_caps]
+            for _k, _v in _metrics.items():
+                setattr(node, _k, _v)
+            if caps:
+                node.capabilities = [c for c in caps if c in KNOWN_CAPABILITIES]
+                node.dropped_capabilities = [c for c in caps if c not in KNOWN_CAPABILITIES]
+                node.capabilities_retained = False
+            elif node.capabilities:
+                # 空caps重注册不抹旧能力,保留并披露
+                node.dropped_capabilities = []
+                node.capabilities_retained = True
+                logger.warning(f"节点 {node_id} 空capabilities重注册,保留旧能力{node.capabilities}")
+            else:
+                node.capabilities = []
+                node.dropped_capabilities = []
+                node.capabilities_retained = False
             if node.dropped_capabilities:
                 logger.warning(f"节点 {node_id} 未知capabilities已过滤披露: {node.dropped_capabilities}")
-            # 自报unavailable/inactive/disabled不得标active复活;缺省unknown不冒充active
-            node.status = _status
-            node.expired = False if _status in ('active','busy','overloaded') else getattr(node, 'expired', False)
+            # 自报unavailable/inactive/disabled不得标active复活;缺省unknown不冒充active;
+            # active 须指标齐全未饱和,否则标 unknown/overloaded 待探活补指标
+            node.status = _effective_status(_status, node)
+            node.expired = False if _status in ('active','busy','overloaded','degraded','starting') else getattr(node, 'expired', False)
             node.last_heartbeat = datetime.now()
             # master/shared key 不落节点记录,防任务下发时扩散到节点地址
-            return node
+            # 返回副本:调用方改 status/api_key 不毒化权威节点表
+            import copy as _cp_reg
+            return _cp_reg.deepcopy(node)
 
     def node_heartbeat(self, payload: Dict[str, Any]) -> bool:
         """心跳: 未知节点返回 False (节点应重新注册)。"""
         if not isinstance(payload, dict):
             return False
-        node_id = str(payload.get('node_id') or '').strip()
+        _ids = {str(payload[k]).strip() for k in ('node_id', 'id', 'nodeId')
+                if payload.get(k) not in (None, '')}
+        if len(_ids) != 1:
+            return False
+        node_id = _ids.pop()
         with self._lock:
             node = self.nodes.get(node_id)
             if node is None:
                 return False
-            host = str(payload.get('host') or '').strip()
-            if 'host' in payload and (not host or any(ch in host for ch in '/@:?#[] \\') or len(host)>253): return False
+            _hosts = {str(payload[k]).strip() for k in ('host', 'ip_address', 'ip')
+                      if payload.get(k) not in (None, '')}
+            if len(_hosts) > 1:
+                return False  # 别名冲突拒绝,不裸刷心跳戳
+            host = _hosts.pop() if _hosts else ''
+            if any(k in payload for k in ('host', 'ip_address', 'ip')) and (
+                    not host or any(ch in host for ch in '/@:?#[] \\') or len(host) > 253):
+                return False
             port = payload.get('port')
             if 'port' in payload and not (isinstance(port,int) and not isinstance(port,bool) and 1<=port<=65535): return False
             caps = payload.get('capabilities')
@@ -544,25 +828,58 @@ class DistributedTaskScheduler:
             _status = payload.get('status')
             if _status is not None:
                 _status = str(_status).strip().lower()
-                if _status not in ('active','busy','overloaded','unavailable','inactive','disabled'):
+                if _status not in NODE_STATUSES:
                     return False
-            if isinstance(caps,list):
-                _known_caps = ('data_import','analysis','backtest','optimization','data_processing','ml_training')
-                node.capabilities = [c for c in caps if c in _known_caps]
-                node.dropped_capabilities = [c for c in caps if c not in _known_caps]
+            # 过期 inactive 复活须显式 active + 端点身份齐全,裸心跳不刷戳复活
+            if node.status == 'inactive' and getattr(node, 'expired', False):
+                if not (_status == 'active' and host == node.ip_address
+                        and isinstance(port, int) and port == node.port):
+                    return False
+            import math as _m_hb
+            _metrics = {}
+            for _dst, _keys, _int in (('cpu_usage', ('cpu_usage', 'cpu_percent'), False),
+                                      ('memory_usage', ('memory_usage', 'memory_percent'), False),
+                                      ('task_count', ('task_count', 'active_tasks'), True)):
+                _vals = [payload[k] for k in _keys if payload.get(k) is not None]
+                if not _vals:
+                    continue
+                if len(_vals) > 1 and _vals[0] != _vals[1]:
+                    return False
+                _v = _vals[0]
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m_hb.isfinite(_v) or _v < 0 \
+                        or (_int and int(_v) != _v) or (not _int and _v > 100):
+                    return False
+                _metrics[_dst] = int(_v) if _int else float(_v)
+            if payload.get('cpu_count') is not None:
+                _cc = payload['cpu_count']
+                if isinstance(_cc, bool) or not isinstance(_cc, int) or not 1 <= _cc <= 4096:
+                    return False
+                _metrics['cpu_count'] = _cc
+            _mt, _mt_ok = _memory_total_alias(payload)
+            if not _mt_ok:
+                return False
+            if _mt is not None:
+                _metrics['memory_total'] = _mt
+            for _k, _v in _metrics.items():
+                setattr(node, _k, _v)
+            if isinstance(caps,list) and caps:
+                node.capabilities = [c for c in caps if c in KNOWN_CAPABILITIES]
+                node.dropped_capabilities = [c for c in caps if c not in KNOWN_CAPABILITIES]
+                node.capabilities_retained = False
                 if node.dropped_capabilities:
                     logger.warning(f"节点 {node_id} 心跳未知capabilities已过滤披露: {node.dropped_capabilities}")
-            if _status in ('unavailable','inactive','disabled'):
-                node.status = _status  # 停机告别心跳:置不可用,不复活
+            elif isinstance(caps,list) and node.capabilities:
+                node.capabilities_retained = True
+                logger.warning(f"节点 {node_id} 心跳空capabilities,保留旧能力{node.capabilities}")
+            if _status in ('unavailable','inactive','disabled','degraded','starting','busy','overloaded'):
+                node.status = _status  # 合法自报如实落表,不当非法置 inactive
                 node.expired = False
-            elif _status in ('busy','overloaded'):
-                node.status = _status; node.expired = False
             elif _status == 'active':
-                node.status = 'active'; node.expired = False  # 显式自报active清除busy/overloaded/过期
-            elif node.status in ('unavailable','unknown'):
-                pass  # 裸心跳不复活unavailable/unknown,须显式自报active
-            elif node.status not in ('busy','overloaded'):
-                node.status = 'active'; node.expired = False
+                node.status = _effective_status('active', node); node.expired = False
+            elif node.status == 'active' and not _usage_known(node):
+                node.status = 'unknown'  # 裸心跳不维持无指标 active
+            # 裸心跳只刷戳,不复活 unavailable/unknown/degraded/starting
             node.last_heartbeat = datetime.now()
             return True
 
@@ -636,10 +953,12 @@ class DistributedTaskScheduler:
                 'memory_usage_percent': node.memory_usage,
                 'current_tasks': node.task_count,
                 'uptime_seconds': int(uptime_seconds) if uptime_seconds is not None else None,
-                'metrics_known': node.cpu_usage is not None and node.memory_usage is not None,
+                'metrics_known': _metrics_known(node),
+                'schedulable': _node_schedulable(node),
                 'clock_skew': _clock_skew,
                 'last_heartbeat': node.last_heartbeat,
-                'capabilities': __import__('copy').deepcopy(node.capabilities)
+                'capabilities': __import__('copy').deepcopy(node.capabilities),
+                'dropped_capabilities': list(getattr(node, 'dropped_capabilities', []) or [])
             })
         return nodes_status
 
@@ -686,7 +1005,7 @@ class DistributedTaskScheduler:
             class _R:  # 兼容下方 status_code/json 用法
                 status_code = _status
                 def json(self):
-                    import json as _j; return _j.loads(_body.decode('utf-8'))
+                    from core.strict_json import strict_json_loads as _sj214; return _sj214(_body.decode('utf-8'))
             response = _R()
             if self.nodes.get(node_id) is not node or (node.ip_address,node.port)!=_ep:
                 logger.warning(f"节点 {node_id} 探活期间端点变更,旧响应不刷新端点"); return
@@ -703,7 +1022,7 @@ class DistributedTaskScheduler:
                 _cpu = data.get('cpu_percent'); _mem = data.get('memory_percent')
                 _tc = data.get('active_tasks')
                 _caps = data.get('capabilities')
-                if (_st not in ('active','busy','overloaded','inactive','unknown')
+                if (_st not in NODE_STATUSES
                         or isinstance(_cpu,bool) or isinstance(_mem,bool) or isinstance(_tc,bool)
                         or not isinstance(_cpu,(int,float)) or not _m.isfinite(_cpu)
                         or not isinstance(_mem,(int,float)) or not _m.isfinite(_mem)
@@ -714,15 +1033,32 @@ class DistributedTaskScheduler:
                     logger.warning(f"节点 {node_id} 健康字段非法,拒绝更新不刷新心跳")
                     node.status = 'inactive'; node.expired = True
                     return
+                _cc = data.get('cpu_count')
+                _mt, _mt_ok = _memory_total_alias(data)
+                if (_cc is not None and (isinstance(_cc, bool)
+                        or not isinstance(_cc, int) or not 1 <= _cc <= 4096)) \
+                        or not _mt_ok:
+                    logger.warning(f"节点 {node_id} 健康资源总量非法,拒绝更新")
+                    node.status = 'inactive'; node.expired = True
+                    return
                 node.cpu_usage = float(_cpu)
                 node.memory_usage = float(_mem)
                 node.task_count = _tc
-                node.status = _st
+                if _cc is not None:
+                    node.cpu_count = _cc
+                if _mt is not None:
+                    node.memory_total = float(_mt)
+                # degraded/unavailable 如实落表(不置 inactive);cpu/mem 100%
+                # 自报 active 降 overloaded 不派活
+                node.status = _effective_status(_st, node)
+                node.expired = False
                 node.last_heartbeat = datetime.now()
-                if _caps is not None:
-                    if not node.capabilities or node.capabilities == [""]:
-                        node.capabilities = list(_caps)
-                        logger.info(f"节点 {node.node_id} 能力已获取: {node.capabilities}")
+                if _caps:
+                    node.capabilities_retained = False
+                    node.capabilities = [c for c in _caps if c in KNOWN_CAPABILITIES]
+                    node.dropped_capabilities = [c for c in _caps if c not in KNOWN_CAPABILITIES]
+                    if node.dropped_capabilities:
+                        logger.warning(f"节点 {node_id} 健康未知capabilities已过滤披露: {node.dropped_capabilities}")
                 return
             logger.warning(
                 f"节点 {node_id} 健康探测 HTTP {response.status_code}, 降 inactive")
@@ -798,7 +1134,7 @@ class DistributedTaskScheduler:
                 class _R:
                     status_code = _status
                     def json(self):
-                        import json as _j; return _j.loads(_body.decode('utf-8'))
+                        from core.strict_json import strict_json_loads as _sj214; return _sj214(_body.decode('utf-8'))
                 response = _R()
                 response_time = (time.time() - start_time) * 1000
 
@@ -863,7 +1199,35 @@ class DistributedTaskScheduler:
             }
 
     def submit_task(self, task: DistributedTask) -> str:
-        """提交任务; 重复 task_id 幂等返回已有 id, 不重复入队执行。"""
+        """提交任务; 重复 task_id 幂等返回已有 id, 不重复入队执行。
+
+        入队前整单校验:终态/已取消/结果未知不得复活入队,priority
+        须有限整数1..10(NaN会毒化队列排序),id/type非空,task_data
+        深拷贝防调用方事后篡改已入队 payload。"""
+        import copy as _copy214, math as _math214
+        if not isinstance(getattr(task, 'task_id', None), str) \
+                or not task.task_id.strip():
+            raise ValueError(f'任务 task_id 须非空字符串: {getattr(task, "task_id", None)!r}')
+        if not isinstance(getattr(task, 'task_type', None), str) \
+                or not task.task_type.strip():
+            raise ValueError(f'任务 task_type 须非空字符串: {getattr(task, "task_type", None)!r}')
+        if getattr(task, 'status', None) != 'pending':
+            raise ValueError(f'任务 status 须 pending 才可入队: {getattr(task, "status", None)!r}')
+        for _flag in ('cancel_requested', 'result_unknown'):
+            _v = getattr(task, _flag, None)
+            if _v is not False:
+                raise ValueError(f'任务 {_flag} 须真 bool False 才可入队: {_v!r}')
+        _p = getattr(task, 'priority', None)
+        if isinstance(_p, bool) or not isinstance(_p, (int, float)) \
+                or not _math214.isfinite(float(_p)) or int(_p) != _p \
+                or not (1 <= int(_p) <= 10):
+            raise ValueError(f'任务 priority 须有限整数1..10: {_p!r}')
+        task.priority = int(_p)
+        if not isinstance(getattr(task, 'task_data', None), dict):
+            raise ValueError(f'任务 task_data 须 dict: {type(getattr(task, "task_data", None)).__name__}')
+        if not isinstance(getattr(task, 'created_time', None), datetime):
+            raise ValueError(f'任务 created_time 须 datetime: {getattr(task, "created_time", None)!r}')
+        task.task_data = _copy214.deepcopy(task.task_data)
         with self._lock:
             known = ({t.task_id for t in self.task_queue}
                      | set(self.running_tasks)
@@ -897,8 +1261,9 @@ class DistributedTaskScheduler:
         4. Fallback机制：找不到合适节点时，fallback到本地执行
         """
         self._expire_stale_nodes()
+        # 未知指标/饱和节点不调度(None 不与 int 比较、不冒充 0 负载)
         available_nodes = [node for node in self.nodes.values()
-                           if node.status == "active" and node.task_count < 5]
+                           if _node_schedulable(node)]
 
         # 按负载排序（负载低的优先）
         available_nodes.sort(key=lambda n: (n.task_count, n.cpu_usage))
@@ -1275,6 +1640,16 @@ class DistributedTaskScheduler:
         if not stock_code or not strategy:
             return {"task_type": "backtest", "status": "failed",
                     "error": "missing stock_code/strategy", "processed_by": node.node_id, "is_mock": False}
+        # 身份别名互核:stock_code/symbol/code/ts_code/ticker 冲突拒绝
+        _id_vals = [task.task_data.get(_k) for _k in
+                    ('stock_code', 'symbol', 'code', 'ts_code', 'ticker')
+                    if task.task_data.get(_k) is not None]
+        from core.symbol_identity import identity_conflict as _icf_dist
+        if any(not isinstance(v, str) or not v.strip() for v in _id_vals) \
+                or _icf_dist(_id_vals):
+            return {"task_type": "backtest", "status": "failed",
+                    "error": "stock identity alias conflict",
+                    "processed_by": node.node_id, "is_mock": False}
         period = task.task_data.get("period", "1y")
         initial_capital = task.task_data.get("initial_capital", 100000)
 
@@ -1330,6 +1705,18 @@ class DistributedTaskScheduler:
                         "processed_by": node.node_id,
                         "is_mock": False
                     }
+                if len(kdata) > 200000:
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "invalid_data",
+                            "error": "kdata rows > 200000",
+                            "processed_by": node.node_id, "is_mock": False}
+                _gate_err, _gate_degraded = _backtest_kdata_gate(
+                    kdata, stock_code)
+                if _gate_err:
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "invalid_data",
+                            "error": _gate_err,
+                            "processed_by": node.node_id, "is_mock": False}
 
                 close_col = 'close' if 'close' in kdata.columns else ('收盘' if '收盘' in kdata.columns else None)
                 if close_col is None:
@@ -1343,12 +1730,15 @@ class DistributedTaskScheduler:
                         "is_mock": False
                     }
 
-                # NaN/非正close不得ffill陈旧价:剔除并在结果披露degraded
+                # NaN/Inf/非正close不得ffill陈旧价:剔除并披露degraded
+                import math as _math_dist
                 _close_num = pd.to_numeric(kdata[close_col], errors='coerce')
-                _bad = int((_close_num.isna() | (_close_num <= 0)).sum())
+                _close_ok = _close_num.apply(
+                    lambda v: _math_dist.isfinite(v) and v > 0)
+                _bad = int((~_close_ok).sum())
                 kdata = kdata.copy()
                 if _bad:
-                    kdata = kdata[_close_num.notna() & (_close_num > 0)].copy()
+                    kdata = kdata[_close_ok].copy()
                     if kdata.empty:
                         return {
                             "task_type": "backtest", "stock_code": stock_code,
@@ -1362,6 +1752,27 @@ class DistributedTaskScheduler:
                 strategy_params = task.task_data.get("strategy_params", {})
                 signal_generator = SignalGenerator()
                 kdata = signal_generator.generate_signals(kdata, strategy, strategy_params)
+                if kdata is None or not isinstance(kdata, pd.DataFrame) \
+                        or kdata.empty or 'signal' not in kdata.columns \
+                        or 'close' not in kdata.columns:
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "invalid_data",
+                            "error": "signal generation returned empty/no signal",
+                            "processed_by": node.node_id, "is_mock": False}
+                _gate_err2, _gate_deg2 = _backtest_kdata_gate(
+                    kdata, stock_code)
+                if _gate_err2:
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "invalid_data",
+                            "error": _gate_err2,
+                            "processed_by": node.node_id, "is_mock": False}
+                _gate_degraded = list(dict.fromkeys(
+                    _gate_degraded + _gate_deg2))
+                _sig = pd.to_numeric(kdata['signal'], errors='coerce')
+                if _sig.isna().all() or not (_sig.fillna(0) != 0).any():
+                    _gate_degraded.append('empty_signal_no_coverage')
+                elif _sig.isna().any():
+                    _gate_degraded.append('signal_nan_rows')
 
                 stop_loss_pct = task.task_data.get('stop_loss_pct')
                 take_profit_pct = task.task_data.get('take_profit_pct')
@@ -1378,27 +1789,83 @@ class DistributedTaskScheduler:
                     max_holding_periods=max_holding_periods
                 )
 
+                # 引擎失败透传(iter222B):此前 dict 结果被丢弃,error/degraded
+                # 一律外层 completed。
+                _engine_degraded = []
+                if isinstance(backtest_result, dict):
+                    _estate, _ereasons = _distributed_result_state(
+                        backtest_result)
+                    if _estate == 'failed':
+                        return {"task_type": "backtest",
+                                "stock_code": stock_code,
+                                "strategy": strategy, "status": "failed",
+                                "error": f"engine_failed:{_ereasons}",
+                                "engine_result": {
+                                    k: backtest_result.get(k) for k in
+                                    ('status', 'error', 'errors', 'degraded')
+                                    if k in backtest_result},
+                                "processed_by": node.node_id,
+                                "is_mock": False}
+                    _engine_degraded.extend(_ereasons)
+                elif not isinstance(backtest_result, pd.DataFrame):
+                    return {"task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "failed",
+                            "error": "engine_result_invalid_type",
+                            "processed_by": node.node_id, "is_mock": False}
                 metrics_summary = engine.get_metrics_summary() if hasattr(engine, 'get_metrics_summary') else {}
-
+                if isinstance(metrics_summary, dict) and metrics_summary:
+                    _mstate, _mreasons = _distributed_result_state(
+                        metrics_summary)
+                    if _mstate == 'failed':
+                        return {"task_type": "backtest",
+                                "stock_code": stock_code,
+                                "strategy": strategy, "status": "failed",
+                                "error": f"engine_metrics_failed:{_mreasons}",
+                                "processed_by": node.node_id,
+                                "is_mock": False}
+                    _engine_degraded.extend(_mreasons)
+                # 回传上限:超限截断并披露,不无界回传全量 records
+                _truncated = {}
+                _backtest_records = kdata.head(
+                    _BACKTEST_RETURN_CAP).to_dict('records')
+                if len(kdata) > _BACKTEST_RETURN_CAP:
+                    _truncated['backtest_data'] = {
+                        'returned': _BACKTEST_RETURN_CAP,
+                        'total': int(len(kdata))}
+                _degraded_reasons = list(dict.fromkeys(
+                    _gate_degraded + _engine_degraded
+                    + (['bad_close_bars_dropped'] if _bad else [])
+                    + (['return_truncated'] if _truncated else [])))
                 result = {
                     "task_type": "backtest",
                     "stock_code": stock_code,
                     "strategy": strategy,
                     "period": period,
-                    "status": "completed",
-                    "degraded": _bad > 0,
+                    "status": "degraded" if _degraded_reasons else "completed",
+                    "degraded": bool(_degraded_reasons),
+                    "degraded_reasons": _degraded_reasons,
                     "dropped_bad_close_bars": _bad,
+                    "truncated": _truncated,
                     "processed_by": node.node_id,
                     "is_mock": False,
                     "result": {
-                        "backtest_data": kdata.to_dict('records') if isinstance(kdata, pd.DataFrame) else kdata,
+                        "backtest_data": _backtest_records,
                         "risk_metrics": metrics_summary,
-                        "performance_summary": engine.get_metrics_summary() if hasattr(engine, 'get_metrics_summary') else {}
+                        "performance_summary": metrics_summary
                     }
                 }
 
                 if isinstance(backtest_result, pd.DataFrame):
-                    result["result"]["trades"] = backtest_result.to_dict('records')
+                    result["result"]["trades"] = backtest_result.head(
+                        _BACKTEST_RETURN_CAP).to_dict('records')
+                    if len(backtest_result) > _BACKTEST_RETURN_CAP:
+                        _truncated['trades'] = {
+                            'returned': _BACKTEST_RETURN_CAP,
+                            'total': int(len(backtest_result))}
+                        result['status'] = 'degraded'
+                        result['degraded'] = True
+                        if 'return_truncated' not in _degraded_reasons:
+                            _degraded_reasons.append('return_truncated')
 
                 logger.info(f"回测完成: {stock_code}, 策略: {strategy}")
                 return result
@@ -1627,8 +2094,9 @@ class DistributedService:
                     length = int(self.headers.get('Content-Length', 0))
                     if length < 0 or length > 65536:
                         return self._reply(413, {'error': 'body too large'})
-                    payload = json.loads(
-                        self.rfile.read(length) or b'{}')
+                    from core.strict_json import strict_json_loads as _sj214
+                    payload = _sj214(
+                        (self.rfile.read(length) or b'{}').decode('utf-8'))
                 except Exception:
                     return self._reply(400, {'error': 'bad json'})
                 if not isinstance(payload, dict):
@@ -1639,11 +2107,21 @@ class DistributedService:
                             payload, api_key=presented)
                     except ValueError as e:
                         return self._reply(400, {'error': str(e)})
+                    # 回执与节点端 _receipt_ok 对齐:身份+明确成功标记;
+                    # 节点真实状态放 node_status(unknown/degraded 不冒充 active,
+                    # 也不因不在成功词表被节点误判注册失败无限重试)
                     return self._reply(200, {
-                        'node_id': node.node_id, 'status': node.status})
+                        'node_id': node.node_id, 'status': 'registered',
+                        'registered': True, 'node_status': node.status,
+                        'metrics_known': _metrics_known(node)})
                 if self.path == '/api/v1/nodes/heartbeat':
                     if service.task_scheduler.node_heartbeat(payload):
-                        return self._reply(200, {'status': 'ok'})
+                        _nid = str(payload.get('node_id') or payload.get('id')
+                                   or payload.get('nodeId') or '').strip()
+                        _node = service.task_scheduler.nodes.get(_nid)
+                        return self._reply(200, {
+                            'node_id': _nid, 'status': 'ok', 'ok': True,
+                            'node_status': getattr(_node, 'status', 'unknown')})
                     return self._reply(404, {'error': 'unknown node'})
                 return self._reply(404, {'error': 'not found'})
 
@@ -1966,15 +2444,18 @@ class DistributedService:
         """
         try:
             self.task_scheduler._expire_stale_nodes()
-            active_nodes = [n for n in self.task_scheduler.nodes.values() if n.status == "active"]
+            # 未知指标/饱和节点不参与负载均衡(None 排序崩溃/冒充空闲)
+            active_nodes = [n for n in self.task_scheduler.nodes.values()
+                            if _node_schedulable(n)]
 
             if not active_nodes:
                 logger.warning("没有可用的活跃节点")
                 return None
 
+            import copy as _cp_lb
             # 如果没有特殊要求，使用简单的负载均衡
             if not task_requirements:
-                return self._simple_load_balance(active_nodes)
+                return _cp_lb.deepcopy(self._simple_load_balance(active_nodes))
 
             # 根据任务需求过滤节点
             suitable_nodes = self._filter_nodes_by_requirements(active_nodes, task_requirements)
@@ -1983,8 +2464,9 @@ class DistributedService:
                 logger.warning("没有满足要求的节点")
                 return None
 
-            # 在合适的节点中进行负载均衡
-            return self._advanced_load_balance(suitable_nodes, task_requirements)
+            # 在合适的节点中进行负载均衡(返回副本不给活对象)
+            return _cp_lb.deepcopy(
+                self._advanced_load_balance(suitable_nodes, task_requirements))
 
         except Exception as e:
             logger.error(f"负载均衡选择节点失败: {e}")
@@ -2005,28 +2487,43 @@ class DistributedService:
         _caps_req=requirements.get('capabilities',[])
         if _caps_req is not None and not isinstance(_caps_req,(list,tuple,set)):
             return []
+        # 要求本身先整批校验:垃圾要求不逐节点误判
+        cpu_required = requirements.get('cpu_required', 1)
+        memory_required = requirements.get('memory_required', 1.0)
+        for _req in (cpu_required, memory_required):
+            if isinstance(_req, bool) or not isinstance(_req, (int, float)) \
+                    or not _m.isfinite(_req) or _req < 0:
+                return []
+        from core.bool_parsing import is_valid_bool_value as _ivb_gpu
+        if 'gpu_required' in requirements \
+                and not _ivb_gpu(requirements.get('gpu_required')):
+            return []
+        gpu_required = _sb(requirements.get('gpu_required', False), default=False)
         for node in nodes:
-            cpu_required = requirements.get('cpu_required', 1)
-            if isinstance(cpu_required,bool) or not isinstance(cpu_required,(int,float)) or not _m.isfinite(cpu_required) or cpu_required<0:
-                return []
-            if getattr(node,'cpu_count',0) and node.cpu_count < cpu_required:
-                logger.debug(f"节点 {node.node_id} CPU不足: {node.cpu_count} < {cpu_required}")
+            # 硬性要求>0时资源未知(0/None/垃圾)fail-closed,不选中零资源节点
+            _cc = getattr(node, 'cpu_count', None)
+            if cpu_required > 0 and (isinstance(_cc, bool)
+                                     or not isinstance(_cc, int)
+                                     or _cc < cpu_required):
+                logger.debug(f"节点 {node.node_id} CPU未知/不足: {_cc!r} < {cpu_required}")
                 continue
-
-            # 检查内存需求
-            memory_required = requirements.get('memory_required', 1.0)
-            if isinstance(memory_required,bool) or not isinstance(memory_required,(int,float)) or not _m.isfinite(memory_required) or memory_required<0:
-                return []
-            available_memory = node.memory_total * (1 - node.memory_usage / 100) / (1024**3) if getattr(node,'memory_total',0) else None
-            if available_memory is not None and available_memory < memory_required:
-                logger.debug(f"节点 {node.node_id} 内存不足: {available_memory:.2f}GB < {memory_required}GB")
+            _mt, _mu = getattr(node, 'memory_total', None), getattr(node, 'memory_usage', None)
+            _mem_known = (isinstance(_mt, (int, float)) and not isinstance(_mt, bool)
+                          and _m.isfinite(_mt) and _mt > 0
+                          and isinstance(_mu, (int, float))
+                          and not isinstance(_mu, bool) and _m.isfinite(_mu)
+                          and 0 <= _mu <= 100)
+            available_memory = (_mt * (1 - _mu / 100) / (1024 ** 3)
+                                if _mem_known else None)
+            if memory_required > 0 and (available_memory is None
+                                        or available_memory < memory_required):
+                logger.debug(f"节点 {node.node_id} 内存未知/不足: {available_memory!r} < {memory_required}GB")
                 continue
-
-            # 检查GPU需求
-            gpu_required = _sb(requirements.get('gpu_required', False), default=False)
-            if gpu_required and not hasattr(node, 'gpu_count'):
-                logger.debug(f"节点 {node.node_id} 缺少GPU")
-                continue
+            if gpu_required:
+                _gpu = getattr(node, 'gpu_count', None)
+                if isinstance(_gpu, bool) or not isinstance(_gpu, int) or _gpu < 1:
+                    logger.debug(f"节点 {node.node_id} GPU未知/不足: {_gpu!r}")
+                    continue
 
             # 检查能力需求 (使用灵活匹配)
             required_capabilities = requirements.get('capabilities', [])
@@ -2061,6 +2558,8 @@ class DistributedService:
         import math as _m
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v) or v<0 for v in (node.task_count,node.cpu_usage,node.memory_usage)):
             return float('inf')
+        if isinstance(node.cpu_count, bool) or not isinstance(node.cpu_count, int) or node.cpu_count < 1:
+            return float('inf')  # CPU总量未知不以 max(...,1) 冒充1核
         score = 0.0
 
         # 任务负载评分（30%权重）
@@ -2137,10 +2636,13 @@ class DistributedService:
                     'load_distribution': {}
                 }
 
-            # 计算集群指标
-            total_cpu_usage = sum(n.cpu_usage for n in active_nodes) / len(active_nodes)
-            total_memory_usage = sum(n.memory_usage for n in active_nodes) / len(active_nodes)
-            total_tasks = sum(n.task_count for n in active_nodes)
+            # 计算集群指标:未知指标不进均值(None 崩溃/冒充 0),计数披露
+            _known = [n for n in active_nodes if _metrics_known(n)]
+            total_cpu_usage = (sum(n.cpu_usage for n in _known) / len(_known)
+                               if _known else None)
+            total_memory_usage = (sum(n.memory_usage for n in _known) / len(_known)
+                                  if _known else None)
+            total_tasks = sum(n.task_count for n in _known) if _known else None
 
             # 负载分布
             load_distribution = {}
@@ -2158,6 +2660,9 @@ class DistributedService:
                 'cluster_cpu_usage': total_cpu_usage,
                 'cluster_memory_usage': total_memory_usage,
                 'total_tasks': total_tasks,
+                'metrics_known_nodes': len(_known),
+                'metrics_unknown_nodes': len(active_nodes) - len(_known),
+                'degraded': len(_known) < len(active_nodes),
                 'load_distribution': load_distribution,
                 'timestamp': datetime.now().isoformat()
             }
@@ -2248,7 +2753,7 @@ class DistributedService:
             # 获取活跃节点
             self.task_scheduler._expire_stale_nodes()
             active_nodes = [n for n in self.task_scheduler.nodes.values()
-                            if n.status == "active"]
+                            if _node_schedulable(n)]
 
             if not active_nodes:
                 return {

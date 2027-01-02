@@ -289,10 +289,9 @@ class ConfigService(BaseService):
         """从文件加载配置"""
         try:
             if os.path.exists(self._config_file):
-                def _bad_const(c):
-                    raise ValueError(f'配置含非标准JSON常量: {c}')
-                with open(self._config_file, 'r', encoding='utf-8') as f:
-                    _loaded = json.load(f, parse_constant=_bad_const)
+                from core.strict_json import strict_json_load_file as _sjf221
+                # 重复键拒绝+解析前限1MB;失败走except标degraded保留默认
+                _loaded = _sjf221(self._config_file, 1024 * 1024)
                 if not isinstance(_loaded, dict):
                     raise ValueError(f'配置顶层必须dict, got {type(_loaded).__name__}')
                 _validate_json_value(_loaded)
@@ -334,9 +333,8 @@ class ConfigService(BaseService):
                         if value_type == 'null':
                             parsed_value = None
                         elif value_type == 'json':
-                            parsed_value = json.loads(
-                                value, parse_constant=lambda c: (_ for _ in ()).throw(
-                                    ValueError(f'非标准JSON常量: {c}')))
+                            from core.strict_json import strict_json_loads as _sj2
+                            parsed_value = _sj2(value)  # 重复键/NaN拒绝,保留默认标degraded
                             _validate_json_value(parsed_value, key)
                         elif value_type == 'int':
                             parsed_value = int(value)

@@ -452,14 +452,17 @@ class DingTalkAlertChannel(ExternalAlertChannel):
                 _shr, self.webhook_url, 'POST', None, message,
                 10, 'strict', 1024*1024)
             if _status == 200:
-                import json as _json
-                result = _json.loads(_body.decode('utf-8'))
+                # iter220B: 回执严格解析,重复键 errcode 后值不得把失败洗成成功
+                from core.strict_json import strict_json_loads as _sj220
+                result = _sj220(_body.decode('utf-8'))
                 _ec = result.get('errcode') if isinstance(result, dict) else None
                 if type(_ec) is int and _ec == 0:
                     logger.info(f"钉钉告警发送成功: {alert.alert_id}")
                     return True
                 else:
-                    logger.error(f"钉钉返回错误: {result.get('errmsg')}")
+                    _em = result.get('errmsg') if isinstance(result, dict) \
+                        else 'non-dict receipt'
+                    logger.error(f"钉钉返回错误: {_em}")
                     return False
             else:
                 logger.error(f"钉钉请求失败: {_status}")

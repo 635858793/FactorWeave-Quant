@@ -270,35 +270,60 @@ class ExtensionService(BaseService):
         Returns:
             是否注册成功
         """
-        if getattr(self,'_disposed',False): return False
+        if getattr(self, '_disposed', False):
+            return False
+        # 注册前全校验:任一非法不触碰既有钩子/指标(原子替换失败不留痕)
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 128:
+            logger.error(f"Hook name非法拒绝: {name!r}")
+            return False
+        name = name.strip()
+        if not isinstance(hook_type, HookType):
+            logger.error(f"Hook hook_type须HookType枚举拒绝: {hook_type!r}")
+            return False
+        if not isinstance(extension_point, ExtensionPoint):
+            logger.error(f"Hook extension_point须ExtensionPoint枚举拒绝: {extension_point!r}")
+            return False
+        if not callable(callback):
+            logger.error(f"Hook callback不可调用拒绝: {name}")
+            return False
+        if isinstance(priority, bool) or not isinstance(priority, int) \
+                or not (-100000 <= priority <= 100000):
+            logger.error(f"Hook priority须真int拒绝: {priority!r}")
+            return False
         try:
+            import copy as _copy
+            _metadata = _copy.deepcopy(metadata)
+            hook = Hook(
+                name=name,
+                hook_type=hook_type,
+                extension_point=extension_point,
+                callback=callback,
+                priority=priority,
+                metadata=_metadata
+            )
             with self._lock:
-                _oldh=[h for h in self._hooks[extension_point] if h.name==name]
-                hook = Hook(
-                    name=name,
-                    hook_type=hook_type,
-                    extension_point=extension_point,
-                    callback=callback,
-                    priority=priority,
-                    metadata=metadata
-                )
-
-                if _oldh: hook.enabled=_oldh[0].enabled
-                _hl=self._hooks[extension_point]
-                _replaced=any(h.name==name for h in _hl)
-                _hl[:]=[h for h in _hl if h.name!=name]
-                if len(_hl)>=512: return False
-                _hl.append(hook)
-                # 按优先级排序
-                self._hooks[extension_point].sort(key=lambda h: h.priority, reverse=True)
-
-                if not _replaced:
+                # 同名跨 extension_point 冲突报错,不静默双注册
+                for _point, _hooks in self._hooks.items():
+                    if _point is not extension_point and any(
+                            h.name == name for h in _hooks):
+                        logger.error(
+                            f"Hook同名跨扩展点冲突拒绝: {name} 已在 {_point.value}")
+                        return False
+                _hl = self._hooks[extension_point]
+                _oldh = [h for h in _hl if h.name == name]
+                if not _oldh and len(_hl) >= 512:
+                    return False
+                if _oldh:
+                    hook.enabled = _oldh[0].enabled
+                # 构造新表后一次替换,失败路径不改原表
+                _new_list = [h for h in _hl if h.name != name] + [hook]
+                _new_list.sort(key=lambda h: h.priority, reverse=True)
+                self._hooks[extension_point] = _new_list
+                if not _oldh:
                     self._extension_metrics.total_hooks += 1
                     self._extension_metrics.active_hooks += 1
-
                 logger.debug(f"Hook registered: {name} ({hook_type.value}) at {extension_point.value}")
                 return True
-
         except Exception as e:
             logger.error(f"Failed to register hook {name}: {e}")
             return False
