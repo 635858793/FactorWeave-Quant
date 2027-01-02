@@ -123,6 +123,32 @@ except ImportError:
     CORE_MODULES_AVAILABLE = False
 
 
+def _resolve_backtest_stock_code(params):
+    """iter220B: stock_code/symbol/code/ts_code 身份别名全量互核。
+
+    等价形式(600000/600000.SH)放行,真冲突/非字符串身份拒绝,
+    不再 stock_code 首胜掩盖 symbol 串号。返回 (code|None, error)。
+    """
+    if not isinstance(params, dict):
+        return None, '回测参数须为 dict'
+    from core.symbol_identity import identity_conflict, is_valid_identity_value
+    values = []
+    for key in ('stock_code', 'symbol', 'code', 'ts_code'):
+        if key not in params:
+            continue
+        value = params[key]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue  # 空别名视为缺失
+        if not isinstance(value, str):
+            return None, f'身份字段 {key} 必须是字符串: {value!r}'
+        values.append(value.strip())
+    if not values:
+        return None, '缺股票代码'
+    if identity_conflict(values) or not is_valid_identity_value(values[0]):
+        return None, f'身份字段冲突 stock_code/symbol/code/ts_code 不一致: {values}'
+    return values[0], ''
+
+
 class RealTimeChart(QWidget):
     """实时图表组件 - 基于统一图表服务的高性能实现"""
     
@@ -333,11 +359,13 @@ class RealTimeChart(QWidget):
             # 获取本批次数据
             batch = self.pending_data[self.displayed_count:end_index]
             
-            # 添加到图表
-            if hasattr(self.chart_widget, '_backtest_metrics'):
-                self.chart_widget._backtest_metrics.extend(batch)
+            # 添加到图表:走共用容量上限,不绕1000点上限
+            if hasattr(self.chart_widget, '_append_backtest_metrics'):
+                self.chart_widget._append_backtest_metrics(batch)
             else:
-                self.chart_widget._backtest_metrics = batch
+                _cap = getattr(self.chart_widget, 'BACKTEST_METRICS_MAX', 1000)
+                _cur = getattr(self.chart_widget, '_backtest_metrics', []) or []
+                self.chart_widget._backtest_metrics = (_cur + list(batch))[-_cap:]
             
             # 更新已显示计数
             self.displayed_count = end_index
@@ -1827,6 +1855,23 @@ class ProfessionalBacktestWidget(QWidget):
     request_progress_update = pyqtSignal(int, str, str)  # 进度更新信号
     request_alert = pyqtSignal(str, str)  # 预警信号
 
+    # 支持的K线频率(UI名+内部名);1m/3m/6m/1y/2y/5y/2w 语义不明
+    # (1m 分钟还是月?其余是回望期还是频率?)待主人确认,不猜不映射,
+    # 明确报错披露,不得进允许集后在 service 映射处必抛/默认日线冒充。
+    SUPPORTED_PERIODS = ('分时', '5分钟', '15分钟', '30分钟', '60分钟',
+                         '日线', '周线', '月线', 'tick', '5m', '15m',
+                         '30m', '60m', '1d', '1w', '1M')
+    DEAD_PERIODS = ('1m', '3m', '6m', '1y', '2y', '5y', '2w')
+
+    @classmethod
+    def _period_error(cls, period):
+        if period in cls.SUPPORTED_PERIODS:
+            return None
+        if period in cls.DEAD_PERIODS:
+            return (f"周期 {period!r} 语义待主人确认(频率还是回望期),"
+                    f"暂不支持;请改用日线/周线/月线等明确频率")
+        return f"未知周期拒绝: {period!r}"
+
     def __init__(self, parent=None, config_manager: Optional[ConfigManager] = None):
         super().__init__(parent)
         self.config_manager = config_manager or ConfigManager()
@@ -1845,6 +1890,7 @@ class ProfessionalBacktestWidget(QWidget):
         # 监控线程
         self.monitoring_thread = None
         self.is_monitoring = False
+        self._backtest_generation = 0
         self.monitoring_data = []
         self.monitoring_data_lock = Lock()
         self._is_closing = False
@@ -1892,6 +1938,7 @@ class ProfessionalBacktestWidget(QWidget):
         # 风险监控相关变量
         self.risk_metrics = {}
         self.risk_alerts = []
+        self._alert_unevaluated_sig = None
         self.risk_thresholds = {
             'var_95': -0.05,
             'max_drawdown': -0.20,
@@ -2417,12 +2464,17 @@ class ProfessionalBacktestWidget(QWidget):
             # 更新进度
             self.control_panel.update_progress(0, "开始回测", "正在初始化...")
 
-            stock_code = params.get('stock_code') or params.get('symbol')
-            if not isinstance(stock_code,str) or not stock_code.strip():
-                logger.error("回测缺stock_code拒绝编造默认000001")
-                self.control_panel.update_progress(0, "回测未启动", "缺股票代码")
+            stock_code, _id_err = _resolve_backtest_stock_code(params)
+            if stock_code is None:
+                logger.error(f"回测身份拒绝不编造默认000001: {_id_err}")
+                self.control_panel.update_progress(0, "回测未启动", _id_err)
                 return
             period = params.get('period', '1y')
+            _perr = self._period_error(period)
+            if _perr:
+                logger.error(_perr)
+                self.control_panel.update_progress(0, "回测未启动", _perr)
+                return
             strategy_name = params.get('strategy', 'MA策略')
 
             # 设置当前回测信息
@@ -2724,11 +2776,7 @@ class ProfessionalBacktestWidget(QWidget):
             }
             period_internal = period_ui_to_internal.get(period, period)
 
-            period_map = {
-                "1w": 7, "2w": 14, "1m": 30, "3m": 90,
-                "6m": 180, "1y": 365, "2y": 730, "5y": 1825,
-                "1d": 365, "1M": 365, "tick": 1
-            }
+            period_map = {"1w": 7, "1d": 365, "1M": 365, "tick": 1}
             days = period_map.get(period_internal, 365)
 
             period_to_stock_service = {
@@ -2737,7 +2785,8 @@ class ProfessionalBacktestWidget(QWidget):
             }
             stock_period = period_to_stock_service.get(period_internal)
             if stock_period is None:
-                logger.warning(f"未知基准周期 {period!r},拒绝默认日线冒充")
+                logger.warning(self._period_error(period) or
+                               f"未知基准周期 {period!r},拒绝默认日线冒充")
                 return None
             benchmark_data = stock_service.get_kdata(benchmark_code, period=stock_period, count=days)
 
@@ -2762,10 +2811,11 @@ class ProfessionalBacktestWidget(QWidget):
 
     def _get_stock_data(self, stock_code: str, period: str, timeout: int = 30) -> pd.DataFrame:
         """从系统框架获取真实股票数据（带超时控制）"""
+        _perr = self._period_error(period)
+        if _perr:
+            # 入口明确拒绝,不进缓存/service/备用源被掩盖成取数失败
+            raise ValueError(_perr)
         try:
-            # 检查缓存
-            if period not in ('分时','5分钟','15分钟','30分钟','60分钟','日线','周线','月线','tick','5m','15m','30m','60m','1d','1w','1M','1m','3m','6m','1y','2y','5y','2w'):
-                raise ValueError(f'未知周期拒绝: {period!r}')
             cache_key = (str(stock_code), str(period))
             _hit = self.stock_data_cache.get(cache_key)
             if _hit is not None:
@@ -2788,11 +2838,7 @@ class ProfessionalBacktestWidget(QWidget):
             }
             period_internal = period_ui_to_internal.get(period, period)
 
-            period_map = {
-                "1w": 7, "2w": 14, "1m": 30, "3m": 90,
-                "6m": 180, "1y": 365, "2y": 730, "5y": 1825,
-                "1d": 365, "1M": 365, "tick": 1
-            }
+            period_map = {"1w": 7, "1d": 365, "1M": 365, "tick": 1}
             days = period_map.get(period_internal, 365)
 
             period_to_stock_service = {
@@ -3508,7 +3554,7 @@ class ProfessionalBacktestWidget(QWidget):
                 return
             if not self.is_monitoring:
                 logger.info("没有正在运行的回测")
-                return
+                return False
 
             # 显示确认对话框
             reply = QMessageBox.question(
@@ -3522,9 +3568,10 @@ class ProfessionalBacktestWidget(QWidget):
 
             if reply == QMessageBox.No:
                 logger.info("用户取消停止操作")
-                return
+                return False
 
-            logger.info("正在停止回测...")
+            logger.info("回测停止已请求,等待监控线程结束...")
+            self._backtest_generation = getattr(self, '_backtest_generation', 0) + 1
             self.is_monitoring = False
 
             if self.monitoring_thread and self.monitoring_thread.is_alive():
@@ -3538,9 +3585,8 @@ class ProfessionalBacktestWidget(QWidget):
                 self.monitoring_thread = None
                 self._on_thread_cleanup_complete()
 
-            # 性能监控已移至性能监控中心
-
-            logger.info("回测已停止")
+            # 线程真结束前不报已停止(清理完成回调才报)
+            return True
 
         except Exception as e:
             logger.error(f"停止回测失败：{e}")
@@ -3555,32 +3601,39 @@ class ProfessionalBacktestWidget(QWidget):
                 logger.warning("已有清理线程在运行，跳过")
                 return
         
+        _thread = self.monitoring_thread
+
         def wait_thread():
-            """在工作线程中等待监控线程结束"""
+            """等待监控线程真结束;2秒超时先报未停(不启用start/不报
+            已停止),继续等到真结束才报清理完成。"""
             try:
-                if self.monitoring_thread and self.monitoring_thread.is_alive():
-                    self.monitoring_thread.join(timeout=2.0)
-                    
-                    if self.monitoring_thread.is_alive():
-                        logger.warning(f"监控线程未能在 2 秒内结束 - 线程 ID: {self.monitoring_thread.ident}")
-                    else:
-                        logger.info("监控线程已正常结束")
+                if _thread is not None and _thread.is_alive():
+                    _thread.join(timeout=2.0)
+                    if _thread.is_alive():
+                        logger.warning(
+                            f"监控线程未能在 2 秒内结束 - 线程 ID: {_thread.ident},"
+                            "停止未完成,旧结果将丢弃")
+                        try:
+                            from PyQt5.QtCore import QMetaObject, Qt
+                            QMetaObject.invokeMethod(
+                                self, '_on_thread_cleanup_timeout',
+                                Qt.QueuedConnection)
+                        except Exception as e:
+                            logger.error(f"调用停止超时通知失败：{e}")
+                        _thread.join()  # 等真结束,不假停
+                    logger.info("监控线程已正常结束")
             except Exception as e:
                 logger.error(f"等待线程结束失败：{e}")
             finally:
-                # 清理线程引用
-                self.monitoring_thread = None
-                
-                # 通过信号通知清理完成（在主线程中执行）
+                if getattr(self, 'monitoring_thread', None) is _thread:
+                    self.monitoring_thread = None
                 try:
-                    # 使用 metaObject 方法调用主线程的方法
                     from PyQt5.QtCore import QMetaObject, Qt
                     QMetaObject.invokeMethod(
-                        self, '_on_thread_cleanup_complete', Qt.QueuedConnection
-                    )
+                        self, '_on_thread_cleanup_complete', Qt.QueuedConnection)
                 except Exception as e:
                     logger.error(f"调用清理完成方法失败：{e}")
-        
+
         # 创建工作线程并保存引用
         try:
             from PyQt5.QtCore import QObject
@@ -3612,9 +3665,13 @@ class ProfessionalBacktestWidget(QWidget):
             logger.info("已启动异步线程清理任务")
         except Exception as e:
             logger.error(f"启动清理线程失败：{e}")
-            # 回退到同步清理
-            self.monitoring_thread = None
-            self._on_thread_cleanup_complete()
+            # 线程仍活不得假报清理完成
+            if _thread is not None and _thread.is_alive():
+                self._on_thread_cleanup_timeout()
+            else:
+                if getattr(self, 'monitoring_thread', None) is _thread:
+                    self.monitoring_thread = None
+                self._on_thread_cleanup_complete()
     
     def _on_cleanup_worker_finished(self):
         """清理工作线程完成后的处理"""
@@ -3623,42 +3680,79 @@ class ProfessionalBacktestWidget(QWidget):
         self._cleanup_thread = None
     
     def _cleanup_thread_sync(self, update_ui=True):
-        """同步清理监控线程（用于窗口关闭等场景）
-        
-        Args:
-            update_ui: 是否更新 UI。窗口关闭时设为 False 可避免不必要的 UI 更新
-        """
+        """同步清理;join 超时线程仍活返回 False 并报未停,不清引用
+        不启用 start。窗口关闭 update_ui=False 时同样不假报。"""
+        _thread = getattr(self, 'monitoring_thread', None)
         try:
-            if self.monitoring_thread and self.monitoring_thread.is_alive():
-                logger.info("同步等待监控线程结束...")
-                self.monitoring_thread.join(timeout=2.0)
-                
-                if self.monitoring_thread.is_alive():
-                    logger.warning(f"监控线程未能在 2 秒内结束 - 线程 ID: {self.monitoring_thread.ident}")
-                else:
-                    logger.info("监控线程已正常结束")
+            if _thread is not None and _thread.is_alive():
+                _thread.join(timeout=2.0)
+                if _thread.is_alive():
+                    logger.warning(
+                        f"监控线程未能在 2 秒内结束 - 线程 ID: {_thread.ident}")
+                    if update_ui:
+                        self._on_thread_cleanup_timeout()
+                    return False
+                logger.info("监控线程已正常结束")
         except Exception as e:
             logger.error(f"同步等待线程结束失败：{e}")
-        finally:
+            return False
+        if getattr(self, 'monitoring_thread', None) is _thread:
             self.monitoring_thread = None
-            
-        # 根据参数决定是否更新 UI
         if update_ui:
             self._on_thread_cleanup_complete()
-    
+        return True
+
+    @pyqtSlot()
+    def _on_thread_cleanup_timeout(self):
+        """停止超时:旧线程仍运行,不报已停止、不启用 start。"""
+        logger.warning("回测停止超时:旧线程仍运行,结果将丢弃")
+        try:
+            self.alerts_panel.add_alert(
+                'warning', '回测停止超时:旧线程仍运行,结果将丢弃,结束前不能启动新回测')
+        except Exception:
+            pass
+        try:
+            self.control_panel.start_button.setEnabled(False)
+            self.control_panel.status_label.setText("状态: 停止中(旧线程未结束)")
+        except Exception:
+            pass
+        return False
+
+    @pyqtSlot()
     def _on_thread_cleanup_complete(self):
-        """线程清理完成后的处理（在主线程中执行）"""
+        """线程真结束后的处理（在主线程中执行）"""
+        _thread = getattr(self, 'monitoring_thread', None)
+        if _thread is not None and _thread.is_alive():
+            return self._on_thread_cleanup_timeout()
         logger.info("线程清理完成，更新 UI")
         self.control_panel.on_stop_backtest()
         self.control_panel.reset_progress()
         self.alerts_panel.add_alert('warning', '回测已停止，结果未保存')
+        return True
 
     def start_monitoring(self, data: pd.DataFrame, params: Dict):
-        """启动监控"""
+        """启动监控;旧线程未真结束拒绝启动(共享引擎防并发串扰),
+        generation 隔离旧线程结果/进度/终态标志。"""
         if getattr(self, '_is_closing', False):
-            return
-        if self.is_monitoring:
-            self.stop_backtest()
+            return False
+        _old = getattr(self, 'monitoring_thread', None)
+        if _old is not None and _old.is_alive():
+            logger.warning("旧回测线程未结束,拒绝启动新回测")
+            try:
+                self.alerts_panel.add_alert(
+                    'warning', '旧回测线程未结束,暂不能启动新回测')
+            except Exception:
+                pass
+            return False
+        generation = getattr(self, '_backtest_generation', 0) + 1
+        self._backtest_generation = generation
+        params = dict(params or {})
+        _data_snapshot = data if data is not None else getattr(self, 'current_data', None)
+
+        def _current():
+            return (getattr(self, '_backtest_generation', None) == generation
+                    and getattr(self, 'is_monitoring', False)
+                    and not getattr(self, '_is_closing', False))
 
         # 创建真实的回测监控器（不使用资源管理器）
         from backtest.real_time_backtest_monitor import RealTimeBacktestMonitor, MonitoringLevel
@@ -3670,10 +3764,8 @@ class ProfessionalBacktestWidget(QWidget):
             logger.info(f"回测监控循环开始 - 线程: {thread_name}")
             
             try:
-                # 获取当前回测数据
-                if hasattr(self, 'current_data') and self.current_data is not None:
-                    data = self.current_data
-                else:
+                data = _data_snapshot
+                if data is None:
                     raise RuntimeError("无法获取回测数据，请先启动回测")
                 
                 data_len = len(data)
@@ -3716,7 +3808,7 @@ class ProfessionalBacktestWidget(QWidget):
                 # 定义真实进度回调函数（替代模拟进度线程）
                 def progress_callback(bar_index: int, total_bars: int, current_result: Dict = None):
                     """真实的回测进度回调"""
-                    if getattr(self, '_is_closing', False):
+                    if not _current():
                         return
                     try:
                         progress = int((bar_index / total_bars) * 100) if total_bars > 0 else 0
@@ -3858,7 +3950,7 @@ class ProfessionalBacktestWidget(QWidget):
                     
                     def monitor_progress_callback(bar_index: int, total_bars: int, current_result: Dict = None):
                         """监控器进度回调"""
-                        if getattr(self, '_is_closing', False):
+                        if not _current():
                             return
                         progress = int((bar_index / total_bars) * 100) if total_bars > 0 else 0
                         self.request_progress_update.emit(progress, "回测执行", f"监控模式: {bar_index}/{total_bars}")
@@ -3876,7 +3968,7 @@ class ProfessionalBacktestWidget(QWidget):
                     )
                     
                     # 等待监控完成
-                    while self.is_monitoring and monitor.is_monitoring:
+                    while _current() and monitor.is_monitoring:
                         time.sleep(0.2)
                     
                     # 从监控器获取结果
@@ -3886,8 +3978,10 @@ class ProfessionalBacktestWidget(QWidget):
                             final_results = summary
                     monitor.stop_monitoring()
                 
-                # 保存结果
-                if final_results:
+                # 保存结果(已停止/旧 generation 结果丢弃,不写新批)
+                if final_results and not _current():
+                    logger.warning("回测已停止或为旧批次,结果丢弃不写入")
+                elif final_results:
                     self._monitoring_data = final_results
                     final_results = self._validate_backtest_results(final_results)
                     self.current_results = final_results
@@ -3901,9 +3995,8 @@ class ProfessionalBacktestWidget(QWidget):
                     # 通过信号调用主线程的 UI 更新方法（修复工作线程无法使用 QTimer 的问题）
                     self.request_ui_update.emit(final_results)
                     logger.info(f"回测完成，最终结果已保存，已发送 UI 更新信号")
-                else:
+                elif _current():
                     logger.error("未能获取最终回测结果")
-                    # 通过信号更新失败状态
                     self.request_progress_update.emit(0, "回测失败", "无法获取回测结果")
                 
             except Exception as e:
@@ -3911,11 +4004,13 @@ class ProfessionalBacktestWidget(QWidget):
                 import traceback
                 logger.error(traceback.format_exc())
                 
-                # 通过信号通知 UI 回测失败（修复工作线程无法使用 QTimer 的问题）
-                self.request_progress_update.emit(0, "回测失败", str(e))
-            
+                if _current():
+                    self.request_progress_update.emit(0, "回测失败", str(e))
+
             finally:
-                self.is_monitoring = False
+                # 旧线程终态不得翻转新批次 is_monitoring
+                if getattr(self, '_backtest_generation', None) == generation:
+                    self.is_monitoring = False
                 logger.info(f"回测循环结束 - 线程: {thread_name}")
 
         # 启动监控线程（非守护线程，确保可以正确停止）
@@ -3925,10 +4020,8 @@ class ProfessionalBacktestWidget(QWidget):
             daemon=False,
             name=f"BacktestWidget-Monitor-{threading.get_ident()}")
         self.monitoring_thread.start()
-
-        # 性能监控已移至性能监控中心
-
         logger.info(f"监控线程已启动 - 线程ID: {self.monitoring_thread.ident}")
+        return True
 
     def _get_monitoring_data(self, monitor, iteration: int) -> Dict:
         """从真实监控系统获取监控数据"""
@@ -3956,24 +4049,40 @@ class ProfessionalBacktestWidget(QWidget):
             raise RuntimeError(f"获取监控数据失败: {str(e)}")
 
     def _check_alerts(self, data: Dict):
-        """检查预警"""
+        """检查预警:缺失/NaN/bool 报未评估,不填0假安全不静默。"""
         try:
             if getattr(self, '_is_closing', False):
                 return
-            drawdown = data.get('current_drawdown', 0)
-            if drawdown > 0.15:
-                self._safe_add_alert({'level': 'critical', 'message': f'回撤过大: {drawdown:.2%}'})
-            elif drawdown > 0.1:
-                self._safe_add_alert({'level': 'warning', 'message': f'回撤警告: {drawdown:.2%}'})
-
-            sharpe = data.get('sharpe_ratio', 0)
-            if sharpe < 0:
+            import math as _m_al
+            def _fin(k):
+                _v = data.get(k) if isinstance(data, dict) else None
+                return (float(_v) if isinstance(_v, (int, float))
+                        and not isinstance(_v, bool) and _m_al.isfinite(_v)
+                        else None)
+            _vals = {k: _fin(k) for k in
+                     ('current_drawdown', 'sharpe_ratio', 'volatility')}
+            _missing = tuple(k for k, v in _vals.items() if v is None)
+            if _missing:
+                if getattr(self, '_alert_unevaluated_sig', None) != _missing:
+                    self._alert_unevaluated_sig = _missing
+                    self._safe_add_alert({
+                        'level': 'warning',
+                        'message': f"预警指标未评估（缺失/非有限）: {', '.join(_missing)}"})
+            else:
+                self._alert_unevaluated_sig = None
+            drawdown = _vals['current_drawdown']
+            if drawdown is not None:
+                drawdown = abs(drawdown)
+                if drawdown > 0.15:
+                    self._safe_add_alert({'level': 'critical', 'message': f'回撤过大: {drawdown:.2%}'})
+                elif drawdown > 0.1:
+                    self._safe_add_alert({'level': 'warning', 'message': f'回撤警告: {drawdown:.2%}'})
+            sharpe = _vals['sharpe_ratio']
+            if sharpe is not None and sharpe < 0:
                 self._safe_add_alert({'level': 'warning', 'message': f'Sharpe比率为负: {sharpe:.3f}'})
-
-            volatility = data.get('volatility', 0)
-            if volatility > 0.3:
+            volatility = _vals['volatility']
+            if volatility is not None and volatility > 0.3:
                 self._safe_add_alert({'level': 'warning', 'message': f'波动率过高: {volatility:.2%}'})
-
         except Exception as e:
             logger.error(f"检查预警失败: {e}")
 
@@ -4021,7 +4130,7 @@ class ProfessionalBacktestWidget(QWidget):
         try:
             import math as _m
             _dd = results.get('max_drawdown')
-            max_dd = float(_dd) if isinstance(_dd, (int, float)) and _m.isfinite(_dd) else None
+            max_dd = float(_dd) if isinstance(_dd, (int, float)) and not isinstance(_dd, bool) and _m.isfinite(_dd) else None
             dd_threshold = abs(self.risk_thresholds.get('max_drawdown', -0.20))
             if max_dd is not None and max_dd < -dd_threshold:
                 self.alerts_panel.add_alert('critical', f"最大回撤 {abs(max_dd):.1%} 超过 {dd_threshold:.1%}")
@@ -4029,7 +4138,7 @@ class ProfessionalBacktestWidget(QWidget):
                 self.alerts_panel.add_alert('warning', f"最大回撤 {abs(max_dd):.1%} 超过 {dd_threshold/2:.1%}")
 
             _sh = results.get('sharpe_ratio')
-            sharpe = float(_sh) if isinstance(_sh, (int, float)) and _m.isfinite(_sh) else None
+            sharpe = float(_sh) if isinstance(_sh, (int, float)) and not isinstance(_sh, bool) and _m.isfinite(_sh) else None
             sharpe_threshold = self.risk_thresholds.get('sharpe_ratio', 0.5)
             if sharpe is not None and sharpe < 0:
                 self.alerts_panel.add_alert('critical', f"夏普比率 {sharpe:.2f} 为负")
@@ -4086,46 +4195,54 @@ class ProfessionalBacktestWidget(QWidget):
             logger.error(f"检查风险预警失败: {e}")
 
     def _apply_risk_control_rules(self, ui_data: Dict, params: Dict):
-        """应用风险控制规则"""
+        """应用风险控制规则:指标/阈值缺失或NaN报未评估,不填0假安全。"""
         try:
             if getattr(self, '_is_closing', False):
                 return
-            risk_control = params.get('risk_control', {})
+            risk_control = params.get('risk_control', {}) if isinstance(params, dict) else {}
             if not risk_control:
                 return
-            
-            max_drawdown_limit = risk_control.get('max_drawdown_limit', 0.20)
-            stop_loss = risk_control.get('stop_loss', 0.10)
-            take_profit = risk_control.get('take_profit', 0.20)
-            max_position_size = risk_control.get('max_position_size', 0.10)
-            
-            current_drawdown = abs(ui_data.get('current_drawdown', 0))
-            cumulative_return = ui_data.get('cumulative_return', 0)
-            
-            if current_drawdown >= max_drawdown_limit:
-                alert_msg = f"🛑 风险控制触发: 最大回撤限制 {current_drawdown:.2%} >= {max_drawdown_limit:.2%}"
-                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+            import math as _m_rc
+            def _fin(v):
+                return (float(v) if isinstance(v, (int, float))
+                        and not isinstance(v, bool) and _m_rc.isfinite(v)
+                        else None)
+            def _threshold(k, default):
+                _v = _fin(risk_control.get(k, default))
+                return _v if _v is not None and _v >= 0 else None
+            max_drawdown_limit = _threshold('max_drawdown_limit', 0.20)
+            stop_loss = _threshold('stop_loss', 0.10)
+            take_profit = _threshold('take_profit', 0.20)
+            _dd_raw = _fin(ui_data.get('current_drawdown')) if isinstance(ui_data, dict) else None
+            current_drawdown = abs(_dd_raw) if _dd_raw is not None else None
+            cumulative_return = _fin(ui_data.get('cumulative_return')) if isinstance(ui_data, dict) else None
+            _unevaluated = []
+            if current_drawdown is None or max_drawdown_limit is None:
+                _unevaluated.append('max_drawdown')
+            if cumulative_return is None or stop_loss is None or take_profit is None:
+                _unevaluated.append('cumulative_return')
+            if _unevaluated:
+                alert_msg = (f"⚠️ 风险控制未评估（指标/阈值缺失或非有限）: "
+                             f"{', '.join(_unevaluated)}")
+                if not any(_a[:12] == alert_msg[:12] for _a in self.risk_alerts):
                     self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
-                        self.alerts_panel.add_alert('critical', alert_msg)
-                    logger.warning(f"风险控制触发: 最大回撤限制")
-            
-            if cumulative_return <= -stop_loss:
-                alert_msg = f"🛑 风险控制触发: 止损 {cumulative_return:.2%} <= -{stop_loss:.2%}"
-                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
+                        self.alerts_panel.add_alert('warning', alert_msg)
+            def _emit(level, alert_msg):
+                if not any(_a[:12] == alert_msg[:12] for _a in self.risk_alerts):
                     self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
                     if hasattr(self, 'alerts_panel') and self.alerts_panel:
-                        self.alerts_panel.add_alert('critical', alert_msg)
-                    logger.warning(f"风险控制触发: 止损")
-            
-            if cumulative_return >= take_profit:
-                alert_msg = f"✅ 风险控制触发: 止盈 {cumulative_return:.2%} >= {take_profit:.2%}"
-                if not any(_a[:12]==alert_msg[:12] for _a in self.risk_alerts):
-                    self.risk_alerts.append(alert_msg); del self.risk_alerts[:-200]
-                    if hasattr(self, 'alerts_panel') and self.alerts_panel:
-                        self.alerts_panel.add_alert('info', alert_msg)
-                    logger.info(f"风险控制触发: 止盈")
-                        
+                        self.alerts_panel.add_alert(level, alert_msg)
+                    logger.warning(alert_msg)
+            if current_drawdown is not None and max_drawdown_limit is not None \
+                    and current_drawdown >= max_drawdown_limit:
+                _emit('critical', f"🛑 风险控制触发: 最大回撤限制 {current_drawdown:.2%} >= {max_drawdown_limit:.2%}")
+            if cumulative_return is not None and stop_loss is not None \
+                    and cumulative_return <= -stop_loss:
+                _emit('critical', f"🛑 风险控制触发: 止损 {cumulative_return:.2%} <= -{stop_loss:.2%}")
+            if cumulative_return is not None and take_profit is not None \
+                    and cumulative_return >= take_profit:
+                _emit('info', f"✅ 风险控制触发: 止盈 {cumulative_return:.2%} >= {take_profit:.2%}")
         except Exception as e:
             logger.error(f"应用风险控制规则失败: {e}")
 

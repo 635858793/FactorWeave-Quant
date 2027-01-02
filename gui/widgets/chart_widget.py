@@ -43,6 +43,16 @@ from PyQt5.QtWidgets import QWidget
 
 logger = logger
 
+BACKTEST_METRICS_MAX = 1000  # 回测指标缓冲容量上限(add_data/增量路径共用)
+
+
+def _metric_or_nan(v):
+    """缺失/bool/非有限指标=>NaN断线,不画0线冒充真实值。"""
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+        return float('nan')
+    return float(v)
+
 # 导入所有Mixin模块
 
 # 导入依赖
@@ -68,6 +78,8 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
     chart_type_changed = pyqtSignal(str)  # 新增：图表类型变更信号
     time_range_changed = pyqtSignal(str)  # 新增：时间范围变更信号
     region_indicator_selected = pyqtSignal(str, object)  # R283+: (region, indicator_names: list) 指标区菜单多选指标
+
+    BACKTEST_METRICS_MAX = BACKTEST_METRICS_MAX
 
     # 渐进式加载信号
     progressive_loading_progress = pyqtSignal(int, str)  # 进度, 阶段名称
@@ -117,6 +129,9 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             self._update_lock = QMutex()
             self._render_lock = QMutex()
             self._update_queue = deque(maxlen=100)  # 上限防主线程卡住无界积压大对象
+            self._update_queue_capacity = 100
+            self._update_queue_dropped_count = 0
+            self._update_queue_overflow = False
             self.crosshair_enabled = True
             self.active_indicators = None  # 初始化为None，用于区分"未设置"vs"用户设置"
             logger.info(f"ChartWidget __init__: crosshair_enabled 设置为 {self.crosshair_enabled}")
@@ -315,14 +330,36 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             self._processing_update_queue = False
 
 
-    def queue_update(self, update_func, *args):
+    def queue_update(self, update_func, *args) -> bool:
+        """入队更新任务,返回是否成功;队列满拒绝新任务不静默丢最旧。
+
+        满/非法时计数 _update_queue_dropped_count、置
+        _update_queue_overflow 状态标记并记日志,调用方可据返回值处理。
+        """
+        if not callable(update_func):
+            self._update_queue_dropped_count = self.__dict__.get(
+                '_update_queue_dropped_count', 0) + 1
+            self._update_queue_overflow = True
+            logger.warning(f"queue_update 拒绝非可调用任务: {update_func!r}")
+            return False
         with QMutexLocker(self._update_lock):
+            capacity = getattr(self._update_queue, 'maxlen', None) or getattr(
+                self, '_update_queue_capacity', 100)
+            if len(self._update_queue) >= capacity:
+                self._update_queue_dropped_count = self.__dict__.get(
+                    '_update_queue_dropped_count', 0) + 1
+                self._update_queue_overflow = True
+                logger.warning(
+                    f"queue_update 队列已满({capacity}),拒绝新任务,"
+                    f"累计拒绝 {self._update_queue_dropped_count} 个")
+                return False
             self._update_queue.append((update_func, args))
         # 此前只入队无人消费（add_indicator 永不执行）：调度主线程处理
         try:
             QTimer.singleShot(0, self._process_update_queue)
         except Exception:
             self._process_update_queue()
+        return True
 
     def update_loading_progress(self, value: int, message: str = None):
         """更新加载进度，保证数值安全"""
@@ -1006,6 +1043,17 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             except Exception as fallback_e:
                 logger.error(f"降级更新也失败: {fallback_e}")
 
+    def _append_backtest_metrics(self, batch):
+        """共用容量上限:增量路径不得绕1000点上限。"""
+        if not hasattr(self, '_backtest_metrics') or not isinstance(self._backtest_metrics, list):
+            self._backtest_metrics = []
+        if isinstance(batch, dict):
+            batch = [batch]
+        self._backtest_metrics.extend(batch or [])
+        if len(self._backtest_metrics) > BACKTEST_METRICS_MAX:
+            self._backtest_metrics = self._backtest_metrics[-BACKTEST_METRICS_MAX:]
+        return self._backtest_metrics
+
     def add_data(self, data):
         """添加实时数据到图表（专业回测监控使用）
 
@@ -1018,14 +1066,8 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                 timestamp = data.get('timestamp')
                 if timestamp is not None:
                     # 存储回测监控数据
-                    if not hasattr(self, '_backtest_metrics'):
-                        self._backtest_metrics = []
-                    self._backtest_metrics.append(data)
-                    
-                    # 限制数据长度
-                    if len(self._backtest_metrics) > 1000:
-                        self._backtest_metrics = self._backtest_metrics[-1000:]
-                    
+                    self._append_backtest_metrics(data)
+
                     # Throttled redraw: _draw_backtest_charts is O(n)
                     # over the whole buffer, so redrawing on every
                     # add_data made streaming O(n^2). Coalesce bursts
@@ -1084,14 +1126,20 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             cumulative_returns = []
             drawdowns = []
             
+            self._backtest_unassessed = 0
             for m in metrics_data:
+                if not isinstance(m, dict):
+                    self._backtest_unassessed += 1
+                    continue
                 ts = m.get('timestamp')
                 if ts:
                     timestamps.append(ts)
-                    cr = m.get('cumulative_return', 0)
-                    dd = m.get('current_drawdown', 0)
-                    cumulative_returns.append(cr)
-                    drawdowns.append(dd)
+                    _cr = _metric_or_nan(m.get('cumulative_return'))
+                    _dd = _metric_or_nan(m.get('current_drawdown'))
+                    if _cr != _cr or _dd != _dd:
+                        self._backtest_unassessed += 1
+                    cumulative_returns.append(_cr)
+                    drawdowns.append(_dd)
             
             logger.info(f"提取完成：timestamps={len(timestamps)}, cumulative_returns={len(cumulative_returns)}, drawdowns={len(drawdowns)}")
             if drawdowns:
@@ -1138,7 +1186,10 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                             raise
                     
                     logger.debug(f"开始绘制回撤曲线，数据点数量={len(df)}")
-                    logger.debug(f"回撤数据范围：min={df['drawdown'].min():.6f}, max={df['drawdown'].max():.6f}")
+                    if df['drawdown'].notna().any():
+                        logger.debug(f"回撤数据范围：min={df['drawdown'].min():.6f}, max={df['drawdown'].max():.6f}")
+                    else:
+                        logger.warning("回撤数据全部未评估(NaN断线),不画0线")
                     
                     self._backtest_ax2.plot(range(len(df)), df['drawdown'], 
                             'r-', linewidth=1.5, alpha=0.8, label='回撤')
@@ -1182,8 +1233,9 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                     
                     # 添加调试日志：检查回撤数据
                     if len(df) > 0:
-                        logger.debug(f"回撤数据统计：min={df['drawdown'].min():.4f}, max={df['drawdown'].max():.4f}, mean={df['drawdown'].mean():.4f}")
-                        if df['drawdown'].min() == 0 and df['drawdown'].max() == 0:
+                        if df['drawdown'].notna().any():
+                            logger.debug(f"回撤数据统计：min={df['drawdown'].min():.4f}, max={df['drawdown'].max():.4f}, mean={df['drawdown'].mean():.4f}")
+                        if df['drawdown'].notna().any() and df['drawdown'].min() == 0 and df['drawdown'].max() == 0:
                             logger.warning("回撤数据全为 0，可能计算有误")
                 else:
                     # 降级：只调用 update

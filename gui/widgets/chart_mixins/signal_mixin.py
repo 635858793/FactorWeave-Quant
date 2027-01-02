@@ -37,6 +37,28 @@ def is_dark_theme(theme_manager) -> bool:
     return True
 
 
+def _valid_signal_price(value):
+    """信号价格须有限正数;缺失/垃圾/0/负数返回 None(不画假零价)。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    _v = float(value)
+    return _v if np.isfinite(_v) and _v > 0 else None
+
+
+def _valid_signal_score(value):
+    """confidence/score 须有限数值;缺失/垃圾返回 None(显未知不显0)。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    _v = float(value)
+    return _v if np.isfinite(_v) else None
+
+
+def _valid_signal_index(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 class PatternStyleManager:
     """形态渲染样式管理器 - 提供统一的形态渲染样式配置（支持主题适配）"""
     
@@ -1461,10 +1483,12 @@ class SignalMixin:
     def _plot_single_signal(self, signal):
         """绘制单个信号标记"""
         try:
-            idx = signal.get('index', 0)
-            signal_type = signal.get('type', 'unknown')
-            confidence = signal.get('confidence', 0)
-            price = signal.get('price', 0)
+            idx = _valid_signal_index(signal.get('index'))
+            signal_type = str(signal.get('type') or 'unknown')
+            confidence = _valid_signal_score(signal.get('confidence'))
+            price = _valid_signal_price(signal.get('price'))
+            if idx is None or price is None:
+                return  # 缺索引/价格不绘制,不画在0处冒充信号
 
             # 根据信号类型设置颜色和标记（中国股市习惯：买入=红色，卖出=绿色）
             if signal_type == 'double_top':
@@ -1486,7 +1510,7 @@ class SignalMixin:
             self._signal_artists.append(scatter)
 
             # 简洁文字标注（仅高置信度显示）
-            if confidence > 0.7:
+            if confidence is not None and confidence > 0.7:
                 text = self.price_ax.text(idx, price * 1.01, label,
                                          fontsize=8, ha='center', va='bottom',
                                          color=color, fontweight='bold',
@@ -1534,9 +1558,9 @@ class SignalMixin:
 
         try:
             signal = self._signal_tooltip_map[idx]
-            signal_type = signal.get('type', 'unknown')
-            confidence = signal.get('confidence', 0)
-            price = signal.get('price', 0)
+            signal_type = str(signal.get('type') or 'unknown')
+            confidence = _valid_signal_score(signal.get('confidence'))
+            price = _valid_signal_price(signal.get('price'))
 
             signal_type_cn = {
                 'double_top': '双顶',
@@ -1548,8 +1572,10 @@ class SignalMixin:
                 'flag': '旗形'
             }.get(signal_type, signal_type)
 
-            _score = signal.get("score", confidence)
-            return f"类型: {signal_type_cn}\n未校准评分: {_score}\n价格: {price:.2f}"
+            _score = _valid_signal_score(signal.get("score", confidence))
+            _score_txt = f"{_score}" if _score is not None else "未知"
+            _price_txt = f"{price:.2f}" if price is not None else "未知"
+            return f"类型: {signal_type_cn}\n未校准评分: {_score_txt}\n价格: {_price_txt}"
         except Exception:
             return ""
 
@@ -1564,10 +1590,13 @@ class SignalMixin:
                     logger.debug(f"signal_mixin: {e}")
             self._highlight_artists = []
 
-            if signal_data:
-                # 高亮圆圈
-                idx = signal_data.get('index', signal_index)
-                price = signal_data.get('price', 0)
+            _hl_idx = _valid_signal_index(
+                signal_data.get('index', signal_index)) if signal_data else None
+            _hl_price = _valid_signal_price(
+                signal_data.get('price')) if signal_data else None
+            if signal_data and _hl_idx is not None and _hl_price is not None:
+                # 高亮圆圈(缺价格不画假零价)
+                idx, price = _hl_idx, _hl_price
 
                 highlight_circle = self.price_ax.scatter(idx, price, s=200,
                                                         facecolors='none',
@@ -1648,13 +1677,13 @@ class SignalMixin:
 
         for pat in pattern_signals:
             try:
-                idx = pat.get('index', 0)
+                idx = _valid_signal_index(pat.get('index'))
                 pattern_name = pat.get('pattern', 'unknown')
                 signal = pat.get('signal', 'neutral')
-                confidence = pat.get('confidence') or 0.0
+                confidence = _valid_signal_score(pat.get('confidence'))
 
-                # 验证索引有效性
-                if idx < 0 or idx >= len(kdata):
+                # 验证索引有效性(缺索引不默认画在第0根)
+                if idx is None or idx >= len(kdata):
                     invalid_patterns += 1
                     continue
 
@@ -1662,7 +1691,7 @@ class SignalMixin:
 
                 # 获取颜色和透明度
                 color = signal_colors.get(signal, signal_colors['neutral'])
-                alpha = get_alpha(confidence)
+                alpha = get_alpha(confidence if confidence is not None else 0.0)
 
                 # 绘制专业箭头标记
                 if signal == 'buy':

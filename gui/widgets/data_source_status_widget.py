@@ -32,6 +32,57 @@ from PyQt5.QtGui import QFont, QColor, QPalette, QPixmap, QPainter, QBrush
 logger = logger.bind(module=__name__)
 
 
+def _health_score_of(obj):
+    """真实健康分 [0,1] 或 None(iter222B):is_healthy 二值不再
+    冒充 1.0/0.0 健康分;无分数字段即未评估。"""
+    import math as _m
+    for _k in ('health_score', 'score', 'health'):
+        _v = obj.get(_k) if isinstance(obj, dict) else getattr(obj, _k, None)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)):
+            continue
+        _f = float(_v)
+        if _m.isfinite(_f) and 0.0 <= _f <= 1.0:
+            return _f
+        return None  # 越界分不钳制
+    return None
+
+
+def _health_time_of(obj):
+    """源检查/更新时间或 None:不以 datetime.now() 冒充源时间。"""
+    for _k in ('checked_at', 'last_check_time', 'last_checked_at',
+               'last_update', 'updated_at', 'timestamp', 'as_of'):
+        _v = obj.get(_k) if isinstance(obj, dict) else getattr(obj, _k, None)
+        if _v not in (None, ''):
+            return _v
+    return None
+
+
+def _health_status_of(obj):
+    """healthy/degraded/error/unknown:缺失不判 error 也不判 healthy。"""
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    _status = obj.get('status') if isinstance(obj, dict) else getattr(obj, 'status', None)
+    if isinstance(_status, str) and _status.strip():
+        _s = _status.strip().lower()
+        if _s in ('healthy', 'ok', 'active', 'online', 'up'):
+            return 'healthy'
+        if _s in ('degraded', 'warning', 'partial', 'stale'):
+            return 'degraded'
+        if _s in ('error', 'unhealthy', 'failed', 'down', 'offline',
+                  'unavailable'):
+            return 'error'
+        return 'unknown'
+    for _k in ('is_healthy', 'health_status', 'healthy'):
+        _v = obj.get(_k) if isinstance(obj, dict) else getattr(obj, _k, None)
+        if _v is not None:
+            if not _ivb(_v):
+                return 'unknown'
+            return 'healthy' if _sb(_v) else 'error'
+    _score = _health_score_of(obj)
+    if _score is not None:
+        return 'healthy' if _score > 0.7 else 'degraded' if _score > 0.3 else 'error'
+    return 'unknown'
+
+
 class StatusUpdateWorker(QThread):
     """数据源状态异步更新工作线程"""
 
@@ -86,10 +137,11 @@ class StatusUpdateWorker(QThread):
                     # 构建状态数据
                     status_data[source_id] = {
                         'name': plugin_info.name if plugin_info else source_id,
-                        'status': 'healthy' if health_result.is_healthy is True else 'error',
-                        'last_update': datetime.now(),
+                        'status': _health_status_of(health_result),
+                        'last_update': _health_time_of(health_result),
+                        'checked_at': datetime.now(),
                         'response_time': getattr(health_result, 'response_time', None),
-                        'health_score': 1.0 if health_result.is_healthy is True else 0.0,
+                        'health_score': _health_score_of(health_result),
                         'total_requests': adapter_stats.get('total_requests', 0),
                         'success_rate': adapter_stats.get('success_rate'),
                         'error_count': adapter_stats.get('error_count', 0)
@@ -107,9 +159,10 @@ class StatusUpdateWorker(QThread):
                     status_data[source_id] = {
                         'name': source_id,
                         'status': 'error',
-                        'last_update': datetime.now(),
+                        'last_update': None,
+                        'checked_at': datetime.now(),
                         'response_time': None,
-                        'health_score': 0.0,
+                        'health_score': None,
                         'total_requests': None,
                         'success_rate': None,
                         'error_count': 1,
@@ -668,30 +721,33 @@ class DataSourceStatusWidget(QWidget):
                             name = getattr(plugin_info, 'name', source_id)
 
                             # 尝试获取健康状态
-                            is_healthy = False  # R3 unknown != healthy
-                            response_time = 0.0
-                            health_score = 0.0
+                            _status = 'unknown'  # R3 unknown != healthy/error
+                            response_time = None
+                            health_score = None
+                            _last_update = None
+                            _checked_at = None
 
                             if plugin_instance and hasattr(plugin_instance, 'health_check'):
                                 try:
                                     health_result = plugin_instance.health_check()
-                                    if hasattr(health_result, 'is_healthy'):
-                                        is_healthy = health_result.is_healthy is True
+                                    _checked_at = datetime.now()
+                                    _status = _health_status_of(health_result)
+                                    _last_update = _health_time_of(health_result)
                                     if hasattr(health_result, 'response_time'):
                                         response_time = health_result.response_time
                                     elif hasattr(health_result, 'response_time_ms'):
                                         response_time = health_result.response_time_ms
-                                    health_score = 1.0 if is_healthy else 0.0
+                                    health_score = _health_score_of(health_result)
                                 except Exception as e:
                                     logger.info(f"     健康检查失败 {source_id}: {e}")
-                                    is_healthy = False
-                                    health_score = 0.0
+                                    _status = 'error'
+                                    _checked_at = datetime.now()
 
-                            # 创建状态数据
                             mock_status_data[source_id] = {
                                 'name': name,
-                                'status': 'healthy' if is_healthy else 'error',
-                                'last_update': datetime.now(),
+                                'status': _status,
+                                'last_update': _last_update,
+                                'checked_at': _checked_at,
                                 'response_time': response_time,
                                 'health_score': health_score
                             }
@@ -722,17 +778,15 @@ class DataSourceStatusWidget(QWidget):
                             try:
                                 info = source_info.get('info', {})
                                 stats = source_info.get('statistics', {})
-                                health_status = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(source_info.get('health_status', False))
-
                                 name = info.get('name', source_id)
-
-                                # 创建状态数据
+                                _merged = {**info, **stats, **source_info}
                                 mock_status_data[source_id] = {
                                     'name': name,
-                                    'status': 'healthy' if health_status else 'error',
-                                    'last_update': datetime.now(),
+                                    'status': _health_status_of(_merged),
+                                    'last_update': _health_time_of(_merged),
+                                    'checked_at': None,
                                     'response_time': stats.get('avg_response_time'),
-                                    'health_score': 1.0 if health_status else 0.0
+                                    'health_score': _health_score_of(_merged)
                                 }
 
                                 # 创建指标数据
@@ -821,30 +875,27 @@ class DataSourceStatusWidget(QWidget):
                 _it=self.status_table.item(row,0)
                 if _it and (_it.data(256)==source_id or _it.text() in (source_id,data.get('name'))):
                     # 更新状态
-                    health_score = data['health_score']
-                    if health_score > 0.7:
-                        status_item = QTableWidgetItem("健康")
-                        status_item.setForeground(QColor("#28a745"))
-                    elif health_score > 0.3:
-                        status_item = QTableWidgetItem("警告")
-                        status_item.setForeground(QColor("#ffc107"))
-                    else:
-                        status_item = QTableWidgetItem("错误")
-                        status_item.setForeground(QColor("#dc3545"))
+                    _st = data.get('status') or _health_status_of(data)
+                    _label = {'healthy': ("健康", "#28a745"),
+                              'degraded': ("警告", "#ffc107"),
+                              'error': ("错误", "#dc3545")}.get(
+                                  _st, ("未评估", "#6c757d"))
+                    status_item = QTableWidgetItem(_label[0])
+                    status_item.setForeground(QColor(_label[1]))
 
                     self.status_table.setItem(row, 1, status_item)
 
                     # 更新响应时间
                     _rt = data.get('avg_response_time', data.get('response_time'))
-                    response_time = f"{_rt:.1f}ms" if isinstance(_rt,(int,float)) and _rt==_rt else "--"
+                    response_time = f"{_rt:.1f}ms" if isinstance(_rt,(int,float)) and not isinstance(_rt,bool) and _rt==_rt and abs(_rt)!=float('inf') and _rt>=0 else "--"
                     self.status_table.setItem(row, 2, QTableWidgetItem(response_time))
 
                     _sr = data.get('success_rate')
-                    success_rate = f"{_sr:.1%}" if isinstance(_sr,(int,float)) and _sr==_sr else "--"
+                    success_rate = f"{_sr:.1%}" if isinstance(_sr,(int,float)) and not isinstance(_sr,bool) and _sr==_sr and 0<=_sr<=1 else "--"
                     self.status_table.setItem(row, 3, QTableWidgetItem(success_rate))
 
                     # 最后检查: 用真实请求时间, 无则未检查, 不编造 now
-                    _lrt = data.get('last_request_time')
+                    _lrt = data.get('last_request_time') or data.get('checked_at') or data.get('last_update')
                     last_check = str(_lrt) if _lrt not in (None, '', 'N/A') else "未检查"
                     self.status_table.setItem(row, 4, QTableWidgetItem(last_check))
 
@@ -884,7 +935,8 @@ class DataSourceStatusWidget(QWidget):
             error_count = 0
 
             for source_id, metric in metrics.items():
-                if metric.health_score > 0.7:  # 健康分数阈值
+                _hs = _health_score_of(metric)
+                if _hs is not None and _hs > 0.7:
                     healthy_sources += 1
 
                 total_requests += metric.total_requests
@@ -933,15 +985,13 @@ class DataSourceStatusWidget(QWidget):
                     _ni=QTableWidgetItem(plugin_info.name); _ni.setData(256,source_id); self.status_table.setItem(row, 0, _ni)
 
                     # 状态
-                    if metric and metric.health_score > 0.7:
-                        status_item = QTableWidgetItem("健康")
-                        status_item.setForeground(QColor("#28a745"))
-                    elif metric and metric.health_score > 0.3:
-                        status_item = QTableWidgetItem("警告")
-                        status_item.setForeground(QColor("#ffc107"))
-                    else:
-                        status_item = QTableWidgetItem("错误")
-                        status_item.setForeground(QColor("#dc3545"))
+                    _st2 = _health_status_of(metric) if metric else 'unknown'
+                    _label2 = {'healthy': ("健康", "#28a745"),
+                               'degraded': ("警告", "#ffc107"),
+                               'error': ("错误", "#dc3545")}.get(
+                                   _st2, ("未评估", "#6c757d"))
+                    status_item = QTableWidgetItem(_label2[0])
+                    status_item.setForeground(QColor(_label2[1]))
 
                     self.status_table.setItem(row, 1, status_item)
 
@@ -1077,16 +1127,14 @@ class DataSourceStatusWidget(QWidget):
             # 更新详情显示
             self.detail_plugin_id_label.setText(plugin_info.id)
 
-            # 状态
-            if metric and metric.health_score > 0.7:
-                self.detail_status_indicator.set_status("healthy")
-                self.detail_status_label.setText("健康")
-            elif metric and metric.health_score > 0.3:
-                self.detail_status_indicator.set_status("warning")
-                self.detail_status_label.setText("警告")
-            else:
-                self.detail_status_indicator.set_status("error")
-                self.detail_status_label.setText("错误")
+            # 状态:无指标/无健康分未评估,不判错误
+            _st3 = _health_status_of(metric) if metric else 'unknown'
+            _map3 = {'healthy': ("healthy", "健康"),
+                     'degraded': ("warning", "警告"),
+                     'error': ("error", "错误")}.get(
+                         _st3, ("unknown", "未评估"))
+            self.detail_status_indicator.set_status(_map3[0])
+            self.detail_status_label.setText(_map3[1])
 
             # 支持资产
             assets = ", ".join([asset.value for asset in plugin_info.supported_asset_types])

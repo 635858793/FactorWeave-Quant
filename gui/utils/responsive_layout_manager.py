@@ -457,14 +457,17 @@ class ResponsiveLayoutManager(QObject):
             self._schedule_layout_update()
 
     def enable_responsive_layout(self, enabled: bool = True):
-        """启用/禁用响应式布局"""
-        self.is_enabled = enabled
-        if enabled:
+        """启用/禁用响应式布局(enabled接strict_bool,'false'不启用)。"""
+        from core.bool_parsing import strict_bool as _sb_enabled
+        self.is_enabled = _sb_enabled(enabled)
+        if self.is_enabled:
             self._schedule_layout_update()
 
     def set_update_delay(self, delay_ms: int):
-        """设置更新延迟"""
-        self.update_delay = max(50, delay_ms)  # 最小50ms
+        """设置更新延迟:须真int有限,钳位50..10000ms。"""
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, int):
+            raise ValueError(f'delay_ms须真int: {delay_ms!r}')
+        self.update_delay = max(50, min(10000, delay_ms))
 
     def force_layout_update(self):
         """强制布局更新"""

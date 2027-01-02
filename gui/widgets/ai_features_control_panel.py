@@ -62,6 +62,62 @@ except ImportError as e:
 logger = logger.bind(module=__name__) if logger else None
 
 
+
+def _resolve_prediction_value(result):
+    """prediction/result 别名按存在性互核,返回 (值, 是否冲突)。
+
+    prediction=0/False/'' 是真实预测,不得用 or 被 result 覆盖;
+    两别名都存在(非 None)且不一致时标冲突,不静默取一;
+    都缺失返回 ('N/A', False)。
+    """
+    if not isinstance(result, dict):
+        return 'N/A', False
+    present = [(k, result[k]) for k in ('prediction', 'result')
+               if k in result and result[k] is not None]
+    if not present:
+        return 'N/A', False
+    if len(present) == 2:
+        first, second = present[0][1], present[1][1]
+        try:
+            same = first == second
+        except Exception:
+            same = False
+        # bool 与数值 0/1 等值不算同值(True==1 串义),NaN 与自身不等
+        if isinstance(first, bool) != isinstance(second, bool):
+            same = False
+        if not isinstance(same, bool) or not same:
+            return '冲突(prediction/result不一致)', True
+    return present[0][1], False
+
+
+def _valid_confidence(v):
+    """置信度/未校准评分域 [0,1] 有限数值或 None(iter222B)。
+
+    此前越界值被钳制到 0/1 冒充满分/零分;bool/字符串/NaN/Inf 同拒。
+    """
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    _f = float(v)
+    return _f if _m.isfinite(_f) and 0.0 <= _f <= 1.0 else None
+
+
+def _resolve_confidence(result):
+    """score/confidence 别名互核:都存在且不一致标冲突返 None。"""
+    if not isinstance(result, dict):
+        return None
+    _present = [(k, result[k]) for k in ('score', 'confidence')
+                if k in result and result[k] is not None]
+    if not _present:
+        return None
+    _vals = [_valid_confidence(v) for _k, v in _present]
+    if any(v is None for v in _vals):
+        return None
+    if len(_vals) == 2 and abs(_vals[0] - _vals[1]) > 1e-9:
+        return None
+    return _vals[0]
+
+
 def _resolve_or_register_service(service_cls, factory=None, initialize=False):
     """从服务容器解析服务；未注册时按 service_bootstrap 的方式懒注册。
 
@@ -149,6 +205,16 @@ class PredictionResult:
     timestamp: datetime = field(default_factory=datetime.now)
     input_data: Dict[str, Any] = field(default_factory=dict)
     execution_time_ms: float = 0.0
+
+    def __post_init__(self):
+        # 越界置信度归 None 未评估,不钳制冒充满分
+        self.confidence = _valid_confidence(self.confidence)
+        import math as _m
+        if isinstance(self.execution_time_ms, bool) \
+                or not isinstance(self.execution_time_ms, (int, float)) \
+                or not _m.isfinite(float(self.execution_time_ms)) \
+                or self.execution_time_ms < 0:
+            self.execution_time_ms = 0.0
 
 
 class AIStatusWidget(QWidget):
@@ -722,16 +788,12 @@ class PredictionDisplayWidget(QWidget):
                     logger.warning(f"prediction_result不是字典类型: {type(prediction_result)}")
                     prediction_result = {}
 
-                result_value = prediction_result.get('prediction') or prediction_result.get('result', 'N/A')
-                confidence = prediction_result.get('score', prediction_result.get('confidence'))
-                if confidence is not None:
-                    try:
-                        if isinstance(confidence, bool):
-                            raise ValueError('bool')
-                        _cf=float(confidence)
-                        confidence = max(0.0, min(1.0, _cf)) if _cf==_cf and abs(_cf)!=float('inf') else None
-                    except (ValueError, TypeError):
-                        confidence = None  # 非数值/NaN不编造满分
+                result_value, _alias_conflict = _resolve_prediction_value(prediction_result)
+                if _alias_conflict and logger:
+                    logger.warning(
+                        f"预测结果别名冲突 prediction={prediction_result.get('prediction')!r} "
+                        f"result={prediction_result.get('result')!r},已标冲突不取一")
+                confidence = _resolve_confidence(prediction_result)
 
                 # 格式化结果
                 if prediction_type == PredictionType.EXECUTION_TIME:
@@ -813,7 +875,7 @@ class PredictionDisplayWidget(QWidget):
 
             # 置信度
             import math as _m
-            _conf_ok = isinstance(prediction.confidence,(int,float)) and not isinstance(prediction.confidence,bool) and _m.isfinite(float(prediction.confidence))
+            _conf_ok = _valid_confidence(prediction.confidence) is not None
             confidence_item = QTableWidgetItem(
                 f"{prediction.confidence:.3f}" if _conf_ok else "未校准/未评估")
             if not _conf_ok:
@@ -831,7 +893,7 @@ class PredictionDisplayWidget(QWidget):
             self.results_table.setItem(row, 4, time_item)
 
             # 状态
-            status = "未校准" if prediction.confidence is None else ("高分" if prediction.confidence >= 0.7 else "低分")
+            status = "未校准" if _valid_confidence(prediction.confidence) is None else ("高分" if prediction.confidence >= 0.7 else "低分")
             status_item = QTableWidgetItem(status)
             self.results_table.setItem(row, 5, status_item)
 
@@ -848,15 +910,15 @@ class PredictionDisplayWidget(QWidget):
         daily_count = sum(1 for p in self.predictions if p.timestamp.date() == today)
         self.daily_predictions_label.setText(str(daily_count))
 
-        _scored = [p.confidence for p in self.predictions if isinstance(p.confidence,(int,float)) and not isinstance(p.confidence,bool) and p.confidence==p.confidence and abs(p.confidence)!=float('inf')]
+        _scored = [c for c in (_valid_confidence(p.confidence) for p in self.predictions) if c is not None]
         if _scored:
-            avg_confidence = max(0.0, min(1.0, sum(_scored) / len(_scored)))
+            avg_confidence = sum(_scored) / len(_scored)
             self.avg_confidence_label.setText(f"{avg_confidence:.3f}")
         else:
             self.avg_confidence_label.setText("不适用")
 
         if _scored:
-            success_rate = max(0.0, min(1.0, sum(1 for c in _scored if c >= 0.7) / len(_scored)))
+            success_rate = sum(1 for c in _scored if c >= 0.7) / len(_scored)
             self.success_rate_label.setText(f"{success_rate:.1%}")
         else:
             self.success_rate_label.setText("不适用")  # 无已评分不冒充0.0%实测
@@ -1889,11 +1951,7 @@ class AIFeaturesControlPanel(QWidget):
                     if isinstance(rec_config, dict):
                         return rec_config.get(key, default)
                     return getattr(rec_config, key, default)
-                _conf_raw = recommendation.confidence_score
-                import math as _m_conf
-                confidence = (_conf_raw if isinstance(_conf_raw, (int, float))
-                              and not isinstance(_conf_raw, bool)
-                              and _m_conf.isfinite(_conf_raw) else None)
+                confidence = _valid_confidence(recommendation.confidence_score)
                 _conf_text = f"{confidence:.3f}" if confidence is not None else "--"
                 expected_perf = recommendation.expected_performance
                 rationale = recommendation.optimization_rationale
@@ -1999,8 +2057,9 @@ class AIFeaturesControlPanel(QWidget):
             # 修复：应用ConfigRecommendation对象（正确处理ImportTaskConfig）
             applied_count = 0
             for rec in self.current_recommendations:
-                if getattr(rec, 'degraded', False) or getattr(rec, 'confidence_score', None) == 0:
-                    logger.warning("降级/零置信推荐不自动应用")
+                _rec_conf = _valid_confidence(getattr(rec, 'confidence_score', None))
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(rec, 'degraded', False)) or _rec_conf is None or _rec_conf == 0:
+                    logger.warning("降级/零置信/越界置信推荐不自动应用")
                     continue
                 try:
                     # 修复：rec是ConfigRecommendation对象，recommended_config是ImportTaskConfig对象

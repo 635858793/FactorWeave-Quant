@@ -455,21 +455,122 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
             logger.error(f"进度更新失败: {str(e)}")
 
     def _on_trade_executed(self, trade_record: dict):
-        """处理交易执行信号"""
+        """处理交易执行信号:先判失败/模拟/本地记账,只有券商成交回执才显交易完成。"""
         try:
-            trade_type = trade_record.get('type', 'UNKNOWN')
-            stock_code = trade_record.get('stock_code', 'N/A')
-            price = trade_record.get('price', 0)
-            quantity = trade_record.get('quantity', 0)
-            amount = trade_record.get('amount', 0)
-            logger.info(f"交易已执行: {trade_type} {stock_code} "
-                       f"{quantity}股 @ {price:.2f} 金额: {amount:.2f}")
-            if trade_record.get('local_only'):
-                self.update_status(f"本地记账完成（未真实下单）: {trade_type} {stock_code}")
-            else:
-                self.update_status(f"交易完成: {trade_type} {stock_code}")
+            import math as _math
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            if not isinstance(trade_record, dict):
+                self.update_status("交易状态未评估（记录形态非法）", error=True); return
+            trade_type = trade_record.get('type') or '--'
+            stock_code = trade_record.get('stock_code') or '--'
+            def _num(k):
+                _v = trade_record.get(k)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(_v) or _v < 0:
+                    return '--'
+                return f"{_v:.2f}" if k != 'quantity' else f"{_v:g}"
+            logger.info(f"交易记录: {trade_type} {stock_code} "
+                        f"{_num('quantity')}股 @ {_num('price')} 金额: {_num('amount')}")
+            # 别名全互核:status/state、execution_mode/mode、回执/订单号
+            # 任一冲突不得取首值冒充完成,显未评估/冲突
+            def _canon_status(_v):
+                return {'failed':'failed','failure':'failed','error':'failed',
+                        'rejected':'failed','cancelled':'failed','canceled':'failed',
+                        'simulated':'simulated','paper':'simulated','paper_filled':'simulated',
+                        'local':'local','local_only':'local','local_recorded':'local',
+                        'recorded_locally':'local',
+                        'filled':'done','executed':'done','broker_filled':'done',
+                        'completed':'done','complete':'done','success':'done','done':'done',
+                        'pending':'pending','queued':'pending','submitted':'pending',
+                        'running':'pending','processing':'pending'}.get(_v, _v)
+            def _canon_mode(_v):
+                return {'simulated':'simulated','simulation':'simulated','paper':'simulated',
+                        'paper_trading':'simulated','local':'local','local_only':'local',
+                        'local_recorded':'local','live':'live','real':'live',
+                        'broker':'live','production':'live'}.get(_v, _v)
+            def _alias(_keys, _canon):
+                _vals = []
+                for _k in _keys:
+                    if _k not in trade_record or trade_record[_k] is None:
+                        continue
+                    _v = trade_record[_k]
+                    if not isinstance(_v, str):
+                        return None, True
+                    _v = _v.strip().lower()
+                    if _v:
+                        _vals.append(_canon(_v))
+                if len(set(_vals)) > 1:
+                    return None, True
+                return (_vals[0] if _vals else ''), False
+            _status, _status_conflict = _alias(('status', 'state'), _canon_status)
+            _mode, _mode_conflict = _alias(('execution_mode', 'mode'), _canon_mode)
+            _receipts = [trade_record[_k] for _k in ('broker_receipt', 'receipt')
+                         if trade_record.get(_k) is not None]
+            _receipt_conflict = any(not isinstance(_r, dict) for _r in _receipts)
+            _order_ids = set()
+            for _k in ('broker_order_id', 'order_id', 'broker_receipt_id', 'receipt_id'):
+                _v = trade_record.get(_k)
+                if _v is not None and str(_v).strip():
+                    _order_ids.add(str(_v).strip())
+            _receipt_statuses = set()
+            for _r in _receipts:
+                if not isinstance(_r, dict):
+                    continue
+                for _k in ('broker_order_id', 'order_id', 'broker_receipt_id', 'receipt_id'):
+                    _v = _r.get(_k)
+                    if _v is not None and str(_v).strip():
+                        _order_ids.add(str(_v).strip())
+                for _k in ('status', 'state'):
+                    _v = _r.get(_k)
+                    if _v is not None:
+                        if not isinstance(_v, str):
+                            _receipt_conflict = True
+                        elif _v.strip():
+                            _receipt_statuses.add(_canon_status(_v.strip().lower()))
+                for _k in ('broker_filled', 'filled', 'success', 'ok'):
+                    if _k in _r and _r[_k] is not None and not _ivb(_r[_k]):
+                        _receipt_conflict = True
+            if len(_order_ids) > 1 or len(_receipt_statuses) > 1:
+                _receipt_conflict = True
+            if _receipt_statuses and _status and _receipt_statuses != {_status}:
+                _receipt_conflict = True
+            _bool_keys = ('success', 'ok', 'simulated', 'is_simulated', 'paper',
+                          'paper_trading', 'is_paper', 'local_only', 'broker_filled')
+            _bool_conflict = any(_k in trade_record and trade_record[_k] is not None
+                                 and not _ivb(trade_record[_k]) for _k in _bool_keys)
+            if _status_conflict or _mode_conflict or _receipt_conflict or _bool_conflict:
+                self.update_status(f"交易状态未评估（别名冲突）: {trade_type} {stock_code}", error=True); return
+            _err = trade_record.get('error') or trade_record.get('error_message')
+            _failed = (_status == 'failed'
+                       or bool(_err)
+                       or any(_k in trade_record and _ivb(trade_record[_k]) and not _sb(trade_record[_k])
+                              for _k in ('success', 'ok')))
+            if _failed:
+                self.update_status(f"交易失败: {trade_type} {stock_code}", error=True); return
+            _sim_keys = ('simulated', 'is_simulated', 'paper', 'paper_trading', 'is_paper')
+            if (_status == 'simulated'
+                    or _mode == 'simulated'
+                    or any(_k in trade_record and _sb(trade_record[_k]) for _k in _sim_keys)):
+                self.update_status(f"模拟交易完成（未真实下单）: {trade_type} {stock_code}"); return
+            if _sb(trade_record.get('local_only')) or _mode == 'local' \
+                    or _status == 'local':
+                self.update_status(f"本地记账完成（未真实下单）: {trade_type} {stock_code}"); return
+            # 券商成交回执:显式 broker_filled 真,或 filled 状态+券商单号,或回执 dict 明示成交
+            _receipt = _receipts[0] if _receipts else None
+            _filled_claim = _sb(trade_record.get('broker_filled')) or any(
+                isinstance(_r, dict) and (_sb(_r.get('broker_filled')) or _sb(_r.get('filled')))
+                for _r in _receipts)
+            if _filled_claim and _status == 'pending':
+                self.update_status(f"交易状态未评估（别名冲突）: {trade_type} {stock_code}", error=True); return
+            _broker_filled = _sb(trade_record.get('broker_filled')) or (
+                str(trade_record.get('status') or trade_record.get('state') or '').strip().lower() in ('filled', 'broker_filled', 'executed') and bool(_order_ids)) or (
+                _filled_claim and bool(_order_ids))
+            if _broker_filled:
+                self.update_status(f"交易完成: {trade_type} {stock_code}"); return
+            self.update_status(f"交易状态未评估（无券商成交回执）: {trade_type} {stock_code}", error=True)
         except Exception as e:
             logger.error(f"处理交易执行信号失败: {e}")
+            try: self.update_status("交易状态未评估（处理异常）", error=True)
+            except Exception: pass
 
     def get_analysis_results(self):
         """获取分析结果"""
@@ -757,6 +858,7 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
             log_tab = QWidget()
             log_layout = QVBoxLayout(log_tab)
             self.batch_log_text = QTextEdit()
+            self.batch_log_text.document().setMaximumBlockCount(2000)
             self.batch_log_text.setReadOnly(True)
             self.batch_log_text.setMaximumHeight(150)
             log_layout.addWidget(self.batch_log_text)

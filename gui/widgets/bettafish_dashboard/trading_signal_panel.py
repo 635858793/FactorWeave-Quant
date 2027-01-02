@@ -35,6 +35,10 @@ class TradingSignalPanel(QWidget):
     4. 实时信号更新
     """
 
+    # iter223B: 陈旧阈值 15 分钟(登记待主人确认);最新信号超龄/
+    # 时间戳缺失不可解析/未来时间一律标陈旧,不显实时监控
+    _STALE_AFTER_SECONDS = 900
+
     # 信号定义
     signal_selected = pyqtSignal(str)  # 信号选择信号
     signal_confirmed = pyqtSignal(str, dict)  # 信号确认信号
@@ -253,12 +257,11 @@ class TradingSignalPanel(QWidget):
                 agent_signals = self._bettafish_agent.get_trading_signals()
                 self._signals_data = agent_signals or []
                 self._last_refresh_error = None
-                self._data_stale = False
-                if hasattr(self, 'status_label'):
-                    self.status_label.setText("● 实时监控" if agent_signals else "● 暂无数据")
+                if hasattr(self, 'status_label') and not agent_signals:
+                    self.status_label.setText("● 暂无数据")
                     self.status_label.setStyleSheet(
-                        "color: green; font-weight: bold;" if agent_signals
-                        else "color: orange; font-weight: bold;")
+                        "color: orange; font-weight: bold;")
+                # 非空时实时/陈旧由 _update_display 按时间戳年龄判定
             else:
                 self._signals_data = []
                 self._data_stale = True
@@ -277,9 +280,53 @@ class TradingSignalPanel(QWidget):
                 self.status_label.setStyleSheet("color: red; font-weight: bold;")
             self._update_display()
 
+    @staticmethod
+    def _parse_signal_ts(_v):
+        if isinstance(_v, datetime):
+            return _v
+        if isinstance(_v, (int, float)) and not isinstance(_v, bool):
+            try:
+                return datetime.fromtimestamp(_v)
+            except (OverflowError, OSError, ValueError):
+                return None
+        if isinstance(_v, str) and _v.strip():
+            try:
+                return datetime.fromisoformat(
+                    _v.strip().replace('Z', '+00:00'))
+            except ValueError:
+                return None
+        return None
+
+    def _refresh_freshness_label(self):
+        """按最新信号时间戳年龄标实时/陈旧(iter223B)。"""
+        if not hasattr(self, 'status_label') or not self._signals_data:
+            return
+        _now = datetime.now()
+        _ages = []
+        for _s in self._signals_data:
+            _ts = self._parse_signal_ts(
+                _s.get('timestamp') if isinstance(_s, dict) else None)
+            if _ts is None:
+                continue
+            if _ts.tzinfo is not None:
+                _ts = _ts.astimezone().replace(tzinfo=None)
+            _ages.append((_now - _ts).total_seconds())
+        # 无可解析时间戳或最新信号未来/超龄:陈旧,不冒充实时
+        _fresh = bool(_ages) and 0 <= min(_ages) <= self._STALE_AFTER_SECONDS
+        self._data_stale = not _fresh
+        if _fresh:
+            self.status_label.setText("● 实时监控")
+            self.status_label.setStyleSheet(
+                "color: green; font-weight: bold;")
+        else:
+            self.status_label.setText("● 数据陈旧（暂无实时信号）")
+            self.status_label.setStyleSheet(
+                "color: orange; font-weight: bold;")
+
     def _update_display(self):
         """更新显示"""
         try:
+            self._refresh_freshness_label()
             # 更新信号统计
             self._update_signal_stats()
             
@@ -309,8 +356,15 @@ class TradingSignalPanel(QWidget):
         self.signals_table.setRowCount(len(self._signals_data))
         
         for row, signal in enumerate(self._signals_data):
-            # 时间
-            time_item = QTableWidgetItem(signal["timestamp"].strftime("%H:%M:%S"))
+            # 时间:非当日显日期,陈旧信号不只显时分冒充今日
+            _ts = self._parse_signal_ts(signal.get("timestamp"))
+            if _ts is None:
+                _ttext = "—"
+            elif _ts.date() != datetime.now().date():
+                _ttext = _ts.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                _ttext = _ts.strftime("%H:%M:%S")
+            time_item = QTableWidgetItem(_ttext)
             self.signals_table.setItem(row, 0, time_item)
             
             # 股票代码
@@ -329,14 +383,14 @@ class TradingSignalPanel(QWidget):
             self.signals_table.setItem(row, 2, type_item)
             
             # 强度
-            _st=signal.get('strength'); strength_item = QTableWidgetItem(f"{_st:.2f}" if isinstance(_st,(int,float)) and _st==_st and abs(_st)!=float('inf') else "—")
+            _st=signal.get('strength'); strength_item = QTableWidgetItem(f"{_st:.2f}" if isinstance(_st,(int,float)) and not isinstance(_st,bool) and _st==_st and abs(_st)!=float('inf') else "—")
             self.signals_table.setItem(row, 3, strength_item)
             
             # 置信度
             _sc = signal.get('score')
-            if not isinstance(_sc, (int, float)):
+            if isinstance(_sc, bool) or not isinstance(_sc, (int, float)):
                 _sc = signal.get('confidence')
-            confidence_item = QTableWidgetItem(f"{_sc:.2f}" if isinstance(_sc, (int, float)) and _sc==_sc and abs(_sc)!=float('inf') else "—")  # 未校准评分,None不崩
+            confidence_item = QTableWidgetItem(f"{_sc:.2f}" if isinstance(_sc, (int, float)) and not isinstance(_sc, bool) and _sc==_sc and abs(_sc)!=float('inf') else "—")  # 未校准评分,bool/None显—不显1.00
             self.signals_table.setItem(row, 4, confidence_item)
             
             # 状态
@@ -406,9 +460,10 @@ class TradingSignalPanel(QWidget):
         """忽略信号"""
         current_row = self.signals_table.currentRow()
         if current_row >= 0:
-            self.signals_table.removeRow(current_row)
             if current_row < len(self._signals_data):
                 self._signals_data.pop(current_row)
+            # iter223B: dismiss 后刷统计/表格/陈旧状态,不留旧计数
+            self._update_display()
             logger.info("信号已被忽略")
 
     def refresh_data(self):

@@ -2521,6 +2521,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
             # 日志输出
             log_text = QTextEdit()
+            log_text.document().setMaximumBlockCount(2000)
             log_text.setMinimumHeight(80)
             log_text.setMaximumHeight(150)
             log_text.setStyleSheet("background-color: #1e1e1e; color: #ffffff; font-family: Consolas;")
@@ -2653,7 +2654,13 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 if download_worker and download_worker.isRunning():
                     download_worker.requestInterruption()
                     download_worker.quit()
-                    download_worker.wait(5000)
+                    if not download_worker.wait(5000):
+                        # 超时未停:报停止中,不启用下载/关闭防双跑与线程泄漏
+                        log_text.append("下载停止中(线程未退出,未启用开始)")
+                        status_label.setText("停止中")
+                        download_btn.setEnabled(False)
+                        close_btn.setEnabled(False)
+                        return
                     log_text.append("下载已取消")
                     status_label.setText("已取消")
                     download_btn.setEnabled(True)
@@ -2669,10 +2676,17 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     try:
                         download_worker.requestInterruption()
                         download_worker.quit()
-                        download_worker.wait(3000)
+                        if not download_worker.wait(3000):
+                            # 未真停不关对话框(线程泄漏/回调悬空),报停止中
+                            log_text.append("下载停止中(线程未退出,暂不关闭)")
+                            status_label.setText("停止中")
+                            download_btn.setEnabled(False)
+                            close_btn.setEnabled(False)
+                            return
                         log_text.append("下载已中断，正在关闭...")
                     except Exception as e:
                         logger.error(f"停止下载线程失败: {e}")
+                        return
                 dialog.close()
 
             # 连接按钮事件

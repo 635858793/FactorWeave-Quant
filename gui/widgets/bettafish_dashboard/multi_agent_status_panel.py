@@ -33,12 +33,31 @@ except ImportError:
 from core.services.bettafish_monitoring_service import BettaFishMonitoringService
 
 
-def _fmt_metric(v, fmt, suffix=''):
-    """缺失/非有限显--不假0(迭代102)。"""
+_META_KEYS = ('performance_history', 'resource_history', 'logs')
+# 指标量纲:百分比0..100,其余非负有限;bool/NaN/inf/负值一律未评估
+_METRIC_RANGES = {
+    'cpu_usage': (0.0, 100.0), 'error_rate': (0.0, 100.0),
+    'success_rate': (0.0, 100.0), 'performance_score': (0.0, 100.0),
+}
+
+def _valid_metric(v, lo=0.0, hi=None):
     import math as _m
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
-        return '--'
-    return format(v, fmt) + suffix
+        return None
+    _f = float(v)
+    if _f < lo or (hi is not None and _f > hi):
+        return None
+    return _f
+
+def _fmt_metric(v, fmt, suffix='', lo=0.0, hi=None):
+    """缺失/非有限/越界显--不假0。"""
+    _f = _valid_metric(v, lo, hi)
+    return '--' if _f is None else format(_f, fmt) + suffix
+
+def _fmt_key(data, key, fmt, suffix=''):
+    _lo, _hi = _METRIC_RANGES.get(key, (0.0, None))
+    return _fmt_metric(data.get(key) if isinstance(data, dict) else None,
+                       fmt, suffix, _lo, _hi)
 
 
 class MultiAgentStatusPanel(QWidget):
@@ -71,6 +90,11 @@ class MultiAgentStatusPanel(QWidget):
         
         # Agent数据
         self._agents_data = {}
+        self._meta_data = {}  # performance/resource/logs 与 Agent 行分开存
+        self._logs_cleared_watermark = None  # 清除水位:<=此时间的日志刷新不复活
+        self._logs_truncated_count = 0
+        self._data_stale = True
+        self._last_refresh_error = None
         
         # 定时器用于刷新Agent数据
         self._update_timer = QTimer(self)
@@ -358,64 +382,44 @@ class MultiAgentStatusPanel(QWidget):
         # 刷新画布
         self.resource_canvas.draw()
 
+    def _refresh_all_views(self):
+        self._update_agent_status_table()
+        self._update_system_metrics()
+        self._update_agent_performance_table()
+        self._update_resource_usage_table()
+        if CHARTS_AVAILABLE:
+            self._update_performance_chart()
+            self._update_resource_chart()
+        self._update_agent_logs()
+        self._check_agent_alerts()
+
     def _update_agents_data(self):
-        """更新Agent数据"""
+        """更新Agent数据;meta键分开存,异常/无数据清空并标陈旧,不保留旧表冒充新鲜。"""
         try:
-            _fresh = False
+            agents_data = None
             if self._monitoring_service and hasattr(self._monitoring_service, 'get_agents_status'):
                 agents_data = self._monitoring_service.get_agents_status()
-                if agents_data:
-                    _fresh = True
-                    # 替换而非update:下线Agent不永久保留;非Agent键不进分母
-                    _meta = {k: agents_data[k] for k in
-                             ('performance_history', 'resource_history', 'logs')
-                             if k in agents_data}
-                    self._agents_data = {k: v for k, v in agents_data.items()
-                                         if k not in _meta and isinstance(v, dict)}
-                    self._agents_data.update(_meta)
-                    if 'performance_history' in agents_data:
-                        self._agents_data['performance_history'] = agents_data['performance_history']
-                    if 'resource_history' in agents_data:
-                        self._agents_data['resource_history'] = agents_data['resource_history']
-                    if 'logs' in agents_data:
-                        self._agents_data['logs'] = agents_data['logs']
-            
-            # 更新Agent状态表格
-            self._update_agent_status_table()
-            
-            # 更新系统指标
-            self._update_system_metrics()
-            
-            # 更新性能表格
-            self._update_agent_performance_table()
-            
-            # 更新资源使用表格
-            self._update_resource_usage_table()
-            
-            # 更新性能图表
-            if CHARTS_AVAILABLE:
-                self._update_performance_chart()
-            
-            # 更新资源使用图表
-            if CHARTS_AVAILABLE:
-                self._update_resource_chart()
-            
-            # 更新日志
-            self._update_agent_logs()
-            
-            # 检查Agent告警
-            self._check_agent_alerts()
-            
-            self._data_stale = not _fresh
-            self._last_refresh_error = None if _fresh else 'no_agents_data'
-            if not _fresh:
-                self._agents_data = {}
-            else:
-                self.agent_update.emit(self._agents_data)
+            if not isinstance(agents_data, dict) or not agents_data:
+                raise ValueError('no_agents_data')
+            self._meta_data = {k: agents_data[k] for k in _META_KEYS if k in agents_data}
+            if isinstance(self._meta_data.get('logs'), (list, tuple)):
+                self._meta_data['logs'] = self._prepare_logs(self._meta_data['logs'])
+            self._agents_data = {k: v for k, v in agents_data.items()
+                                 if k not in _META_KEYS and isinstance(v, dict)}
+            self._data_stale = False
+            self._last_refresh_error = None
+            self._refresh_all_views()
+            self.agent_update.emit({**self._agents_data, **self._meta_data})
         except Exception as e:
             logger.error(f"更新Agent数据失败: {e}")
             self._agents_data = {}
-            self._data_stale = True; self._last_refresh_error = str(e)
+            self._meta_data = {}
+            self._data_stale = True
+            self._last_refresh_error = str(e)
+            try:
+                self._refresh_all_views()  # 清空各表/指标,不挂陈旧值
+            except Exception as _e2:
+                logger.error(f"清空Agent视图失败: {_e2}")
 
     def _update_agent_status_table(self):
         """更新Agent状态表格"""
@@ -429,35 +433,33 @@ class MultiAgentStatusPanel(QWidget):
         # 添加数据
         for row, agent_name in enumerate(filtered_agents):
             agent_data = self._agents_data.get(agent_name, {})
+            if not isinstance(agent_data, dict): agent_data = {}
             
             # Agent名称
             name_item = QTableWidgetItem(self._get_agent_display_name(agent_name))
             self.agent_status_table.setItem(row, 0, name_item)
             
             # 状态
-            status_item = QTableWidgetItem(agent_data.get('status', '未知'))
-            status_color = self._get_status_color(agent_data.get('status', '未知'))
+            _st = agent_data.get('status') if isinstance(agent_data.get('status'), str) else '未知'
+            status_item = QTableWidgetItem(_st)
+            status_color = self._get_status_color(_st)
             status_item.setBackground(status_color)
             self.agent_status_table.setItem(row, 1, status_item)
             
             # CPU使用率
-            _v = agent_data.get('cpu_usage')
-            cpu_item = QTableWidgetItem(f"{_v:.1f}%" if isinstance(_v, (int, float)) else "N/A")
+            cpu_item = QTableWidgetItem(_fmt_key(agent_data, 'cpu_usage', '.1f', '%'))
             self.agent_status_table.setItem(row, 2, cpu_item)
             
             # 内存使用
-            _v = agent_data.get('memory_usage')
-            memory_item = QTableWidgetItem(f"{_v:.1f}MB" if isinstance(_v, (int, float)) else "N/A")
+            memory_item = QTableWidgetItem(_fmt_key(agent_data, 'memory_usage', '.1f', 'MB'))
             self.agent_status_table.setItem(row, 3, memory_item)
             
             # 响应时间
-            _v = agent_data.get('response_time')
-            response_time_item = QTableWidgetItem(f"{_v:.2f}秒" if isinstance(_v, (int, float)) else "N/A")
+            response_time_item = QTableWidgetItem(_fmt_key(agent_data, 'response_time', '.2f', '秒'))
             self.agent_status_table.setItem(row, 4, response_time_item)
             
             # 错误率
-            _v = agent_data.get('error_rate')
-            error_rate_item = QTableWidgetItem(f"{_v:.2f}%" if isinstance(_v, (int, float)) else "N/A")
+            error_rate_item = QTableWidgetItem(_fmt_key(agent_data, 'error_rate', '.2f', '%'))
             self.agent_status_table.setItem(row, 5, error_rate_item)
             
             # 最后更新
@@ -471,18 +473,20 @@ class MultiAgentStatusPanel(QWidget):
 
     def _update_system_metrics(self):
         """系统指标:无Agent数据=未接入,不报0错误假健康。"""
-        _agents = [v for k, v in self._agents_data.items()
-                   if k not in ('performance_history', 'resource_history', 'logs')
-                   and isinstance(v, dict)]
+        _agents = [v for v in self._agents_data.values() if isinstance(v, dict)]
         if not _agents:
             for _lbl in self.system_metrics.values():
                 _lbl.setText("未接入")
             return
+        def _vals(key):
+            _lo, _hi = _METRIC_RANGES.get(key, (0.0, None))
+            return [x for a in _agents
+                    if (x := _valid_metric(a.get(key), _lo, _hi)) is not None]
         def _avg(key):
-            _vs = [a[key] for a in _agents if isinstance(a.get(key), (int, float))]
+            _vs = _vals(key)
             return sum(_vs) / len(_vs) if _vs else None
         def _sum(key):
-            _vs = [a[key] for a in _agents if isinstance(a.get(key), (int, float))]
+            _vs = _vals(key)
             return sum(_vs) if _vs else None
         _f = lambda v, fmt: format(v, fmt) if v is not None else "N/A"
         self.system_metrics['total_agents'].setText(str(len(_agents)))
@@ -501,29 +505,30 @@ class MultiAgentStatusPanel(QWidget):
         # 添加数据
         for row, agent_name in enumerate(self._agents_data.keys()):
             agent_data = self._agents_data.get(agent_name, {})
+            if not isinstance(agent_data, dict): agent_data = {}
             
             # Agent名称
             name_item = QTableWidgetItem(self._get_agent_display_name(agent_name))
             self.agent_performance_table.setItem(row, 0, name_item)
             
             # 响应时间
-            response_time_item = QTableWidgetItem(_fmt_metric(agent_data.get('response_time'), '.2f', '秒'))
+            response_time_item = QTableWidgetItem(_fmt_key(agent_data, 'response_time', '.2f', '秒'))
             self.agent_performance_table.setItem(row, 1, response_time_item)
             
             # 吞吐量
-            throughput_item = QTableWidgetItem(_fmt_metric(agent_data.get('throughput'), '.1f', '/秒'))
+            throughput_item = QTableWidgetItem(_fmt_key(agent_data, 'throughput', '.1f', '/秒'))
             self.agent_performance_table.setItem(row, 2, throughput_item)
             
             # 成功率
-            success_rate_item = QTableWidgetItem(_fmt_metric(agent_data.get('success_rate'), '.2f', '%'))
+            success_rate_item = QTableWidgetItem(_fmt_key(agent_data, 'success_rate', '.2f', '%'))
             self.agent_performance_table.setItem(row, 3, success_rate_item)
             
             # 错误数
-            error_count_item = QTableWidgetItem(_fmt_metric(agent_data.get('error_count'), '.0f'))
+            error_count_item = QTableWidgetItem(_fmt_key(agent_data, 'error_count', '.0f'))
             self.agent_performance_table.setItem(row, 4, error_count_item)
             
             # 评分
-            score_item = QTableWidgetItem(_fmt_metric(agent_data.get('performance_score'), '.1f'))
+            score_item = QTableWidgetItem(_fmt_key(agent_data, 'performance_score', '.1f'))
             self.agent_performance_table.setItem(row, 5, score_item)
             
             # 设置行高
@@ -537,29 +542,30 @@ class MultiAgentStatusPanel(QWidget):
         # 添加数据
         for row, agent_name in enumerate(self._agents_data.keys()):
             agent_data = self._agents_data.get(agent_name, {})
+            if not isinstance(agent_data, dict): agent_data = {}
             
             # Agent名称
             name_item = QTableWidgetItem(self._get_agent_display_name(agent_name))
             self.resource_usage_table.setItem(row, 0, name_item)
             
             # CPU使用率
-            cpu_item = QTableWidgetItem(_fmt_metric(agent_data.get('cpu_usage'), '.1f', '%'))
+            cpu_item = QTableWidgetItem(_fmt_key(agent_data, 'cpu_usage', '.1f', '%'))
             self.resource_usage_table.setItem(row, 1, cpu_item)
             
             # 内存使用
-            memory_item = QTableWidgetItem(_fmt_metric(agent_data.get('memory_usage'), '.1f', 'MB'))
+            memory_item = QTableWidgetItem(_fmt_key(agent_data, 'memory_usage', '.1f', 'MB'))
             self.resource_usage_table.setItem(row, 2, memory_item)
             
             # 磁盘I/O
-            disk_io_item = QTableWidgetItem(_fmt_metric(agent_data.get('disk_io'), '.1f', 'MB/s'))
+            disk_io_item = QTableWidgetItem(_fmt_key(agent_data, 'disk_io', '.1f', 'MB/s'))
             self.resource_usage_table.setItem(row, 3, disk_io_item)
             
             # 网络I/O
-            network_io_item = QTableWidgetItem(_fmt_metric(agent_data.get('network_io'), '.1f', 'MB/s'))
+            network_io_item = QTableWidgetItem(_fmt_key(agent_data, 'network_io', '.1f', 'MB/s'))
             self.resource_usage_table.setItem(row, 4, network_io_item)
             
             # 负载指数
-            load_index_item = QTableWidgetItem(_fmt_metric(agent_data.get('load_index'), '.2f'))
+            load_index_item = QTableWidgetItem(_fmt_key(agent_data, 'load_index', '.2f'))
             self.resource_usage_table.setItem(row, 5, load_index_item)
             
             # 设置行高
@@ -567,110 +573,164 @@ class MultiAgentStatusPanel(QWidget):
 
     def _update_performance_chart(self):
         """更新性能图表"""
-        performance_data = self._agents_data.get('performance_history', {})
+        performance_data = self._meta_data.get('performance_history', {})
 
-        if not performance_data:
-            return
-
+        if not isinstance(performance_data, dict):
+            performance_data = {}
+        _max_len = 0
         for agent_name, line in self.performance_lines.items():
-            agent_performance = performance_data.get(agent_name, {}).get('response_time', [])
-
-            if agent_performance:
-                line.set_data(range(len(agent_performance)), agent_performance)
-
-        max_length = max((len(performance_data.get(agent_name, {}).get('response_time', []))
-                        for agent_name in self._agents_data.keys()
-                        if agent_name != 'performance_history' and agent_name != 'resource_history' and agent_name != 'logs'), default=0) or 1
+            _raw = performance_data.get(agent_name, {})
+            _series = _raw.get('response_time', []) if isinstance(_raw, dict) else []
+            if not isinstance(_series, (list, tuple)):
+                _series = []
+            _clean = [_valid_metric(v) if _valid_metric(v) is not None else float('nan')
+                      for v in _series]
+            line.set_data(range(len(_clean)), _clean)
+            _max_len = max(_max_len, len(_clean))
+        max_length = _max_len or 1
         self.performance_ax.set_xlim(0, max_length)
 
         self.performance_canvas.draw()
     
     def _update_resource_chart(self):
         """更新资源使用图表"""
-        resource_data = self._agents_data.get('resource_history', {})
+        resource_data = self._meta_data.get('resource_history', {})
 
-        if not resource_data:
-            return
-
+        if not isinstance(resource_data, dict):
+            resource_data = {}
+        _max_len = 0
         for agent_name, line in self.resource_lines.items():
-            agent_resource = resource_data.get(agent_name, {}).get('cpu_usage', [])
-
-            if agent_resource:
-                line.set_data(range(len(agent_resource)), agent_resource)
-
-        max_length = max((len(resource_data.get(agent_name, {}).get('cpu_usage', []))
-                        for agent_name in self._agents_data.keys()
-                        if agent_name != 'performance_history' and agent_name != 'resource_history' and agent_name != 'logs'), default=0) or 1
+            _raw = resource_data.get(agent_name, {})
+            _series = _raw.get('cpu_usage', []) if isinstance(_raw, dict) else []
+            if not isinstance(_series, (list, tuple)):
+                _series = []
+            _clean = [_valid_metric(v, 0.0, 100.0) if _valid_metric(v, 0.0, 100.0) is not None
+                      else float('nan') for v in _series]
+            line.set_data(range(len(_clean)), _clean)
+            _max_len = max(_max_len, len(_clean))
+        max_length = _max_len or 1
         self.resource_ax.set_xlim(0, max_length)
 
         self.resource_canvas.draw()
 
-    def _update_agent_logs(self):
-        """更新Agent日志"""
-        # 获取日志数据
-        logs = self._agents_data.get('logs', [])
-        
-        # 设置表格行数
-        self.agent_logs_table.setRowCount(len(logs))
-        
-        # 添加数据
+    _MAX_LOGS = 1000
+
+    def _prepare_logs(self, logs):
+        """清除水位过滤 + 封顶1000(保留最新),截断计数披露。"""
+        _logs = [l for l in logs if isinstance(l, dict)] if isinstance(logs, (list, tuple)) else []
+        _wm = getattr(self, '_logs_cleared_watermark', None)
+        if _wm is not None:
+            # 无时间戳记录无法证明是清除后新日志,一并拦截防复活
+            _logs = [l for l in _logs
+                     if isinstance(l.get('timestamp'), datetime)
+                     and l['timestamp'] > _wm]
+        if len(_logs) > self._MAX_LOGS:
+            self._logs_truncated_count = len(_logs) - self._MAX_LOGS
+            _logs = _logs[-self._MAX_LOGS:]
+        else:
+            self._logs_truncated_count = 0
+        return _logs
+
+    def _current_log_filters(self):
+        def _txt(attr):
+            _c = getattr(self, attr, None)
+            try:
+                return _c.currentText() if _c is not None else '全部'
+            except Exception:
+                return '全部'
+        return (_txt('log_level_combo'), _txt('log_agent_combo'),
+                _txt('log_time_combo'))
+
+    def _filter_log_records(self, logs, level_filter, agent_filter, time_filter):
+        _hours = {'最近1小时': 1, '最近6小时': 6, '最近24小时': 24}.get(time_filter)
+        _cutoff = datetime.now() - timedelta(hours=_hours) if _hours else None
+        _out = []
+        for log in logs:
+            if level_filter and level_filter != '全部' and log.get('level') != level_filter:
+                continue
+            if agent_filter and agent_filter != '全部':
+                _disp = self._get_agent_display_name(log.get('agent', ''))
+                if agent_filter not in (_disp, log.get('agent')) \
+                        and not _disp.startswith(agent_filter):
+                    continue
+            if _cutoff is not None:
+                _ts = log.get('timestamp')
+                if not isinstance(_ts, datetime) or _ts < _cutoff:
+                    continue
+            _out.append(log)
+        return _out
+
+    def _update_agent_logs(self, level_filter=None, agent_filter=None, time_filter=None):
+        """更新Agent日志:按当前过滤真渲染,封顶1000并披露截断。"""
+        if not hasattr(self, 'agent_logs_table'):
+            return
+        if level_filter is None:
+            level_filter, agent_filter, time_filter = self._current_log_filters()
+        logs = self._prepare_logs(self._meta_data.get('logs', [])
+                                  if isinstance(getattr(self, '_meta_data', None), dict) else [])
+        # 同步回 meta:清除/截断后的集合为真相源,刷新不复活已清日志
+        if isinstance(getattr(self, '_meta_data', None), dict):
+            self._meta_data['logs'] = logs
+        logs = self._filter_log_records(logs, level_filter, agent_filter, time_filter)
+        self._logs_shown_count = len(logs)
+        _extra = 1 if getattr(self, '_logs_truncated_count', 0) else 0
+        self.agent_logs_table.setRowCount(len(logs) + _extra)
         for row, log in enumerate(logs):
-            # 时间
-            _lt = log.get('timestamp'); time_item = QTableWidgetItem(_lt.strftime('%H:%M:%S') if hasattr(_lt,'strftime') else '--')
-            self.agent_logs_table.setItem(row, 0, time_item)
-            
-            # Agent
-            agent_item = QTableWidgetItem(self._get_agent_display_name(log.get('agent', '')))
-            self.agent_logs_table.setItem(row, 1, agent_item)
-            
-            # 级别
-            level_item = QTableWidgetItem(log.get('level', 'INFO'))
-            level_color = self._get_log_level_color(log.get('level', 'INFO'))
-            level_item.setBackground(level_color)
+            _lt = log.get('timestamp')
+            self.agent_logs_table.setItem(
+                row, 0, QTableWidgetItem(_lt.strftime('%H:%M:%S') if hasattr(_lt, 'strftime') else '--'))
+            self.agent_logs_table.setItem(
+                row, 1, QTableWidgetItem(self._get_agent_display_name(log.get('agent', ''))))
+            _level = log.get('level') if isinstance(log.get('level'), str) else 'INFO'
+            level_item = QTableWidgetItem(_level)
+            level_item.setBackground(self._get_log_level_color(_level))
             self.agent_logs_table.setItem(row, 2, level_item)
-            
-            # 消息
-            message_item = QTableWidgetItem(log.get('message', ''))
-            self.agent_logs_table.setItem(row, 3, message_item)
-            
-            # 异常
-            exception_item = QTableWidgetItem(log.get('exception', ''))
-            self.agent_logs_table.setItem(row, 4, exception_item)
-            
-            # 设置行高
+            self.agent_logs_table.setItem(
+                row, 3, QTableWidgetItem(log.get('message') if isinstance(log.get('message'), str) else ''))
+            self.agent_logs_table.setItem(
+                row, 4, QTableWidgetItem(log.get('exception') if isinstance(log.get('exception'), str) else ''))
             self.agent_logs_table.setRowHeight(row, 30)
+        if _extra:
+            _row = len(logs)
+            self.agent_logs_table.setItem(_row, 0, QTableWidgetItem('--'))
+            self.agent_logs_table.setItem(_row, 1, QTableWidgetItem('--'))
+            self.agent_logs_table.setItem(_row, 2, QTableWidgetItem('INFO'))
+            self.agent_logs_table.setItem(
+                _row, 3, QTableWidgetItem(
+                    f"日志已封顶{self._MAX_LOGS}条,截断{self._logs_truncated_count}条旧日志"))
+            self.agent_logs_table.setItem(_row, 4, QTableWidgetItem(''))
 
     def _check_agent_alerts(self):
         """检查Agent告警"""
         # 检查每个Agent的状态
         for agent_name, agent_data in self._agents_data.items():
             # 检查CPU使用率
-            cpu_usage = agent_data.get('cpu_usage')
-            if isinstance(cpu_usage,(int,float)) and cpu_usage == cpu_usage and cpu_usage > 80:
+            cpu_usage = _valid_metric(agent_data.get('cpu_usage'), 0.0, 100.0) if isinstance(agent_data, dict) else None
+            if cpu_usage is not None and cpu_usage > 80:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} CPU使用率过高: {cpu_usage:.1f}%"
                 )
             
             # 检查内存使用
-            memory_usage = agent_data.get('memory_usage')
-            if isinstance(memory_usage,(int,float)) and memory_usage == memory_usage and memory_usage > 1024:
+            memory_usage = _valid_metric(agent_data.get('memory_usage')) if isinstance(agent_data, dict) else None
+            if memory_usage is not None and memory_usage > 1024:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 内存使用过高: {memory_usage:.1f}MB"
                 )
             
             # 检查响应时间
-            response_time = agent_data.get('response_time')
-            if isinstance(response_time,(int,float)) and response_time == response_time and response_time > 2.0:
+            response_time = _valid_metric(agent_data.get('response_time')) if isinstance(agent_data, dict) else None
+            if response_time is not None and response_time > 2.0:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 响应时间过长: {response_time:.2f}秒"
                 )
             
             # 检查错误率
-            error_rate = agent_data.get('error_rate')
-            if isinstance(error_rate,(int,float)) and error_rate == error_rate and error_rate > 0.05:
+            error_rate = _valid_metric(agent_data.get('error_rate'), 0.0, 100.0) if isinstance(agent_data, dict) else None
+            if error_rate is not None and error_rate > 0.05:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 错误率过高: {error_rate:.2f}%"
@@ -682,22 +742,14 @@ class MultiAgentStatusPanel(QWidget):
         self._update_agent_status_table()
 
     def _filter_agents_by_name(self, filter_text):
-        """根据名称过滤Agent"""
-        # 根据过滤文本返回匹配的Agent
-        if filter_text == "全部":
-            return list(self._agents_data.keys())
-        elif filter_text == "舆情分析":
-            return ['sentiment_agent']
-        elif filter_text == "新闻分析":
-            return ['news_agent']
-        elif filter_text == "技术分析":
-            return ['technical_agent']
-        elif filter_text == "风险评估":
-            return ['risk_agent']
-        elif filter_text == "融合引擎":
-            return ['fusion_engine']
-        else:
-            return list(self._agents_data.keys())
+        """根据名称过滤Agent;meta键不在_agents_data内,天然排除。"""
+        _map = {"舆情分析": 'sentiment_agent', "新闻分析": 'news_agent',
+                "技术分析": 'technical_agent', "风险评估": 'risk_agent',
+                "融合引擎": 'fusion_engine'}
+        if filter_text in _map:
+            _n = _map[filter_text]
+            return [_n] if _n in self._agents_data else []
+        return list(self._agents_data.keys())
 
     def _get_agent_display_name(self, agent_name):
         """获取Agent的显示名称"""
@@ -708,7 +760,7 @@ class MultiAgentStatusPanel(QWidget):
             'risk_agent': '风险评估Agent',
             'fusion_engine': '信号融合引擎'
         }
-        return name_map.get(agent_name, agent_name)
+        return name_map.get(agent_name, agent_name if isinstance(agent_name, str) else '--')
 
     def _get_status_color(self, status):
         """获取状态颜色"""
@@ -751,20 +803,27 @@ class MultiAgentStatusPanel(QWidget):
             logger.error(f"日志过滤失败: {e}")
 
     def _clear_logs(self):
-        """清除日志"""
+        """清除日志:同步清 _meta_data 并记水位,刷新/新数据不复活旧日志。"""
         try:
+            _logs = []
+            if isinstance(getattr(self, '_meta_data', None), dict):
+                _logs = self._meta_data.get('logs') or []
+                self._meta_data['logs'] = []
+            _times = [l['timestamp'] for l in _logs
+                      if isinstance(l, dict) and isinstance(l.get('timestamp'), datetime)]
+            self._logs_cleared_watermark = max(_times) if _times else datetime.now()
+            self._logs_truncated_count = 0
             self.agent_logs_table.setRowCount(0)
             logger.info("日志已清除")
         except Exception as e:
             logger.error(f"清除日志失败: {e}")
 
     def _update_logs_display(self, level_filter: str, agent_filter: str, time_filter: str):
-        """更新日志显示"""
+        """更新日志显示:真过滤渲染。"""
         if not hasattr(self, 'agent_logs_table'):
             return
-
         try:
-            pass
+            self._update_agent_logs(level_filter, agent_filter, time_filter)
         except Exception as e:
             logger.error(f"更新日志显示失败: {e}")
 

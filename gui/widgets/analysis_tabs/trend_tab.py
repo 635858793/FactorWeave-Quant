@@ -121,25 +121,35 @@ class TrendAnalysisTab(BaseAnalysisTab):
         # 连接信号
         self._connect_signals()
 
+    def _mark_trend_config_degraded(self, reason):
+        self._trend_config_degraded = True
+        _reasons = self.__dict__.setdefault('_trend_config_degraded_reasons', [])
+        if reason not in _reasons:
+            _reasons.append(reason)
+        logger.warning(f"趋势配置降级(degraded,非无配置默认): {reason}")
+
     def _load_alert_settings_from_db_safe(self):
         """从数据库加载预警设置"""
         if not self._database_service:
-            logger.warning("DatabaseService不可用，使用默认预警设置")
+            self._mark_trend_config_degraded('DatabaseService不可用,使用默认预警设置')
             return {
-                'trend_reversal': True,
-                'high_confidence': True,
+                'trend_reversal': False,
+                'high_confidence': False,
                 'breakout': False,
                 'confidence_threshold': 0.8,
                 'strength_threshold': 60
             }
 
         result = self._database_service.get_trend_alert_config('trend_alerts')
-        if result:
+        if result is None:
+            self._mark_trend_config_degraded(
+                f"预警设置读取失败: {getattr(self._database_service, 'last_trend_alert_config_error', None)}")
+        elif result:
             return result
 
         return {
-            'trend_reversal': True,
-            'high_confidence': True,
+            'trend_reversal': False,
+            'high_confidence': False,
             'breakout': False,
             'confidence_threshold': 0.8,
             'strength_threshold': 60
@@ -161,22 +171,40 @@ class TrendAnalysisTab(BaseAnalysisTab):
     def _load_advanced_options_from_db(self):
         """从数据库加载高级选项设置"""
         if not self._database_service:
-            logger.warning("DatabaseService不可用，使用默认高级选项")
+            self._mark_trend_config_degraded('DatabaseService不可用,使用默认高级选项')
             return {
-                'enable_prediction': True,
-                'enable_alerts': True,
+                'enable_prediction': False,
+                'enable_alerts': False,
                 'auto_update': False
             }
 
         result = self._database_service.get_trend_alert_config('advanced_options')
-        if result:
+        if result is None:
+            self._mark_trend_config_degraded(
+                f"高级选项读取失败: {getattr(self._database_service, 'last_trend_alert_config_error', None)}")
+        elif result:
             return result
 
         return {
-            'enable_prediction': True,
-            'enable_alerts': True,
+            'enable_prediction': False,
+            'enable_alerts': False,
             'auto_update': False
         }
+
+    def _config_bool(self, settings, key):
+        """配置开关解析:缺失默认 False;合法 bool/1/0/true/false 照常;
+        垃圾值拒绝启用并记录未评估,不以 default=True 冒充已开启。"""
+        if not isinstance(settings, dict) or key not in settings:
+            return False
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        value = settings.get(key)
+        if not is_valid_bool_value(value):
+            errors = self.__dict__.setdefault('_bool_config_errors', [])
+            if key not in errors:
+                errors.append(key)
+            logger.warning(f"趋势配置 {key}={value!r} 非法 bool,按未评估关闭")
+            return False
+        return strict_bool(value, default=False)
 
     def _save_advanced_options_to_db(self, options):
         """保存高级选项设置到数据库"""
@@ -396,7 +424,9 @@ class TrendAnalysisTab(BaseAnalysisTab):
         self.threshold_spin.setRange(0.001, 0.5)
         self.threshold_spin.setValue(0.05)
         self.threshold_spin.setDecimals(3)
-        self.threshold_spin.setToolTip("趋势识别的最小阈值")
+        self.threshold_spin.setSingleStep(0.005)
+        self.threshold_spin.setToolTip(
+            "强度门槛(小数):趋势强度%须>=阈值*100,如0.05即强度>=5%,未达标标震荡/未达阈值")
         params_layout.addRow("趋势阈值:", self.threshold_spin)
 
         # 敏感度
@@ -425,18 +455,17 @@ class TrendAnalysisTab(BaseAnalysisTab):
         advanced_layout = QVBoxLayout(advanced_group)
 
         self.enable_prediction_cb = QCheckBox("启用趋势预测")
-        self.enable_prediction_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('enable_prediction', True), True))
+        self.enable_prediction_cb.setChecked(self._config_bool(self.advanced_options, 'enable_prediction'))
         self.enable_prediction_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.enable_prediction_cb)
 
         self.enable_alerts_cb = QCheckBox("启用趋势预警")
-        self.enable_alerts_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('enable_alerts', True), True))
+        self.enable_alerts_cb.setChecked(self._config_bool(self.advanced_options, 'enable_alerts'))
         self.enable_alerts_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.enable_alerts_cb)
 
         self.auto_update_cb = QCheckBox("自动更新分析")
-        self.advanced_options.setdefault('auto_update', True)
-        self.auto_update_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('auto_update', True), True))
+        self.auto_update_cb.setChecked(self._config_bool(self.advanced_options, 'auto_update'))
         self.auto_update_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.auto_update_cb)
 
@@ -687,20 +716,25 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 logger.warning(f" 周期参数过大: {period}, 调整为最大值100")
                 period = 100
 
-            # 验证阈值参数
-            if threshold < 0.1:
-                logger.warning(f" 阈值参数过小: {threshold}, 调整为最小值0.1")
-                threshold = 0.1
-            elif threshold > 10.0:
-                logger.warning(f" 阈值参数过大: {threshold}, 调整为最大值10.0")
-                threshold = 10.0
+            # 验证阈值参数:与UI spin范围统一 0.001-0.5(强度门槛小数)
+            import math as _m
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
+                    or not _m.isfinite(float(threshold)):
+                logger.warning(f" 阈值参数非法: {threshold!r}, 使用默认值0.05")
+                threshold = 0.05
+            elif threshold < 0.001:
+                logger.warning(f" 阈值参数过小: {threshold}, 调整为最小值0.001")
+                threshold = 0.001
+            elif threshold > 0.5:
+                logger.warning(f" 阈值参数过大: {threshold}, 调整为最大值0.5")
+                threshold = 0.5
 
             logger.info(f" 算法参数验证通过: algorithm={algorithm}, period={period}, threshold={threshold}")
             return algorithm, period, threshold
 
         except Exception as e:
             logger.error(f" 算法参数验证失败: {e}")
-            return 'linear_regression', 20, 2.0  # 返回默认值
+            return 'linear_regression', 20, 0.05  # 返回默认值(与UI一致)
 
     def _track_algorithm_execution(self, algorithm, start_time=None, end_time=None, success=True, error=None):
         """跟踪算法执行状态"""
@@ -793,6 +827,42 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 return False
         return True
 
+    @staticmethod
+    def _apply_strength_threshold(trend_info, threshold):
+        """强度门槛:strength(%) < threshold*100 时方向改震荡并披露未达阈值。
+
+        原始方向保留在 raw_direction;threshold 非有限按未评估处理(不冒充达标)。
+        """
+        if not isinstance(trend_info, dict):
+            return trend_info
+        import math as _m
+        _thr = threshold if (isinstance(threshold, (int, float))
+                             and not isinstance(threshold, bool)
+                             and _m.isfinite(float(threshold))) else None
+        _strength = trend_info.get('strength')
+        _strength = float(_strength) if (isinstance(_strength, (int, float))
+                                         and not isinstance(_strength, bool)
+                                         and _m.isfinite(float(_strength))) else None
+        trend_info['threshold'] = _thr
+        trend_info['strength_threshold_pct'] = (_thr * 100.0) if _thr is not None else None
+        if _thr is None or _strength is None:
+            trend_info['raw_direction'] = trend_info.get('direction')
+            trend_info['direction'] = '震荡'
+            trend_info['threshold_met'] = None
+            trend_info['threshold_note'] = '阈值/强度未评估,不判定趋势方向'
+            return trend_info
+        trend_info['threshold_met'] = _strength >= _thr * 100.0
+        if not trend_info['threshold_met']:
+            trend_info['raw_direction'] = trend_info.get('direction')
+            trend_info['direction'] = '震荡'
+            trend_info['threshold_note'] = (
+                f"强度{_strength:.2f}%未达阈值{_thr * 100.0:.2f}%,标震荡")
+            trend_info['recommendation'] = '观望(未达强度阈值)'
+        else:
+            trend_info['threshold_note'] = (
+                f"强度{_strength:.2f}%达到阈值{_thr * 100.0:.2f}%")
+        return trend_info
+
     def _analyze_price_trend_advanced(self, algorithm, period, threshold):
         """高级价格趋势分析"""
         if not hasattr(self.current_kdata, 'close'):
@@ -817,6 +887,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 'type': '价格趋势',
                 'algorithm': algorithm
             })
+            trend_info = self._apply_strength_threshold(trend_info, threshold)
 
         return trend_info
 
@@ -988,7 +1059,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         ss_tot = np.sum((volumes - np.mean(volumes)) ** 2)
         r_squared = 1 - (ss_res / ss_tot) if ss_tot != 0 else 0
 
-        return {
+        return self._apply_strength_threshold({
             'timeframe': 'daily',
             'type': '成交量趋势',
             'direction': direction,
@@ -998,7 +1069,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
             'target_price': 'N/A',
             'risk_level': self._calculate_risk_level(strength, r_squared),
             'recommendation': self._get_volume_recommendation(direction, strength)
-        }
+        }, threshold)
 
     def _analyze_indicator_trends(self, algorithm, period, threshold):
         """技术指标趋势分析 - 使用真实计算"""
@@ -1028,7 +1099,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
             if kdj_result:
                 trends.append(kdj_result)
 
-            logger.info(f" 技术指标分析完成，计算了 {len(trends)} 个真实指标")
+            trends = [self._apply_strength_threshold(t, threshold) for t in trends]
+            _met = sum(1 for t in trends if t.get('threshold_met'))
+            self.indicator_threshold_stats = {
+                'candidates': len(trends), 'met': _met,
+                'below_threshold': len(trends) - _met}
+            logger.info(f" 技术指标分析完成，计算了 {len(trends)} 个真实指标,"
+                        f"强度达阈值 {_met} 个")
 
         except Exception as e:
             logger.error(f" 技术指标分析失败: {e}")
@@ -1142,7 +1219,11 @@ class TrendAnalysisTab(BaseAnalysisTab):
         total_confidence = 0; _nc=0
 
         for trend in trend_results:
-            direction = trend.get('direction', '').lower()
+            if not isinstance(trend, dict):
+                stats['unknown_trends'] += 1
+                continue
+            _d = trend.get('direction')
+            direction = _d.lower() if isinstance(_d, str) else ''
             if '上升' in direction:
                 stats['upward_trends'] += 1
             elif '下降' in direction:
@@ -1158,7 +1239,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 if isinstance(v,bool) or v is None: return None
                 try: v=float(str(v).replace('%','')) if isinstance(v,str) else float(v)
                 except (TypeError,ValueError): return None
-                return v if _m.isfinite(v) else None
+                return v if _m.isfinite(v) and 0.0 <= v <= 100.0 else None
             strength_val=_num(trend.get('strength'))
             if strength_val is not None: total_strength+=strength_val; _ns+=1
             confidence_val=_num(trend.get('confidence'))
@@ -1286,29 +1367,35 @@ class TrendAnalysisTab(BaseAnalysisTab):
         alerts = []
 
         # 获取用户设置的阈值
-        def _thr(k,d):
+        def _thr(k,d,lo,hi):
             v=self.alert_settings.get(k,d)
-            return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and __import__('math').isfinite(v) else d
-        confidence_threshold = _thr('confidence_threshold',0.8) * 100
-        strength_threshold = _thr('strength_threshold',60)
-        from core.bool_parsing import strict_bool as _sb
-        enable_high_confidence = _sb(self.alert_settings.get('high_confidence', True),default=True)
-        enable_trend_reversal = _sb(self.alert_settings.get('trend_reversal', True),default=True)
+            return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and __import__('math').isfinite(v) and lo<=float(v)<=hi else d
+        confidence_threshold = _thr('confidence_threshold',0.8,0.0,1.0) * 100
+        strength_threshold = _thr('strength_threshold',60,0.0,100.0)
+        enable_high_confidence = self._config_bool(self.alert_settings, 'high_confidence')
+        enable_trend_reversal = self._config_bool(self.alert_settings, 'trend_reversal')
 
-        for trend in trend_results:
-            confidence_val = trend.get('confidence', 0)
-            if isinstance(confidence_val, str):
-                confidence_val = float(confidence_val.replace('%', ''))
-            elif isinstance(confidence_val, (int, float)):
-                confidence_val = float(confidence_val)
+        def _pct(v):
+            """百分比量纲解析:拒bool/None/NaN/inf/越界(0..100),坏值None未评估。"""
+            import math as _m
+            if isinstance(v, str):
+                try: v = float(v.strip().rstrip('%').strip())
+                except ValueError: return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+                return None
+            _f = float(v)
+            return _f if 0.0 <= _f <= 100.0 else None
 
-            strength_val = trend.get('strength', 0)
-            if isinstance(strength_val, str):
-                strength_val = float(strength_val.replace('%', ''))
-            elif isinstance(strength_val, (int, float)):
-                strength_val = float(strength_val)
-
-            # 高评分趋势预警（使用用户设置的阈值）
+        self._trend_alert_unassessed = 0
+        for trend in trend_results or []:
+            if not isinstance(trend, dict):
+                self._trend_alert_unassessed += 1
+                continue
+            confidence_val = _pct(trend.get('confidence'))
+            strength_val = _pct(trend.get('strength'))
+            if confidence_val is None or strength_val is None:
+                self._trend_alert_unassessed += 1
+                continue
             if enable_high_confidence and confidence_val > confidence_threshold and strength_val > strength_threshold:
                 alert = {
                     'type': 'high_confidence_trend',
@@ -1320,12 +1407,9 @@ class TrendAnalysisTab(BaseAnalysisTab):
                     'timestamp': datetime.now().isoformat()
                 }
                 alerts.append(alert)
-
-                # 发射预警信号
                 self.trend_alert.emit("high_confidence_trend", alert)
-
-            # 趋势反转预警（使用用户设置的开关）
-            if enable_trend_reversal and '反转' in trend.get('recommendation', ''):
+            _rec = trend.get('recommendation')
+            if enable_trend_reversal and isinstance(_rec, str) and '反转' in _rec:
                 alert = {
                     'type': 'trend_reversal',
                     'message': f"可能出现趋势反转：{trend.get('direction', '')}",
@@ -1333,8 +1417,6 @@ class TrendAnalysisTab(BaseAnalysisTab):
                     'timestamp': datetime.now().isoformat()
                 }
                 alerts.append(alert)
-
-                # 发射预警信号
                 self.trend_reversal_detected.emit(alert)
 
         return alerts
@@ -1354,15 +1436,15 @@ class TrendAnalysisTab(BaseAnalysisTab):
             alert_layout = QVBoxLayout(alert_group)
 
             trend_reversal_cb = QCheckBox("趋势反转预警")
-            trend_reversal_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('trend_reversal', True), default=True))
+            trend_reversal_cb.setChecked(self._config_bool(self.alert_settings, 'trend_reversal'))
             alert_layout.addWidget(trend_reversal_cb)
 
             high_confidence_cb = QCheckBox("高评分趋势预警")
-            high_confidence_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('high_confidence', True), default=True))
+            high_confidence_cb.setChecked(self._config_bool(self.alert_settings, 'high_confidence'))
             alert_layout.addWidget(high_confidence_cb)
 
             breakout_cb = QCheckBox("突破预警")
-            breakout_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.alert_settings.get('breakout', False), default=False))
+            breakout_cb.setChecked(self._config_bool(self.alert_settings, 'breakout'))
             alert_layout.addWidget(breakout_cb)
 
             layout.addWidget(alert_group)
@@ -1371,16 +1453,22 @@ class TrendAnalysisTab(BaseAnalysisTab):
             params_group = QGroupBox("预警参数")
             params_layout = QFormLayout(params_group)
 
+            self._config_fill_errors = []
             confidence_threshold = QDoubleSpinBox()
             confidence_threshold.setRange(0.5, 0.95)
-            confidence_threshold.setValue(self.alert_settings.get('confidence_threshold', 0.8))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('confidence_threshold', confidence_threshold, self.alert_settings, 'confidence_threshold')])
             confidence_threshold.setDecimals(2)
             params_layout.addRow("评分阈值:", confidence_threshold)
 
             strength_threshold = QDoubleSpinBox()
             strength_threshold.setRange(30, 90)
-            strength_threshold.setValue(self.alert_settings.get('strength_threshold', 60))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('strength_threshold', strength_threshold, self.alert_settings, 'strength_threshold')])
             params_layout.addRow("强度阈值(%):", strength_threshold)
+            if getattr(self, '_config_fill_errors', None):
+                QMessageBox.warning(dialog, "预警参数非法",
+                    "以下字段非法/缺失,已保留默认值请确认: "
+                    + ", ".join(self._config_fill_errors))
+                self._config_fill_errors = []
 
             layout.addWidget(params_group)
 
@@ -1943,8 +2031,8 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     return json.load(f)
             return {
-                'trend_reversal': True,
-                'high_confidence': True,
+                'trend_reversal': False,
+                'high_confidence': False,
                 'breakout': False,
                 'confidence_threshold': 0.8,
                 'strength_threshold': 60

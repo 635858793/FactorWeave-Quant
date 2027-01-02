@@ -95,7 +95,7 @@ class AsyncDataProcessor(QObject):
             processing_time = time.time() - start_time
             self._update_performance_stats(processing_time)
 
-    def _process_small_dataset(self, data: pd.DataFrame, indicators: List[str], params: Dict[str, Any]):
+    def _process_small_dataset(self, data: pd.DataFrame, indicators: List[str], params: Dict[str, Any], _extra_meta=None):
         """处理小数据集（无需分块）"""
         try:
             self.calculation_progress.emit(10, "开始计算指标...")
@@ -136,6 +136,8 @@ class AsyncDataProcessor(QObject):
 
             results['_status'] = 'partial' if _errors else 'ok'
             results['_errors'] = _errors
+            if _extra_meta:
+                results.update(_extra_meta)
             self.calculation_progress.emit(100, "计算完成" if not _errors else "部分指标失败")
             self.calculation_complete.emit(results)
 
@@ -143,48 +145,25 @@ class AsyncDataProcessor(QObject):
             self.calculation_error.emit(f"小数据集处理失败: {str(e)}")
 
     def _process_large_dataset(self, data: pd.DataFrame, indicators: List[str], params: Dict[str, Any]):
-        """处理大数据集（需要分块）"""
+        """处理大数据集:指标有状态(滚动/EMA)必须整表计算,逐块独立算会在
+        块边界产生 NaN 空洞/错误预热却报 ok。改为整表按指标并行
+        (与 process_data 同口径),结果如实标注非分块。"""
         try:
-            # 将数据分块
-            chunks = self._split_data(data)
-            total_chunks = len(chunks)
-
-            self.calculation_progress.emit(5, f"数据分为 {total_chunks} 块进行处理...")
-
-            # 创建异步任务
-            futures = []
-            for i, chunk in enumerate(chunks):
-                future = self.thread_pool.submit(
-                    self._process_chunk,
-                    chunk,
-                    indicators,
-                    params,
-                    i,
-                    total_chunks
-                )
-                futures.append(future)
-
-            # 收集结果
-            results = {}
-            _errors = []
-            for future in as_completed(futures):
-                try:
-                    chunk_result = future.result()
-                    _errors.extend(chunk_result.pop('_errors', []) if isinstance(chunk_result, dict) else [])
-                    results.update(chunk_result)
-                except Exception as e:
-                    _errors.append(str(e))
-                    self.calculation_error.emit(f"数据分块处理异常: {str(e)}")
-
-            # 合并结果
-            self.calculation_progress.emit(95, "合并计算结果...")
-            final_results = self._merge_results(results, data.index)
-            if isinstance(final_results, dict):
-                _errors = _errors + list(final_results.pop('_errors', []) or [])
-                final_results['_status'] = 'partial' if _errors else 'ok'
-                final_results['_errors'] = _errors
-            self.calculation_complete.emit(final_results)
-
+            if not isinstance(indicators, (list, tuple)) or not indicators \
+                    or len(indicators) > 64 or any(
+                        not isinstance(x, str) or not x.strip() for x in indicators) \
+                    or len(set(indicators)) != len(indicators):
+                raise ValueError("indicators须为<=64个不重复非空字符串")
+            if params is None:
+                params = {}
+            if not isinstance(params, dict):
+                raise ValueError("params须为dict")
+            self.calculation_progress.emit(5, "整表计算指标(不分块,避免边界空洞)...")
+            self._process_small_dataset(
+                data, list(indicators), params,
+                _extra_meta={'_processing_mode': 'whole_table',
+                             '_chunked': False,
+                             '_boundary_warmup': 'full_history'})
         except Exception as e:
             self.calculation_error.emit(str(e))
 

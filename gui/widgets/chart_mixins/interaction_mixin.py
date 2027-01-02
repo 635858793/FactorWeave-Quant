@@ -12,6 +12,39 @@ from PyQt5.QtGui import QPixmap
 import io
 
 
+def _valid_index(v, length=None):
+    """合法索引:非bool整数(或整数值浮点),在[0,length)内;否则None。"""
+    import math as _m
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, np.integer)):
+        _i = int(v)
+    elif isinstance(v, (float, np.floating)) and _m.isfinite(float(v)) and float(v).is_integer():
+        _i = int(v)
+    else:
+        return None
+    if _i < 0 or (length is not None and _i >= length):
+        return None
+    return _i
+
+
+def _valid_confidence(v):
+    """置信度须有限非bool且∈[0,1];2.0不钳制冒充,None不崩。"""
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+        return None
+    _f = float(v)
+    return _f if _m.isfinite(_f) and 0.0 <= _f <= 1.0 else None
+
+
+def _valid_price(v):
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+        return None
+    _f = float(v)
+    return _f if _m.isfinite(_f) and _f > 0 else None
+
+
 class InteractionMixin:
     """交互功能Mixin"""
 
@@ -357,27 +390,31 @@ class InteractionMixin:
         valid_patterns = 0
         invalid_patterns = 0
 
+        if not isinstance(pattern_signals, (list, tuple)):
+            self._pattern_valid_count = 0
+            self._pattern_invalid_count = 1
+            return
         for pat in pattern_signals:
-            idx = pat.get('index')
+            if not isinstance(pat, dict):
+                invalid_patterns += 1
+                continue
+            idx = _valid_index(pat.get('index'), len(kdata))
             if idx is None:
                 invalid_patterns += 1
                 continue
-
-            # 修复：严格的索引边界检查
-            if not isinstance(idx, (int, float)) or idx < 0 or idx >= len(kdata):
-                logger.warning(
-                    f"形态信号索引超出范围: {idx}, 数据长度: {len(kdata)}")
+            if _valid_confidence(pat.get('confidence', 0)) is None:
                 invalid_patterns += 1
                 continue
-
-            # 确保索引为整数
-            idx = int(idx)
+            _row = kdata.iloc[idx]
+            if any(_valid_price(_row.get(_c)) is None for _c in ('high', 'low', 'close')):
+                invalid_patterns += 1
+                continue
             valid_patterns += 1
 
             pattern_name = pat.get(
                 'pattern_name', pat.get('pattern', 'Unknown'))
             signal = pat.get('signal', 'neutral')
-            confidence = pat.get('confidence', 0)
+            confidence = _valid_confidence(pat.get('confidence', 0))
             price = kdata.iloc[idx]['high'] if signal == 'buy' else kdata.iloc[idx]['low']
 
             # 获取颜色和透明度
@@ -412,11 +449,14 @@ class InteractionMixin:
                 'datetime': kdata.index[idx].strftime('%Y-%m-%d') if hasattr(kdata.index[idx], 'strftime') else str(kdata.index[idx])
             }
 
+        self._pattern_valid_count = valid_patterns
+        self._pattern_invalid_count = invalid_patterns
         # 记录绘制结果
         logger.info(
             f"形态信号绘制完成: 有效 {valid_patterns} 个, 无效 {invalid_patterns} 个")
 
         # 高亮特定形态（如果指定）
+        highlight_index = _valid_index(highlight_index, len(kdata))
         if highlight_index is not None and highlight_index in self._pattern_info:
             # 添加高亮背景
             ax.axvspan(highlight_index-0.4, highlight_index+0.4,
@@ -445,38 +485,39 @@ class InteractionMixin:
             if not signals or not hasattr(self, 'price_ax') or not self.price_ax:
                 return
 
-            # 绘制高亮效果
+            # 绘制高亮效果:合法索引+有限正价格才高亮,坏信号跳过计invalid不落(0,0)
+            _klen = len(self.current_kdata) if getattr(self, 'current_kdata', None) is not None else None
+            _valid = []
+            self._highlight_invalid_count = 0
+            for signal in signals if isinstance(signals, (list, tuple)) else []:
+                if not isinstance(signal, dict):
+                    self._highlight_invalid_count += 1
+                    continue
+                _idx = _valid_index(signal.get('index'), _klen)
+                _price = _valid_price(signal.get('price'))
+                if _idx is None or _price is None:
+                    self._highlight_invalid_count += 1
+                    continue
+                _valid.append((_idx, _price, signal))
+            if not _valid:
+                return
             highlight_artists = []
-            for signal in signals:
-                idx = signal.get('index', 0)
-                price = signal.get('price', 0)
-
-                # 高亮圆圈
+            for idx, price, signal in _valid:
                 highlight_circle = self.price_ax.scatter(idx, price, s=200,
                                                          facecolors='none', edgecolors='yellow',
                                                          linewidths=3, alpha=0.8, zorder=30)
                 highlight_artists.append(highlight_circle)
-
-                # 高亮文字
                 highlight_text = self.price_ax.text(idx, price * 1.03, f"选中: {signal.get('type', '')}",
                                                     fontsize=10, ha='center', va='bottom',
                                                     color='yellow', fontweight='bold',
                                                     bbox=dict(boxstyle="round,pad=0.3", facecolor='black', alpha=0.7))
                 highlight_artists.append(highlight_text)
-
-            # 保存高亮对象用于清除
             self._highlight_artists = highlight_artists
-
-            # 自动调整视图范围至高亮信号
-            if len(signals) == 1:
-                signal = signals[0]
-                idx = signal.get('index', 0)
+            if len(_valid) == 1:
+                idx = _valid[0][0]
                 current_xlim = self.price_ax.get_xlim()
                 window_size = current_xlim[1] - current_xlim[0]
-                new_center = idx
-                self.price_ax.set_xlim(
-                    new_center - window_size/2, new_center + window_size/2)
-
+                self.price_ax.set_xlim(idx - window_size/2, idx + window_size/2)
             self.canvas.draw()
             # HV6：高亮（含 set_xlim 视图变化）后背景快照过时
             if hasattr(self, '_invalidate_crosshair_background'):

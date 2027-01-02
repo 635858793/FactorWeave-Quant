@@ -20,6 +20,7 @@ from PyQt5.QtCore import Qt
 from loguru import logger
 from typing import Dict, Any
 from core.utils.user_error import show_user_error
+from gui.config_fill import fill_spin_fields, set_check_validated
 
 
 class AdaptivePoolConfigWidget(QWidget):
@@ -29,6 +30,7 @@ class AdaptivePoolConfigWidget(QWidget):
         super().__init__(parent)
 
         self.current_pool_name = None
+        self._config_fill_errors = []
 
         self._init_ui()
         self._load_current_config()
@@ -275,6 +277,64 @@ class AdaptivePoolConfigWidget(QWidget):
         self.cooldown_spin.setEnabled(enabled)
         self.collection_interval_spin.setEnabled(enabled)
 
+    def _apply_pool_config(self, config):
+        """配置填充走 fill_spin_fields:坏值不覆盖现值、不钳制,收集错误禁保存。"""
+        if not isinstance(config, dict):
+            config = {}
+        errors = []
+        if not set_check_validated(self.enabled_checkbox,
+                                   config.get('enabled', False)):
+            errors.append('enabled')
+        _enabled = self.enabled_checkbox.isChecked() and 'enabled' not in errors
+        def _pct(v):
+            return v * 100 if isinstance(v, (int, float)) \
+                and not isinstance(v, bool) else v
+        if _enabled:
+            _sec = {
+                'min_pool_size': config.get('min_pool_size', 3),
+                'max_pool_size': config.get('max_pool_size', 50),
+                'scale_up_usage_threshold': _pct(config.get('scale_up_usage_threshold', 0.8)),
+                'scale_down_usage_threshold': _pct(config.get('scale_down_usage_threshold', 0.3)),
+                'scale_up_overflow_threshold': _pct(config.get('scale_up_overflow_threshold', 0.5)),
+                'scale_up_factor': config.get('scale_up_factor', 1.5),
+                'scale_down_factor': config.get('scale_down_factor', 0.8),
+                'metrics_window_seconds': config.get('metrics_window_seconds', 60),
+                'cooldown_seconds': config.get('cooldown_seconds', 60),
+                'collection_interval': config.get('collection_interval', 10),
+            }
+        else:
+            _sec = {
+                'min_pool_size': config.get('pool_size', 10),
+                'max_pool_size': config.get('max_pool_size', 30),
+                'scale_up_usage_threshold': 80,
+                'scale_down_usage_threshold': 30,
+                'scale_up_overflow_threshold': 50,
+                'scale_up_factor': 1.5,
+                'scale_down_factor': 0.8,
+                'metrics_window_seconds': 60,
+                'cooldown_seconds': 60,
+                'collection_interval': 10,
+            }
+        _fields = [
+            ('min_pool_size', self.min_pool_spin, _sec, 'min_pool_size'),
+            ('max_pool_size', self.max_pool_spin, _sec, 'max_pool_size'),
+            ('scale_up_usage_threshold', self.scale_up_threshold_spin, _sec, 'scale_up_usage_threshold'),
+            ('scale_down_usage_threshold', self.scale_down_threshold_spin, _sec, 'scale_down_usage_threshold'),
+            ('scale_up_overflow_threshold', self.overflow_threshold_spin, _sec, 'scale_up_overflow_threshold'),
+            ('scale_up_factor', self.scale_up_factor_spin, _sec, 'scale_up_factor'),
+            ('scale_down_factor', self.scale_down_factor_spin, _sec, 'scale_down_factor'),
+            ('metrics_window_seconds', self.metrics_window_spin, _sec, 'metrics_window_seconds'),
+            ('cooldown_seconds', self.cooldown_spin, _sec, 'cooldown_seconds'),
+            ('collection_interval', self.collection_interval_spin, _sec, 'collection_interval'),
+        ]
+        errors.extend(fill_spin_fields(_fields))
+        self._config_fill_errors = errors
+        if hasattr(self, 'save_button'):
+            self.save_button.setEnabled(not errors)
+        if errors:
+            logger.warning(f"自适应配置填充非法字段 {errors},禁止保存防假值覆盖")
+        return errors
+
     def _load_current_config(self):
         """加载当前配置"""
         try:
@@ -290,33 +350,7 @@ class AdaptivePoolConfigWidget(QWidget):
             if self.current_pool_name:
                 config = config_manager.load_adaptive_pool_config(self.current_pool_name)
 
-                # 应用到UI
-                self.enabled_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False))
-
-                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False):
-                    # 启用了自适应，显示自适应参数
-                    self.min_pool_spin.setValue(config.get('min_pool_size', 3))
-                    self.max_pool_spin.setValue(config.get('max_pool_size', 50))
-                    self.scale_up_threshold_spin.setValue(config.get('scale_up_usage_threshold', 0.8) * 100)
-                    self.scale_down_threshold_spin.setValue(config.get('scale_down_usage_threshold', 0.3) * 100)
-                    self.overflow_threshold_spin.setValue(config.get('scale_up_overflow_threshold', 0.5) * 100)
-                    self.scale_up_factor_spin.setValue(config.get('scale_up_factor', 1.5))
-                    self.scale_down_factor_spin.setValue(config.get('scale_down_factor', 0.8))
-                    self.metrics_window_spin.setValue(config.get('metrics_window_seconds', 60))
-                    self.cooldown_spin.setValue(config.get('cooldown_seconds', 60))
-                    self.collection_interval_spin.setValue(config.get('collection_interval', 10))
-                else:
-                    # 禁用了自适应，显示固定配置
-                    self.min_pool_spin.setValue(config.get('pool_size', 10))
-                    self.max_pool_spin.setValue(config.get('max_pool_size', 30))
-                    self.scale_up_threshold_spin.setValue(80)
-                    self.scale_down_threshold_spin.setValue(30)
-                    self.overflow_threshold_spin.setValue(50)
-                    self.scale_up_factor_spin.setValue(1.5)
-                    self.scale_down_factor_spin.setValue(0.8)
-                    self.metrics_window_spin.setValue(60)
-                    self.cooldown_spin.setValue(60)
-                    self.collection_interval_spin.setValue(10)
+                self._apply_pool_config(config)
 
             logger.info("已加载当前自适应配置")
 
@@ -325,6 +359,11 @@ class AdaptivePoolConfigWidget(QWidget):
 
     def _save_config(self):
         """保存配置"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(
+                self, "配置错误",
+                f"配置字段非法 {self._config_fill_errors},已禁止保存防假值覆盖真实配置")
+            return
         try:
             # 验证配置
             if self.min_pool_spin.value() >= self.max_pool_spin.value():
@@ -420,6 +459,9 @@ class AdaptivePoolConfigWidget(QWidget):
         )
 
         if reply == QMessageBox.Yes:
+            self._config_fill_errors = []
+            if hasattr(self, 'save_button'):
+                self.save_button.setEnabled(True)
             # 重置为默认值
             self.enabled_checkbox.setChecked(True)
 
@@ -467,33 +509,7 @@ class AdaptivePoolConfigWidget(QWidget):
             if self.current_pool_name:
                 config = config_manager.load_adaptive_pool_config(self.current_pool_name)
 
-                # 应用到UI
-                self.enabled_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False))
-
-                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False):
-                    # 启用了自适应，显示自适应参数
-                    self.min_pool_spin.setValue(config.get('min_pool_size', 3))
-                    self.max_pool_spin.setValue(config.get('max_pool_size', 50))
-                    self.scale_up_threshold_spin.setValue(config.get('scale_up_usage_threshold', 0.8) * 100)
-                    self.scale_down_threshold_spin.setValue(config.get('scale_down_usage_threshold', 0.3) * 100)
-                    self.overflow_threshold_spin.setValue(config.get('scale_up_overflow_threshold', 0.5) * 100)
-                    self.scale_up_factor_spin.setValue(config.get('scale_up_factor', 1.5))
-                    self.scale_down_factor_spin.setValue(config.get('scale_down_factor', 0.8))
-                    self.metrics_window_spin.setValue(config.get('metrics_window_seconds', 60))
-                    self.cooldown_spin.setValue(config.get('cooldown_seconds', 60))
-                    self.collection_interval_spin.setValue(config.get('collection_interval', 10))
-                else:
-                    # 禁用了自适应，显示固定配置
-                    self.min_pool_spin.setValue(config.get('pool_size', 10))
-                    self.max_pool_spin.setValue(config.get('max_pool_size', 30))
-                    self.scale_up_threshold_spin.setValue(80)
-                    self.scale_down_threshold_spin.setValue(30)
-                    self.overflow_threshold_spin.setValue(50)
-                    self.scale_up_factor_spin.setValue(1.5)
-                    self.scale_down_factor_spin.setValue(0.8)
-                    self.metrics_window_spin.setValue(60)
-                    self.cooldown_spin.setValue(60)
-                    self.collection_interval_spin.setValue(10)
+                self._apply_pool_config(config)
 
             logger.info("已加载当前自适应配置")
 
