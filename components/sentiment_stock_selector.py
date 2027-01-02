@@ -223,6 +223,9 @@ class SentimentStockSelectorDialog(QDialog):
             self.result_list.clear()
 
     def _select_by_real_momentum(self, stock_list, filter_val, top_n=3):
+        # top_n 正整数校验:负切片会把末尾当入选
+        if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0:
+            raise ValueError('top_n 须正整数')
         try:
             from core.real_data_provider import get_real_data_provider
             provider = get_real_data_provider()
@@ -231,22 +234,56 @@ class SentimentStockSelectorDialog(QDialog):
                 return []
 
             codes = list(stock_list.head(50)['code'])
+            # 股票池名称映射(身份互核基准)
+            _pool_names = {}
+            if 'name' in stock_list.columns:
+                for _c, _n in zip(stock_list['code'], stock_list['name']):
+                    _pool_names[str(_c).strip()] = str(_n).strip()
             momentum_scores = []
+            self.last_momentum_dropped = 0
 
             for code in codes:
                 try:
                     kdata = provider.get_real_kdata(code, count=30)
-                    if kdata is not None and not kdata.empty and 'close' in kdata.columns:
-                        closes = kdata['close'].values
-                        if len(closes) >= 10:
-                            momentum = (closes[-1] - closes[-10]) / closes[-10]
-                            name = code
-                            try:
-                                if 'name' in kdata.columns and len(kdata['name'].values) > 0:
-                                    name = str(kdata['name'].values[-1])
-                            except Exception:
-                                pass
-                            momentum_scores.append((code, name, momentum))
+                    if kdata is None or kdata.empty or 'close' not in kdata.columns:
+                        continue
+                    # 身份互核:kdata 自带 code 列与请求不一致=错票,丢弃
+                    _id_col = next((c for c in ('code', 'symbol', 'stock_code',
+                                                'ts_code')
+                                    if c in kdata.columns), None)
+                    if _id_col is not None:
+                        _ids = {str(v).strip().split('.')[0]
+                                for v in kdata[_id_col].dropna().unique()}
+                        if _ids != {str(code).strip().split('.')[0]}:
+                            self.last_momentum_dropped += 1
+                            logger.warning(
+                                f"动量选股错票丢弃 请求={code} 实际={_ids}")
+                            continue
+                    closes = kdata['close'].values
+                    if len(closes) >= 10:
+                        import math as _math
+                        _last, _base = float(closes[-1]), float(closes[-10])
+                        if not (_math.isfinite(_last) and _math.isfinite(_base)) \
+                                or _base == 0:
+                            self.last_momentum_dropped += 1
+                            continue  # NaN/inf 动量不得入选排序
+                        momentum = (_last - _base) / _base
+                        if not _math.isfinite(momentum):
+                            self.last_momentum_dropped += 1
+                            continue
+                        name = _pool_names.get(str(code).strip(), code)
+                        if 'name' in kdata.columns and len(kdata['name'].values) > 0:
+                            _kname = str(kdata['name'].values[-1]).strip()
+                            _pname = _pool_names.get(str(code).strip())
+                            if _pname and _kname and _kname != _pname:
+                                self.last_momentum_dropped += 1
+                                logger.warning(
+                                    f"动量选股名称不一致丢弃 {code}: "
+                                    f"池={_pname} kdata={_kname}")
+                                continue
+                            if _kname:
+                                name = _kname
+                        momentum_scores.append((code, name, momentum))
                 except Exception as e:
                     logger.debug(f"获取{code}动量数据失败: {e}")
 
@@ -258,6 +295,8 @@ class SentimentStockSelectorDialog(QDialog):
             selected = momentum_scores[:top_n]
             return [f"{code} {name}" for code, name, _ in selected]
 
+        except ValueError:
+            raise
         except Exception as e:
             logger.warning(f"基于真实动量选股失败: {e}")
             return []

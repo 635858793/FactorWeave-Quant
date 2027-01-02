@@ -17,6 +17,25 @@ from loguru import logger
 from .config.selector_config import PerformanceEvaluationConfig
 from core.database.unified_sqlite_access import UnifiedSQLiteAccess
 
+def _perf_finite(v) -> bool:
+    return (not isinstance(v, bool) and isinstance(v, (int, float))
+            and math.isfinite(v))
+
+def _perf_time(v, field_name) -> datetime:
+    if isinstance(v, str):
+        try:
+            v = datetime.fromisoformat(v.replace('Z', '+00:00'))
+        except ValueError as _e:
+            raise ValueError(f'{field_name}时间非法: {v!r}') from _e
+    if not isinstance(v, datetime):
+        raise ValueError(f'{field_name}须datetime: {v!r}')
+    from datetime import timezone as _tz
+    _now = datetime.now(_tz.utc) if v.tzinfo else datetime.now()
+    _v = v.astimezone(_tz.utc) if v.tzinfo else v
+    if (_v - _now).total_seconds() > 60:
+        raise ValueError(f'{field_name}不得为未来: {v!r}')
+    return v
+
 @dataclass
 class ModelMetrics:
     """模型指标"""
@@ -27,6 +46,23 @@ class ModelMetrics:
     mape: Optional[float] = None  # Mean Absolute Percentage Error
     sharpe_ratio: Optional[float] = None
     timestamp: datetime = field(default_factory=datetime.now)
+
+    def __post_init__(self):
+        for _f in ('accuracy', 'precision', 'recall', 'f1_score'):
+            _v = getattr(self, _f)
+            if _v is not None:
+                if not _perf_finite(_v) or not (0.0 <= _v <= 1.0):
+                    raise ValueError(f'{_f}须有限非bool [0,1]或None: {_v!r}')
+                setattr(self, _f, float(_v))
+        if self.mape is not None:
+            if not _perf_finite(self.mape) or self.mape < 0:
+                raise ValueError(f'mape须有限非bool非负或None: {self.mape!r}')
+            self.mape = float(self.mape)
+        if self.sharpe_ratio is not None:
+            if not _perf_finite(self.sharpe_ratio):
+                raise ValueError(f'sharpe_ratio须有限非bool或None: {self.sharpe_ratio!r}')
+            self.sharpe_ratio = float(self.sharpe_ratio)
+        self.timestamp = _perf_time(self.timestamp, 'metrics.timestamp')
 
 
 @dataclass
@@ -41,6 +77,55 @@ class ModelPerformance:
     assessed: bool = False  # 零证据不得默认已评估
     metric_coverage: float = 0.0  # 已测指标权重占比,综合分按此封顶
     covered_metrics: List[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not isinstance(self.model_type, str) or not self.model_type.strip():
+            raise ValueError(f'model_type须非空字符串: {self.model_type!r}')
+        self.model_type = self.model_type.strip()
+        if not isinstance(self.metrics, ModelMetrics):
+            raise ValueError('metrics须ModelMetrics')
+        if not _perf_finite(self.composite_score) \
+                or not (0.0 <= self.composite_score <= 1.0):
+            raise ValueError(f'composite_score须有限非bool [0,1]: {self.composite_score!r}')
+        self.composite_score = float(self.composite_score)
+        if self.reliability_score is not None:
+            if not _perf_finite(self.reliability_score) \
+                    or not (0.0 <= self.reliability_score <= 1.0):
+                raise ValueError(f'reliability_score须有限非bool [0,1]或None: {self.reliability_score!r}')
+            self.reliability_score = float(self.reliability_score)
+        if isinstance(self.sample_size, bool) or not isinstance(self.sample_size, int) \
+                or self.sample_size < 0:
+            raise ValueError(f'sample_size须非负整数: {self.sample_size!r}')
+        self.evaluation_timestamp = _perf_time(
+            self.evaluation_timestamp, 'evaluation_timestamp')
+        from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+        if not _ivb(self.assessed):
+            raise ValueError(f'assessed须布尔: {self.assessed!r}')
+        self.assessed = _sb(self.assessed)
+        if not _perf_finite(self.metric_coverage) \
+                or not (0.0 <= self.metric_coverage <= 1.0):
+            raise ValueError(f'metric_coverage须有限非bool [0,1]: {self.metric_coverage!r}')
+        self.metric_coverage = float(self.metric_coverage)
+        if isinstance(self.covered_metrics, (str, bytes, dict)) \
+                or not isinstance(self.covered_metrics, (list, tuple)):
+            raise ValueError('covered_metrics须list')
+        _known = ('accuracy', 'precision', 'recall', 'f1_score', 'mape', 'sharpe_ratio')
+        if any(_m not in _known for _m in self.covered_metrics) \
+                or len(set(self.covered_metrics)) != len(self.covered_metrics):
+            raise ValueError(f'covered_metrics非法/重复: {self.covered_metrics!r}')
+        self.covered_metrics = list(self.covered_metrics)
+        _measured = [_m for _m in _known if getattr(self.metrics, _m) is not None]
+        if any(_m not in _measured for _m in self.covered_metrics):
+            raise ValueError('covered_metrics含未测指标矛盾')
+        # 综合分按覆盖封顶:assessed时composite不得超过coverage冒充全面评估
+        # (未评估对象如摘要重构coverage未知,不以此误杀,消费方不得当assessed用)
+        if self.assessed and self.composite_score > self.metric_coverage + 1e-9:
+            raise ValueError(
+                f'composite_score({self.composite_score})超过metric_coverage'
+                f'({self.metric_coverage})矛盾')
+        if self.assessed:
+            if self.metric_coverage < 0.6 or self.sample_size < 5 or not _measured:
+                raise ValueError('assessed须coverage>=0.6/sample>=5/有实测指标')
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -350,8 +435,27 @@ class PerformanceDatabase:
             logger.error(f"数据库初始化失败: {e}")
     
     def save_performance(self, performance: ModelPerformance):
-        """保存性能数据"""
+        """保存性能数据:构造校验重验+allow_nan=False,NaN/Inf拒绝落盘。"""
         try:
+            if not isinstance(performance, ModelPerformance):
+                raise ValueError('performance须ModelPerformance')
+            # 对象可能构造后被改写,落盘前整批重验
+            performance = ModelPerformance(
+                model_type=performance.model_type, metrics=ModelMetrics(
+                    accuracy=performance.metrics.accuracy,
+                    precision=performance.metrics.precision,
+                    recall=performance.metrics.recall,
+                    f1_score=performance.metrics.f1_score,
+                    mape=performance.metrics.mape,
+                    sharpe_ratio=performance.metrics.sharpe_ratio,
+                    timestamp=performance.metrics.timestamp),
+                composite_score=performance.composite_score,
+                reliability_score=performance.reliability_score,
+                sample_size=performance.sample_size,
+                evaluation_timestamp=performance.evaluation_timestamp,
+                assessed=performance.assessed,
+                metric_coverage=performance.metric_coverage,
+                covered_metrics=list(performance.covered_metrics))
             db = self._get_db()
             with db.get_connection() as conn:
                 cursor = conn.cursor()
@@ -363,13 +467,13 @@ class PerformanceDatabase:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     performance.model_type,
-                    json.dumps(_md),
+                    json.dumps(_md, allow_nan=False),
                     performance.composite_score,
                     performance.reliability_score,
                     performance.sample_size,
                     performance.evaluation_timestamp.isoformat(),
                     1 if performance.assessed else 0,
-                    float(getattr(performance, 'metric_coverage', 0.0) or 0.0)
+                    float(performance.metric_coverage)
                 ))
             return True
             
@@ -402,26 +506,40 @@ class PerformanceDatabase:
                 results = results[:1000]
                 
                 performances = []; self.last_history_dropped=0
+                from core.strict_json import strict_json_loads as _sj
+                from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
                 for row in results:
                     try:
-                        metrics_dict = json.loads(row[1])
-                        if isinstance(metrics_dict.get('timestamp'),str): metrics_dict['timestamp']=datetime.fromisoformat(metrics_dict['timestamp'])
+                        if row[0] != model_type:
+                            raise ValueError(f'性能历史model_type串号: {row[0]!r}!={model_type!r}')
+                        metrics_dict = _sj(row[1]) if isinstance(row[1], str) else row[1]
+                        if not isinstance(metrics_dict, dict):
+                            raise ValueError('metrics须dict')
                         metrics = ModelMetrics(**metrics_dict)
                         _cov = row[7] if len(row) > 7 else None
-                        if _cov is None or isinstance(_cov, bool):
+                        if _cov is None:
                             # 旧行无coverage:按已测指标权重重算,不默认满覆盖
                             _w = {'accuracy': 0.3, 'precision': 0.2, 'recall': 0.2,
                                   'f1_score': 0.15, 'mape': 0.1, 'sharpe_ratio': 0.05}
                             _cov = sum(w for k, w in _w.items()
                                        if getattr(metrics, k, None) is not None) / sum(_w.values())
-                        _cov = float(_cov) if _cov == _cov and abs(float(_cov)) != float('inf') else 0.0
-                        _assessed = (__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[6])
-                                     if len(row) > 6 and row[6] is not None else False) and _cov >= 0.6
+                        elif not _perf_finite(_cov) or not (0.0 <= _cov <= 1.0):
+                            raise ValueError(f'metric_coverage坏行拒绝钳制: {_cov!r}')
+                        _raw_assessed = row[6] if len(row) > 6 else None
+                        if _raw_assessed is not None and not _ivb(_raw_assessed):
+                            raise ValueError(f'assessed坏行拒绝: {_raw_assessed!r}')
+                        _assessed = bool(_sb(_raw_assessed) if _raw_assessed is not None else False) \
+                            and float(_cov) >= 0.6
+                        # assessed还须sample>=5等构造一致性;不满足降未评估保留行
+                        _sample = row[4]
+                        if _assessed and (isinstance(_sample, bool)
+                                          or not isinstance(_sample, int) or _sample < 5):
+                            _assessed = False
                         performance = ModelPerformance(
                             model_type=row[0], metrics=metrics, composite_score=row[2],
                             reliability_score=row[3], sample_size=row[4],
-                            evaluation_timestamp=datetime.fromisoformat(row[5]),
-                            assessed=_assessed, metric_coverage=max(0.0, min(1.0, _cov)),
+                            evaluation_timestamp=row[5],
+                            assessed=_assessed, metric_coverage=float(_cov),
                             covered_metrics=[k for k in ('accuracy','precision','recall','f1_score','mape','sharpe_ratio')
                                              if getattr(metrics, k, None) is not None])
                         performances.append(performance)
@@ -680,63 +798,105 @@ class ModelPerformanceEvaluator:
         )
     
     def get_performance_summary(self, model_type: str) -> Dict[str, Any]:
-        """获取性能摘要"""
+        """获取性能摘要:截断/剔除/陈旧必须披露(truncated/partial/degraded),
+        evaluation_timestamp 透传最新一条原评估时间,不盖当前时间。"""
         try:
             history = self.performance_db.get_performance_history(model_type, days=30)
-            
+            from core.bool_parsing import strict_bool as _sb214
+            _truncated = _sb214(getattr(self.performance_db,
+                                         'last_history_truncated', False))
+            _dropped_hist = getattr(self.performance_db,
+                                    'last_history_dropped', 0)
+            if isinstance(_dropped_hist, bool) or not isinstance(
+                    _dropped_hist, int) or _dropped_hist < 0:
+                _dropped_hist = 0
             if not history:
                 return {
                     'model_type': model_type,
                     'available': False,
+                    'truncated': _truncated,
+                    'partial': bool(_truncated or _dropped_hist),
+                    'degraded': bool(_truncated or _dropped_hist),
+                    'dropped_history': _dropped_hist,
                     'message': '暂无性能数据'
                 }
-            
-            # 逐行校验:NaN/超界/负样本剔除计数,不进摘要冒充可用
+
+            # 逐行校验:NaN/超界/负样本/身份不符/时间非法剔除计数
             import math as _m
-            _valid = [p for p in history
-                      if getattr(p,'assessed',False) is True
-                      and isinstance(p.composite_score,(int,float)) and not isinstance(p.composite_score,bool) and _m.isfinite(p.composite_score) and 0 <= p.composite_score <= 1
-                      and isinstance(p.reliability_score,(int,float)) and not isinstance(p.reliability_score,bool) and _m.isfinite(p.reliability_score) and 0 <= p.reliability_score <= 1
-                      and isinstance(p.sample_size,int) and not isinstance(p.sample_size,bool) and p.sample_size > 0]
+            _now = datetime.now()
+            def _row_ok(p):
+                _ts = getattr(p, 'evaluation_timestamp', None)
+                return (getattr(p, 'assessed', False) is True
+                        and getattr(p, 'model_type', model_type) == model_type
+                        and isinstance(_ts, datetime)
+                        and _ts <= _now + timedelta(seconds=60)
+                        and isinstance(p.composite_score, (int, float))
+                        and not isinstance(p.composite_score, bool)
+                        and _m.isfinite(p.composite_score)
+                        and 0 <= p.composite_score <= 1
+                        and isinstance(p.reliability_score, (int, float))
+                        and not isinstance(p.reliability_score, bool)
+                        and _m.isfinite(p.reliability_score)
+                        and 0 <= p.reliability_score <= 1
+                        and isinstance(p.sample_size, int)
+                        and not isinstance(p.sample_size, bool)
+                        and p.sample_size > 0)
+            _valid = [p for p in history if _row_ok(p)]
             _dropped = len(history) - len(_valid)
-            history = _valid
+            history = sorted(_valid, key=lambda p: p.evaluation_timestamp,
+                             reverse=True)
             if not history:
                 return {'model_type': model_type, 'available': False,
-                        'message': '性能记录全部非法已剔除', 'dropped_invalid': _dropped}
-            # 计算统计信息
+                        'truncated': _truncated,
+                        'partial': True, 'degraded': True,
+                        'message': '性能记录全部非法已剔除',
+                        'dropped_invalid': _dropped,
+                        'dropped_history': _dropped_hist}
             scores = [p.composite_score for p in history]
             reliabilities = [p.reliability_score for p in history]
             sample_sizes = [p.sample_size for p in history]
-            
+            _latest = history[0].evaluation_timestamp
+            _age_days = max(0.0, (_now - _latest).total_seconds() / 86400.0)
+            _stale = _age_days > 7
+            _partial = bool(_truncated or _dropped or _dropped_hist)
             summary = {
                 'model_type': model_type,
                 'available': True,
                 'dropped_invalid': _dropped,
+                'dropped_history': _dropped_hist,
+                'truncated': _truncated,
+                'partial': _partial,
+                'degraded': bool(_partial or _stale),
+                'stale': _stale,
+                'evaluation_timestamp': _latest.isoformat(),
+                'latest_evaluation_timestamp': _latest.isoformat(),
+                'age_days': _age_days,
                 'evaluation_count': len(history),
                 'composite_score': {
                     'current': scores[0] if scores else 0.0,
-                    'average': np.mean(scores) if scores else 0.0,
+                    'average': float(np.mean(scores)) if scores else 0.0,
                     'best': max(scores) if scores else 0.0,
                     'worst': min(scores) if scores else 0.0,
                     'trend': 'improving' if len(scores) > 1 and scores[0] > scores[-1] else 'declining' if len(scores) > 1 and scores[0] < scores[-1] else 'stable'
                 },
                 'reliability': {
                     'current': reliabilities[0] if reliabilities else 0.0,
-                    'average': np.mean(reliabilities) if reliabilities else 0.0
+                    'average': float(np.mean(reliabilities)) if reliabilities else 0.0
                 },
                 'sample_size': {
                     'total': sum(sample_sizes),
-                    'average': np.mean(sample_sizes) if sample_sizes else 0.0,
+                    'average': float(np.mean(sample_sizes)) if sample_sizes else 0.0,
                     'recent': sample_sizes[0] if sample_sizes else 0
                 }
             }
-            
+
             return summary
-            
+
         except Exception as e:
             logger.error(f"获取性能摘要失败: {e}")
             return {
                 'model_type': model_type,
                 'available': False,
+                'truncated': False, 'partial': True, 'degraded': True,
                 'message': f'获取性能摘要失败: {e}'
             }

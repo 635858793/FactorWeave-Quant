@@ -426,29 +426,83 @@ class ModelSelectionStrategy:
             return self._get_fallback_selection(criteria)
     
     def _get_historical_performance(self, available_models: List[str]) -> Dict[str, ModelPerformance]:
-        """获取历史性能数据"""
+        """获取历史性能数据:available strict_bool("false"/歧义不用),
+        evaluation_timestamp 透传原评估时间并按年龄降级(>30天不用),
+        truncated/partial 摘要降级,不盖当前时间冒新鲜。"""
         if not self.performance_evaluator:
             return {}
-        
+
+        from core.bool_parsing import strict_bool as _sb214, \
+            is_valid_bool_value as _ivb214
         performance_data = {}
         for model_type in available_models:
             try:
                 summary = self.performance_evaluator.get_performance_summary(model_type)
-                if summary.get('available', False):
-                    # 创建模拟的ModelPerformance对象
-                    performance_data[model_type] = ModelPerformance(
-                        model_type=model_type,
-                        metrics=self._create_default_metrics(),
-                        composite_score=summary['composite_score']['current'],
-                        reliability_score=summary['reliability']['current'],
-                        sample_size=summary['sample_size']['recent'],
-                        evaluation_timestamp=datetime.now()
-                    )
+                if not isinstance(summary, dict):
+                    continue
+                _av = summary.get('available')
+                if _av is None or not _ivb214(_av) or not _sb214(_av):
+                    continue
+                if summary.get('model_type') not in (None, model_type):
+                    logger.warning(f"{model_type}性能摘要身份不符,跳过")
+                    continue
+                # 原评估时间:缺失/不可解析/未来=新鲜度不可证,不用
+                _ts_raw = (summary.get('evaluation_timestamp')
+                           or summary.get('latest_evaluation_timestamp'))
+                if isinstance(_ts_raw, datetime):
+                    _ts = _ts_raw
+                elif isinstance(_ts_raw, str) and _ts_raw.strip():
+                    _ts = datetime.fromisoformat(_ts_raw.strip())
+                else:
+                    logger.warning(f"{model_type}性能摘要缺评估时间,跳过")
+                    continue
+                _now = datetime.now()
+                if _ts > _now + __import__('datetime').timedelta(seconds=60):
+                    logger.warning(f"{model_type}评估时间在未来,跳过")
+                    continue
+                _age_days = max(0.0, (_now - _ts).total_seconds() / 86400.0)
+                if _age_days > 30:
+                    logger.warning(
+                        f"{model_type}性能评估已{_age_days:.1f}天,过期不用")
+                    continue
+                _factor = 1.0
+                if _age_days > 7:
+                    _factor *= 0.8  # 陈旧降级
+                _truncated = _sb214(summary.get('truncated'))
+                _partial = _sb214(summary.get('partial')) or _truncated
+                if _partial:
+                    _factor *= 0.8  # 截断/部分摘要降级
+                _comp = summary['composite_score']['current']
+                _rel = summary['reliability']['current']
+                _sample = summary['sample_size']['recent']
+                for _v in (_comp, _rel):
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not math.isfinite(float(_v)) \
+                            or not (0 <= float(_v) <= 1):
+                        raise ValueError(f'性能分数非法: {_v!r}')
+                if isinstance(_sample, bool) or not isinstance(_sample, int) \
+                        or _sample <= 0:
+                    raise ValueError(f'性能样本数非法: {_sample!r}')
+                _perf = ModelPerformance(
+                    model_type=model_type,
+                    metrics=self._create_default_metrics(),
+                    composite_score=float(_comp) * _factor,
+                    reliability_score=float(_rel) * _factor,
+                    sample_size=_sample,
+                    evaluation_timestamp=_ts
+                )
+                _perf.degraded = _factor < 1.0
+                _perf.stale = _age_days > 7
+                _perf.truncated = _truncated
+                _perf.partial = _partial
+                _perf.age_days = _age_days
+                _perf.downgrade_factor = _factor
+                performance_data[model_type] = _perf
             except Exception as e:
                 logger.warning(f"获取{model_type}性能数据失败: {e}")
-        
+
         return performance_data
-    
+
     def _create_default_metrics(self):
         """创建默认指标"""
         from .performance_evaluator import ModelMetrics
@@ -498,7 +552,13 @@ class ModelSelectionStrategy:
                     'stability_score': performance.reliability_score,
                     'latency': self._estimate_latency(model_type),
                     'throughput': self._estimate_throughput(model_type),
-                    'memory_usage': self._estimate_memory_usage(model_type)
+                    'memory_usage': self._estimate_memory_usage(model_type),
+                    'degraded': bool(getattr(performance, 'degraded', False)),
+                    'stale': bool(getattr(performance, 'stale', False)),
+                    'truncated': bool(getattr(performance, 'truncated', False)),
+                    'partial': bool(getattr(performance, 'partial', False)),
+                    'evaluation_timestamp': performance.evaluation_timestamp.isoformat()
+                    if isinstance(performance.evaluation_timestamp, datetime) else None
                 }
                 
                 matrix.append(decision_option)

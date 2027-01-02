@@ -282,20 +282,23 @@ class PersonalizedStockSelectionEngine:
                 row = cursor.fetchone()
                 
                 if row:
+                    # iter223B: 五字段严格解析,重复键翻历史分/反馈整行
+                    # 拒绝(外层 except 记错返 None),不取后值
+                    from core.strict_json import strict_json_loads as _sj223
                     profile = InvestmentProfile(
                         user_id=row[0],
                         investment_experience=InvestmentExperience(row[1]),
                         risk_tolerance_score=row[2],
                         investment_horizon=row[3],
-                        preferred_industries=json.loads(row[4]) if row[4] else [],
-                        excluded_industries=json.loads(row[5]) if row[5] else [],
+                        preferred_industries=_sj223(row[4]) if row[4] else [],
+                        excluded_industries=_sj223(row[5]) if row[5] else [],
                         investment_style=row[6],
                         preferred_stock_count=row[7],
                         max_position_size=row[8],
                         rebalance_frequency=row[9],
-                        performance_history=json.loads(row[10]) if row[10] else {},
-                        feedback_history=json.loads(row[11]) if row[11] else [],
-                        learning_progress=json.loads(row[12]) if row[12] else {},
+                        performance_history=_sj223(row[10]) if row[10] else {},
+                        feedback_history=_sj223(row[11]) if row[11] else [],
+                        learning_progress=_sj223(row[12]) if row[12] else {},
                         created_at=datetime.fromisoformat(row[13]),
                         updated_at=datetime.fromisoformat(row[14]),
                         profile_source=(row[15] if len(row) > 15 and row[15] else 'unknown')

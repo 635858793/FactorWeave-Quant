@@ -92,9 +92,18 @@ import time
 class AsyncIOManager:
     """异步I/O管理器"""
 
+    # 条数硬上限与 SmartDataCache 的 10000 对齐:cache_size 无上限
+    # 时零/小字节条目可绕字节预算无限堆条目(键/元数据本身占内存)
+    _MAX_CACHE_SIZE = 10000
+    # 每条最小记账:零字节值也占键+字典+元数据,按 64B 记账防
+    # 零字节条目绕字节预算
+    _MIN_ENTRY_BYTES = 64
+
     def __init__(self, max_workers: int = 4, cache_size: int = 1000):
-        if isinstance(cache_size,bool) or not isinstance(cache_size,int) or cache_size <= 0:
-            raise ValueError(f"cache_size须正整数: {cache_size!r}")
+        if isinstance(cache_size,bool) or not isinstance(cache_size,int) or cache_size <= 0 \
+                or cache_size > self._MAX_CACHE_SIZE:
+            raise ValueError(
+                f"cache_size须1-{self._MAX_CACHE_SIZE}整数: {cache_size!r}")
         if isinstance(max_workers,bool) or not isinstance(max_workers,int) or not (1 <= max_workers <= 64):
             raise ValueError(f"max_workers须1-64整数: {max_workers!r}")
         self._disposed = False
@@ -471,12 +480,12 @@ class AsyncIOManager:
         不可 pickle 时返回超预算哨兵,不以 getsizeof 低估冒充记账。
         """
         if isinstance(data, (bytes, bytearray)):
-            return len(data)
+            return max(len(data), AsyncIOManager._MIN_ENTRY_BYTES)
         _nb = getattr(data, 'nbytes', None)
         _dt = getattr(data, 'dtype', None)
         if isinstance(_nb, int) and not isinstance(_nb, bool) and _nb >= 0 \
                 and getattr(_dt, 'kind', None) != 'O':
-            return _nb
+            return max(_nb, AsyncIOManager._MIN_ENTRY_BYTES)
         # object dtype nbytes只算指针,走pickle真实记账(流式)
         import pickle as _pk
 
@@ -505,7 +514,7 @@ class AsyncIOManager:
             return (limit + 1) if isinstance(limit, int) else _writer.total
         except Exception:
             return (limit + 1) if isinstance(limit, int) else 1 << 62
-        return _writer.total
+        return max(_writer.total, AsyncIOManager._MIN_ENTRY_BYTES)
 
     def _put_to_cache(self, key: str, data: Any):
         """存入缓存:条数+字节双上限,单条超预算不入缓存"""
@@ -612,8 +621,30 @@ class SmartDataCache:
         self.current_memory_usage = 0
         self.lock = threading.Lock()
 
+    @staticmethod
+    def _key_valid(key) -> bool:
+        """键校验(iter216):NaN/非有限 float 键写入后永不可读
+        (NaN!=NaN)拒绝;空/纯空白字符串键拒绝;tuple/frozenset
+        元素递归同口径。"""
+        import math as _m_key, numbers as _num_key
+        if isinstance(key, bool) or isinstance(key, int):
+            return True
+        from decimal import Decimal as _Dec_key
+        if isinstance(key, _Dec_key):
+            # Decimal 非 Real 子类:NaN/Infinity 键同样永不可读
+            return key.is_finite()
+        if isinstance(key, _num_key.Real):
+            return _m_key.isfinite(float(key))
+        if isinstance(key, str):
+            return bool(key.strip())
+        if isinstance(key, (tuple, frozenset)):
+            return all(SmartDataCache._key_valid(_k) for _k in key)
+        return True
+
     def put(self, key: str, data: Any, ttl: Optional[int] = None):
         """存入缓存"""
+        if not self._key_valid(key):
+            return False  # NaN/非有限/空串键拒绝,不写不可读条目
         try:
             hash(key)
         except Exception:
@@ -630,6 +661,15 @@ class SmartDataCache:
                 _copied = _copy.deepcopy(data)  # 先拷贝成功才动旧条目,失败不丢旧值
             except Exception:
                 return False
+            # deepcopy 后重估字节预算(iter223):__deepcopy__/
+            # __reduce__ 不对称对象拷贝后膨胀(10MB入1MB缓存
+            # 记账≈0)不得绕预算;超限返False不动旧条目,
+            # 记账取原/副本较大者
+            _copied_size = self._calculate_size(
+                _copied, limit=int(self.max_memory_bytes))
+            if _copied_size < 0 or _copied_size > self.max_memory_bytes:
+                return False
+            data_size = max(data_size, _copied_size)
             if key in self.cache_info:  # 校验全过后才扣旧账
                 self.current_memory_usage -= self.cache_info[key]['size']
                 del self.cache[key]; del self.cache_info[key]
@@ -656,6 +696,8 @@ class SmartDataCache:
 
     def get(self, key: str) -> Optional[Any]:
         """从缓存获取数据"""
+        if not self._key_valid(key):
+            return None
         try:
             hash(key)
         except Exception:
@@ -685,7 +727,7 @@ class SmartDataCache:
             if limit is None:
                 limit = int(getattr(self, 'max_memory_bytes', 0) or 0) or None
             if isinstance(data, np.ndarray) and data.dtype != object:
-                return int(data.nbytes)
+                return max(int(data.nbytes), AsyncIOManager._MIN_ENTRY_BYTES)
             if isinstance(data, pd.DataFrame):
                 _sz = int(data.memory_usage(deep=True).sum())
                 if limit is not None and _sz > limit:
@@ -696,7 +738,7 @@ class SmartDataCache:
                     if limit is not None and _asz > limit - _sz:
                         return limit + 1
                     _sz += _asz
-                return _sz
+                return max(_sz, AsyncIOManager._MIN_ENTRY_BYTES)
             _sz = AsyncIOManager._entry_bytes(data, limit=limit)
             # _entry_bytes 不可 pickle 时返超预算哨兵;无 limit 时哨兵过大按未知处理
             if limit is None and _sz >= (1 << 62):
@@ -734,6 +776,13 @@ class SmartDataCache:
     def get_stats(self) -> Dict[str, Any]:
         """获取缓存统计"""
         with self.lock:
+            # 过期条目不计入统计(iter223):先清理再报数,
+            # 不把已过期占用报成现行内存压力
+            _now_stats = time.time()
+            for _k in [k for k, _info in self.cache_info.items()
+                       if _info.get('expire_time') is not None
+                       and _now_stats >= _info['expire_time']]:
+                self._remove_key(_k)
             return {
                 'cache_size': len(self.cache),
                 'memory_usage_mb': self.current_memory_usage / 1024 / 1024,

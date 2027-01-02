@@ -862,10 +862,8 @@ class UltraPerformanceOptimizer:
                     or not _times.is_monotonic_increasing:
                 raise ValueError(f'ultra backtest: {_name} 时间须可解析/唯一/单调递增')
             if len(_times):
-                _mx = _times.max()
-                _now = pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx, 'tzinfo', None) \
-                    else pd.Timestamp.now()
-                if (_times > _now + pd.Timedelta(hours=1)).any():
+                from core.future_gate import axis_has_future as _ahf221
+                if _ahf221(_times):
                     raise ValueError(f'ultra backtest: {_name} 未来bar拒绝')
         for _i in range(len(_axes)):
             for _j in range(_i + 1, len(_axes)):
@@ -924,18 +922,15 @@ class UltraPerformanceOptimizer:
             # Ultra core has NO limit/suspension/T+1 gating: results are
             # NOT comparable with unified engine. Reject panels/NaN instead
             # of dropna time-compression.
-            _id_bases=set(); _id_suffixes=set()
-            for _c in ('symbol','code','stock_code','ts_code'):
-                if _c in processed.columns and processed[_c].nunique(dropna=True)>1:
-                    raise ValueError('ultra backtest: multi-symbol panel not supported')
-                if _c in processed.columns:
-                    for _v in processed[_c].dropna().unique():
-                        _sv=str(_v).strip().upper()
-                        if _sv:
-                            _id_bases.add(_sv.split('.')[0])
-                            if '.' in _sv: _id_suffixes.add(_sv.split('.',1)[1])
-            if len(_id_bases)>1 or len(_id_suffixes)>1:
-                raise ValueError('ultra backtest: identity columns conflict')
+            # 身份全列严检:bool/数值/占位词(True/'true'/600000/600000.0)
+            # 与跨列冲突一律拒绝进无门控内核
+            if any(_c in processed.columns
+                   for _c in ('symbol', 'code', 'stock_code', 'ts_code')):
+                from core.symbol_identity import validate_identity_columns as _vic_u
+                try:
+                    _vic_u(processed)
+                except ValueError as _e:
+                    raise ValueError(f'ultra backtest: identity invalid/conflict: {_e}') from None
             if 'signal' in processed.columns:
                 if processed['signal'].isna().any():
                     raise ValueError('ultra backtest: NaN signal (fault/warmup) must not fill 0 as hold')

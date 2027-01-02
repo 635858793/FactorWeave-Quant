@@ -37,6 +37,26 @@ except ImportError:
     pass
 
 
+class PredictionArray(np.ndarray):
+    """预测返回值:ndarray 子类,降级状态随返回值走,不只挂旁路属性。
+
+    degraded/degraded_reasons 可直接查;np.asarray() 会剥子类,调用方
+    须在剥离前读取。切片/运算经 __array_finalize__ 继承标记。
+    """
+
+    def __new__(cls, values, degraded=False, degraded_reasons=()):
+        obj = np.asarray(values).view(cls)
+        obj.degraded = bool(degraded)
+        obj.degraded_reasons = tuple(degraded_reasons or ())
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self.degraded = bool(getattr(obj, 'degraded', False))
+        self.degraded_reasons = tuple(getattr(obj, 'degraded_reasons', ()) or ())
+
+
 class TFDeepLearningWrapper:
 
     def __init__(self, model_type='lstm', hidden_layer_sizes=(64, 128), learning_rate=0.001,
@@ -1349,6 +1369,19 @@ class IntelligentModelSelector:
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""
         return self.statistics.copy()
+
+    def get_status(self) -> Dict[str, Any]:
+        """真实状态:活跃模型=已初始化模型数;今日预测无按日统计=None
+        (累计 total_predictions 不冒充今日);无初始化模型=未运行。"""
+        _active = len(getattr(self, 'initialized_models', {}) or {})
+        return {
+            'is_running': _active > 0,
+            'active_models': _active,
+            'predictions_today': None,
+            'predictions_total': self.statistics.get('total_predictions'),
+            'current_strategy': None,
+            'statistics': self.get_statistics(),
+        }
     
     def clear_cache(self):
         """清除缓存"""
@@ -1417,7 +1450,8 @@ class IntelligentModelSelector:
 
         logger.info(f"[AI预测] 完成 | 耗时={time.perf_counter()-t_start:.4f}s | range=[{predictions.min():.4f}, {predictions.max():.4f}]")
 
-        return predictions
+        return PredictionArray(predictions, degraded=bool(_degraded),
+                               degraded_reasons=tuple(_degraded))
 
     def _fallback_predict(self, features: np.ndarray) -> np.ndarray:
         # 已废弃:无模型时启发式线性值冒充预测,统一 fail-closed

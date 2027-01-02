@@ -4,6 +4,7 @@
 
 import os
 import json
+from core.strict_json import strict_json_loads
 import copy as _copy170
 import math as _math170
 
@@ -258,10 +259,8 @@ class IntelligentSelectorConfig:
     def load_from_file(cls, config_path: str) -> 'IntelligentSelectorConfig':
         """从配置文件加载配置"""
         try:
-            if os.path.getsize(config_path)>1024*1024:
-                raise ValueError('配置文件超1MB拒绝物化')
-            with open(config_path, 'r', encoding='utf-8') as f:
-                config_data = json.load(f)
+            from core.strict_json import strict_json_load_file as _sjf221
+            config_data = _sjf221(config_path, 1024 * 1024)  # 解析前限1MB
             if not isinstance(config_data,dict):
                 raise ValueError('配置须dict')
             _unknown=set(config_data)-set(cls.__dataclass_fields__)

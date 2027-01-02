@@ -127,6 +127,83 @@ class AnomalyRecord:
     is_resolved: bool = False
     resolution_time: Optional[datetime] = None
 
+    def __post_init__(self):
+        import math as _m
+        from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+        for _f in ('anomaly_id', 'description', 'data_source', 'symbol', 'data_type'):
+            _v = getattr(self, _f)
+            if not isinstance(_v, str) or not _v.strip():
+                raise ValueError(f'{_f}须非空字符串: {_v!r}')
+        if isinstance(self.anomaly_type, str):
+            self.anomaly_type = AnomalyType(self.anomaly_type)
+        if isinstance(self.severity, str):
+            self.severity = AnomalySeverity(self.severity)
+        if not isinstance(self.anomaly_type, AnomalyType) \
+                or not isinstance(self.severity, AnomalySeverity):
+            raise ValueError('anomaly_type/severity须对应枚举')
+        if isinstance(self.affected_fields, (str, bytes, dict)) \
+                or not isinstance(self.affected_fields, (list, tuple)) \
+                or any(not isinstance(x, str) or not x.strip()
+                       for x in self.affected_fields) \
+                or len(set(self.affected_fields)) != len(self.affected_fields):
+            raise ValueError(f'affected_fields须非空字符串列表无重复: {self.affected_fields!r}')
+        self.affected_fields = list(self.affected_fields)
+        if isinstance(self.anomaly_score, bool) \
+                or not isinstance(self.anomaly_score, (int, float)) \
+                or not _m.isfinite(self.anomaly_score) \
+                or not (0.0 <= self.anomaly_score <= 1.0):
+            raise ValueError(f'anomaly_score须有限非bool [0,1]: {self.anomaly_score!r}')
+        self.anomaly_score = float(self.anomaly_score)
+        def _time(v, name):
+            if isinstance(v, str):
+                v = datetime.fromisoformat(v.replace('Z', '+00:00'))
+            if not isinstance(v, datetime):
+                raise ValueError(f'{name}须datetime: {v!r}')
+            from datetime import timezone as _tz
+            _now = datetime.now(_tz.utc) if v.tzinfo else datetime.now()
+            _vv = v.astimezone(_tz.utc) if v.tzinfo else v
+            if (_vv - _now).total_seconds() > 60:
+                raise ValueError(f'{name}不得为未来: {v!r}')
+            return v
+        self.detection_time = _time(self.detection_time, 'detection_time')
+        if self.resolution_time is not None:
+            self.resolution_time = _time(self.resolution_time, 'resolution_time')
+        from core.strict_json import reject_nonfinite_values as _rnf
+        for _f in ('raw_data', 'context_data'):
+            if not isinstance(getattr(self, _f), dict):
+                raise ValueError(f'{_f}须dict')
+            _rnf(getattr(self, _f))
+            setattr(self, _f, __import__('copy').deepcopy(getattr(self, _f)))
+        for _f in ('repair_suggestions', 'repair_history'):
+            _v = getattr(self, _f)
+            if isinstance(_v, (str, bytes, dict)) or not isinstance(_v, (list, tuple)):
+                raise ValueError(f'{_f}须list')
+            _rnf(list(_v))
+            setattr(self, _f, __import__('copy').deepcopy(list(_v)))
+        # raw/context身份与记录symbol互核:串号坏行隔离不贴错标的
+        _ids = [self.symbol]
+        for _src in (self.raw_data, self.context_data):
+            for _k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+                if _src.get(_k) is not None and str(_src.get(_k)).strip():
+                    _ids.append(_src[_k])
+        if len(_ids) > 1:
+            from core.symbol_identity import identity_conflict as _idc
+            if _idc(_ids):
+                raise ValueError(f'raw_data身份与symbol冲突: {_ids!r}')
+        if not _ivb(self.is_resolved):
+            raise ValueError(f'is_resolved须布尔: {self.is_resolved!r}')
+        self.is_resolved = _sb(self.is_resolved)  # "false"不得变已解决
+        if self.is_resolved:
+            if self.resolution_time is None:
+                raise ValueError('已解决须resolution_time,不编造解决时间')
+            _a, _b = self.detection_time, self.resolution_time
+            if (_a.tzinfo is None) != (_b.tzinfo is None):
+                raise ValueError('detection/resolution时区不一致')
+            if _b < _a:
+                raise ValueError('resolution_time早于detection_time')
+        elif self.resolution_time is not None:
+            raise ValueError('未解决不得带resolution_time')
+
 @dataclass
 class RepairSuggestion:
     """修复建议"""
@@ -325,10 +402,14 @@ class DataAnomalyDetector:
                     FROM anomaly_records
                     WHERE detection_time >= datetime('now', '-30 days')
                     ORDER BY detection_time DESC
-                    LIMIT 5000
+                    LIMIT 5001
                 """)
-                
-                for row in cursor.fetchall():
+                _rows = cursor.fetchall()
+                self.last_history_truncated = len(_rows) > 5000
+                self.last_history_dropped = 0
+                _rows = _rows[:5000]
+                from core.strict_json import strict_json_loads as _sj
+                for row in _rows:
                     try:
                         anomaly_record = AnomalyRecord(
                             anomaly_id=row[0],
@@ -338,17 +419,20 @@ class DataAnomalyDetector:
                             data_source=row[4],
                             symbol=row[5],
                             data_type=row[6],
-                            affected_fields=json.loads(row[7]),
+                            affected_fields=_sj(row[7]) if isinstance(row[7], str) else row[7],
                             anomaly_score=row[8],
                             detection_time=datetime.fromisoformat(row[9]),
-                            raw_data=json.loads(row[10]),
-                            context_data=json.loads(row[11]) if row[11] else {},
+                            raw_data=_sj(row[10]) if isinstance(row[10], str) else row[10],
+                            context_data=(_sj(row[11]) if isinstance(row[11], str) else row[11]) if row[11] else {},
                             is_resolved=row[12],
                             resolution_time=datetime.fromisoformat(row[13]) if row[13] else None
                         )
+                        if row[0] in self.anomaly_records:
+                            raise ValueError(f'异常记录重复id: {row[0]}')
                         self.anomaly_records[row[0]] = anomaly_record
                     except Exception as e:
-                        logger.warning(f"加载异常记录失败 {row[0]}: {e}")
+                        self.last_history_dropped = getattr(self, 'last_history_dropped', 0) + 1
+                        logger.warning(f"加载异常记录失败(坏行隔离) {row[0]}: {e}")
                 
                 logger.info(f"加载历史异常记录: {len(self.anomaly_records)}条")
                 
@@ -415,33 +499,53 @@ class DataAnomalyDetector:
                     self.last_detection_status = 'disabled'
                     self.last_detection_error = 'all_detectors_disabled'
                     return []
+                # 启用但不可跑的检测器记 partial 披露未跑项,不吞成 ok
+                _enabled_map = {
+                    'missing': self.config.enable_missing_data_detection,
+                    'duplicate': self.config.enable_duplicate_detection,
+                    'outlier': self.config.enable_outlier_detection,
+                    'temporal': self.config.enable_temporal_detection,
+                    'pattern': self.config.enable_pattern_detection,
+                }
+                _skip_reason = {
+                    'missing': 'no_columns', 'duplicate': 'no_columns',
+                    'outlier': 'no_numeric_columns',
+                    'temporal': 'no_time_column',
+                    'pattern': 'insufficient_numeric_columns',
+                }
+                for _name, _en in _enabled_map.items():
+                    if _en and not _applicable[_name]:
+                        self.last_partial_errors.append(
+                            f'{_name}:{_skip_reason[_name]}')
                 if not any(_applicable.values()):
                     self.last_detection_status = 'no_data'
-                    self.last_detection_error = 'no_checkable_columns'
+                    self.last_detection_error = (
+                        'no_checkable_columns;'
+                        + ';'.join(self.last_partial_errors))
                     return []
 
                 # 数据缺失检测
-                if self.config.enable_missing_data_detection:
+                if _applicable['missing']:
                     missing_anomalies = self._detect_missing_data(data, data_source, symbol, data_type)
                     detected_anomalies.extend(missing_anomalies)
                 
                 # 重复数据检测
-                if self.config.enable_duplicate_detection:
+                if _applicable['duplicate']:
                     duplicate_anomalies = self._detect_duplicates(data, data_source, symbol, data_type)
                     detected_anomalies.extend(duplicate_anomalies)
                 
                 # 异常值检测
-                if self.config.enable_outlier_detection:
+                if _applicable['outlier']:
                     outlier_anomalies = self._detect_outliers(data, data_source, symbol, data_type)
                     detected_anomalies.extend(outlier_anomalies)
                 
                 # 时间序列异常检测
-                if self.config.enable_temporal_detection:
+                if _applicable['temporal']:
                     temporal_anomalies = self._detect_temporal_anomalies(data, data_source, symbol, data_type)
                     detected_anomalies.extend(temporal_anomalies)
                 
                 # 模式异常检测
-                if self.config.enable_pattern_detection:
+                if _applicable['pattern']:
                     pattern_anomalies = self._detect_pattern_anomalies(data, data_source, symbol, data_type)
                     detected_anomalies.extend(pattern_anomalies)
                 
@@ -1353,8 +1457,9 @@ class DataAnomalyDetector:
         return False, {}, ["纠正修复需要真实数据源支持，当前数据不足无法执行"]
 
     def _save_anomaly_record(self, anomaly: AnomalyRecord):
-        """保存异常记录"""
+        """保存异常记录:落盘前重验(构造后改写NaN/串号不落库)"""
         try:
+            anomaly.__post_init__()
             db = self._get_db()
             with db.get_connection() as conn:
                 cursor = conn.cursor()
@@ -1372,11 +1477,11 @@ class DataAnomalyDetector:
                     anomaly.data_source,
                     anomaly.symbol,
                     anomaly.data_type,
-                    json.dumps(anomaly.affected_fields),
+                    json.dumps(anomaly.affected_fields, allow_nan=False),
                     anomaly.anomaly_score,
                     anomaly.detection_time.isoformat(),
-                    json.dumps(anomaly.raw_data),
-                    json.dumps(anomaly.context_data),
+                    json.dumps(anomaly.raw_data, allow_nan=False),
+                    json.dumps(anomaly.context_data, allow_nan=False),
                     anomaly.is_resolved,
                     anomaly.resolution_time.isoformat() if anomaly.resolution_time else None,
                     datetime.now().isoformat()
@@ -1401,11 +1506,11 @@ class DataAnomalyDetector:
                     repair_result.action_taken.value,
                     repair_result.success,
                     repair_result.description,
-                    json.dumps(repair_result.before_data),
-                    json.dumps(repair_result.after_data),
+                    json.dumps(repair_result.before_data, allow_nan=False),
+                    json.dumps(repair_result.after_data, allow_nan=False),
                     repair_result.repair_time.isoformat(),
                     repair_result.confidence,
-                    json.dumps(repair_result.side_effects),
+                    json.dumps(repair_result.side_effects, allow_nan=False),
                     datetime.now().isoformat()
                 ))
                 conn.commit()
@@ -1413,8 +1518,9 @@ class DataAnomalyDetector:
             logger.error(f"保存修复结果失败: {e}")
 
     def _update_anomaly_record(self, anomaly: AnomalyRecord):
-        """更新异常记录"""
+        """更新异常记录:落盘前重验解决状态一致性"""
         try:
+            anomaly.__post_init__()
             db = self._get_db()
             with db.get_connection() as conn:
                 cursor = conn.cursor()
@@ -1483,26 +1589,36 @@ class DataAnomalyDetector:
                     and str(getattr(a.severity, 'value', a.severity)).lower() == 'critical'])
 
     def get_recent_anomalies(self, hours: int = 24, limit: int = 100) -> List[AnomalyRecord]:
-        """获取最近的异常记录"""
+        """最近异常;非法hours/limit标状态返[](兼容旧调用方),limit封顶1000。"""
+        import math as _m
+        _bad = None
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) \
+                or not _m.isfinite(float(hours)) or not (0 < float(hours) <= 24 * 365):
+            _bad = f"hours非法: {hours!r}"
+        elif isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            _bad = f"limit非法: {limit!r}"
+        if _bad:
+            self.last_recent_query_status = 'invalid_argument'
+            self.last_recent_query_error = _bad
+            logger.warning(f"get_recent_anomalies参数非法: {_bad}")
+            return []
+        limit = min(limit, 1000)
         try:
-            import math as _m
-            if isinstance(hours,bool) or not isinstance(hours,(int,float)) or not _m.isfinite(hours) or not (0<hours<=24*365):
-                return []
-            _now=datetime.now(); cutoff_time = _now - timedelta(hours=hours)
+            _now = datetime.now(); cutoff_time = _now - timedelta(hours=float(hours))
             recent_anomalies = [
                 anomaly for anomaly in self.anomaly_records.values()
-                if cutoff_time <= anomaly.detection_time <= _now+timedelta(minutes=5)
+                if cutoff_time <= anomaly.detection_time <= _now + timedelta(minutes=5)
             ]
-            
-            # 按检测时间排序
             recent_anomalies.sort(key=lambda x: x.detection_time, reverse=True)
-            
-            return __import__('copy').deepcopy(recent_anomalies[:limit] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
-            
+            self.last_recent_query_status = 'ok'
+            self.last_recent_query_error = None
+            return __import__('copy').deepcopy(recent_anomalies[:limit])
         except Exception as e:
             logger.error(f"获取最近异常记录失败: {e}")
             self.last_detection_error = str(e)
             self.last_detection_status = 'error'
+            self.last_recent_query_status = 'error'
+            self.last_recent_query_error = str(e)
             return []
 
     def cleanup_old_records(self, days: int = None):
@@ -1517,8 +1633,9 @@ class DataAnomalyDetector:
             anomaly_id for anomaly_id, anomaly in self.anomaly_records.items()
             if anomaly.detection_time < cutoff_time
         ]
+        from core.future_gate import moment_is_future as _mif221
         _future = sum(1 for a in self.anomaly_records.values()
-                      if a.detection_time > _now + timedelta(days=1))
+                      if _mif221(a.detection_time))
         try:
             # DB先删成功才删内存:DB失败不丢内存记录冒充已清理
             db = self._get_db()

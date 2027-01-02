@@ -185,8 +185,24 @@ class TenantStore:
             return {month: _parse_used(used) for month, used in c.execute(
                 "SELECT month, used FROM usage WHERE tenant_id=?", (tenant_id,))}
 
+    def _existing_meta_locked(self, tenant_id: str):
+        """已登记租户 (plan, is_admin):内存优先,DB 兜底;不存在 None。"""
+        for t in self._by_hash.values():
+            if t.tenant_id == tenant_id:
+                return t.plan, bool(t.is_admin)
+        if self._db_path:
+            with self._conn() as c:
+                row = c.execute(
+                    "SELECT plan, is_admin FROM tenants WHERE tenant_id=?",
+                    (tenant_id,)).fetchone()
+            if row:
+                return row[0], row[1] in (1, True, '1', 'true', 'True')
+        return None
+
     def revoke(self, tenant_id: str) -> bool:
-        tenant_id = self._validate_tenant_id(tenant_id)
+        # 保留名(admin/legacy/system 等)已登记租户必须可撤销,否则泄漏的
+        # 管理员 key 无路可废;不存在时返回 False 无副作用,不误删哨兵桶。
+        tenant_id = self._validate_tenant_id(tenant_id, allow_reserved=True)
         with self._lock:
             gone = [h for h, t in self._by_hash.items() if t.tenant_id == tenant_id]
             db_gone = False
@@ -205,14 +221,22 @@ class TenantStore:
                 del self._by_hash[h]
             return bool(gone or db_gone)
 
-    def create(self, tenant_id: str, plan: str = "free", _insert_only: bool = False) -> Tuple[Tenant, str]:
-        """Returns (tenant, raw_key). Raw key shown once, never stored/logged."""
+    def create(self, tenant_id: str, plan: str = "free", _insert_only: bool = False,
+               _allow_reserved: bool = False) -> Tuple[Tenant, str]:
+        """Returns (tenant, raw_key). Raw key shown once, never stored/logged.
+
+        重建=轮换:保留既有 plan/is_admin/用量,不因默认 free 静默降级
+        管理员或套餐;新租户才用传入 plan。"""
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
-        tenant_id = self._validate_tenant_id(tenant_id)
+        tenant_id = self._validate_tenant_id(
+            tenant_id, allow_reserved=_allow_reserved)
         raw = "fw_" + secrets.token_urlsafe(32)
         t = Tenant(tenant_id, plan, hash_key(raw))
         with self._lock:
+            _meta = self._existing_meta_locked(tenant_id)
+            if _meta is not None and not _insert_only:
+                t.plan, t.is_admin = _meta
             # Re-creating rotates key but must NOT reset metered usage
             # (else restart/rotation refills quota). Prefer DB usage so a
             # second worker cannot resurrect a stale in-memory count.
@@ -253,23 +277,14 @@ class TenantStore:
             return self.create(tid, plan, _insert_only=True)
 
     def rotate(self, tenant_id: str):
-        """P9:显式轮换,保留 plan 与用量;不存在抛 ValueError。"""
-        tid = self._validate_tenant_id(tenant_id)
-        plan = None
+        """显式轮换,保留 plan/is_admin/用量;保留名已登记者可轮换;
+        不存在抛 ValueError。"""
+        tid = self._validate_tenant_id(tenant_id, allow_reserved=True)
         with self._lock:
-            for t in self._by_hash.values():
-                if t.tenant_id == tid:
-                    plan = t.plan
-                    break
-            if plan is None and self._db_path:
-                with self._conn() as c:
-                    row = c.execute(
-                        "SELECT plan FROM tenants WHERE tenant_id=?",
-                        (tid,)).fetchone()
-                    plan = row[0] if row else None
-        if plan is None:
+            _meta = self._existing_meta_locked(tid)
+        if _meta is None:
             raise ValueError(f"tenant not found: {tid}")
-        return self.create(tid, plan)
+        return self.create(tid, _meta[0], _allow_reserved=True)
 
     def list_tenants(self):
         """P9:列租户(不暴露 key_hash/raw key)。"""
@@ -292,6 +307,8 @@ class TenantStore:
     def register_hash(self, tenant_id: str, plan: str, key_hash: str,
                       allow_reserved: bool = False,
                       is_admin: bool = False) -> Tenant:
+        """登记既有 key hash。is_admin 显式授予/撤销(默认非 admin);
+        轮换走 rotate() 保留管理员,不经此路。"""
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
         tenant_id = self._validate_tenant_id(
@@ -301,18 +318,20 @@ class TenantStore:
         if is_admin and not allow_reserved:
             raise ValueError('is_admin requires allow_reserved')
         key_hash = self._validate_key_hash(key_hash)
-        t = Tenant(tenant_id, plan, key_hash, is_admin=is_admin)
+        t = Tenant(tenant_id, plan, key_hash, is_admin=bool(is_admin))
         with self._lock:
             owner = self._by_hash.get(key_hash)
             if owner is not None and owner.tenant_id != tenant_id:
                 raise ValueError("key_hash already belongs to another tenant")
             t.usage = self._load_usage_locked(tenant_id)
-            for h, x in list(self._by_hash.items()):
-                if x.tenant_id == tenant_id:
-                    if not t.usage:
-                        t.usage = dict(x.usage)
-                    del self._by_hash[h]
-            self._persist_tenant_locked(t)
+            _old = [(h, x) for h, x in list(self._by_hash.items())
+                    if x.tenant_id == tenant_id]
+            for h, x in _old:
+                if not t.usage:
+                    t.usage = dict(x.usage)
+            self._persist_tenant_locked(t)  # 先落库,失败旧 key 不丢失
+            for h, x in _old:
+                self._by_hash.pop(h, None)
             self._by_hash[key_hash] = t
         return _snapshot(t)
 

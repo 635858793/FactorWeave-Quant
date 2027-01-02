@@ -1149,7 +1149,9 @@ class UserBehaviorLearner:
             return False
 
     def get_user_profile(self, user_id: str, force_refresh: bool = False) -> Optional[UserProfile]:
-        """获取用户画像"""
+        """获取用户画像(force_refresh接strict_bool,'false'不绕缓存)。"""
+        from core.bool_parsing import strict_bool as _sb_force
+        force_refresh = _sb_force(force_refresh)
         try:
             # 检查缓存
             if not force_refresh and user_id in self.profile_cache:

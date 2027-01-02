@@ -60,17 +60,13 @@ class AutoJIT:
         with self._lock:
             return self._jit_enabled
     
-    def register_function(self, name: str, original_func: Callable, jit_func: Callable, 
-                          description: str = "", category: str = "general"):
-        """注册JIT函数
-        
-        Args:
-            name: 函数名称
-            original_func: 原始函数
-            jit_func: JIT优化后的函数
-            description: 函数描述
-            category: 函数分类
-        """
+    def register_function(self, name: str, original_func: Callable, jit_func: Callable,
+                          description: str = "", category: str = "general",
+                          replace: bool = False):
+        """注册JIT函数(iter216):同名同原函数异JIT/异描述默认拒绝
+        静默覆盖,显式 replace=True 才换且统计双表同步清零;完全
+        相同重注册幂等保计数;同名异原函数仍消歧新名不串扰。
+        description须字符串、category须非空字符串。"""
         for _f in (original_func, jit_func):
             _u = _f
             while hasattr(_u, 'func'):
@@ -79,22 +75,55 @@ class AutoJIT:
                     or inspect.isasyncgenfunction(_u) \
                     or inspect.isgeneratorfunction(_u):
                 raise TypeError('AutoJIT注册须同步callable,async/生成器拒绝')
-        if not isinstance(name, str) or not name.strip():
+        if not isinstance(name, str) or not name.strip() \
+                or len(name.strip()) > 512:
             raise ValueError('AutoJIT函数名须非空字符串')
+        name = name.strip()
+        if not isinstance(description, str) or len(description) > 1024:
+            raise ValueError('AutoJIT description须字符串且≤1024')
+        if not isinstance(category, str) or not category.strip() \
+                or len(category.strip()) > 128:
+            raise ValueError('AutoJIT category须非空字符串')
+        category = category.strip()
+        from core.bool_parsing import strict_bool as _sb_rf, \
+            is_valid_bool_value as _ivb_rf
+        if not _ivb_rf(replace):
+            raise ValueError(f'replace须合法bool: {replace!r}')
+        replace = _sb_rf(replace)
         with self._lock:
-            if name not in self._jit_functions and len(self._jit_functions)>=512:
-                raise ValueError('AutoJIT注册表超512上限拒绝注册')
-            # 裸名串扰防护: 同名不同函数不得覆盖注册表,
-            # 否则先注册函数的 wrapper 会执行后注册者的函数体
             _existing = self._jit_functions.get(name)
-            if _existing is not None and _existing.get('original') is not original_func:
-                _qual = f"{getattr(original_func, '__module__', '?')}.{getattr(original_func, '__qualname__', name)}"
-                name = f"{name}@{_qual}"
+            if _existing is not None \
+                    and _existing.get('original') is original_func:
+                if _existing.get('jit') is jit_func \
+                        and _existing.get('description') == description \
+                        and _existing.get('category') == category:
+                    return name  # 幂等:保 token 与双表计数
+                if not replace:
+                    raise ValueError(
+                        f'AutoJIT同名异实现拒绝静默覆盖: {name}'
+                        '(显式replace=True才换)')
+            elif _existing is not None and not replace:
+                # 裸名串扰防护:同名不同原函数消歧注册,不覆盖旧表
+                _qual = f"{getattr(original_func, '__module__', '?')}." \
+                        f"{getattr(original_func, '__qualname__', name)}"
+                _base = f"{name}@{_qual}"
+                name = _base
                 _n = 2
-                while name in self._jit_functions and self._jit_functions[name].get('original') is not original_func:
-                    name = f"{name}#{_n}"
+                while name in self._jit_functions and \
+                        self._jit_functions[name].get('original') is not original_func:
+                    name = f"{_base}#{_n}"
                     _n += 1
-                logger.warning(f"AutoJIT名称冲突,已消歧注册为: {name}")
+                _existing = self._jit_functions.get(name)
+                if _existing is not None:
+                    if _existing.get('jit') is jit_func \
+                            and _existing.get('description') == description \
+                            and _existing.get('category') == category:
+                        return name
+                    raise ValueError(
+                        f'AutoJIT同名异实现拒绝静默覆盖: {name}'
+                        '(显式replace=True才换)')
+            if name not in self._jit_functions and len(self._jit_functions) >= 512:
+                raise ValueError('AutoJIT注册表超512上限拒绝注册')
             self._jit_functions[name] = {
                 '_token': object(),
                 'original': original_func,
@@ -106,22 +135,23 @@ class AutoJIT:
                 'jit_time': 0.0,
                 'original_time': 0.0
             }
-            
-            if not name in self._performance_stats:
-                self._performance_stats[name] = {
-                    'calls': 0,
-                    'jit_calls': 0,
-                    'original_calls': 0,
-                    'total_time': 0.0,
-                    'jit_time': 0.0,
-                    'original_time': 0.0,
-                    'last_call_time': None
-                }
-            
+            # 统计双表一致:新注册/replace 均清零 performance_stats,
+            # 不再 entry 计数归零而 stats 保留旧账
+            self._performance_stats[name] = {
+                'calls': 0,
+                'jit_calls': 0,
+                'original_calls': 0,
+                'total_time': 0.0,
+                'jit_time': 0.0,
+                'original_time': 0.0,
+                'last_call_time': None
+            }
             logger.info(f"已注册JIT函数: {name} ({category})")
             return name
-    
+
     def unregister_function(self,name):
+        if isinstance(name, str):
+            name = name.strip()
         with self._lock:
             existed=name in self._jit_functions
             self._jit_functions.pop(name,None); self._performance_stats.pop(name,None)
@@ -135,6 +165,8 @@ class AutoJIT:
         Returns:
             函数，如果不存在则返回None
         """
+        if isinstance(name, str):
+            name = name.strip()
         with self._lock:
             if name not in self._jit_functions:
                 return None
@@ -171,12 +203,21 @@ class AutoJIT:
             is_jit = _sb(is_jit)
         except Exception:
             return
+        if isinstance(name, str):
+            name = name.strip()
         with self._lock:
             if name not in self._performance_stats:
                 return
-            
             stats = self._performance_stats[name]
             stats['calls'] += 1
+            _entry = self._jit_functions.get(name)
+            if _entry is not None:
+                _entry['call_count'] = stats['calls']
+                _entry['total_time'] = stats['total_time'] + execution_time
+                _entry['jit_time'] = stats['jit_time'] + (
+                    execution_time if is_jit else 0.0)
+                _entry['original_time'] = stats['original_time'] + (
+                    0.0 if is_jit else execution_time)
             stats['total_time'] += execution_time
             stats['last_call_time'] = time.time()
             
@@ -216,7 +257,8 @@ def auto_jit(
     category: str = "general",
     cache: bool = True,
     fastmath: bool = True,
-    parallel: bool = False
+    parallel: bool = False,
+    replace: bool = False
 ):
     """自动JIT优化装饰器
     
@@ -270,7 +312,8 @@ def auto_jit(
             original_func=func,
             jit_func=jit_func,
             description=description,
-            category=category
+            category=category,
+            replace=replace
         )
         
         _reg_token = None
@@ -335,7 +378,8 @@ def auto_jit_array(
     category: str = "array",
     cache: bool = True,
     fastmath: bool = True,
-    parallel: bool = True
+    parallel: bool = True,
+    replace: bool = False
 ):
     """自动JIT优化装饰器（数组操作专用）
     
@@ -359,7 +403,8 @@ def auto_jit_array(
         category=category,
         cache=cache,
         fastmath=fastmath,
-        parallel=parallel
+        parallel=parallel,
+        replace=replace
     )
 
 
@@ -369,7 +414,8 @@ def auto_jit_loop(
     category: str = "loop",
     cache: bool = True,
     fastmath: bool = True,
-    parallel: bool = False
+    parallel: bool = False,
+    replace: bool = False
 ):
     """自动JIT优化装饰器（循环密集型专用）
     
@@ -392,7 +438,8 @@ def auto_jit_loop(
         category=category,
         cache=cache,
         fastmath=fastmath,
-        parallel=parallel
+        parallel=parallel,
+        replace=replace
     )
 
 

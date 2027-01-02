@@ -518,10 +518,28 @@ class JITOptimizer:
             description: 函数描述
             category: 函数分类
         """
+        # iter219:照 auto_jit_decorator 口径校验 name/func/
+        # description/category,零校验不得让非 callable/非字符串入表
+        import inspect as _ins_jit
+        _u = func
+        while hasattr(_u, 'func'):
+            _u = _u.func
+        if not callable(func) or _ins_jit.iscoroutinefunction(_u) \
+                or _ins_jit.isasyncgenfunction(_u) \
+                or _ins_jit.isgeneratorfunction(_u):
+            raise TypeError('JITOptimizer注册须同步callable,async/生成器拒绝')
+        if not isinstance(name, str) or not name.strip() \
+                or len(name.strip()) > 512:
+            raise ValueError('JITOptimizer函数名须非空字符串')
+        name = name.strip()
+        if not isinstance(description, str) or len(description) > 1024:
+            raise ValueError('JITOptimizer description须字符串且≤1024')
+        if not isinstance(category, str) or not category.strip() \
+                or len(category.strip()) > 128:
+            raise ValueError('JITOptimizer category须非空字符串')
+        category = category.strip()
         with self._lock:
-            # 裸名串扰防护: 同名不同函数不得覆写(含内置指标)
-            if name not in self._compiled_functions and len(self._compiled_functions)>=512:
-                raise ValueError('JIT注册表超512上限')
+            # 裸名串扰防护: 同名不同函数消歧新名不覆写(含内置指标)
             _existing = self._compiled_functions.get(name)
             if _existing is not None and _existing is not func:
                 _qual = f"{getattr(func, '__module__', '?')}.{getattr(func, '__qualname__', name)}"
@@ -529,16 +547,27 @@ class JITOptimizer:
                 while name in self._compiled_functions and self._compiled_functions[name] is not func:
                     name=f"{_base}#{_n}"; _n+=1
                 logger.warning(f"JITOptimizer名称冲突,已消歧注册为: {name}")
+            # iter219:容量检查移消歧定名后,消歧新名不得绕过 512
+            if name not in self._compiled_functions and len(self._compiled_functions)>=512:
+                raise ValueError('JIT注册表超512上限')
+            # 同名同函数异描述拒绝静默覆盖(统计 function_name 会陈旧)
+            if name in self._compiled_functions \
+                    and name in self._jit_functions \
+                    and self._jit_functions.get(name) != description:
+                raise ValueError(
+                    f'JITOptimizer同名异描述拒绝静默覆盖: {name}')
             self._compiled_functions[name] = func
             self._jit_functions[name] = description
-            
-            # 初始化使用统计
+
+            # 初始化使用统计;已有统计同步 function_name 防陈旧
             if name not in self._jit_usage_stats:
                 self._jit_usage_stats[name] = {
                     'call_count': 0,
                     'last_call_time': 0,
                     'function_name': description
                 }
+            else:
+                self._jit_usage_stats[name]['function_name'] = description
             
             self._compile_count = len(self._compiled_functions)
             
@@ -911,7 +940,7 @@ def _jit_1d(values, name):
 
 def _jit_window(window):
     if isinstance(window, bool) or type(window).__name__ == 'bool_' \
-            or not isinstance(window, (int, np.integer)):
+            or not isinstance(window, (int, np.integer)) or int(window) <= 0:
         raise ValueError(f'window须正整数: {window!r}')
     return int(window)
 
@@ -939,6 +968,23 @@ def optimized_backtest_core(prices, signals, initial_capital, position_size,
         if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
                 or not isinstance(_v, (int, float, np.integer, np.floating)):
             raise ValueError(f'回测标量参数类型非法拒绝bool/字符串强转: {_v!r}')
+    # 范围校验在 wrapper 抛错:njit 内静默返空数组会让非法标量
+    # (负资本/NaN/仓位>1/负佣金)冒充空回测结果
+    import math as _math_jit
+    _ranges = (
+        ('initial_capital', initial_capital, lambda _v: _v > 0),
+        ('position_size', position_size, lambda _v: 0 < _v <= 1.0),
+        ('commission_pct', commission_pct, lambda _v: _v >= 0),
+        ('slippage_pct', slippage_pct, lambda _v: 0 <= _v < 1.0),
+        ('min_commission', min_commission, lambda _v: _v >= 0),
+        ('stamp_tax_pct', stamp_tax_pct, lambda _v: _v >= 0),
+        ('transfer_fee_pct', transfer_fee_pct, lambda _v: _v >= 0),
+        ('lot_size', lot_size, lambda _v: _v > 0),
+        ('lot_step', lot_step, lambda _v: _v > 0),
+    )
+    for _name, _v, _ok in _ranges:
+        if not _math_jit.isfinite(float(_v)) or not _ok(float(_v)):
+            raise ValueError(f'回测标量参数范围非法: {_name}={_v!r}')
     if not isinstance(allow_short, (bool, np.bool_)):
         raise ValueError(f'allow_short须bool: {allow_short!r}')
     _out = _optimized_backtest_core_njit(
@@ -946,6 +992,10 @@ def optimized_backtest_core(prices, signals, initial_capital, position_size,
         float(commission_pct), float(slippage_pct), float(min_commission),
         float(stamp_tax_pct), float(transfer_fee_pct), bool(allow_short),
         float(lot_size), float(lot_step))
+    if len(_p) and any(len(_a) != len(_p) for _a in _out):
+        raise ValueError(
+            f'回测核心输出长度与输入不一致拒绝静默空结果: '
+            f'{[len(_a) for _a in _out]} vs {len(_p)}')
     if len(_out[0]) and not all(np.isfinite(_a).all() for _a in _out):
         raise ValueError('回测核心输出非有限(溢出),拒绝交付假结果')
     return _out

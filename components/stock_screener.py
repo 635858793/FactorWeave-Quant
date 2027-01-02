@@ -1182,6 +1182,12 @@ class StockScreenerWidget(BaseAnalysisPanel):
 
     def screen_stocks(self):
         start_time = time.time()
+        progress = None
+        total_stocks = 0
+        results = []
+        cancelled = False
+        self.last_screening_partial = False
+        self.last_screening_cancelled = False
         logger.info("[StockScreenerWidget.screen_stocks] 开始")
         try:
             if not self.conditions:
@@ -1202,12 +1208,12 @@ class StockScreenerWidget(BaseAnalysisPanel):
             total_stocks = len(stock_list)
             progress.setMaximum(total_stocks)
 
-            # 初始化结果列表
-            results = []
+            # 结果列表已在 try 外初始化,finally/取消路径可安全引用
 
             # 遍历股票进行筛选
             for i, stock in enumerate(stock_list):
                 if progress.wasCanceled():
+                    cancelled = True
                     break
                 # 更新进度，保证范围安全
                 progress.setValue(max(0, min(i, total_stocks)))
@@ -1242,18 +1248,32 @@ class StockScreenerWidget(BaseAnalysisPanel):
                         'name': stock['name'],
                         'match_ratio': match_ratio
                     })
+            # 取消=部分结果:明示 partial,不冒充全量筛选完成
+            self.last_screening_cancelled = cancelled
+            self.last_screening_partial = cancelled
+            if cancelled:
+                for _r in results:
+                    _r['partial'] = True
+                    _r['cancelled'] = True
+                progress.setLabelText(
+                    f"已取消:部分结果 {len(results)} 条(partial,未筛完全部)")
+                logger.warning("选股已取消,结果为partial部分结果")
             # 更新结果表格
             self.update_result_table(results)
         except Exception as e:
-            progress.setStyleSheet(
-                "QProgressBar::chunk {background-color: #FF0000;}")
-            progress.setLabelText(f"筛选失败: {str(e)}")
+            self.last_screening_partial = True
+            logger.error(f"筛选失败: {e}")
+            if progress is not None:
+                progress.setStyleSheet(
+                    "QProgressBar::chunk {background-color: #FF0000;}")
+                progress.setLabelText(f"筛选失败: {str(e)}")
         finally:
             elapsed = int((time.time() - start_time) * 1000)
             logger.info(
                 f"[StockScreenerWidget.screen_stocks] 结束，耗时: {elapsed} ms")
-            progress.setValue(total_stocks)
-            QTimer.singleShot(500, progress.close)
+            if progress is not None:
+                progress.setValue(total_stocks)
+                QTimer.singleShot(500, progress.close)
 
     def check_technical_condition(self, stock_data, condition_params):
         """检查技术指标条件，支持多种指标"""
@@ -2144,9 +2164,15 @@ class StockScreenerWidget(BaseAnalysisPanel):
         original_text = button.text()
         button.setText("取消")
         button._interrupted = False
+        button._cancelled_partial = False
+        self.last_analysis_partial = False
+        self.last_analysis_cancelled = False
 
         def on_cancel():
             button._interrupted = True
+            button._cancelled_partial = True
+            self.last_analysis_partial = True
+            self.last_analysis_cancelled = True
             button.setText(original_text)
             button.setEnabled(True)
             # 重新绑定分析逻辑

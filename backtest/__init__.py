@@ -33,11 +33,12 @@ def __getattr__(name):
             logger.warning(f"无法导入 UltraPerformanceOptimizer: {e}")
             raise
     elif name == 'BacktestOptimizer':
-        from .backtest_optimizer import BacktestOptimizer
-        return BacktestOptimizer
+        # 真实类名 ProfessionalBacktestOptimizer(迭代212映射)
+        from .backtest_optimizer import ProfessionalBacktestOptimizer
+        return ProfessionalBacktestOptimizer
     elif name == 'BacktestValidator':
-        from .backtest_validator import BacktestValidator
-        return BacktestValidator
+        from .backtest_validator import ProfessionalBacktestValidator
+        return ProfessionalBacktestValidator
     elif name == 'JITOptimizer':
         from .jit_optimizer import JITOptimizer
         return JITOptimizer
@@ -48,8 +49,8 @@ def __getattr__(name):
         from .async_io_manager import SmartDataCache
         return SmartDataCache
     elif name == 'ResourceManager':
-        from .resource_manager import ResourceManager
-        return ResourceManager
+        from .resource_manager import BacktestResourceManager
+        return BacktestResourceManager
     elif name == 'UnifiedBacktestEngine':
         from .unified_backtest_engine import UnifiedBacktestEngine
         return UnifiedBacktestEngine

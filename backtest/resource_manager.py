@@ -80,9 +80,22 @@ class BacktestResourceManager:
                 raise
 
     def register_resource(self, resource: Any, cleanup_func: Optional[Callable] = None):
-        """注册需要管理的资源"""
+        """注册需要管理的资源:注册期校验,垃圾资源不入表毒化清理。"""
+        if resource is None or isinstance(resource, (bool, int, float, str, bytes)):
+            raise TypeError(f'资源须为可清理对象: {type(resource).__name__}')
+        if cleanup_func is not None and not callable(cleanup_func):
+            raise TypeError('cleanup_func 须 callable 或 None')
+        if cleanup_func is None and not callable(getattr(resource, 'cleanup', None)) \
+                and not callable(getattr(resource, 'close', None)):
+            raise TypeError('资源无 cleanup/close 且未给 cleanup_func,拒绝注册')
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            # 注册去重(迭代215):同资源+同清理函数重复注册只入表
+            # 一次,清理不得重复 close
+            if any(_r['resource'] is resource
+                   and _r['cleanup_func'] is cleanup_func
+                   for _r in self._resources):
+                return
             if len(self._resources)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._resources.append({
                 'resource': resource,
@@ -90,24 +103,99 @@ class BacktestResourceManager:
                 'created_at': datetime.now()
             })
 
-    def register_temp_file(self, file_path: Path):
-        """注册临时文件"""
+    @staticmethod
+    def _temp_roots():
+        """允许的临时根:系统临时目录(含 TMPDIR)+ cwd/temp|cwd/tmp
+        (存量 ultra 的相对 temp/backtest_data_*.h5)。"""
+        import tempfile as _tf
+        _roots = []
+        for _r in (_tf.gettempdir(), os.environ.get('TMPDIR')):
+            if _r:
+                try:
+                    _roots.append(Path(_r).resolve())
+                except Exception:
+                    pass
+        for _name in ('temp', 'tmp'):
+            try:
+                _roots.append((Path.cwd() / _name).resolve())
+            except Exception:
+                pass
+        return _roots
+
+    def create_temp_file(self, suffix: str = '.tmp', prefix: str = 'backtest_'):
+        """管理器自建临时文件并登记清理(iter216):系统临时目录
+        mkstemp 随机名,返回 Path。"""
+        import tempfile as _tf
+        if not isinstance(suffix, str) or not isinstance(prefix, str) \
+                or '/' in suffix or '/' in prefix or '\\' in suffix \
+                or '\\' in prefix:
+            raise ValueError('suffix/prefix须无路径分隔符字符串')
+        _fd, _path = _tf.mkstemp(suffix=suffix, prefix=prefix)
+        os.close(_fd)
+        _p = Path(_path)
+        try:
+            self.register_temp_file(_p)
+        except Exception:
+            try:
+                _p.unlink()
+            except OSError:
+                pass
+            raise
+        return _p
+
+    def register_temp_file(self, file_path: Path, allow_external: bool = False):
+        """注册临时文件(iter216):限临时目录/管理器自建,目录外
+        拒绝清理删除任意路径,须显式 allow_external=True;
+        symlink 解析后越界同样拒绝;目录本身拒绝。"""
+        if isinstance(file_path, str) and file_path.strip():
+            file_path = Path(file_path.strip())
+        if not isinstance(file_path, Path) or not str(file_path).strip():
+            raise TypeError(f'file_path 须 Path: {file_path!r}')
+        from core.bool_parsing import strict_bool as _sb_tf, \
+            is_valid_bool_value as _ivb_tf
+        if not _ivb_tf(allow_external):
+            raise ValueError(f'allow_external须合法bool: {allow_external!r}')
+        allow_external = _sb_tf(allow_external)
+        try:
+            _resolved = file_path.resolve()
+        except Exception as _e:
+            raise ValueError(f'临时文件路径无法解析拒绝登记: {file_path!r}') from _e
+        if _resolved.is_dir():
+            raise ValueError(f'临时文件不得为目录: {file_path!r}')
+        if not allow_external:
+            _roots = self._temp_roots()
+            if not any(_r in _resolved.parents
+                       for _r in _roots):
+                raise ValueError(
+                    f'临时文件不在临时目录内拒绝登记清理: {file_path!r}'
+                    '(确需清理外部文件显式 allow_external=True)')
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if any(str(_p) == str(file_path) for _p in self._temp_files):
+                return  # 同临时文件去重,不重复 unlink
             if len(self._temp_files)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._temp_files.append(file_path)
 
     def register_thread(self, thread: threading.Thread):
-        """注册线程"""
+        """注册线程:须 threading.Thread。"""
+        if not isinstance(thread, threading.Thread):
+            raise TypeError(f'thread 须 threading.Thread: {type(thread).__name__}')
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if any(_t is thread for _t in self._threads):
+                return  # 同线程去重,不重复 join
             if len(self._threads)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._threads.append(thread)
 
     def register_cleanup_callback(self, callback: Callable):
-        """注册清理回调函数"""
+        """注册清理回调函数:须 callable。"""
+        if not callable(callback):
+            raise TypeError(f'callback 须 callable: {type(callback).__name__}')
         with self._lock:
             if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
+            if any(_c is callback or _c == callback
+                   for _c in self._cleanup_callbacks):
+                return  # 同回调去重,不重复执行清理
             if len(self._cleanup_callbacks)>=4096: raise RuntimeError('资源注册表容量上限4096')
             self._cleanup_callbacks.append(callback)
 
