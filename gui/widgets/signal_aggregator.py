@@ -58,6 +58,11 @@ class TradingSignal:
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
     symbol: Optional[str] = None
+    # iter220B: 源时间新鲜度显式标记,缺源时间不得冒充 fresh
+    stale: bool = False
+    degraded: bool = False
+    stale_reason: Optional[str] = None
+    data_timestamp_status: str = 'unknown'
 
     @property
     def confidence(self):
@@ -76,6 +81,9 @@ class AggregatedAlert:
     recommended_action: str
     timestamp: datetime
     expires_at: Optional[datetime] = None
+    stale: bool = False
+    degraded: bool = False
+    stale_reason: Optional[str] = None
     score_source: str = 'rule_prior_unvalidated'
     score_calibrated: bool = False
 
@@ -101,38 +109,100 @@ class TechnicalSignalDetector:
         return v
 
     @staticmethod
-    def _extract_symbol(kdata, indicators):
-        for src in (indicators or {}, (indicators or {}).get('macd') or {}):
-            if isinstance(src, dict):
-                for k in ('symbol', 'code', 'stock_code'):
-                    v = src.get(k)
-                    if v is not None and str(v).strip() and str(v).strip().lower() not in ('nan','none','null'):
-                        return str(v).strip()
+    def _resolve_identity(values):
+        """身份别名全量互核:占位空值忽略,其余任一无效/冲突→(None,True)。
+
+        与 _filter_identity/identity_conflict 口径一致:600000 与
+        600000.SH 视为同一标的不误杀,600000 与 000001 冲突拒绝。
+        无任何身份值→(None,False)(与冲突区分,调用方据此决定是否产信号)。
+        """
+        vals = [v for v in values
+                if v is not None and str(v).strip()
+                and str(v).strip().lower() not in ('nan', 'none', 'null', '<na>')]
+        if not vals:
+            return None, False
+        if any(isinstance(v, bool) or not (
+                isinstance(v, (str, int))
+                or (type(v).__module__.startswith('numpy')
+                    and type(v).__name__ in ('int8', 'int16', 'int32', 'int64',
+                                             'uint8', 'uint16', 'uint32', 'uint64')))
+               for v in vals):
+            return None, True
+        from core.symbol_identity import identity_conflict
+        if identity_conflict(vals):
+            return None, True
+        return str(vals[0]).strip(), False
+
+    @classmethod
+    def _extract_symbol_checked(cls, kdata, indicators):
+        """indicators 顶层/macd 内别名与 kdata 身份列/attrs 全互核。"""
+        values = []
+        ind = indicators if isinstance(indicators, dict) else {}
+        for src in (ind, ind.get('macd') if isinstance(ind.get('macd'), dict) else {}):
+            for k in ('symbol', 'code', 'stock_code'):
+                if k in src:
+                    values.append(src.get(k))
         if kdata is not None and hasattr(kdata, 'columns'):
             for k in ('symbol', 'code', 'stock_code'):
                 if k in kdata.columns:
-                    vals = {str(v).strip() for v in kdata[k].dropna().unique()}
-                    vals = {v for v in vals if v and v.lower() not in ('nan','none','null')}
-                    if len(vals) == 1:
-                        return next(iter(vals))
-                    if len(vals) > 1:
-                        return None  # 多标的混表身份不明
+                    try:
+                        col = kdata[k]
+                        # 重复列名时 col 为 DataFrame,逐列收集
+                        series_list = ([col.iloc[:, i] for i in range(col.shape[1])]
+                                       if hasattr(col, 'columns') else [col])
+                        for series in series_list:
+                            seen = []
+                            for v in series.dropna().unique():
+                                if v not in seen:
+                                    seen.append(v)
+                            values.extend(seen)
+                    except Exception:
+                        return None, True  # 身份列不可读不冒充无身份
             attrs = getattr(kdata, 'attrs', {}) or {}
-            v = attrs.get('symbol') or attrs.get('code')
-            if v:
-                return str(v).strip()
-        return None
+            if isinstance(attrs, dict):
+                for k in ('symbol', 'code', 'stock_code'):
+                    if k in attrs:
+                        values.append(attrs.get(k))
+        return cls._resolve_identity(values)
+
+    @classmethod
+    def _extract_symbol(cls, kdata, indicators):
+        symbol, _conflict = cls._extract_symbol_checked(kdata, indicators)
+        return symbol
 
     @staticmethod
     def _data_timestamp(kdata):
-        """信号时间用数据时间,不用now冒充新鲜;无数据时间才用now并标注。"""
+        """信号时间用数据时间,不用now冒充新鲜;无数据时间才用now并标注。
+
+        iter220B: 多时间列末行全量互核,冲突返回 conflict 不首胜。
+        """
         try:
             if kdata is not None and len(kdata):
-                for col in ('datetime', 'date', 'time', 'timestamp'):
+                _found = []
+                for col in ('datetime', 'date', 'time', 'timestamp',
+                            'trade_date'):
                     if col in kdata.columns:
-                        ts = pd.to_datetime(kdata[col].iloc[-1], errors='coerce')
-                        if pd.notna(ts):
-                            return ts.to_pydatetime().replace(tzinfo=None), 'data'
+                        _v = kdata[col].iloc[-1]
+                        if _v is None or (isinstance(_v, float)
+                                          and _v != _v) \
+                                or (isinstance(_v, str) and not _v.strip()):
+                            continue
+                        ts = pd.to_datetime(_v, errors='coerce')
+                        if pd.isna(ts):
+                            return None, 'conflict'
+                        _found.append((ts.to_pydatetime().replace(tzinfo=None),
+                                       col in ('date', 'trade_date')))
+                if _found:
+                    for i in range(len(_found)):
+                        for j in range(i + 1, len(_found)):
+                            (_a, _ao), (_b, _bo) = _found[i], _found[j]
+                            if _ao or _bo:
+                                if _a.date() != _b.date():
+                                    return None, 'conflict'
+                            elif abs((_a - _b).total_seconds()) > 1:
+                                return None, 'conflict'
+                    return next((d for d, o in _found if not o),
+                                _found[0][0]), 'data'
                 idx = kdata.index[-1]
                 ts = pd.to_datetime(idx, errors='coerce')
                 if pd.notna(ts) and not isinstance(idx, (int, float)):
@@ -148,8 +218,14 @@ class TechnicalSignalDetector:
             if kdata is None or (hasattr(kdata, 'empty') and kdata.empty):
                 return signals
             indicators = technical_indicators if isinstance(technical_indicators, dict) else {}
-            symbol = self._extract_symbol(kdata, indicators)
+            symbol, _id_conflict = self._extract_symbol_checked(kdata, indicators)
+            if _id_conflict:
+                logger.warning("技术信号身份别名/kdata身份冲突,拒绝不产信号防串号")
+                return []
             current_time, time_source = self._data_timestamp(kdata)
+            if time_source == 'conflict' or current_time is None:
+                logger.warning("技术信号多时间列冲突/非法,拒绝不产信号")
+                return []
             if time_source == 'data' and (current_time - datetime.now()).total_seconds() > 86400:
                 logger.warning(f"技术信号数据时间未来,拒绝: {current_time}")
                 return []
@@ -171,10 +247,27 @@ class TechnicalSignalDetector:
                 if sig: signals.append(sig)
             sig = self._detect_price_breakthrough(kdata, current_time)
             if sig: signals.append(sig)
+            # iter220B: 无数据时间标 stale_unknown,不盖 now 冒充新鲜
+            if time_source != 'data':
+                _ts_status = 'stale_unknown'
+            elif (datetime.now() - current_time).total_seconds() <= 3600:
+                _ts_status = 'fresh'
+            else:
+                _ts_status = 'stale'
             for sig in signals:
                 sig.symbol = symbol
+                sig.data_timestamp_status = _ts_status
+                sig.stale = _ts_status != 'fresh'
+                sig.degraded = _ts_status != 'fresh'
+                sig.stale_reason = None if _ts_status == 'fresh' \
+                    else _ts_status
                 sig.details = {**sig.details, 'symbol': symbol,
-                               'data_timestamp': current_time.isoformat(),
+                               'data_timestamp': (current_time.isoformat()
+                                                  if time_source == 'data'
+                                                  else None),
+                               'data_timestamp_status': _ts_status,
+                               'stale': sig.stale,
+                               'degraded': sig.degraded,
                                'time_source': time_source}
         except Exception as e:
             logger.info(f"技术信号检测错误: {e}")
@@ -348,26 +441,91 @@ class SentimentSignalDetector:
     def __init__(self):
         self.name = "情绪信号检测器"
 
+    @staticmethod
+    def _resolve_source_time(data):
+        """iter220B: 多时间别名全量互核,返回 (datetime|None, status)。
+
+        status: fresh/stale/stale_unknown(缺源时间)/conflict/invalid/future。
+        等价时刻(同日 date-only 与 datetime)放行,真冲突不首胜。
+        """
+        import re as _re
+        parsed = []  # (datetime, date_only)
+        for key in ('timestamp', 'datetime', 'date', 'trade_date'):
+            if key not in data:
+                continue
+            value = data[key]
+            if value is None or (isinstance(value, float)
+                                 and value != value) \
+                    or (isinstance(value, str) and not value.strip()):
+                continue
+            if isinstance(value, bool):
+                return None, 'invalid'
+            date_only = False
+            try:
+                if isinstance(value, (int, float)):
+                    _v = float(value)
+                    if not math.isfinite(_v) or _v <= 0:
+                        return None, 'invalid'
+                    # epoch 秒/毫秒,拒绝 pd.to_datetime 数值纳秒误读
+                    _sec = _v / 1000.0 if _v > 1e12 else _v
+                    if not (1e8 < _sec < 4e10):
+                        return None, 'invalid'
+                    _dt = datetime.fromtimestamp(_sec)
+                else:
+                    if isinstance(value, str) and _re.fullmatch(
+                            r'\d{4}[-/]\d{1,2}[-/]\d{1,2}', value.strip()):
+                        date_only = True
+                    elif type(value).__name__ == 'date' \
+                            and not isinstance(value, datetime):
+                        date_only = True
+                    _p = pd.to_datetime(value, errors='raise')
+                    if _p is None or pd.isna(_p):
+                        return None, 'invalid'
+                    _dt = _p.to_pydatetime()
+                    if _dt.tzinfo is not None:
+                        from datetime import timezone as _tz
+                        _dt = _dt.astimezone(_tz.utc).replace(tzinfo=None)
+                        # 与本地 now 比较口径:转本地
+                        _dt = _p.to_pydatetime().astimezone().replace(tzinfo=None)
+            except Exception:
+                return None, 'invalid'
+            parsed.append((_dt, date_only))
+        if not parsed:
+            return None, 'stale_unknown'
+        for i in range(len(parsed)):
+            for j in range(i + 1, len(parsed)):
+                (_a, _ao), (_b, _bo) = parsed[i], parsed[j]
+                if _ao or _bo:
+                    if _a.date() != _b.date():
+                        return None, 'conflict'
+                elif abs((_a - _b).total_seconds()) > 1:
+                    return None, 'conflict'
+        # 取带时刻的最精确值
+        _dt = next((d for d, o in parsed if not o), parsed[0][0])
+        _age = (datetime.now() - _dt).total_seconds()
+        if _age < -86400:
+            return None, 'future'
+        return _dt, ('fresh' if _age <= 3600 else 'stale')
+
     def detect_signals(self, sentiment_data: Dict[str, Any]) -> List[TradingSignal]:
-        """检测情绪信号;量域:恐贪0-100,新闻情绪0-1,资金流-1..1,越界跳过不放大。"""
+        """检测情绪信号;量域:恐贪0-100,新闻情绪0-1,资金流-1..1,越界跳过不放大。
+
+        iter220B: 缺源时间标 stale_unknown/degraded 不产 fresh;
+        多时间别名冲突/非法/远未来拒绝不产信号。
+        """
         signals = []
         data = sentiment_data if isinstance(sentiment_data, dict) else {}
-        _ts = data.get('timestamp') or data.get('datetime') or data.get('date')
-        current_time = datetime.now()
-        if _ts is not None:
-            _parsed = pd.to_datetime(_ts, errors='coerce')
-            if pd.isna(_parsed):
-                logger.warning(f"情绪数据时间非法跳过: {_ts!r}")
-                return []
-            current_time = _parsed.to_pydatetime().replace(tzinfo=None)
-            if (current_time - datetime.now()).total_seconds() > 86400:
-                logger.warning("情绪数据时间未来,拒绝")
-                return []
-        symbol = None
-        for k in ('symbol', 'code', 'stock_code'):
-            if data.get(k):
-                symbol = str(data[k]).strip()
-                break
+        _src_time, _ts_status = self._resolve_source_time(data)
+        if _ts_status in ('conflict', 'invalid', 'future'):
+            logger.warning(f"情绪数据时间{_ts_status},拒绝不产信号")
+            return []
+        # 缺源时间:信号时间仅为检测时刻,显式标 stale_unknown 不冒充源时间
+        current_time = _src_time if _src_time is not None else datetime.now()
+        symbol, _id_conflict = TechnicalSignalDetector._resolve_identity(
+            [data.get(k) for k in ('symbol', 'code', 'stock_code') if k in data])
+        if _id_conflict:
+            logger.warning("情绪信号身份别名冲突,拒绝不产信号防串号")
+            return []
         def _range(v, lo, hi):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
                 return None
@@ -394,8 +552,17 @@ class SentimentSignalDetector:
                     if sig: signals.append(sig)
             for sig in signals:
                 sig.symbol = symbol
+                sig.data_timestamp_status = _ts_status
+                sig.stale = _ts_status != 'fresh'
+                sig.degraded = _ts_status != 'fresh'
+                sig.stale_reason = None if _ts_status == 'fresh' \
+                    else _ts_status
                 sig.details = {**sig.details, 'symbol': symbol,
-                               'data_timestamp': current_time.isoformat()}
+                               'data_timestamp': (_src_time.isoformat()
+                                                  if _src_time else None),
+                               'data_timestamp_status': _ts_status,
+                               'stale': sig.stale,
+                               'degraded': sig.degraded}
         except Exception as e:
             logger.info(f"情绪信号检测错误: {e}")
         return signals
@@ -525,6 +692,42 @@ class SignalAggregator(QObject):
         self.signal_history: List[TradingSignal] = []
         self.alert_history: List[AggregatedAlert] = []
 
+    # 陈旧门:信号时间窗(组合内最大跨度)与新鲜度上限;超限标 stale/degraded,
+    # alert 时间戳取信号 max ts,永不盖 now 冒充当前。
+    SIGNAL_WINDOW_SECONDS = 3600
+    STALE_AFTER_SECONDS = 3600
+
+    @classmethod
+    def _staleness(cls, signals):
+        from datetime import timezone as _tz
+        def _naive(_t):
+            return _t.astimezone(_tz.utc).replace(tzinfo=None) if _t.tzinfo else _t
+        _pairs = [(x.timestamp, _naive(x.timestamp)) for x in signals]
+        _max = max(_pairs, key=lambda _p: _p[1])[0]
+        _max_n = max(_p[1] for _p in _pairs)
+        _min_n = min(_p[1] for _p in _pairs)
+        _now = datetime.now(tz=_tz.utc).replace(tzinfo=None) \
+            if _max.tzinfo else datetime.now()
+        _age = (_now - _max_n).total_seconds()
+        _span = (_max_n - _min_n).total_seconds()
+        _reasons = []
+        # iter220B: 任一信号源时间未知/陈旧,聚合不得产 fresh
+        for _s in signals:
+            _st = getattr(_s, 'data_timestamp_status', None) or \
+                (_s.details.get('data_timestamp_status')
+                 if isinstance(getattr(_s, 'details', None), dict) else None)
+            if getattr(_s, 'stale', False) or _st in ('stale_unknown', 'stale'):
+                _reasons.append(_st or getattr(_s, 'stale_reason', None)
+                                or 'stale_signal')
+        if _age > cls.STALE_AFTER_SECONDS:
+            _reasons.append(f'signal_age_{int(_age)}s')
+        if _age < -300:
+            _reasons.append('signal_from_future')
+        if _span > cls.SIGNAL_WINDOW_SECONDS:
+            _reasons.append(f'signal_span_{int(_span)}s')
+        _reasons = list(dict.fromkeys(_reasons))
+        return _max, bool(_reasons), ';'.join(_reasons) or None
+
     def _deduplicate_signals(self, signals: List[TradingSignal]) -> List[TradingSignal]:
         """按(标的,类型,方向)去重:反向/跨标的不吞;不改活对象。"""
         from datetime import timedelta
@@ -623,7 +826,6 @@ class SignalAggregator(QObject):
         4. 特殊组合检测: 跨信号类型的组合信号（如技术超买+情绪贪婪）具有更高权重
         """
         alerts = []
-        current_time = datetime.now()
 
         if not signals:
             return alerts
@@ -641,7 +843,7 @@ class SignalAggregator(QObject):
                     alerts.append(alert)
 
         # 检测特殊组合信号 - 跨类型的信号叠加具有更高的预测价值
-        special_alerts = self._detect_special_combinations(signals, current_time)
+        special_alerts = self._detect_special_combinations(signals)
         alerts.extend(special_alerts)
 
         return alerts
@@ -686,6 +888,7 @@ class SignalAggregator(QObject):
         else:
             level = AlertLevel.INFO
 
+        timestamp, _stale, _stale_reason = self._staleness(signals)
         # 生成消息
         signal_types = list(set(s.signal_type.value for s in signals))
         title = f"{'买入' if direction == 'buy' else '卖出'}信号聚合"
@@ -699,10 +902,12 @@ class SignalAggregator(QObject):
             signals=signals,
             overall_score=overall_score,
             recommended_action=f"建议{direction}",
-            timestamp=timestamp
+            timestamp=timestamp,
+            stale=_stale, degraded=_stale, stale_reason=_stale_reason
         )
 
-    def _detect_special_combinations(self, signals: List[TradingSignal], timestamp: datetime) -> List[AggregatedAlert]:
+    def _detect_special_combinations(self, signals: List[TradingSignal], timestamp: datetime = None) -> List[AggregatedAlert]:
+        # timestamp 入参已废弃:alert ts 取组合信号 max ts,不盖 now
         """
         检测特殊信号组合
 
@@ -725,15 +930,17 @@ class SignalAggregator(QObject):
                                 ((s.signal_type == SignalSourceType.TECHNICAL and "超买" in s.message) or
                                  (s.signal_type == SignalSourceType.SENTIMENT and "贪婪" in s.message))]
 
+            _ts, _stale, _reason = self._staleness(relevant_signals)
             alert = AggregatedAlert(
-                alert_id=f"overbought_greed_combo_{timestamp.timestamp()}",
+                alert_id=f"overbought_greed_combo_{_ts.timestamp()}",
                 level=AlertLevel.DANGER,
                 title=" 强烈卖出信号",
                 message="技术面超买 + 市场极度贪婪，建议谨慎或减仓",
                 signals=relevant_signals,
                 overall_score=sum(s.score for s in relevant_signals) / len(relevant_signals),
                 recommended_action="强烈建议卖出或减仓（未校准规则评分）",
-                timestamp=timestamp
+                timestamp=_ts, stale=_stale, degraded=_stale,
+                stale_reason=_reason
             )
             alerts.append(alert)
 
@@ -751,15 +958,17 @@ class SignalAggregator(QObject):
                                 ((s.signal_type == SignalSourceType.TECHNICAL and "突破" in s.message) or
                                  (s.signal_type == SignalSourceType.SENTIMENT and "恐惧" in s.message))]
 
+            _ts, _stale, _reason = self._staleness(relevant_signals)
             alert = AggregatedAlert(
-                alert_id=f"breakthrough_fear_combo_{timestamp.timestamp()}",
+                alert_id=f"breakthrough_fear_combo_{_ts.timestamp()}",
                 level=AlertLevel.WARNING,
                 title=" 谨慎乐观信号",
                 message="技术面突破 + 市场恐惧，可能存在逆向投资机会",
                 signals=relevant_signals,
                 overall_score=sum(s.score for s in relevant_signals) / len(relevant_signals),
                 recommended_action="谨慎买入，密切关注（未校准规则评分）",
-                timestamp=timestamp
+                timestamp=_ts, stale=_stale, degraded=_stale,
+                stale_reason=_reason
             )
             alerts.append(alert)
 
@@ -770,9 +979,16 @@ class SignalAggregator(QObject):
         recent_signals = [s for s in self.signal_history if
                           is_fresh_dt(s.timestamp, 3600)]  # 最近1小时
 
+        _fresh = [s for s in recent_signals
+                  if not getattr(s, 'stale', False)
+                  and getattr(s, 'data_timestamp_status', 'unknown')
+                  not in ('stale_unknown', 'stale')]
         return {
             "total_signals": len(self.signal_history),
             "recent_signals": len(recent_signals),
+            # iter220B: fresh 只计源时间新鲜,未知/陈旧单列 degraded
+            "fresh_signals": len(_fresh),
+            "degraded_signals": len(recent_signals) - len(_fresh),
             "buy_signals": len([s for s in recent_signals if s.direction == "buy"]),
             "sell_signals": len([s for s in recent_signals if s.direction == "sell"]),
             "average_score": float(np.mean([s.score for s in recent_signals])) if recent_signals else None,

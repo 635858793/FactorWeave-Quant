@@ -24,17 +24,10 @@ ALLOWED_CLASS_PREFIXES=('core.strategy.','strategies.','plugins.strategies.')
 def is_allowed_class_path(class_path):
     return bool(class_path) and '.' in class_path and class_path.startswith(ALLOWED_CLASS_PREFIXES)
 def _strict_json_loads(text):
-    """拒 NaN/Infinity 常量与溢出浮点(1e999),不把非有限 metadata 洗进导出。"""
-    import math as _m
-    def _bad_const(_c):
-        raise ValueError(f'非严格JSON常量拒绝: {_c}')
-    def _finite_float(_x):
-        _v = float(_x)
-        if not _m.isfinite(_v):
-            raise ValueError(f'非有限浮点拒绝: {_x}')
-        return _v
-    return json.loads(text, parse_constant=_bad_const,
-                      parse_float=_finite_float)
+    """拒重复键/NaN/Infinity 常量与溢出浮点(1e999),不把后值覆盖
+    或非有限 metadata 洗进导出;统一走 core.strict_json。"""
+    from core.strict_json import strict_json_loads
+    return strict_json_loads(text)
 
 
 class StrategyDatabaseManager:
@@ -43,6 +36,21 @@ class StrategyDatabaseManager:
     # 导出总参数行预算:单策略10001行x5000策略无总量上限会物化数千万行
     _EXPORT_MAX_PARAMETER_ROWS = 100000
     _EXPORT_MAX_STRATEGIES = 5000
+    # iter217:参数写入上限——单策略<=10000(读侧10001行截断披露,
+    # 写20000读回截断是静默丢参数);导入总量与导出预算同口径
+    # <=100000。超限写入前整批拒绝,不落盘/不删旧参数。
+    _MAX_PARAMETERS_PER_STRATEGY = 10000
+    _IMPORT_MAX_PARAMETER_ROWS = 100000
+
+    @classmethod
+    def _validate_parameter_count(cls, parameters, context='parameters'):
+        """写入前校验参数数:非dict/超单策略上限抛ValueError。"""
+        if not isinstance(parameters, dict):
+            raise ValueError(f'{context}须dict: {type(parameters).__name__}')
+        if len(parameters) > cls._MAX_PARAMETERS_PER_STRATEGY:
+            raise ValueError(
+                f'{context}参数数{len(parameters)}超单策略上限'
+                f'{cls._MAX_PARAMETERS_PER_STRATEGY},整批拒绝不落盘')
 
     def __init__(self, database_service):
         """
@@ -205,6 +213,10 @@ class StrategyDatabaseManager:
             # 提取策略信息
             strategy_name = metadata.get('name', strategy_class.__name__)
             class_path = f"{strategy_class.__module__}.{strategy_class.__name__}"
+            # iter217:参数数写入前校验,超限整批拒绝不落盘
+            if metadata.get('parameters') is not None:
+                self._validate_parameter_count(
+                    metadata.get('parameters'), 'register parameters')
 
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -404,6 +416,8 @@ class StrategyDatabaseManager:
             strategy_name: 策略名称
             parameters: 参数字典
         """
+        # iter217:写入前校验,超限整批拒绝且不删旧参数
+        self._validate_parameter_count(parameters, 'save parameters')
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -610,6 +624,21 @@ class StrategyDatabaseManager:
 
     def import_strategies(self, strategies_data):
         success_count=failure_count=0
+        # iter217:导入总量预检——全批参数行超预算整批拒绝不落盘
+        # (单策略超限在逐条写入前校验,该条失败不影响其余合法条)
+        strategies_data = list(strategies_data)
+        _total_params = sum(
+            len(_sd.get('parameters'))
+            for _sd in strategies_data
+            if isinstance(_sd, dict)
+            and isinstance(_sd.get('parameters'), dict))
+        if _total_params > self._IMPORT_MAX_PARAMETER_ROWS:
+            self.last_import_error = (
+                f'import_parameter_rows_exceeded:{_total_params}>'
+                f'{self._IMPORT_MAX_PARAMETER_ROWS},请分批导入')
+            self.logger.error(self.last_import_error)
+            return 0, len(strategies_data)
+        self.last_import_error = None
         for strategy_data in strategies_data:
             try:
                 if not self.validator.validate_strategy_data(strategy_data):
@@ -618,6 +647,12 @@ class StrategyDatabaseManager:
                 if not class_path or not is_allowed_class_path(class_path):
                     self.logger.warning(f"拒绝非白名单 class_path: {class_path}")
                     failure_count+=1; continue
+                # iter217:单策略参数数写入前校验,超限该条整批拒绝
+                # 不落盘(策略行也不写/不改,旧参数保留)
+                if strategy_data.get('parameters') is not None:
+                    self._validate_parameter_count(
+                        strategy_data.get('parameters'),
+                        'import parameters')
                 with self._get_connection() as conn:
                     cur=conn.cursor()
                     cur.execute('SELECT id,is_active FROM strategies WHERE name=?',(strategy_data['name'],))
@@ -910,7 +945,7 @@ class StrategyDatabaseManager:
                 for row in cursor.fetchall():
                     execution = dict(row)
                     try:
-                        execution['performance_metrics'] = json.loads(
+                        execution['performance_metrics'] = _strict_json_loads(
                             execution['performance_metrics']) if execution.get('performance_metrics') else {}
                     except Exception:
                         execution['performance_metrics'] = {}

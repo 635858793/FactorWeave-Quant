@@ -980,10 +980,10 @@ class TaskExecutor:
         """真取消: 排队移除落 cancelled; 运行中取消子任务标 cancelling,
         终态由执行路径落; 已终态/不存在如实返回不报成功。"""
         if not isinstance(task_id, str) or not task_id.strip():
-            return {"cancelled": False, "status": "not_found", "reason": "unknown_task"}
+            return {"task_id": task_id if isinstance(task_id, str) else None, "cancelled": False, "status": "not_found", "reason": "unknown_task", "confirmed": False}
         task_id = task_id.strip()  # 首尾空格规范化,不因空格查无此任务
         if task_id in self.completed_tasks:
-            return {"cancelled": False, "status": str(self.completed_tasks[task_id].status.value if hasattr(self.completed_tasks[task_id].status,'value') else self.completed_tasks[task_id].status), "reason": "already_terminal"}
+            return {"task_id": task_id, "cancelled": False, "status": str(self.completed_tasks[task_id].status.value if hasattr(self.completed_tasks[task_id].status,'value') else self.completed_tasks[task_id].status), "reason": "already_terminal", "confirmed": False}
         child=self._child_by_id.get(task_id)
         if task_id in self.running_tasks or (child is not None and not child.done()):
             self._remember_cancel(task_id)
@@ -991,7 +991,7 @@ class TaskExecutor:
                 self.running_tasks[task_id]['status']='cancelling'
             if child is not None and not child.done():
                 child.cancel()
-            return {"cancelled": True, "status": "cancelling", "confirmed": False}
+            return {"task_id": task_id, "cancelled": True, "status": "cancelling", "confirmed": False}
         if task_id in self.queued_tasks or task_id in self._pending_items:
             self._remember_cancel(task_id)
             item=self._pending_items.pop(task_id,None)
@@ -1001,8 +1001,8 @@ class TaskExecutor:
             self._store_completed(task_id,result)
             if item is not None and item[6] is not None and not item[6].done():
                 item[6].set_result(copy.deepcopy(result))
-            return {"cancelled": True, "status": "cancelled", "confirmed": True}
-        return {"cancelled": False, "status": "not_found", "reason": "unknown_task"}
+            return {"task_id": task_id, "cancelled": True, "status": "cancelled", "confirmed": True}
+        return {"task_id": task_id if isinstance(task_id, str) else None, "cancelled": False, "status": "not_found", "reason": "unknown_task", "confirmed": False}
 
     def get_task_status(self, task_id: str) -> Optional[TaskResult]:
         """获取任务状态:排队过deadline落cancelled终态,不恒PENDING。"""

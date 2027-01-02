@@ -26,12 +26,48 @@ class ReloadStatus(Enum):
 
 @dataclass
 class ReloadResult:
-    """重载结果"""
+    """重载结果(iter221构造校验:未来timestamp/空名/未知状态
+    直构拒绝,不得伪造重载成功记录)"""
     strategy_name: str
     status: ReloadStatus
     message: str = ""
     timestamp: datetime = field(default_factory=datetime.now)
     error: Optional[Exception] = None
+
+    def __post_init__(self):
+        if not isinstance(self.strategy_name, str) \
+                or not self.strategy_name.strip():
+            raise ValueError(
+                f'strategy_name须非空字符串: {self.strategy_name!r}')
+        self.strategy_name = self.strategy_name.strip()
+        if isinstance(self.status, str):
+            try:
+                self.status = ReloadStatus(self.status.strip().lower())
+            except ValueError:
+                raise ValueError(
+                    f'status未知: {self.status!r}') from None
+        if not isinstance(self.status, ReloadStatus):
+            raise ValueError(f'status须ReloadStatus: {self.status!r}')
+        if not isinstance(self.message, str):
+            raise ValueError('message须字符串')
+        if isinstance(self.timestamp, str):
+            try:
+                self.timestamp = datetime.fromisoformat(
+                    self.timestamp.strip().replace('Z', '+00:00'))
+            except ValueError:
+                raise ValueError(
+                    f'timestamp不可解析: {self.timestamp!r}') from None
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError('timestamp须datetime')
+        _now = datetime.now(self.timestamp.tzinfo) \
+            if self.timestamp.tzinfo else datetime.now()
+        if (self.timestamp - _now).total_seconds() > 300:
+            raise ValueError(f'timestamp未来拒绝: {self.timestamp!r}')
+        if self.error is not None \
+                and not isinstance(self.error, BaseException):
+            raise ValueError('error须Exception或None')
+        if self.status == ReloadStatus.SUCCESS and self.error is not None:
+            raise ValueError('SUCCESS结果不得带error')
 
 
 @dataclass
@@ -78,9 +114,27 @@ class StrategyHotReloader:
             class_name: 类名
             version: 策略版本
         """
-        if not isinstance(strategy_name, str) or not strategy_name.strip():
-            raise ValueError('strategy_name须非空字符串')
+        if not isinstance(strategy_name, str) or not strategy_name.strip() \
+                or len(strategy_name.strip()) > 256:
+            raise ValueError('strategy_name须非空字符串且≤256')
         strategy_name = strategy_name.strip()
+        # iter216:module/class/version 注册期真校验,垃圾登记不得
+        # 到 reload 才爆/假活跃;三者统一 strip 存规范值
+        if not isinstance(module_path, str) or not module_path.strip() \
+                or len(module_path.strip()) > 512 \
+                or any(_ch.isspace() for _ch in module_path.strip()):
+            raise ValueError(f'module_path须非空无空白字符串: {module_path!r}')
+        module_path = module_path.strip()
+        if not isinstance(class_name, str) or not class_name.strip() \
+                or not class_name.strip().isidentifier():
+            raise ValueError(f'class_name须合法标识符: {class_name!r}')
+        class_name = class_name.strip()
+        import re as _re_hr
+        if not isinstance(version, str) \
+                or not _re_hr.fullmatch(r'v?\d+(\.\d+)*', version.strip()) \
+                or len(version.strip()) > 64:
+            raise ValueError(f'version须数字版本格式(如1.2.3): {version!r}')
+        version = version.strip()
         with self._lock:
             if strategy_name in self._strategies:
                 raise ValueError(f"策略已注册拒绝覆盖: {strategy_name}")
@@ -98,12 +152,21 @@ class StrategyHotReloader:
             self._strategies[strategy_name] = info
             logger.info(f"注册策略: {strategy_name} v{version}")
     
+    @staticmethod
+    def _norm_name(strategy_name):
+        """所有入口统一 strip(iter216):注册存规范名,注销/重载/
+        查询带空白须命中同一登记,不再无法注销。非字符串返原值
+        交各入口按未注册处理。"""
+        return strategy_name.strip() if isinstance(strategy_name, str) \
+            else strategy_name
+
     def unregister_strategy(self, strategy_name: str):
         """取消注册策略
         
         Args:
             strategy_name: 策略名称
         """
+        strategy_name = self._norm_name(strategy_name)
         with self._lock:
             if strategy_name not in self._strategies:
                 return False  # 未知名字不建锁防锁表毒化
@@ -120,9 +183,12 @@ class StrategyHotReloader:
             return False
     
     def reload_strategy(self, strategy_name: str) -> ReloadResult:
+        strategy_name = self._norm_name(strategy_name)
         with self._lock:
             if strategy_name not in self._strategies:
-                return ReloadResult(strategy_name=strategy_name, status=ReloadStatus.FAILED,
+                _disp = strategy_name if isinstance(strategy_name, str) \
+                    and strategy_name.strip() else repr(strategy_name)
+                return ReloadResult(strategy_name=_disp, status=ReloadStatus.FAILED,
                                     message=f"策略 {strategy_name} 未注册")
         with self._strategy_lock(strategy_name):  # 迭代129: 全过程互斥
             return self._reload_strategy_locked(strategy_name)
@@ -402,12 +468,27 @@ class StrategyHotReloader:
             List[ReloadResult]: 重载结果列表
         """
         import fnmatch
-        
+        if not isinstance(pattern, str) or not pattern.strip():
+            self.last_pattern_reload = {
+                'pattern': pattern, 'matched_count': 0,
+                'error': 'invalid_pattern'}
+            raise ValueError(f'pattern须非空字符串: {pattern!r}')
+        pattern = pattern.strip()
         matched_strategies = [
             name for name in self._strategies.keys()
             if fnmatch.fnmatch(name, pattern)
         ]
-        
+        self.last_pattern_reload = {
+            'pattern': pattern,
+            'matched_count': len(matched_strategies),
+            'matched': list(matched_strategies)}
+        if not matched_strategies:
+            # iter221:无匹配显式披露——返[]与全部成功不可区分,
+            # 拼写错误不得冒充已重载;留痕+抛错
+            self.last_pattern_reload['error'] = 'no_match'
+            logger.warning(f"按模式重载无匹配策略: {pattern}")
+            raise ValueError(f'pattern无匹配策略拒绝假成功: {pattern!r}')
+
         logger.info(f"按模式重载策略: {pattern}, 匹配 {len(matched_strategies)} 个")
         
         results = []
@@ -425,6 +506,19 @@ class StrategyHotReloader:
         """
         if not callable(listener):
             raise TypeError('重载监听器须callable')
+        # iter221:async监听器假订阅拒绝——同步通知路径调用只会
+        # 产生coroutine never awaited永不执行;含partial包装与
+        # async __call__ 对象。须改同步监听器(内部自行调度)。
+        import inspect as _ins_hr
+        _target = listener
+        while hasattr(_target, 'func'):
+            _target = _target.func
+        if _ins_hr.iscoroutinefunction(_target) \
+                or _ins_hr.iscoroutinefunction(
+                    getattr(type(listener), '__call__', None)):
+            raise TypeError(
+                '重载监听器不得为async函数(同步通知永不await): '
+                f'{getattr(listener, "__name__", listener)!r}')
         _name = getattr(listener, '__name__', repr(listener))
         with self._lock:
             if len(self._reload_listeners)>=128: raise ValueError('重载监听器超128上限')
@@ -451,8 +545,18 @@ class StrategyHotReloader:
         """
         for listener in list(self._reload_listeners):
             try:
-                listener(__import__('copy').deepcopy(result))
+                _r = listener(__import__('copy').deepcopy(result))
+                if __import__('inspect').isawaitable(_r):
+                    # 同步函数返回coroutine同样永不执行:关闭防
+                    # warning并留痕,不冒充已通知
+                    if hasattr(_r, 'close'):
+                        _r.close()
+                    self.last_listener_error = (
+                        'async_listener_result_not_awaited: '
+                        f'{getattr(listener, "__name__", listener)!r}')
+                    logger.error(f"重载监听器返回awaitable未执行: {listener!r}")
             except Exception as e:
+                self.last_listener_error = str(e)
                 logger.error(f"重载监听器执行失败: {str(e)}")
     
     def get_strategy_info(self, strategy_name: str) -> Optional[StrategyReloadInfo]:
@@ -464,7 +568,7 @@ class StrategyHotReloader:
         Returns:
             Optional[StrategyReloadInfo]: 策略重载信息，如果不存在则返回None
         """
-        _i=self._strategies.get(strategy_name)
+        _i=self._strategies.get(self._norm_name(strategy_name))
         return __import__('copy').deepcopy(_i) if _i is not None else None
     
     def get_all_strategies(self) -> List[str]:

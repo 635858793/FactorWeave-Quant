@@ -43,7 +43,8 @@ def test_panel_volume_suffix():
 def test_rsi_macd_bad():
     from core.indicators.indicators_algorithm import calc_rsi, calc_macd
     assert calc_rsi(pd.Series([100.]*30),14).isna().all()
-    assert calc_rsi(pd.Series([-1.]*30),14).isna().all()
+    # iter207契约:负价域外抛ValueError,不再静默全NaN
+    with pytest.raises(ValueError): calc_rsi(pd.Series([-1.]*30),14)
     with pytest.raises(Exception): calc_macd(pd.Series([10.]*40),fast=26,slow=12)
 def test_signal_filters_fail_closed():
     from signals.signal_filters import filter_signals_by_strength, combine_signal_filters

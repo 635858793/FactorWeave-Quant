@@ -39,6 +39,79 @@ class BacktestValidationResult:
     metrics: Dict[str, Any]
     validation_time: datetime
 
+    def __post_init__(self):
+        # iter214:归一校验+深拷贝——is_valid='false' 真值、NaN 分数、
+        # EXCELLENT 与低分/errors 并存不得成立。
+        import copy as _copy_bvr
+        import math as _math_bvr
+        from core.bool_parsing import strict_bool as _sb_bvr, \
+            is_valid_bool_value as _ivb_bvr
+        if not _ivb_bvr(self.is_valid):
+            raise ValueError(
+                f"BacktestValidationResult.is_valid须合法bool: {self.is_valid!r}")
+        self.is_valid = _sb_bvr(self.is_valid)
+        if isinstance(self.quality_score, bool) or not isinstance(
+                self.quality_score, (int, float)) or not _math_bvr.isfinite(
+                float(self.quality_score)) or not (
+                0 <= float(self.quality_score) <= 100):
+            raise ValueError(
+                f"quality_score须有限[0,100]: {self.quality_score!r}")
+        self.quality_score = float(self.quality_score)
+        if isinstance(self.quality_level, str):
+            _lvl_raw = self.quality_level.strip().lower()
+            try:
+                self.quality_level = BacktestDataQuality(_lvl_raw)
+            except ValueError:
+                try:
+                    self.quality_level = BacktestDataQuality[_lvl_raw.upper()]
+                except KeyError:
+                    raise ValueError(
+                        f"quality_level未知: {self.quality_level!r}") from None
+        if not isinstance(self.quality_level, BacktestDataQuality):
+            raise ValueError("quality_level须BacktestDataQuality枚举")
+        _expect_level = (
+            BacktestDataQuality.EXCELLENT if self.quality_score >= 95 else
+            BacktestDataQuality.GOOD if self.quality_score >= 85 else
+            BacktestDataQuality.FAIR if self.quality_score >= 70 else
+            BacktestDataQuality.POOR)
+        if self.quality_level is not _expect_level:
+            raise ValueError(
+                f"quality_level与quality_score不一致: "
+                f"{self.quality_level.value} vs {self.quality_score}分"
+                f"(应{_expect_level.value})")
+        for _f in ('errors', 'warnings', 'suggestions'):
+            _v = getattr(self, _f)
+            if _v is None:
+                _v = []
+            if isinstance(_v, (str, bytes)) or not isinstance(_v, (list, tuple)):
+                raise ValueError(f"{_f}须字符串列表")
+            if any(not isinstance(_x, str) for _x in _v):
+                raise ValueError(f"{_f}须字符串列表")
+            setattr(self, _f, list(_v))
+        if self.metrics is None:
+            self.metrics = {}
+        if not isinstance(self.metrics, dict):
+            raise ValueError("metrics须dict")
+        self.metrics = _copy_bvr.deepcopy(self.metrics)
+        from core.strict_json import reject_nonfinite_values as _rnf_bvr
+        _rnf_bvr(self.metrics)
+        if isinstance(self.validation_time, str):
+            try:
+                self.validation_time = datetime.fromisoformat(
+                    self.validation_time.strip().replace('Z', '+00:00'))
+            except Exception:
+                raise ValueError(
+                    f"validation_time不可解析: {self.validation_time!r}") from None
+        if not isinstance(self.validation_time, datetime):
+            raise ValueError("validation_time须datetime")
+        _now_bvr = datetime.now(self.validation_time.tzinfo) \
+            if getattr(self.validation_time, 'tzinfo', None) else datetime.now()
+        if (self.validation_time - _now_bvr).total_seconds() > 300:
+            raise ValueError("validation_time未来拒绝")
+        # is_valid=True 与 errors 并存冲突,fail-closed 降级不假有效
+        if self.is_valid and self.errors:
+            self.is_valid = False
+
 class ProfessionalBacktestValidator:
     """
     专业级回测验证器
@@ -65,6 +138,54 @@ class ProfessionalBacktestValidator:
         self.validation_rules['data_requirements']['min_records']=_lvl[0]
         self.validation_rules['data_requirements']['max_missing_ratio']=_lvl[1]
         self.validation_rules['performance_requirements']['min_trades']=_lvl[2]
+
+    # iter217 统一未来门:时间戳超过当前时间+5分钟时钟偏差即未来;
+    # 日线日期语义下日期(午夜戳)>今日亦未来(哪怕距午夜不足5分钟)。
+    # 历史回测时间戳都在过去,不误杀;今日日线(今日午夜)合法。
+    _FUTURE_TOLERANCE = pd.Timedelta(minutes=5)
+
+    @classmethod
+    def _future_mask(cls, idx) -> "np.ndarray":
+        _idx = pd.DatetimeIndex(idx)
+        _now = pd.Timestamp.now(tz=_idx.tz) if _idx.tz is not None \
+            else pd.Timestamp.now()
+        return np.asarray(
+            (_idx > _now + cls._FUTURE_TOLERANCE)
+            | ((_idx == _idx.normalize())
+               & (_idx.normalize() > _now.normalize())))
+
+    @staticmethod
+    def _identity_strict_equal(a, b) -> bool:
+        """身份全等(iter223):两值逐值合法且代码相同;裸码按
+        代码段推断市场后与带后缀全等(000001≡000001.SZ,
+        000001≢000001.SH——后者本身非法);非A股裸码与带
+        后缀不桥接。symbols_match 的裸码通配不得洗白错市场。"""
+        from core.symbol_identity import (
+            is_valid_identity_value as _iiv_eq,
+            parse_symbol as _ps_eq,
+            a_share_market_code as _amc_eq)
+        if not _iiv_eq(a) or not _iiv_eq(b):
+            return False
+        _ma, _ca = _ps_eq(a)
+        _mb, _cb = _ps_eq(b)
+        if _ca != _cb:
+            return False
+        if _ma is None and len(_ca) == 6 and _ca.isdigit():
+            _ma = _amc_eq(a)[0]
+        if _mb is None and len(_cb) == 6 and _cb.isdigit():
+            _mb = _amc_eq(b)[0]
+        return _ma == _mb
+
+    @classmethod
+    def _is_future_ts(cls, ts) -> bool:
+        _ts = pd.Timestamp(ts)
+        if pd.isna(_ts):
+            return False
+        _now = pd.Timestamp.now(tz=_ts.tzinfo) if _ts.tzinfo is not None \
+            else pd.Timestamp.now()
+        return bool(_ts > _now + cls._FUTURE_TOLERANCE
+                    or (_ts == _ts.normalize()
+                        and _ts.normalize() > _now.normalize()))
 
     def _initialize_validation_rules(self) -> Dict[str, Dict]:
         """初始化验证规则"""
@@ -118,23 +239,37 @@ class ProfessionalBacktestValidator:
         metrics = {}
 
         try:
+            # stock_code 参数逐值严检(iter223):000001.SH/
+            # 600000.XX/UNKNOWN 本身非法,不得靠裸码通配判valid
+            _stock_code_given = stock_code is not None and not (
+                isinstance(stock_code, str) and not stock_code.strip())
+            if _stock_code_given:
+                from core.symbol_identity import (
+                    is_valid_identity_value as _iiv_sc)
+                if not _iiv_sc(stock_code):
+                    errors.append(
+                        f'stock_code身份非法(错市场/垃圾后缀/占位词): {stock_code!r}')
             _identities={}
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if hasattr(data,'columns') and _idc in data.columns:
                     if data[_idc].isna().any() or any(not str(v).strip() for v in data[_idc].dropna()):
                         errors.append(f'身份列{_idc}含空行,身份未评估')
-                    _vals=[str(v).strip() for v in data[_idc].dropna().unique() if str(v).strip()]
+                    _raw_vals=list(data[_idc].dropna().unique())
+                    from core.symbol_identity import is_valid_identity_value as _iiv_bv
+                    if any(not _iiv_bv(v) for v in _raw_vals):
+                        errors.append(f'身份列{_idc}含无效身份(bool/数值/占位词拒绝): {_raw_vals[:3]!r}')
+                    _vals=[str(v).strip() for v in _raw_vals if str(v).strip()]
                     if len(_vals)>1: errors.append(f'多标的panel身份列{_idc}多值,单标的验证拒绝')
                     elif _vals:
                         _identities[_idc]=_vals[0]
-                        from core.symbol_identity import symbols_match as _sm
-                        if stock_code and not _sm(_vals[0],str(stock_code)): errors.append(f'身份列{_idc}={_vals[0]}与stock_code={stock_code}不符')
+                        # 裸码推断市场全等:错市场计error(iter223)
+                        if _stock_code_given and not self._identity_strict_equal(_vals[0], stock_code): errors.append(f'身份列{_idc}={_vals[0]}与stock_code={stock_code}不符')
                     elif len(data)>0:
                         errors.append(f'身份列{_idc}全空,身份未评估')
             from core.symbol_identity import identity_conflict as _ic
             if _identities and _ic(list(_identities.values())):
                 errors.append(f'身份列互相冲突: {_identities}')
-            if stock_code and not _identities:
+            if _stock_code_given and not _identities:
                 # 传了stock_code但数据无身份列:身份未评估,不得判valid
                 errors.append(f'无身份列,stock_code={stock_code}身份未评估')
             # 1. 数据结构验证
@@ -505,11 +640,10 @@ class ProfessionalBacktestValidator:
             errors.append("时间序列不是递增的")
             score -= 30
 
-        # 未来日期不得冒充合格历史数据(容忍1天时区/盘后口径)
+        # 未来日期不得冒充合格历史数据(iter217:统一未来门,
+        # 超当前+5分钟/日线日期>今日即未来,不再容忍1天)
         try:
-            _idx=pd.DatetimeIndex(time_series)
-            _now=pd.Timestamp.now(tz=_idx.tz) if _idx.tz is not None else pd.Timestamp.now()
-            _future = int((_idx > _now + pd.Timedelta(days=1)).sum())
+            _future = int(self._future_mask(time_series).sum())
         except Exception as e:
             errors.append(f"未来时间检查失败: {e}")
             score -= 40
@@ -719,16 +853,24 @@ class ProfessionalBacktestValidator:
                 errors.append("权益样本不足2行未评估")
             # trades 内容校验:空dict凑数不得满分
             _bad_trades=0; _seen_trades=set(); _trade_identities=[]; _trade_times=[]
+            _seen_order_ids={}
             for _t in (trades or []):
                 if not isinstance(_t, dict) or not _t:
                     _bad_trades+=1; continue
-                # 别名字段全互核:price/exec_price、quantity/volume/
-                # amount、timestamp/date/time、side/action 任一冲突
-                # 计坏记录,不取首列掩盖冲突账本
-                _px_vals=[_t[_k] for _k in ('price','exec_price') if _k in _t]
-                _qty_vals=[_t[_k] for _k in ('quantity','volume','amount')
+                # 别名字段全互核:price/exec_price/fill_price/
+                # filled_price、quantity/volume/amount/
+                # filled_quantity/shares、timestamp/date/time/
+                # trade_time/executed_at、side/action/direction/
+                # order_side 任一冲突计坏记录,不取首列掩盖冲突账本
+                # (迭代212扩别名集)
+                _px_vals=[_t[_k] for _k in ('price','exec_price',
+                                            'fill_price','filled_price')
+                          if _k in _t]
+                _qty_vals=[_t[_k] for _k in ('quantity','volume','amount',
+                                             'filled_quantity','shares')
                            if _k in _t]
-                _tm_vals=[_t[_k] for _k in ('timestamp','date','time')
+                _tm_vals=[_t[_k] for _k in ('timestamp','date','time',
+                                            'trade_time','executed_at')
                           if _k in _t]
                 _px=_px_vals[0] if _px_vals else None
                 _qty=_qty_vals[0] if _qty_vals else None
@@ -760,32 +902,91 @@ class ProfessionalBacktestValidator:
                             if _p != _p.normalize()]
                     if len(set(_intra)) > 1:
                         _alias_bad=True
-                _side_vals=[str(_t[_k]).strip().lower()
-                            for _k in ('side','action')
-                            if _k in _t and _t[_k] is not None
-                            and str(_t[_k]).strip() != '']
-                _side_norm=[{'b':'buy','买入':'buy','s':'sell',
-                             '卖出':'sell'}.get(_v,_v) for _v in _side_vals]
-                if len(set(_side_norm)) > 1:
+                # 方向别名归一:数值 1/-1 与 buy/sell 等价,long~buy、
+                # short~sell 同向不误杀;bool 方向计坏
+                def _norm_side(_v):
+                    if isinstance(_v, bool) or type(_v).__name__ == 'bool_':
+                        return None
+                    if isinstance(_v, (int, float)):
+                        if _v == 1:
+                            return 'buy'
+                        if _v == -1:
+                            return 'sell'
+                        return None
+                    _s = str(getattr(_v, 'value', _v)).strip().lower()
+                    return {'b': 'buy', '买入': 'buy', 'long': 'buy',
+                            'open_long': 'buy', '1': 'buy',
+                            's': 'sell', '卖出': 'sell', 'short': 'sell',
+                            'close_long': 'sell', '-1': 'sell',
+                            'close_short': 'cover'}.get(_s, _s)
+                _side_raw=[_t[_k] for _k in ('side','action','direction',
+                                             'order_side')
+                           if _k in _t and _t[_k] is not None
+                           and str(_t[_k]).strip() != '']
+                _side_norm=[_norm_side(_v) for _v in _side_raw]
+                if any(_v is None for _v in _side_norm) \
+                        or len(set(_side_norm)) > 1:
                     _alias_bad=True
                 if _alias_bad:
                     _bad_trades+=1; continue
+                # status 白名单+标记门(迭代215):trades 是已成交
+                # 记录,pending/cancelled/failed 等非成交状态与
+                # success=False/degraded/error 标记计坏记录;
+                # 无 status 旧契约照常
+                from core.bool_parsing import (
+                    markers_bad as _mb_bv,
+                    is_valid_bool_value as _ivb_bv,
+                    strict_bool as _sb_bv)
+                _marker_bad = _mb_bv(
+                    _t.get, lambda _k: _k in _t and _t.get(_k) is not None)
+                for _k in ('success', 'ok'):
+                    if _t.get(_k) is not None and (
+                            not _ivb_bv(_t.get(_k))
+                            or not _sb_bv(_t.get(_k))):
+                        _marker_bad = True
+                _status_vals = [str(getattr(_t[_k], 'value', _t[_k]))
+                                .strip().lower()
+                                for _k in ('status', 'state',
+                                           'order_status')
+                                if _k in _t and _t[_k] is not None
+                                and str(getattr(
+                                    _t[_k], 'value', _t[_k])).strip() != '']
+                if _marker_bad or len(set(_status_vals)) > 1 or (
+                        _status_vals and _status_vals[0] not in (
+                            'filled', 'partially_filled', 'partial_filled',
+                            'executed', 'completed', 'complete', 'done',
+                            'success', 'succeeded', 'ok', 'simulated')):
+                    _bad_trades+=1; continue
+                # order_id 别名互核:同单多 id 列冲突计坏
+                _oid_vals = [_t[_k] for _k in (
+                    'order_id', 'trade_id', 'client_order_id')
+                    if _k in _t and _t[_k] is not None
+                    and str(_t[_k]).strip() != '']
+                if any(isinstance(_v, bool) for _v in _oid_vals) \
+                        or len({str(_v).strip() for _v in _oid_vals}) > 1:
+                    _bad_trades+=1; continue
+                _order_id = (str(_oid_vals[0]).strip()
+                             if _oid_vals else None)
                 _id_vals=[_t[_k] for _k in ('symbol','code','ts_code','stock_code') if _k in _t]
                 _sym=_id_vals[0] if _id_vals else None
                 # 身份列全列两两互核:任一列空/无效或与其它列冲突(裸码桥接
                 # SH/SZ 亦冲突)计坏记录,不只取首列假满分
                 if _id_vals:
-                    from core.symbol_identity import symbols_match as _sm2, canonical_key as _ck2
-                    if any(_v is None or isinstance(_v,bool) or not str(_v).strip()
-                           or str(_v).strip().lower() in ('nan','none','<na>')
-                           or _ck2(_v) is None for _v in _id_vals) \
-                            or any(not _sm2(_id_vals[_i], _id_vals[_j])
+                    from core.symbol_identity import (
+                        canonical_key as _ck2,
+                        is_valid_identity_value as _iiv_tr)
+                    # 成交身份逐值严检(iter223):000001.SH/
+                    # 600000.XX/占位词计坏成交,不满分
+                    if any(not _iiv_tr(_v) or _ck2(_v) is None
+                           for _v in _id_vals) \
+                            or any(not self._identity_strict_equal(
+                                       _id_vals[_i], _id_vals[_j])
                                    for _i in range(len(_id_vals))
                                    for _j in range(_i+1, len(_id_vals))):
                         _bad_trades+=1; continue
-                _side=str(_t.get('side') or _t.get('action') or '').strip().lower()
+                _side=_side_norm[0] if _side_norm else ''
                 if _px is None or _qty is None or _tm is None or not _sym \
-                        or _side not in ('buy','sell','long','short','cover','close','open','b','s','买入','卖出') \
+                        or _side not in ('buy','sell','cover','close','open') \
                         or isinstance(_px,str) or isinstance(_qty,str):
                     _bad_trades+=1; continue
                 try:
@@ -793,11 +994,38 @@ class ProfessionalBacktestValidator:
                     if isinstance(_px,bool) or isinstance(_qty,bool) or not _mt.isfinite(float(_px)) or not _mt.isfinite(float(_qty)) or float(_px)<=0 or float(_qty)<=0:
                         _bad_trades+=1; continue
                     _ts=pd.to_datetime(_tm,errors='coerce')
-                    if pd.isna(_ts) or _ts>pd.Timestamp.now()+pd.Timedelta(days=1):
+                    # iter217:成交时间统一未来门(超当前+5分钟/
+                    # 日线日期>今日计坏记录,不再容忍未来1天)
+                    if pd.isna(_ts) or self._is_future_ts(_ts):
                         _bad_trades+=1; continue
                     _trade_identities.append(list(_id_vals))
                     _trade_times.append(pd.Timestamp(_ts))
-                    _key=(str(_ts),float(_px),float(_qty),str(_t.get('side') or _t.get('action') or ''),str(_t.get('symbol') or _t.get('code') or ''))
+                    # 去重键身份 canonical+方向归一:600000.SH/buy 与
+                    # SH600000/b(及裸码600000)是同一成交,别名不得
+                    # 绕过去重垫成交数
+                    from core.symbol_identity import (
+                        a_share_market_code as _amc_dedup,
+                        canonical_key as _ck_dedup)
+                    _id_best = max(_id_vals, key=lambda v: len(str(v)))
+                    _mkt_d, _code_d = _amc_dedup(_id_best)
+                    _id_key = (f'{_code_d}.{_mkt_d}' if _mkt_d
+                               else _ck_dedup(_id_best))
+                    _side_key = {'b': 'buy', '买入': 'buy',
+                                 's': 'sell', '卖出': 'sell'}.get(
+                                     _side, _side)
+                    _key = (str(_ts), float(_px), float(_qty),
+                            _side_key, _id_key)
+                    # order_id 纳入去重:同 id 异价/异向/异票是账本
+                    # 冲突计坏,不得垫成交数;同价部分成交(异量/异时)
+                    # 合法不误杀,完全相同记录由下方去重键计坏
+                    if _order_id is not None:
+                        _prev = _seen_order_ids.get(_order_id)
+                        if _prev is not None and (
+                                _prev[1] != _key[1]
+                                or _prev[3] != _key[3]
+                                or _prev[4] != _key[4]):
+                            _bad_trades+=1; continue
+                        _seen_order_ids.setdefault(_order_id, _key)
                     if _key in _seen_trades:
                         _bad_trades+=1; continue
                     _seen_trades.add(_key)
@@ -857,10 +1085,12 @@ class ProfessionalBacktestValidator:
                             errors.append(f'结果时间轴{_an}乱序,指标按行序计算无效')
                         if _ax.duplicated().any():
                             errors.append(f'结果时间轴{_an}重复')
-                        _mx = pd.Timestamp(_ax.max())
-                        _now = pd.Timestamp.now(tz=_mx.tzinfo) if _mx.tzinfo is not None else pd.Timestamp.now()
-                        if _mx > _now + pd.Timedelta(days=1):
-                            errors.append(f'结果时间轴{_an}含未来日期')
+                        # iter217:结果时间轴统一未来门(全轴计数,
+                        # 不只看最大值——乱序轴的未来点也不漏)
+                        _n_future = int(self._future_mask(_ax).sum())
+                        if _n_future:
+                            errors.append(
+                                f'结果时间轴{_an}含{_n_future}个未来日期')
                         if _an != _ref_name and not _ref.isna().any():
                             def _norm(_s):
                                 _d = pd.DatetimeIndex(_s)
@@ -899,12 +1129,12 @@ class ProfessionalBacktestValidator:
                 if not _res_id_vals:
                     errors.append('结果无身份列,trades身份未评估不得满分')
                 else:
-                    from core.symbol_identity import symbols_match as _sm3
                     _uniq_res = list(dict.fromkeys(str(_v) for _v in _res_id_vals))
                     _mismatch = 0
                     for _id_vals in _trade_identities:
                         for _tv in _id_vals:
-                            if any(not _sm3(_tv, _rv) for _rv in _uniq_res):
+                            # 裸码推断市场全等,错市场错票(iter223)
+                            if any(not self._identity_strict_equal(_tv, _rv) for _rv in _uniq_res):
                                 _mismatch += 1
                                 break
                     if _mismatch:

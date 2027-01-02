@@ -105,7 +105,7 @@ class FundService(CacheableService, ConfigurableService):
                 pass
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
-        if f'{fund_code}|{period}|{count}' in self._no_data_cache:
+        if cache_key in self._no_data_cache:  # iter220B 负缓存复用结构化键,裸拼接防碰撞
             _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
             return _e
         
@@ -127,7 +127,7 @@ class FundService(CacheableService, ConfigurableService):
                     return df
                 else:
                     self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
-                    self._no_data_cache.add(f'{fund_code}|{period}|{count}', reason=self.last_error)
+                    self._no_data_cache.add(cache_key, reason=self.last_error)  # iter220B
             
             logger.warning(f"降级路径: 基金 {fund_code} 无真实K线数据")
             _e = self._generate_mock_kline_data(fund_code, period, count)
@@ -329,7 +329,8 @@ class FundService(CacheableService, ConfigurableService):
     
     def clear_cache(self, fund_code: Optional[str] = None):
         if fund_code:
-            self._no_data_cache.discard(fund_code)
+            self._no_data_cache.discard(
+                f"fund_kline_|{len(str(fund_code))}:{fund_code}")  # iter220B 结构化前缀精确清负缓存
         else:
             self._no_data_cache.clear()
             self._fund_list = []

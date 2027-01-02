@@ -44,6 +44,7 @@ class LoguruLogWidget(QWidget):
 
         # 日志显示区域
         self.log_display = QTextEdit()
+        self.log_display.document().setMaximumBlockCount(2000)
         self.log_display.setReadOnly(True)
         self.log_display.setFont(QFont("Consolas", 9))
         self.log_display.setStyleSheet("""

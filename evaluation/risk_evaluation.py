@@ -277,24 +277,51 @@ class RiskEvaluator:
             流动性风险指标字典
         """
         metrics = {}
+        self.last_liquidity_dropped = 0
+        self.last_liquidity_coverage = None
+        self.last_liquidity_assessed = False
 
         if trading_volumes is None or trading_volumes.empty:
             return metrics
-        # NaN/inf/负成交量不得落LOW:只用有限非负样本,无有效样本未评估
+        # NaN/inf/负成交量不得落LOW:只用有限非负样本,无有效样本未评估;
+        # 剔除坏样本须披露占比,覆盖不足降级/未评估不报假LOW
         import numpy as _np
-        _vals = _np.asarray(trading_volumes, dtype=float)
-        _valid = _vals[_np.isfinite(_vals) & (_vals >= 0)]
-        if len(_valid) == 0:
+        try:
+            _vals = _np.asarray(trading_volumes, dtype=float)
+        except (TypeError, ValueError):
+            self.last_liquidity_dropped = int(len(trading_volumes))
+            self.last_liquidity_coverage = 0.0
             return metrics
+        _valid = _vals[_np.isfinite(_vals) & (_vals >= 0)]
+        _total = len(_vals)
+        _dropped = _total - len(_valid)
+        _coverage = len(_valid) / _total if _total else 0.0
+        self.last_liquidity_dropped = int(_dropped)
+        self.last_liquidity_coverage = float(_coverage)
+        if len(_valid) == 0 or _coverage < 0.5:
+            # 覆盖不足:未评估(空 metrics),不拿残样本报LOW
+            logger.warning(
+                f"流动性覆盖不足 coverage={_coverage:.2%} "
+                f"dropped={_dropped}/{_total},未评估")
+            return metrics
+        self.last_liquidity_assessed = True
+        _degrade = _coverage < 0.9  # 有剔除且覆盖<90%:等级至少MEDIUM并披露
+        _disclose = (f"(剔除坏样本{_dropped}/{_total},"
+                     f"覆盖{_coverage:.0%})") if _dropped else ""
+        def _floor_level(_lvl):
+            if _degrade and _lvl == RiskLevel.LOW:
+                return RiskLevel.MEDIUM
+            return _lvl
         trading_volumes = pd.Series(_valid)
         avg_volume = trading_volumes.mean()
         if not _np.isfinite(avg_volume) or avg_volume <= 0:
             # 全零成交量:流动性未评估(靠zero_ratio报HIGH),不编ratio=1
             zero_volume_ratio = float((trading_volumes == 0).mean())
+            _zl = _floor_level(RiskLevel.HIGH if zero_volume_ratio >= 0.15 else RiskLevel.MEDIUM if zero_volume_ratio >= 0.05 else RiskLevel.LOW)
             metrics['zero_volume_ratio'] = RiskMetric(
                 name="零交易日比例", value=zero_volume_ratio,
-                level=RiskLevel.HIGH if zero_volume_ratio >= 0.15 else RiskLevel.MEDIUM if zero_volume_ratio >= 0.05 else RiskLevel.LOW,
-                type=RiskType.LIQUIDITY, description="无交易日占比",
+                level=_zl,
+                type=RiskType.LIQUIDITY, description="无交易日占比" + _disclose,
                 recommendation=self._get_zero_volume_recommendation(RiskLevel.HIGH))
             return metrics
         volume_volatility = trading_volumes.std() / avg_volume
@@ -304,7 +331,7 @@ class RiskEvaluator:
                 return metrics
         liquidity_ratio = 1 / (1 + volume_volatility)
         # ratio越高越好,方向与正向阈值相反,单独分级防跳变
-        level = (RiskLevel.LOW if liquidity_ratio>=0.5 else RiskLevel.MEDIUM if liquidity_ratio>=0.25
+        level = _floor_level(RiskLevel.LOW if liquidity_ratio>=0.5 else RiskLevel.MEDIUM if liquidity_ratio>=0.25
                  else RiskLevel.HIGH if liquidity_ratio>=0.1 else RiskLevel.EXTREME)
 
         metrics['liquidity_ratio'] = RiskMetric(
@@ -312,21 +339,21 @@ class RiskEvaluator:
             value=liquidity_ratio,
             level=level,
             type=RiskType.LIQUIDITY,
-            description="基于交易量稳定性的流动性指标",
+            description="基于交易量稳定性的流动性指标" + _disclose,
             threshold=self.risk_thresholds['liquidity_ratio']['low'],
             recommendation=self._get_liquidity_recommendation(level)
         )
 
         # 零交易日比例
         zero_volume_ratio = (trading_volumes == 0).mean()
-        level = RiskLevel.LOW if zero_volume_ratio < 0.05 else RiskLevel.MEDIUM if zero_volume_ratio < 0.15 else RiskLevel.HIGH
+        level = _floor_level(RiskLevel.LOW if zero_volume_ratio < 0.05 else RiskLevel.MEDIUM if zero_volume_ratio < 0.15 else RiskLevel.HIGH)
 
         metrics['zero_volume_ratio'] = RiskMetric(
             name="零交易日比例",
             value=zero_volume_ratio,
             level=level,
             type=RiskType.LIQUIDITY,
-            description="无交易日占比",
+            description="无交易日占比" + _disclose,
             recommendation=self._get_zero_volume_recommendation(level)
         )
 
@@ -443,6 +470,11 @@ class RiskEvaluator:
             all_metrics.update(liquidity_risk)
             report['risk_metrics']['liquidity'] = {
                 k: self._metric_to_dict(v) for k, v in liquidity_risk.items()}
+            report['liquidity_coverage'] = getattr(
+                self, 'last_liquidity_coverage', None)
+            report['liquidity_dropped'] = getattr(
+                self, 'last_liquidity_dropped', 0)
+            report['liquidity_assessed'] = bool(liquidity_risk)
 
         # 操作风险评估
         operational_risk = self.evaluate_operational_risk(system_metrics)

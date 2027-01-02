@@ -12,7 +12,9 @@ class RiskAlertSystem:
         self.last_unknown_count = 0
         self.last_check_error = None
         self._control_cooldown = {}
+        self.last_cooldown_overflow = None
         self.control_cooldown_seconds = 300
+        self.last_cooldown_config_error = None
         self.max_metric_age_seconds = 900  # 指标时间戳新鲜上限
         self.last_metrics_stale = False
         self.alert_levels = {
@@ -393,10 +395,27 @@ class RiskAlertSystem:
                     return True
         return False
 
+    def _cooldown_seconds(self, alert=None):
+        """control_cooldown_seconds 使用前校验(迭代215):须有限
+        非负数值,非法(负/NaN/Inf/bool/字符串)回退默认 300 并
+        披露,不让负冷却变成永不冷却重复处置、NaN 比较恒假。"""
+        _v = getattr(self, 'control_cooldown_seconds', 300)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _math.isfinite(_v) or _v < 0:
+            self.last_cooldown_config_error = (
+                f'control_cooldown_seconds非法回退300: {_v!r}')
+            if isinstance(alert, dict):
+                alert['cooldown_config_invalid'] = True
+                alert['cooldown_seconds_used'] = 300
+            return 300.0
+        self.last_cooldown_config_error = None
+        return float(_v)
+
     def _execute_risk_controls(self, alerts: List[Dict]):
         """执行风险控制措施(同指标同级同账户冷却内不重复处置)"""
         import time as _time
         _now = _time.time()
+        _cooldown = self._cooldown_seconds()
         for alert in alerts:
             level = alert['level']
             # 无账户/陈旧指标:只告警不发布处置(medium及以上),low监控可发
@@ -416,21 +435,50 @@ class RiskAlertSystem:
                 _key = (alert.get('type'), alert.get('metric'), level,
                         alert.get('account_id'))
                 _last = self._control_cooldown.get(_key)
-                if _last is not None and not (0 <= _now - _last < self.control_cooldown_seconds) and _now < _last:
+                _cooldown = self._cooldown_seconds(alert)
+                if _last is not None and not (0 <= _now - _last < _cooldown) and _now < _last:
                     self._control_cooldown.pop(_key, None)  # 未来冷却戳毒化清除
                     _last = None
-                if _last is not None and 0 <= _now - _last < self.control_cooldown_seconds:
+                if _last is not None and 0 <= _now - _last < _cooldown:
                     alert['action_delivered'] = False
                     alert['action_suppressed_cooldown'] = True
                     continue
                 alert['_cooldown_key'] = _key  # 送达成功后才写冷却
-                if len(self._control_cooldown) > 1000:
-                    self._control_cooldown = {k: v for k, v in self._control_cooldown.items()
-                                              if _now - v < self.control_cooldown_seconds}
             self.risk_controls[action](alert)
             _ck = alert.pop('_cooldown_key', None)
             if _ck is not None and alert.get('action_delivered'):
-                self._control_cooldown[_ck] = _now
+                self._record_cooldown(_ck, _now, alert)
+
+    # 冷却表硬上限:新鲜键洪水不得无界增长(旧逻辑超1000只清过期,
+    # 全新鲜时表无限涨)。满时先清过期/未来戳,再淘汰最旧的非
+    # critical 键;全是 critical 时拒绝记录新键并披露——已记录的
+    # critical 冷却不被挤掉(防重复紧急处置),新告警本次处置照常
+    # 送达,只是无冷却记录,下次同键会再处置,须靠披露可见。
+    _COOLDOWN_MAX_KEYS = 1000
+
+    def _record_cooldown(self, key, now, alert):
+        if key not in self._control_cooldown:
+            # 过期/未来戳先清,不占名额
+            self._control_cooldown = {
+                k: v for k, v in self._control_cooldown.items()
+                if 0 <= now - v < self._cooldown_seconds(alert)}
+            while len(self._control_cooldown) >= self._COOLDOWN_MAX_KEYS:
+                _non_critical = [k for k in self._control_cooldown
+                                 if not (isinstance(k, tuple) and len(k) > 2
+                                         and k[2] == 'critical')]
+                if not _non_critical:
+                    alert['cooldown_not_recorded'] = True
+                    alert['cooldown_table_full_critical'] = True
+                    self.last_cooldown_overflow = (
+                        f'冷却表满{len(self._control_cooldown)}键全critical,'
+                        f'新键未记录:{key!r}')
+                    logger.warning(self.last_cooldown_overflow)
+                    return
+                _oldest = min(_non_critical,
+                              key=lambda k: self._control_cooldown[k])
+                del self._control_cooldown[_oldest]
+                alert['cooldown_evicted_noncritical'] = True
+        self._control_cooldown[key] = now
 
     def _publish_risk(self, alert: Dict, event: str, **kw):
         # 回执必查:无订阅者/处理失败/去重吞没不得当已触发
@@ -484,24 +532,30 @@ class RiskAlertSystem:
                 and (end_time is None or record['timestamp'] <= end_time)])
 
     def analyze_alert_history(self) -> Dict:
-        """分析预警历史"""
-        if not self.alert_history:
-            return {}
-
-        # 统计各类型预警数量
+        """分析预警历史:空历史显式未评估,不返裸 {} 冒充无风险。"""
+        _history = getattr(self, 'alert_history', None) or []
+        if not _history:
+            return {'assessed': False, 'degraded': True, 'total': 0,
+                    'total_alerts': 0, 'alert_counts': {},
+                    'level_counts': {}, 'bad_count': 0}
         alert_counts = {}
-        for record in self.alert_history:
-            alert_type = record['alert']['type']
-            alert_counts[alert_type] = alert_counts.get(alert_type, 0) + 1
-
-        # 统计各等级预警数量
         level_counts = {}
-        for record in self.alert_history:
-            level = record['alert']['level']
+        _bad = 0
+        for record in _history:
+            _alert = record.get('alert') if isinstance(record, dict) else None
+            if not isinstance(_alert, dict):
+                _bad += 1
+                continue
+            alert_type = _alert.get('type') or 'unknown'
+            level = _alert.get('level') or 'unknown'
+            alert_counts[alert_type] = alert_counts.get(alert_type, 0) + 1
             level_counts[level] = level_counts.get(level, 0) + 1
-
         return {
+            'assessed': _bad == 0,
+            'degraded': _bad > 0,
             'alert_counts': alert_counts,
             'level_counts': level_counts,
-            'total_alerts': len(self.alert_history)
+            'total': len(_history),
+            'total_alerts': len(_history),
+            'bad_count': _bad,
         }

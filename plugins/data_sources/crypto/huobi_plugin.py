@@ -243,6 +243,7 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 交易对信息
         """
+        force_refresh = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force_refresh, default=False)  # "false"/垃圾值不强制刷新
         try:
             # 检查缓存
             current_time = time.time()
@@ -469,41 +470,79 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 return _empty_error_df(self)
 
             data = response.get('data', [])
-            if not data:
+            if not isinstance(data, list) or not data:
+                self.last_error = 'ticker_data_invalid_or_empty'
                 return _empty_error_df(self)
-
-            df = pd.DataFrame(data)
-
-            if df.empty:
-                return df
-
-            # 选择主要列并重命名
-            columns_mapping = {
-                'symbol': 'symbol',
-                'close': 'price',
-                'open': 'open_24h',
-                'high': 'high_24h',
-                'low': 'low_24h',
-                'vol': 'volume',
-                'amount': 'quote_volume',
-                'count': 'trade_count'
-            }
-
-            available_cols = {k: v for k, v in columns_mapping.items() if k in df.columns}
-            df = df[list(available_cols.keys())].rename(columns=available_cols)
-
-            # 数据类型转换
-            numeric_cols = ['price', 'open_24h', 'high_24h', 'low_24h', 'volume', 'quote_volume']
-
-            for col in numeric_cols:
-                if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
-
-            # 计算涨跌幅
-            if 'price' in df.columns and 'open_24h' in df.columns:
-                df['pct_change'] = ((df['price'] - df['open_24h']) / df['open_24h'] * 100)
-                df['change'] = df['price'] - df['open_24h']
-
+            # 坏行清洗校验:负价/Inf/NaN/bool/OHLC矛盾/重复symbol冲突
+            # 不得原样交付冒充完整24h表;剔除并partial披露,全坏带error。
+            import math as _m213
+            def _num213(v, positive=False):
+                if isinstance(v, bool) or v is None:
+                    return None
+                if isinstance(v, str):
+                    v = v.strip()
+                    if not v:
+                        return None
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    return None
+                if not _m213.isfinite(fv) or (fv <= 0 if positive else fv < 0):
+                    return None
+                return fv
+            _rows213, _seen213, _dropped213 = [], {}, []
+            for _item in data:
+                if not isinstance(_item, dict):
+                    _dropped213.append('bad_row'); continue
+                _sym = _item.get('symbol')
+                if not isinstance(_sym, str) or not _sym.strip() \
+                        or _sym.strip().lower() in ('nan', 'none', 'null', 'false', 'true'):
+                    _dropped213.append('bad_symbol'); continue
+                _sym = _sym.strip()
+                _vals = {}
+                _bad = False
+                for _src, _dst, _pos in (
+                        ('close', 'price', True), ('open', 'open_24h', True),
+                        ('high', 'high_24h', True), ('low', 'low_24h', True),
+                        ('vol', 'volume', False), ('amount', 'quote_volume', False),
+                        ('count', 'trade_count', False)):
+                    if _src not in _item or _item.get(_src) is None:
+                        if _dst in ('volume', 'quote_volume', 'trade_count'):
+                            _vals[_dst] = None; continue
+                        _bad = True; break
+                    _fv = _num213(_item.get(_src), positive=_pos)
+                    if _fv is None:
+                        _bad = True; break
+                    _vals[_dst] = int(_fv) if _dst == 'trade_count' and float(_fv).is_integer() else _fv
+                if _bad or _vals['high_24h'] < max(_vals['open_24h'], _vals['price']) \
+                        or _vals['low_24h'] > min(_vals['open_24h'], _vals['price']) \
+                        or _vals['high_24h'] < _vals['low_24h']:
+                    _dropped213.append('invalid_ohlc_or_value'); continue
+                _row = {'symbol': _sym, **_vals}
+                _key = _sym.upper()
+                _prev = _seen213.get(_key)
+                if _prev is not None:
+                    # 重复symbol:完全相同去重披露,冲突剔后行披露,不双计
+                    _dropped213.append(
+                        'duplicate_symbol' if _prev == _row
+                        else 'duplicate_symbol_conflict')
+                    continue
+                _seen213[_key] = _row; _rows213.append(_row)
+            if not _rows213:
+                self.last_error = 'ticker_no_valid_rows'
+                return _empty_error_df(self)
+            df = pd.DataFrame(_rows213)
+            df['pct_change'] = ((df['price'] - df['open_24h']) / df['open_24h'] * 100)
+            df['change'] = df['price'] - df['open_24h']
+            if _dropped213:
+                from collections import Counter as _Counter213
+                df.attrs['partial'] = True; df.attrs['degraded'] = True
+                df.attrs['dropped_count'] = len(_dropped213)
+                df.attrs['dropped_reasons'] = dict(_Counter213(_dropped213))
+                df.attrs['error'] = (
+                    f"ticker_partial:dropped={len(_dropped213)}:"
+                    + ','.join(f'{k}={v}' for k, v in sorted(
+                        _Counter213(_dropped213).items())))
             self.logger.info(f"获取24小时统计数据成功，共 {len(df)} 个交易对")
             return df
 

@@ -87,9 +87,11 @@ class TencentIntradayProvider:
             if market is None:
                 _e=pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); _e.attrs['error']='unknown_market'; return _e
             url = f"{_TENCENT_MINUTE_URL}?code={market}{code}"
-            resp = requests.get(url, timeout=_REQUEST_TIMEOUT, stream=True)
+            resp = requests.get(url, timeout=_REQUEST_TIMEOUT, stream=True, allow_redirects=False)
             if resp.status_code >= 400:
                 resp.close()
+            if 300 <= resp.status_code < 400:
+                raise Exception(f'重定向拒绝(不跟随3xx): HTTP {resp.status_code}')
             resp.raise_for_status()
 
             payload = response_json_capped(resp)  # 流式封顶10MiB
@@ -412,7 +414,7 @@ class TencentStockPlugin(IDataSourcePlugin):
         try:
             resp = requests.get(_TENCENT_MINUTE_URL,
                                 params={"code": "sh600519"},
-                                timeout=_REQUEST_TIMEOUT, stream=True)
+                                timeout=_REQUEST_TIMEOUT, stream=True, allow_redirects=False)
             ok = resp.status_code == 200
             if not ok:
                 resp.close()

@@ -362,9 +362,29 @@ class MacroEconomicDataManager:
                     continue  # 不可解析不绕过区间过滤
                 if not (start_date.date() <= period_end <= end_date.date()):
                     continue
+                # 回读同写入侧校验:value 有限非bool、confidence 有限[0,1];
+                # 坏行 dropped 计数,不洗进结果
+                try:
+                    if isinstance(row[2], bool):
+                        raise ValueError('value bool')
+                    _val = float(row[2])
+                    if _val != _val or abs(_val) == float('inf'):
+                        raise ValueError('value nonfinite')
+                    _conf = None
+                    if row[12] is not None and not pd.isna(row[12]):
+                        if isinstance(row[12], bool):
+                            raise ValueError('confidence bool')
+                        _conf = float(row[12])
+                        if _conf != _conf or abs(_conf) == float('inf') \
+                                or not (0 <= _conf <= 1):
+                            raise ValueError('confidence invalid')
+                except (TypeError, ValueError) as _ve:
+                    self.last_query_dropped += 1
+                    self.last_query_error = f'bad_db_row_dropped:{_ve}'
+                    continue
                 indicators.append(EconomicIndicator(
                     indicator_type=EconomicIndicatorType(row[0]),
-                    country=row[1], value=float(row[2]), period=row[3],
+                    country=row[1], value=_val, period=row[3],
                     frequency=IndicatorFrequency(row[4]),
                     unit=row[5] or "", source=row[6] or "",
                     release_date=row[7] if not pd.isna(row[7]) else None,
@@ -372,7 +392,7 @@ class MacroEconomicDataManager:
                     revision=int(row[9]) if row[9] is not None and not pd.isna(row[9]) else 0,
                     is_preliminary=bool(row[10]) if row[10] is not None and not pd.isna(row[10]) else False,
                     is_revised=bool(row[11]) if row[11] is not None and not pd.isna(row[11]) else False,
-                    confidence_level=float(row[12]) if row[12] is not None and not pd.isna(row[12]) else None,  # 空置信不编造满分
+                    confidence_level=_conf,  # 已校验;空置信不编造满分
                     created_at=row[13] if row[13] is not None and not pd.isna(row[13]) else None,
                     updated_at=row[14] if row[14] is not None and not pd.isna(row[14]) else None,  # 空更新时间不冒充新鲜
                 ))

@@ -673,6 +673,8 @@ class FundamentalAnalysisTab(QWidget):
         try: self.financial_chart.update_financial_data([])
         except Exception: pass
     def _clear_announcements(self):
+        self._announcement_display = []
+        self._announcement_display_key = None
         self.announcement_table.setRowCount(0)
         self.announcement_title.setText("选择公告查看详情"); self.announcement_content.clear()
         for _l in self.key_info_labels.values(): _l.setText("--")
@@ -975,6 +977,9 @@ class FundamentalAnalysisTab(QWidget):
             return
 
         announcements = self._filter_identity(list(self.announcement_cache[self._ann_key]))
+        # 表格行号只对过滤后列表有效;详情必须同用此快照,不得按原始缓存取行防错票
+        self._announcement_display = list(announcements)
+        self._announcement_display_key = self._ann_key
 
         self.announcement_table.setRowCount(len(announcements))
 
@@ -1021,24 +1026,39 @@ class FundamentalAnalysisTab(QWidget):
         current_row = self.announcement_table.currentRow()
 
         if current_row >= 0 and getattr(self,'_ann_key',None) in self.announcement_cache:
-            announcements = self.announcement_cache[self._ann_key]
+            # 与表格同用过滤后列表(优先渲染快照,无快照时现算过滤),禁止原始缓存按行取
+            announcements = getattr(self, '_announcement_display', None)
+            if announcements is None or getattr(
+                    self, '_announcement_display_key', None) != self._ann_key:
+                announcements = self._filter_identity(
+                    list(self.announcement_cache[self._ann_key]))
 
             if current_row < len(announcements):
                 announcement = announcements[current_row]
+                if not isinstance(announcement, dict):
+                    return
 
                 # 更新公告详情
-                self.announcement_title.setText(announcement.get('title', ''))
+                self.announcement_title.setText(str(announcement.get('title') or ''))
 
                 # 更新关键信息
-                extracted_info = announcement.get('extracted_info', {})
-                self.key_info_labels['date'].setText(announcement.get('date', '')[:10])
-                self.key_info_labels['category'].setText(announcement.get('parsed_category', ''))
-                self.key_info_labels['importance'].setText(str(announcement.get('importance_rating', 0)))
-                self.key_info_labels['amount'].setText(extracted_info.get('amount', '--'))
+                extracted_info = announcement.get('extracted_info') or {}
+                if not isinstance(extracted_info, dict):
+                    extracted_info = {}
+                self.key_info_labels['date'].setText(str(announcement.get('date') or '')[:10])
+                self.key_info_labels['category'].setText(str(announcement.get('parsed_category') or ''))
+                _imp = announcement.get('importance_rating')
+                _imp_ok = (isinstance(_imp, (int, float)) and not isinstance(_imp, bool)
+                           and _imp == _imp and abs(float(_imp)) != float('inf'))
+                # 缺失/非法显 '--' 不编假零;真实 0 照显
+                self.key_info_labels['importance'].setText(str(_imp) if _imp_ok else '--')
+                _amt = extracted_info.get('amount')
+                self.key_info_labels['amount'].setText('--' if _amt in (None, '') else str(_amt))
                 self.key_info_labels['impact'].setText("待分析")
 
                 # 更新公告内容
-                content = announcement.get('content', '')[:1000] + "..." if len(announcement.get('content', '')) > 1000 else announcement.get('content', '')
+                _content = str(announcement.get('content') or '')
+                content = _content[:1000] + "..." if len(_content) > 1000 else _content
                 self.announcement_content.setText(content)
 
     def _perform_announcement_analysis(self):

@@ -416,6 +416,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
         # 应用按钮
         apply_btn = QPushButton("应用配置")
+        self.apply_btn = apply_btn
         apply_btn.clicked.connect(self.apply_config)
         layout.addWidget(apply_btn)
 
@@ -500,62 +501,69 @@ class AIPredictionConfigDialog(BaseDialog):
         }
 
     def populate_ui_from_configs(self):
-        """从配置填充UI"""
-        try:
-            # 模型配置
-            model_config = self.current_configs.get('model_config', {})
-            self.model_enabled.setChecked((model_config.get('enabled') is True or (isinstance(model_config.get('enabled'),(int,float)) and not isinstance(model_config.get('enabled'),bool) and model_config.get('enabled')==1) or (isinstance(model_config.get('enabled'),str) and model_config.get('enabled').strip().lower() in ('true','1'))))
-
-            model_type = model_config.get('model_type', 'ensemble')
-            index = self.model_type.findData(model_type)  # Use findData to match the value
-            if index >= 0:
-                self.model_type.setCurrentIndex(index)
-
-            self.confidence_threshold.setValue(model_config.get('confidence_threshold', 0.7))
-            self.prediction_horizon.setValue(model_config.get('prediction_horizon', 5))
-            self.feature_window.setValue(model_config.get('feature_window', 20))
-            self.cache_size.setValue(model_config.get('cache_size', 1000))
-            self.model_update_interval.setValue(model_config.get('model_update_interval', 24))
-
-            # 验证配置
-            validation_config = self.current_configs.get('validation', {})
-            self.min_data_points.setValue(validation_config.get('min_data_points', 10))
-            self.max_prediction_horizon.setValue(validation_config.get('max_prediction_horizon', 30))
-            self.max_data_rows.setValue(validation_config.get('max_data_rows', 10000))
-
-            required_cols = validation_config.get('required_columns', ['open', 'high', 'low', 'close'])
-            self.required_columns.setText(','.join(required_cols))
-
-            # 特征配置
-            feature_config = self.current_configs.get('feature_config', {})
-            self.technical_indicators.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('technical_indicators', True)))
-            self.pattern_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('pattern_features', True)))
-            self.volume_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('volume_features', True)))
-            self.price_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('price_features', True)))
-            self.volatility_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('volatility_features', True)))
-
-            # 缓存配置
-            cache_config = self.current_configs.get('cache_config', {})
-            self.enable_cache.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(cache_config.get('enable_cache', True)))
-            self.cache_ttl.setValue(cache_config.get('cache_ttl', 300))
-            self.max_cache_size.setValue(cache_config.get('max_cache_size', 1000))
-
-            # 日志配置
-            logging_config = self.current_configs.get('logging', {})
-            self.log_predictions.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(logging_config.get('log_predictions', True)))
-
-            log_level = logging_config.get('log_level', 'INFO')
-            index = self.log_level.findText(log_level)
-            if index >= 0:
-                self.log_level.setCurrentIndex(index)
-
-            self.detailed_errors.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(logging_config.get('detailed_errors', True)))
-
+        """从配置填充UI:逐字段校验继续填充,坏字段保留现值并明示、
+        禁止保存(防默认值/钳制值覆盖真实配置)。"""
+        from gui.config_fill import fill_spin_fields, set_check_validated
+        errors = []
+        cfg = self.current_configs if isinstance(self.current_configs, dict) else {}
+        model_config = cfg.get('model_config', {})
+        validation_config = cfg.get('validation', {})
+        feature_config = cfg.get('feature_config', {})
+        cache_config = cfg.get('cache_config', {})
+        logging_config = cfg.get('logging', {})
+        for _label, _widget, _section, _key in [
+                ('model.enabled', self.model_enabled, model_config, 'enabled'),
+                ('feature.technical_indicators', self.technical_indicators, feature_config, 'technical_indicators'),
+                ('feature.pattern_features', self.pattern_features, feature_config, 'pattern_features'),
+                ('feature.volume_features', self.volume_features, feature_config, 'volume_features'),
+                ('feature.price_features', self.price_features, feature_config, 'price_features'),
+                ('feature.volatility_features', self.volatility_features, feature_config, 'volatility_features'),
+                ('cache.enable_cache', self.enable_cache, cache_config, 'enable_cache'),
+                ('logging.log_predictions', self.log_predictions, logging_config, 'log_predictions'),
+                ('logging.detailed_errors', self.detailed_errors, logging_config, 'detailed_errors')]:
+            if not isinstance(_section, dict) or _key not in _section \
+                    or not set_check_validated(_widget, _section[_key]):
+                errors.append(_label)
+        _mt = model_config.get('model_type') if isinstance(model_config, dict) else None
+        _idx = self.model_type.findData(_mt) if _mt is not None else -1
+        if _idx >= 0:
+            self.model_type.setCurrentIndex(_idx)
+        else:
+            errors.append('model.model_type')
+        errors += fill_spin_fields([
+            ('model.confidence_threshold', self.confidence_threshold, model_config, 'confidence_threshold'),
+            ('model.prediction_horizon', self.prediction_horizon, model_config, 'prediction_horizon'),
+            ('model.feature_window', self.feature_window, model_config, 'feature_window'),
+            ('model.cache_size', self.cache_size, model_config, 'cache_size'),
+            ('model.model_update_interval', self.model_update_interval, model_config, 'model_update_interval'),
+            ('validation.min_data_points', self.min_data_points, validation_config, 'min_data_points'),
+            ('validation.max_prediction_horizon', self.max_prediction_horizon, validation_config, 'max_prediction_horizon'),
+            ('validation.max_data_rows', self.max_data_rows, validation_config, 'max_data_rows'),
+            ('cache.cache_ttl', self.cache_ttl, cache_config, 'cache_ttl'),
+            ('cache.max_cache_size', self.max_cache_size, cache_config, 'max_cache_size'),
+        ])
+        _cols = validation_config.get('required_columns') \
+            if isinstance(validation_config, dict) else None
+        if isinstance(_cols, (list, tuple)) and _cols and all(
+                isinstance(c, str) and c.strip() for c in _cols):
+            self.required_columns.setText(','.join(_cols))
+        else:
+            errors.append('validation.required_columns')
+        _ll = logging_config.get('log_level') if isinstance(logging_config, dict) else None
+        _idx = self.log_level.findText(_ll) if isinstance(_ll, str) else -1
+        if _idx >= 0:
+            self.log_level.setCurrentIndex(_idx)
+        else:
+            errors.append('logging.log_level')
+        self._config_fill_errors = errors
+        if hasattr(self, 'apply_btn'):
+            self.apply_btn.setEnabled(not errors)
+        if errors:
+            self.status_label.setText(
+                f"配置字段非法/缺失,已保留现值且禁止保存: {', '.join(errors)}")
+            logger.error(f"填充UI字段错误: {errors}")
+        else:
             self.status_label.setText("配置已加载")
-
-        except Exception as e:
-            logger.error(f"填充UI失败: {e}")
-            self.status_label.setText(f" 填充UI失败: {sanitize(e)}")
 
     def collect_configs_from_ui(self) -> Dict[str, Any]:
         """从UI收集配置"""
@@ -608,6 +616,12 @@ class AIPredictionConfigDialog(BaseDialog):
 
     def apply_config(self):
         """应用配置"""
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(
+                self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         if not self.config_manager:
             QMessageBox.warning(self, "错误", "配置管理器不可用")
             return

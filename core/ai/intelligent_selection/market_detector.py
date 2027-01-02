@@ -56,7 +56,10 @@ class VolatilityAnalysis:
     realized_volatility: Optional[float]
     volatility_ratio: Optional[float]
     timestamp: datetime
-    status: str = 'measured'  # measured/unverified
+    status: str = 'measured'  # measured/unverified/stale
+    data_timestamp: Optional[datetime] = None
+    stale: Optional[bool] = None
+    degraded: bool = False
 
 
 @dataclass
@@ -69,7 +72,10 @@ class TrendStrengthAnalysis:
     score: Optional[float] = None  # |corr|未校准评分,非概率
     confidence: Optional[float] = None
     confidence_calibrated: bool = False
-    status: str = 'measured' 
+    status: str = 'measured'
+    data_timestamp: Optional[datetime] = None
+    stale: Optional[bool] = None
+    degraded: bool = False
 
 
 @dataclass
@@ -82,7 +88,10 @@ class MarketRegimeAnalysis:
     score: Optional[float] = None  # 规则评分未校准,非概率
     confidence: Optional[float] = None
     confidence_calibrated: bool = False
-    status: str = 'measured' 
+    status: str = 'measured'
+    data_timestamp: Optional[datetime] = None
+    stale: Optional[bool] = None
+    degraded: bool = False
 
 
 @dataclass
@@ -92,7 +101,10 @@ class LiquidityAnalysis:
     score: Optional[float]
     factors: Dict[str, float]
     timestamp: datetime
-    status: str = 'measured' 
+    status: str = 'measured'
+    data_timestamp: Optional[datetime] = None
+    stale: Optional[bool] = None
+    degraded: bool = False
 
 
 @dataclass
@@ -103,7 +115,11 @@ class MarketState:
     market_regime: MarketRegimeAnalysis
     liquidity: LiquidityAnalysis
     timestamp: datetime
-    
+    data_timestamp: Optional[datetime] = None
+    stale: Optional[bool] = None
+    degraded: bool = False
+    status: str = 'measured'
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         return {
@@ -111,28 +127,87 @@ class MarketState:
                 'level': self.volatility.level.value,
                 'historical_volatility': self.volatility.historical_volatility,
                 'realized_volatility': self.volatility.realized_volatility,
-                'volatility_ratio': self.volatility.volatility_ratio, 'status': self.volatility.status
+                'volatility_ratio': self.volatility.volatility_ratio, 'status': self.volatility.status,
+                'data_timestamp': self.volatility.data_timestamp.isoformat() if self.volatility.data_timestamp else None,
+                'stale': self.volatility.stale, 'degraded': self.volatility.degraded
             },
             'trend_strength': {
                 'level': self.trend_strength.level.value,
                 'strength': self.trend_strength.strength,
                 'direction': self.trend_strength.direction,
-                'confidence': None, 'score': self.trend_strength.score, 'confidence_calibrated': False, 'status': self.trend_strength.status
+                'confidence': None, 'score': self.trend_strength.score, 'confidence_calibrated': False, 'status': self.trend_strength.status,
+                'data_timestamp': self.trend_strength.data_timestamp.isoformat() if self.trend_strength.data_timestamp else None,
+                'stale': self.trend_strength.stale, 'degraded': self.trend_strength.degraded
             },
             'market_regime': {
                 'regime': self.market_regime.regime.value,
                 'confidence': None, 'score': self.market_regime.score, 'confidence_calibrated': False, 'status': self.market_regime.status,
+                'data_timestamp': self.market_regime.data_timestamp.isoformat() if self.market_regime.data_timestamp else None,
+                'stale': self.market_regime.stale, 'degraded': self.market_regime.degraded,
                 'duration': self.market_regime.duration,
                 'characteristics': __import__('copy').deepcopy(self.market_regime.characteristics)
             },
             'liquidity': {
                 'level': self.liquidity.level.value,
                 'score': self.liquidity.score,
-                'factors': __import__('copy').deepcopy(self.liquidity.factors), 'status': self.liquidity.status
+                'factors': __import__('copy').deepcopy(self.liquidity.factors), 'status': self.liquidity.status,
+                'data_timestamp': self.liquidity.data_timestamp.isoformat() if self.liquidity.data_timestamp else None,
+                'stale': self.liquidity.stale, 'degraded': self.liquidity.degraded
             },
-            'timestamp': self.timestamp.isoformat()
+            'timestamp': self.timestamp.isoformat(),
+            'data_timestamp': self.data_timestamp.isoformat() if self.data_timestamp else None,
+            'stale': self.stale, 'degraded': self.degraded, 'status': self.status
         }
 
+
+
+_DEFAULT_MAX_DATA_AGE_DAYS = 14  # 日线含长假窗口;陈旧K线不得盖当前时间报measured
+
+def _max_age_days(config) -> Optional[float]:
+    _v = (config or {}).get('max_data_age_days', _DEFAULT_MAX_DATA_AGE_DAYS) \
+        if isinstance(config, dict) else _DEFAULT_MAX_DATA_AGE_DAYS
+    import math as _m
+    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+            or not _m.isfinite(_v) or _v <= 0:
+        return None
+    return float(_v)
+
+def _freshness(kdata, max_age_days=_DEFAULT_MAX_DATA_AGE_DAYS):
+    """返回 (data_timestamp, stale):无时间信息 stale=None(未知不冒充新鲜);
+    多时间列末值冲突/不可解析 stale=True;末值超龄 stale=True。"""
+    try:
+        _lasts = []
+        for _c in ('date', 'timestamp', 'time', 'datetime'):
+            if _c in kdata.columns:
+                _ts = pd.to_datetime(kdata[_c], errors='coerce')
+                if _ts.isna().any() or len(_ts) == 0:
+                    return None, True
+                _lasts.append(_ts.iloc[-1])
+        if isinstance(kdata.index, pd.DatetimeIndex) and len(kdata.index):
+            _lasts.append(kdata.index[-1])
+        _attrs = getattr(kdata, 'attrs', {}) or {}
+        for _k in ('data_timestamp', 'as_of', 'timestamp'):
+            if _attrs.get(_k) is not None:
+                _v = pd.to_datetime(_attrs[_k], errors='coerce')
+                if pd.isna(_v):
+                    return None, True
+                _lasts.append(_v)
+                break
+        if not _lasts:
+            return None, None
+        _norm = []
+        for _t in _lasts:
+            _t = pd.Timestamp(_t)
+            if _t.tzinfo is not None:
+                _t = _t.tz_convert('Asia/Shanghai').tz_localize(None)
+            _norm.append(_t)
+        if max(_norm) - min(_norm) > pd.Timedelta(days=1):
+            return min(_norm).to_pydatetime(), True
+        _last = max(_norm)
+        _age = (pd.Timestamp.now() - _last).total_seconds() / 86400.0
+        return _last.to_pydatetime(), bool(_age > float(max_age_days))
+    except Exception:
+        return None, True
 
 def _panel_ok(kdata) -> bool:
     """身份单标的+时间单调不未来;多标的拼接/倒序/未来不得报measured。"""
@@ -160,12 +235,14 @@ def _panel_ok(kdata) -> bool:
             _ts=pd.to_datetime(kdata[_tcol],errors='coerce')
             if _ts.isna().any() or not _ts.is_monotonic_increasing or _ts.duplicated().any():
                 return False
-            if (_ts>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_ts, date_only=_tcol in ('date',)):
                 return False
         elif isinstance(kdata.index,pd.DatetimeIndex):
             if not kdata.index.is_monotonic_increasing or kdata.index.has_duplicates:
                 return False
-            if (kdata.index>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(kdata.index):
                 return False
         return True
     except Exception:
@@ -187,8 +264,12 @@ class VolatilityAnalyzer:
     def analyze(self, kdata: pd.DataFrame) -> VolatilityAnalysis:
         """分析波动率状态"""
         try:
+            _max_age = _max_age_days(self.config)
+            _data_ts, _stale = _freshness(kdata, _max_age or _DEFAULT_MAX_DATA_AGE_DAYS)
+            if _max_age is None or _stale:
+                return self._get_default_analysis(_data_ts, _stale)
             if self.window_size is None or self.high_threshold is None or len(kdata) < self.window_size or not _panel_ok(kdata):
-                return self._get_default_analysis()
+                return self._get_default_analysis(_data_ts, _stale)
             # 迭代101: NaN/Inf收盘价不得判NORMAL measured
             _close = pd.to_numeric(kdata['close'], errors='coerce')
             if not np.isfinite(_close.to_numpy(dtype=float)).all() or (_close <= 0).any():
@@ -217,21 +298,24 @@ class VolatilityAnalyzer:
                 historical_volatility=historical_vol,
                 realized_volatility=realized_vol,
                 volatility_ratio=realized_vol / historical_vol if historical_vol > 0 else None,
-                timestamp=datetime.now()
+                timestamp=datetime.now(), data_timestamp=_data_ts, stale=_stale,
+                degraded=_stale is None
             )
             
         except Exception as e:
             logger.error(f"波动率分析失败: {e}")
             return self._get_default_analysis()
     
-    def _get_default_analysis(self) -> VolatilityAnalysis:
+    def _get_default_analysis(self, data_timestamp=None, stale=None) -> VolatilityAnalysis:
         """获取默认分析结果"""
         return VolatilityAnalysis(
             level=VolatilityState.UNKNOWN,
             historical_volatility=None,
             realized_volatility=None,
             volatility_ratio=None,
-            timestamp=datetime.now(), status='unverified'
+            timestamp=datetime.now(),
+            status='stale' if stale else 'unverified',
+            data_timestamp=data_timestamp, stale=stale, degraded=True
         )
 
 
@@ -251,8 +335,12 @@ class TrendStrengthAnalyzer:
     def analyze(self, kdata: pd.DataFrame, market_data: Dict[str, Any]) -> TrendStrengthAnalysis:
         """分析趋势强度"""
         try:
+            _max_age = _max_age_days(self.config)
+            _data_ts, _stale = _freshness(kdata, _max_age or _DEFAULT_MAX_DATA_AGE_DAYS)
+            if _max_age is None or _stale:
+                return self._get_default_analysis(_data_ts, _stale)
             if self.lookback_period is None or self.strong_threshold is None or len(kdata) < self.lookback_period or not _panel_ok(kdata):
-                return self._get_default_analysis()
+                return self._get_default_analysis(_data_ts, _stale)
             close_prices = pd.to_numeric(kdata['close'], errors='coerce').tail(self.lookback_period)
             if not np.isfinite(close_prices.to_numpy(dtype=float)).all() or (close_prices <= 0).any():
                 return self._get_default_analysis()
@@ -292,20 +380,23 @@ class TrendStrengthAnalyzer:
                 strength=strength,
                 direction=direction,
                 score=score,
-                timestamp=datetime.now()
+                timestamp=datetime.now(), data_timestamp=_data_ts, stale=_stale,
+                degraded=_stale is None
             )
             
         except Exception as e:
             logger.error(f"趋势强度分析失败: {e}")
             return self._get_default_analysis()
     
-    def _get_default_analysis(self) -> TrendStrengthAnalysis:
+    def _get_default_analysis(self, data_timestamp=None, stale=None) -> TrendStrengthAnalysis:
         """获取默认分析结果"""
         return TrendStrengthAnalysis(
             level=TrendStrengthState.UNKNOWN,
             strength=None,
             direction='unknown',
-            timestamp=datetime.now(), status='unverified'
+            timestamp=datetime.now(),
+            status='stale' if stale else 'unverified',
+            data_timestamp=data_timestamp, stale=stale, degraded=True
         )
 
 
@@ -322,10 +413,16 @@ class MarketRegimeClassifier:
                 trend_analysis: TrendStrengthAnalysis) -> MarketRegimeAnalysis:
         """分类市场体制"""
         try:
+            _max_age = _max_age_days(self.config)
+            _data_ts, _stale = _freshness(kdata, _max_age or _DEFAULT_MAX_DATA_AGE_DAYS)
+            if _max_age is None or _stale:
+                return self._get_default_analysis(_data_ts, _stale)
             if (self.classification_period is None or len(kdata) < self.classification_period
                     or volatility_analysis.status != 'measured'
-                    or trend_analysis.status != 'measured'):
-                return self._get_default_analysis()
+                    or trend_analysis.status != 'measured'
+                    or getattr(volatility_analysis, 'stale', None)
+                    or getattr(trend_analysis, 'stale', None)):
+                return self._get_default_analysis(_data_ts, _stale)
             
             close_prices = pd.to_numeric(kdata['close'],errors='coerce').tail(self.classification_period)
             if not np.isfinite(close_prices.to_numpy(dtype=float)).all() or (close_prices<=0).any():
@@ -366,20 +463,23 @@ class MarketRegimeClassifier:
                 score=score,
                 duration=self.classification_period,
                 characteristics=characteristics,
-                timestamp=datetime.now()
+                timestamp=datetime.now(), data_timestamp=_data_ts, stale=_stale,
+                degraded=_stale is None
             )
             
         except Exception as e:
             logger.error(f"市场体制分类失败: {e}")
             return self._get_default_analysis()
     
-    def _get_default_analysis(self) -> MarketRegimeAnalysis:
+    def _get_default_analysis(self, data_timestamp=None, stale=None) -> MarketRegimeAnalysis:
         """获取默认分析结果"""
         return MarketRegimeAnalysis(
             regime=MarketRegime.UNKNOWN,
             duration=None,
             characteristics={},
-            timestamp=datetime.now(), status='unverified'
+            timestamp=datetime.now(),
+            status='stale' if stale else 'unverified',
+            data_timestamp=data_timestamp, stale=stale, degraded=True
         )
 
 
@@ -392,7 +492,26 @@ class LiquidityStateAssessor:
     
     def assess(self, market_data: Dict[str, Any]) -> LiquidityAnalysis:
         """评估流动性状态"""
+        _data_ts, _stale = None, None
         try:
+            if isinstance(market_data, dict):
+                for _k in ('data_timestamp', 'timestamp', 'as_of', 'date'):
+                    if market_data.get(_k) is not None:
+                        _v = pd.to_datetime(market_data[_k], errors='coerce')
+                        if pd.isna(_v):
+                            return self._get_default_analysis(None, True)
+                        _v = pd.Timestamp(_v)
+                        if _v.tzinfo is not None:
+                            _v = _v.tz_convert('Asia/Shanghai').tz_localize(None)
+                        _data_ts = _v.to_pydatetime()
+                        _max_age = _max_age_days(self.config)
+                        if _max_age is None:
+                            return self._get_default_analysis(_data_ts, True)
+                        _stale = bool((datetime.now() - _data_ts).total_seconds()
+                                      / 86400.0 > _max_age)
+                        if _stale:
+                            return self._get_default_analysis(_data_ts, True)
+                        break
             factors = {}
             _scores = []  # 只用实测因子,不给中性地板
             
@@ -438,20 +557,23 @@ class LiquidityStateAssessor:
                 level=level,
                 score=score,
                 factors=factors,
-                timestamp=datetime.now()
+                timestamp=datetime.now(), data_timestamp=_data_ts, stale=_stale,
+                degraded=_stale is None
             )
             
         except Exception as e:
             logger.error(f"流动性评估失败: {e}")
             return self._get_default_analysis()
     
-    def _get_default_analysis(self) -> LiquidityAnalysis:
+    def _get_default_analysis(self, data_timestamp=None, stale=None) -> LiquidityAnalysis:
         """获取默认分析结果"""
         return LiquidityAnalysis(
             level=LiquidityState.UNKNOWN,
             score=None,
             factors={},
-            timestamp=datetime.now(), status='unverified'
+            timestamp=datetime.now(),
+            status='stale' if stale else 'unverified',
+            data_timestamp=data_timestamp, stale=stale, degraded=True
         )
 
 
@@ -493,12 +615,19 @@ class MarketStateDetector:
             # 流动性状态评估
             liquidity = self.liquidity_assessor.assess(market_data)
             
+            _data_ts, _stale = _freshness(kdata)
+            _degraded = bool(_stale or _stale is None
+                             or any(getattr(_c, 'status', None) != 'measured'
+                                    for _c in (volatility, trend_strength,
+                                               market_regime, liquidity)))
             market_state = MarketState(
                 volatility=volatility,
                 trend_strength=trend_strength,
                 market_regime=market_regime,
                 liquidity=liquidity,
-                timestamp=datetime.now()
+                timestamp=datetime.now(),
+                data_timestamp=_data_ts, stale=_stale, degraded=_degraded,
+                status='stale' if _stale else ('degraded' if _degraded else 'measured')
             )
             
             logger.debug(f"市场状态检测完成: {market_regime.regime.value}, "
@@ -547,5 +676,5 @@ class MarketStateDetector:
             trend_strength=default_trend,
             market_regime=default_regime,
             liquidity=default_liquidity,
-            timestamp=datetime.now()
+            timestamp=datetime.now(), stale=None, degraded=True, status='unverified'
         )

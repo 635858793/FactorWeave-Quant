@@ -121,7 +121,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             # 改为验证真实行情数据接口（ulist.np/get 返回 600000 实时行情）。
             test_url = self.api_endpoints['realtime_quotes']
             params = {'secids': '1.600000', 'fields': 'f2,f3,f4,f12', 'fltt': '2'}
-            response = self.session.get(test_url, params=params, timeout=10, stream=True)
+            response = self.session.get(test_url, params=params, timeout=10, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 try:
@@ -193,7 +193,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             # （ulist.np/get 返回 600000 实时行情），数据接口不可达视为不健康。
             test_url = self.api_endpoints['realtime_quotes']
             params = {'secids': '1.600000', 'fields': 'f2,f3,f4,f12', 'fltt': '2'}
-            response = self.session.get(test_url, params=params, timeout=5, stream=True)
+            response = self.session.get(test_url, params=params, timeout=5, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 try:
@@ -294,7 +294,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'fields': 'f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f124',
                 'secids': symbols_str
             }
-            response = self.session.get(self.api_endpoints['realtime_quotes'], params=params, timeout=10, stream=True)
+            response = self.session.get(self.api_endpoints['realtime_quotes'], params=params, timeout=10, stream=True, allow_redirects=False)
             if response.status_code == 200:
                 data = response_json_capped(response)
                 if data and 'data' in data and 'diff' in data['data']:
@@ -317,7 +317,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                     'fields2': ','.join(f'f{i}' for i in list(range(51,56))+list(range(61,66))+list(range(71,76))+list(range(81,86)))
                 }
 
-                response = self.session.get(self.api_endpoints['level2_data'], params=params, timeout=10, stream=True)
+                response = self.session.get(self.api_endpoints['level2_data'], params=params, timeout=10, stream=True, allow_redirects=False)
 
                 if response.status_code == 200:
                     data = response_json_capped(response)
@@ -341,7 +341,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'lmt': '1000'  # 限制返回数量
             }
 
-            response = self.session.get(self.api_endpoints['tick_data'], params=params, timeout=15, stream=True)
+            response = self.session.get(self.api_endpoints['tick_data'], params=params, timeout=15, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 data = response_json_capped(response)
@@ -383,7 +383,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             }
             response = self.session.get(
                 'https://datacenter.eastmoney.com/securities/api/data/get',
-                params=params, timeout=15, stream=True)
+                params=params, timeout=15, stream=True, allow_redirects=False)
             if response.status_code == 200:
                 _payload = response_json_capped(response)
                 rows = ((_payload.get('result') or {}).get('data') or []) if isinstance(_payload, dict) else []
@@ -716,7 +716,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'fields': 'f12,f14,f2,f3,f4,f5,f6'
             }
 
-            response = self.session.get(self.api_endpoints['stock_list'], params=params, timeout=15, stream=True)
+            response = self.session.get(self.api_endpoints['stock_list'], params=params, timeout=15, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 data = response_json_capped(response)
@@ -794,7 +794,7 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
                 'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61'
             }
 
-            response = self.session.get(self.api_endpoints['kline_data'], params=params, timeout=15, stream=True)
+            response = self.session.get(self.api_endpoints['kline_data'], params=params, timeout=15, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 data = response_json_capped(response)

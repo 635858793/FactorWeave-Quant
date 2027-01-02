@@ -52,26 +52,46 @@ def _result_order_key(key, value, index):
     前缀(_start_backtest 生成)。序号:value 的 sequence/seq/
     run_id 整数。皆无时退插入序(后插入为新)。各渲染点共用,
     不得一处按插入序[-1]、一处按 key 字符串 max 各选一份。"""
+    # 时间同义别名分组互核:(timestamp,created_at) 与
+    # (completed_at,finished_at) 组内相差>1s=冲突行未评估,不得
+    # 取首值冒充最新;created 与 completed 本就是不同事件,跨组
+    # 不同不算冲突,取值仍按原优先级。未来时间戳(超5min时钟
+    # 容差)同样未评估排最后,不得恒压过真实最新。层级:2=可信
+    # 时间戳,1=无戳(退插入序),0=未来/冲突未评估。
     _ts = None
+    _unevaluated = False
     if isinstance(value, dict):
-        for _f in ('timestamp', 'created_at', 'completed_at', 'finished_at'):
-            _v = value.get(_f)
-            if _v is None:
-                continue
+        def _parse_one(_v):
             try:
                 if isinstance(_v, datetime):
-                    _ts = _v.timestamp()
-                elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
-                    _ts = float(_v)
+                    _one = _v.timestamp()
+                elif isinstance(_v, (int, float)) \
+                        and not isinstance(_v, bool):
+                    _one = float(_v)
                 elif isinstance(_v, str) and _v.strip():
-                    _ts = datetime.fromisoformat(
+                    _one = datetime.fromisoformat(
                         _v.strip().replace('Z', '+00:00')).timestamp()
+                else:
+                    return None
             except Exception:
+                return None
+            return _one if _one == _one and abs(_one) != float('inf') \
+                else None
+
+        for _group in (('timestamp', 'created_at'),
+                       ('completed_at', 'finished_at')):
+            _parsed = [p for p in (_parse_one(value.get(_f))
+                                   for _f in _group) if p is not None]
+            if not _parsed:
+                continue
+            if max(_parsed) - min(_parsed) > 1.0 or \
+                    max(_parsed) > time.time() + 300:
+                _unevaluated = True
                 _ts = None
-            if _ts is not None and _ts == _ts and abs(_ts) != float('inf'):
                 break
-            _ts = None
-    if _ts is None and isinstance(key, str):
+            if _ts is None:
+                _ts = max(_parsed)
+    if _ts is None and not _unevaluated and isinstance(key, str):
         _m = re.match(r'^(\d{8}_\d{6}_\d{6})', key)
         if _m:
             try:
@@ -79,6 +99,9 @@ def _result_order_key(key, value, index):
                     _m.group(1), '%Y%m%d_%H%M%S_%f').timestamp()
             except Exception:
                 _ts = None
+    if _ts is not None and _ts > time.time() + 300:
+        _ts = None
+        _unevaluated = True
     _seq = -1
     if isinstance(value, dict):
         for _f in ('sequence', 'seq', 'run_id'):
@@ -86,7 +109,8 @@ def _result_order_key(key, value, index):
             if isinstance(_v, int) and not isinstance(_v, bool):
                 _seq = _v
                 break
-    return (1 if _ts is not None else 0, _ts or 0.0, _seq, index)
+    _tier = 2 if _ts is not None else (0 if _unevaluated else 1)
+    return (_tier, _ts or 0.0, _seq, index)
 
 
 def _latest_backtest_result(results):

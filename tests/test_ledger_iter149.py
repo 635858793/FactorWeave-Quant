@@ -144,8 +144,9 @@ def test_sentiment_strict_and_weights():
     from plugins.sentiment_data_sources.multi_source_sentiment_plugin import MultiSourceSentimentPlugin
     p=MultiSourceSentimentPlugin.__new__(MultiSourceSentimentPlugin)
     class D: pass
-    a=D(); a.source='x'; a.score=-0.1; a.value=90
-    b=D(); b.source='y'; b.score=1.0; b.value=10
+    from datetime import datetime as _dt221
+    a=D(); a.source='x'; a.score=-0.1; a.value=90; a.timestamp=_dt221.now()
+    b=D(); b.source='y'; b.score=1.0; b.value=10; b.timestamp=_dt221.now()  # iter221B:无时间戳=新鲜度未知剔除
     assert p._calculate_composite_score([a,b])==10.0
 
 def test_backtest_strategy_rewrite_rejected():

@@ -5,6 +5,7 @@ from loguru import logger
 提供系统性能的深度分析功能，包括瓶颈分析、趋势预测、异常检测等
 """
 
+import math
 import time
 import statistics
 from datetime import datetime, timedelta
@@ -44,12 +45,24 @@ class AnomalyInfo:
 class DeepAnalysisService:
     """深度分析服务"""
 
+    MAX_HISTORY_SIZE = 1_000_000
+
     def __init__(self, max_history_size: int = 10000):
+        if isinstance(max_history_size, bool) \
+                or not isinstance(max_history_size, int) \
+                or not (1 <= max_history_size <= self.MAX_HISTORY_SIZE):
+            raise ValueError(
+                f'max_history_size须1..{self.MAX_HISTORY_SIZE}正整数: '
+                f'{max_history_size!r}')
         self.max_history_size = max_history_size
         self.metrics_history: deque = deque(maxlen=max_history_size)
         self.operation_timings: Dict[str, List[float]] = defaultdict(list)
         self.anomaly_thresholds: Dict[str, Tuple[float, float]] = {}
         self._lock = threading.Lock()
+        # 非法样本披露:入口拒绝与存量统计过滤均计数,不静默吞
+        self.dropped_metric_count = 0
+        self.dropped_timing_count = 0
+        self.last_dropped_nonfinite = 0
 
         # 初始化默认阈值
         self._init_default_thresholds()
@@ -64,28 +77,64 @@ class DeepAnalysisService:
             'query_time': (0.0, 3.0),  # 查询时间 0-3秒
         }
 
-    def record_metric(self, metric_name: str, value: float, category: str = "system"):
-        """记录性能指标"""
+    @staticmethod
+    def _valid_sample(value) -> bool:
+        """样本须有限非负非bool数值(NaN/Inf/负值/True不得进统计)。"""
+        return not isinstance(value, bool) \
+            and isinstance(value, (int, float)) \
+            and math.isfinite(value) and value >= 0
+
+    @staticmethod
+    def _valid_hours(hours) -> float:
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) \
+                or not math.isfinite(hours) or not (0 < hours <= 24 * 366):
+            raise ValueError(f'hours须有限正数<=8784: {hours!r}')
+        return float(hours)
+
+    def _clean_values(self, values):
+        """过滤存量非法样本,返回(合法值, dropped数)并披露。"""
+        clean = [float(v) for v in values if self._valid_sample(v)]
+        dropped = len(values) - len(clean)
+        if dropped:
+            self.last_dropped_nonfinite = dropped
+        return clean, dropped
+
+    def record_metric(self, metric_name: str, value: float, category: str = "system") -> bool:
+        """记录性能指标;非法样本拒绝并计数披露,返回是否真记录。"""
+        if not isinstance(metric_name, str) or not metric_name.strip() \
+                or len(metric_name) > 128 \
+                or not isinstance(category, str) or not category.strip() \
+                or len(category) > 128 or not self._valid_sample(value):
+            with self._lock:
+                self.dropped_metric_count += 1
+            return False
         with self._lock:
             metric = PerformanceMetric(
                 timestamp=datetime.now(),
-                metric_name=metric_name,
-                value=value,
-                category=category
+                metric_name=metric_name.strip(),
+                value=float(value),
+                category=category.strip()
             )
             self.metrics_history.append(metric)
+        return True
 
-    def record_operation_timing(self, operation_name: str, duration: float):
-        """记录操作耗时"""
-        if not isinstance(operation_name,str) or not operation_name or len(operation_name)>128:
-            return
+    def record_operation_timing(self, operation_name: str, duration: float) -> bool:
+        """记录操作耗时;非法耗时拒绝并计数披露。"""
+        if not isinstance(operation_name, str) or not operation_name.strip() \
+                or len(operation_name) > 128 or not self._valid_sample(duration):
+            with self._lock:
+                self.dropped_timing_count += 1
+            return False
+        operation_name = operation_name.strip()
         with self._lock:
-            if operation_name not in self.operation_timings and len(self.operation_timings)>=512:
-                return
-            self.operation_timings[operation_name].append(duration)
+            if operation_name not in self.operation_timings and len(self.operation_timings) >= 512:
+                self.dropped_timing_count += 1
+                return False
+            self.operation_timings[operation_name].append(float(duration))
             # 保持最近1000次记录
             if len(self.operation_timings[operation_name]) > 1000:
                 self.operation_timings[operation_name] = self.operation_timings[operation_name][-1000:]
+        return True
 
     def analyze_bottlenecks(self) -> List[BottleneckInfo]:
         """分析性能瓶颈"""
@@ -95,8 +144,9 @@ class DeepAnalysisService:
             total_time = 0
             operation_stats = {}
 
-            # 计算各操作的统计信息
+            # 计算各操作的统计信息(存量非法样本过滤不进统计)
             for op_name, timings in self.operation_timings.items():
+                timings, _dropped = self._clean_values(list(timings))
                 if timings:
                     avg_duration = statistics.mean(timings)
                     call_count = len(timings)
@@ -142,6 +192,7 @@ class DeepAnalysisService:
 
         with self._lock:
             for op_name, timings in self.operation_timings.items():
+                timings, _dropped = self._clean_values(list(timings))
                 if timings:
                     avg_duration = statistics.mean(timings) * 1000  # 转换为毫秒
                     call_count = len(timings)
@@ -153,6 +204,7 @@ class DeepAnalysisService:
 
     def predict_trends(self, hours: int = 24) -> Dict[str, Dict[str, float]]:
         """预测性能趋势"""
+        hours = self._valid_hours(hours)
         trends = {}
         cutoff_time = datetime.now() - timedelta(hours=hours)
 
@@ -165,14 +217,19 @@ class DeepAnalysisService:
 
         # 对每个指标进行趋势分析
         for metric_name, metrics in metric_groups.items():
-            if len(metrics) < 2:
-                continue
-
             # 按时间排序
             metrics.sort(key=lambda x: x.timestamp)
 
-            # 计算趋势
-            values = [m.value for m in metrics]
+            # 计算趋势(非有限/负/bool存量样本过滤并披露dropped)
+            values, _dropped = self._clean_values([m.value for m in metrics])
+            if len(values) < 2:
+                if _dropped:
+                    trends[metric_name] = {
+                        'current': None, 'sample_count': len(values),
+                        'dropped_nonfinite': _dropped, 'degraded': True,
+                        'method': 'insufficient_valid_samples',
+                    }
+                continue
             current_avg = statistics.mean(values[-10:]) if len(values) >= 10 else statistics.mean(values)
 
             # 简单线性趋势预测
@@ -195,13 +252,25 @@ class DeepAnalysisService:
                         'next_month': predicted_next_month,
                         'trend_rate': trend_rate,
                         'sample_count': len(values),
+                        'dropped_nonfinite': _dropped,
+                        'degraded': bool(_dropped),
                         'method': 'linear_extrapolation_unvalidated',
                     }
+            if metric_name not in trends and _dropped:
+                # 样本不足以预测但有非法样本被过滤:披露dropped不静默消失
+                trends[metric_name] = {
+                    'current': current_avg,
+                    'sample_count': len(values),
+                    'dropped_nonfinite': _dropped,
+                    'degraded': True,
+                    'method': 'insufficient_valid_samples',
+                }
 
         return trends
 
     def detect_anomalies(self, hours: int = 24) -> List[AnomalyInfo]:
         """检测异常"""
+        hours = self._valid_hours(hours)
         anomalies = []
         cutoff_time = datetime.now() - timedelta(hours=hours)
 
@@ -212,12 +281,14 @@ class DeepAnalysisService:
                 if metric.timestamp >= cutoff_time:
                     metric_groups[metric.metric_name].append(metric)
 
-        # 检测每个指标的异常
+        # 检测每个指标的异常(非法存量样本先过滤披露,不污染均值/σ)
         for metric_name, metrics in metric_groups.items():
+            metrics = [m for m in metrics if self._valid_sample(m.value)] \
+                if self._clean_values([m.value for m in metrics])[1] else metrics
             if len(metrics) < 10:  # 数据太少，无法检测异常
                 continue
 
-            values = [m.value for m in metrics]
+            values = [float(m.value) for m in metrics]
             mean_val = statistics.mean(values)
             std_val = statistics.stdev(values) if len(values) > 1 else 0
 
@@ -362,7 +433,10 @@ class DeepAnalysisService:
 
                 for metric in self.metrics_history:
                     if start_time <= metric.timestamp < end_time:
-                        period_metrics[metric.metric_name].append(metric.value)
+                        if self._valid_sample(metric.value):
+                            period_metrics[metric.metric_name].append(float(metric.value))
+                        else:
+                            self.last_dropped_nonfinite += 1
 
                 # 计算各指标的平均值; 全指标逐时段对齐, 无样本记 None 不编造 0
                 for metric_name in all_metric_names:
@@ -385,29 +459,55 @@ class DeepAnalysisService:
         for m in history:
             by_name[m.metric_name].append(m)
         metrics: Dict[str, Any] = {}
+        _dropped_total = 0
         for name, items in by_name.items():
-            values = [i.value for i in items]
-            latest = max(items, key=lambda i: i.timestamp)
+            valid_items = [i for i in items if self._valid_sample(i.value)]
+            _dropped = len(items) - len(valid_items)
+            _dropped_total += _dropped
+            if not valid_items:
+                metrics[name] = {
+                    'latest': None, 'latest_at': None, 'avg': None,
+                    'min': None, 'max': None, 'sample_count': 0,
+                    'dropped_nonfinite': _dropped, 'degraded': True,
+                    'category': items[-1].category,
+                }
+                continue
+            values = [float(i.value) for i in valid_items]
+            latest = max(valid_items, key=lambda i: i.timestamp)
             metrics[name] = {
-                'latest': latest.value,
+                'latest': float(latest.value),
                 'latest_at': latest.timestamp.isoformat(),
                 'avg': statistics.mean(values),
                 'min': min(values),
                 'max': max(values),
                 'sample_count': len(values),
+                'dropped_nonfinite': _dropped,
+                'degraded': bool(_dropped),
                 'category': latest.category,
             }
-        operations = {
-            name: {
-                'avg_duration': statistics.mean(v),
-                'max_duration': max(v),
-                'call_count': len(v),
-            }
-            for name, v in timings.items() if v
-        }
+        operations = {}
+        for name, v in timings.items():
+            clean, _dropped = self._clean_values(v)
+            _dropped_total += _dropped
+            if clean:
+                operations[name] = {
+                    'avg_duration': statistics.mean(clean),
+                    'max_duration': max(clean),
+                    'call_count': len(clean),
+                    'dropped_nonfinite': _dropped,
+                    'degraded': bool(_dropped),
+                }
+        if _dropped_total:
+            self.last_dropped_nonfinite = _dropped_total
+        _valid_count = sum(m['sample_count'] for m in metrics.values())
         return {
-            'assessed': bool(metrics or operations),
-            'sample_count': len(history),
+            'assessed': bool(_valid_count or operations),
+            'degraded': bool(_dropped_total or self.dropped_metric_count
+                             or self.dropped_timing_count),
+            'sample_count': _valid_count,
+            'dropped_nonfinite': _dropped_total,
+            'dropped_metric_count': self.dropped_metric_count,
+            'dropped_timing_count': self.dropped_timing_count,
             'metrics': metrics,
             'operations': operations,
         }

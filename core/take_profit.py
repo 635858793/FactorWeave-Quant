@@ -99,8 +99,143 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         self.last_components = []
         self.last_degraded = 'calculation_failed'
         try:
-            if data is None or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
+            if data is None or not hasattr(data, 'columns') or data.empty or isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
+                self.last_degraded = 'invalid_input'
                 return None
+            # 与止损侧同等校验:身份/时间/OHLC/持仓量坏输入不交付
+            # 止盈价(错票+未来索引、high<low、零持仓不得出价)
+            if position_info is not None and not isinstance(position_info, dict):
+                self.last_degraded = 'position_info_not_dict'
+                return None
+            _pos_raw = position_info or {}
+            _qty_keys = [k for k in ('position','quantity','qty','shares','volume')
+                         if _pos_raw.get(k) is not None]
+            if _qty_keys:
+                for _k in _qty_keys:
+                    _v = _pos_raw.get(_k)
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not math.isfinite(float(_v)) or float(_v) == 0:
+                        self.last_degraded = 'invalid_position_direction'
+                        return None
+            for _k in ('entry_price','highest_price','lowest_price'):
+                _v = _pos_raw.get(_k)
+                if _v is not None and (isinstance(_v, bool)
+                        or not isinstance(_v, (int, float))
+                        or not math.isfinite(float(_v)) or float(_v) <= 0):
+                    self.last_degraded = f'invalid_{_k}'
+                    return None
+            # 重复守卫列(iter218):两个 code 列时 data['code'] 变
+            # DataFrame,list() 取到列名冒充身份绕互核,入口拒绝
+            if data.columns.has_duplicates:
+                _dup = {c for c in data.columns[data.columns.duplicated()]}
+                if _dup & {'code', 'symbol', 'stock_code', 'ts_code',
+                           'date', 'datetime', 'trade_date', 'timestamp',
+                           'time', 'open', 'high', 'low', 'close'}:
+                    self.last_degraded = 'kdata_duplicate_columns'
+                    return None
+            _data_ids = []
+            for _idc in ('code','symbol','stock_code','ts_code'):
+                if _idc in data.columns:
+                    _raw = list(data[_idc])
+                    from core.symbol_identity import is_valid_identity_value as _iiv_sl
+                    if any(not _iiv_sl(v) for v in _raw):
+                        self.last_degraded = 'kdata_identity_type_invalid'
+                        return None
+                    _vals = {v.strip().upper() for v in _raw}
+                    if len(_vals) != 1:
+                        self.last_degraded = 'kdata_multi_symbol'
+                        return None
+                    _data_ids.extend(_vals)
+            _pos_ids = [_pos_raw.get(k) for k in ('symbol','stock_code','code','ts_code')
+                        if _pos_raw.get(k) is not None]
+            from core.symbol_identity import is_valid_identity_value as _iiv_pos
+            if _pos_ids and any(not _iiv_pos(v) for v in _pos_ids):
+                self.last_degraded = 'position_identity_type_invalid'
+                return None
+            _all_ids = list(_data_ids) + [str(v) for v in _pos_ids]
+            if len(_all_ids) > 1:
+                from core.symbol_identity import symbols_match as _sm_tp
+                if any(not _sm_tp(_all_ids[_i], _all_ids[_j])
+                       for _i in range(len(_all_ids))
+                       for _j in range(_i + 1, len(_all_ids))):
+                    self.last_degraded = 'symbol_mismatch'
+                    return None
+            _last_bar_times = []  # iter213陈旧门:末根时刻收集
+            for _tc in ('date','datetime','trade_date','timestamp','time'):
+                if _tc in data.columns:
+                    try:
+                        _ax = pd.DatetimeIndex(pd.to_datetime(data[_tc], errors='coerce'))
+                    except Exception:
+                        self.last_degraded = f'kdata_time_invalid:{_tc}'
+                        return None
+                    if _ax.isna().any() or _ax.duplicated().any() \
+                            or not _ax.is_monotonic_increasing:
+                        self.last_degraded = f'kdata_time_invalid:{_tc}'
+                        return None
+                    _now = pd.Timestamp.now(tz=_ax.tz) if _ax.tz is not None else pd.Timestamp.now()
+                    from core.future_gate import axis_has_future as _ahf
+                    if _ahf(_ax):
+                        self.last_degraded = f'kdata_time_future:{_tc}'
+                        return None
+                    if len(_ax):
+                        _last_bar_times.append((_ax[-1], _now))
+            if isinstance(data.index, pd.DatetimeIndex):
+                if data.index.isna().any() or data.index.duplicated().any() \
+                        or not data.index.is_monotonic_increasing:
+                    self.last_degraded = 'kdata_index_time_invalid'
+                    return None
+                _now_idx = (pd.Timestamp.now(tz=data.index.tz)
+                            if data.index.tz is not None
+                            else pd.Timestamp.now())
+                from core.future_gate import axis_has_future as _ahf_idx
+                if _ahf_idx(data.index):
+                    self.last_degraded = 'kdata_index_time_future'
+                    return None
+                if len(data.index):
+                    _last_bar_times.append((data.index[-1], _now_idx))
+            if not all(c in data.columns for c in ('high','low','close')):
+                self.last_degraded = 'kdata_ohlc_missing'
+                return None
+            _num = {}
+            for _c in ('open','high','low','close'):
+                if _c not in data.columns:
+                    continue
+                if data[_c].dtype == bool or (data[_c].dtype == object
+                        and data[_c].map(lambda v: isinstance(v, bool)).any()):
+                    self.last_degraded = 'kdata_price_bool'
+                    return None
+                _v = pd.to_numeric(data[_c], errors='coerce')
+                if not bool((_v.notna() & np.isfinite(_v) & (_v > 0)).all()):
+                    self.last_degraded = 'kdata_price_invalid'
+                    return None
+                _num[_c] = _v
+            if bool(((_num['high'] < _num['low']) | (_num['close'] > _num['high'])
+                     | (_num['close'] < _num['low'])).any()):
+                self.last_degraded = 'kdata_ohlc_inconsistent'
+                return None
+            # 缺身份/时间轴披露降级(不冒充已核身份的自适应融合);
+            # 现价与末根 close 脱节(>5倍/<1/5,错票/复权口径混杂)
+            # 拒绝融合,2~5倍披露降级
+            _missing = []
+            if not _all_ids:
+                _missing.append('identity_missing')
+            if not any(_tc in data.columns for _tc in
+                       ('date', 'datetime', 'trade_date', 'timestamp', 'time')) \
+                    and not isinstance(data.index, pd.DatetimeIndex):
+                _missing.append('time_axis_missing')
+            # iter213:末根>10天陈旧K线仍出价但标kdata_stale
+            if any((_now_t - _last_t) > pd.Timedelta(days=10)
+                   for _last_t, _now_t in _last_bar_times):
+                _missing.append('kdata_stale')
+            _last_close = float(_num['close'].iloc[-1])
+            _ratio = float(current_price) / _last_close if _last_close > 0 else 0.0
+            if not (0.2 <= _ratio <= 5.0):
+                self.last_degraded = (
+                    f'current_price_disconnected_from_close:ratio={_ratio:.4g}')
+                self.last_components = []
+                return None
+            if not (0.5 <= _ratio <= 2.0):
+                _missing.append('current_price_deviates_from_close')
             import copy as _cp
             position_info = _cp.deepcopy(position_info) if isinstance(position_info, dict) else {}
 
@@ -135,6 +270,8 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only'))
             if _wrong:
                 _deg=((_deg+';') if _deg else '')+'wrong_side_components:'+','.join(_wrong)
+            if _missing:
+                _deg=((_deg+';') if _deg else '')+';'.join(_missing)
             self.last_degraded=_deg
             # 3. 选择最终的止盈价格
             profit_price = self._select_profit_price(

@@ -180,12 +180,36 @@ class OrderService:
         while len(reg) > cap:
             reg.popitem(last=False)
 
+    @staticmethod
+    def _canonical_client_order_id(obj):
+        """规范 client_order_id:返 (规范值或None, 是否非法)。
+
+        属性与 metadata 两处任一存在都须是非空字符串,两处都有须
+        strip 后一致;锁键/注册表/落盘扫描/metadata 全用规范值,
+        防 'abc' 与 ' abc ' 空白变体绕并发锁与幂等去重双创建。
+        """
+        _md = getattr(obj, 'metadata', None)
+        _vals = []
+        for _raw in (getattr(obj, 'client_order_id', None),
+                     _md.get('client_order_id') if isinstance(_md, dict)
+                     else None):
+            if _raw is None:
+                continue
+            if not isinstance(_raw, str) or not _raw.strip():
+                return None, True
+            _vals.append(_raw.strip())
+        if len(set(_vals)) > 1:
+            return None, True
+        return (_vals[0] if _vals else None), False
+
     def create_order(self, request: OrderRequest) -> Optional[Order]:
         """创建订单。同 client_order_id 并发重试串行化,防双创建。"""
         if getattr(self, '_disposed', False) or getattr(self,'_disposing',False):
             logger.error('OrderService已dispose拒绝创建复活'); return None
-        client_order_id = (getattr(request, 'client_order_id', None)
-                           or (request.metadata or {}).get('client_order_id'))
+        client_order_id, _invalid = self._canonical_client_order_id(request)
+        if _invalid:
+            logger.error('client_order_id 非法(须非空字符串且与metadata一致),拒绝创建')
+            return None
         if client_order_id:
             with self._get_order_lock(f"client:{client_order_id}"):
                 return self._create_order_impl(request)
@@ -268,8 +292,11 @@ class OrderService:
                     return None
 
             # 批次4 幂等: client_order_id 去重 (内存注册表 + 落盘扫描)
-            client_order_id = (getattr(request, 'client_order_id', None)
-                               or (request.metadata or {}).get('client_order_id'))
+            client_order_id, _cid_invalid = \
+                self._canonical_client_order_id(request)
+            if _cid_invalid:
+                logger.error('client_order_id 非法,拒绝创建')
+                return None
             if client_order_id:
                 registry = getattr(self, '_client_order_registry', None)
                 if registry is None:
@@ -310,9 +337,12 @@ class OrderService:
                     # 旧 client_order_id 查不到会重复下单。
                     for prev in self.repository.iter_orders(
                             OrderQuery(account_id=account_id, sort_order='asc'), max_total=200000):
-                        prev_client = (getattr(prev, 'client_order_id', None)
-                                       or (prev.metadata or {}).get('client_order_id'))
-                        if prev_client == client_order_id:
+                        # 存量订单 metadata 可能带空白变体,规范后比对;
+                        # 存量非法值不与合法规范值相等,不误命中
+                        prev_client, _prev_invalid = \
+                            self._canonical_client_order_id(prev)
+                        if not _prev_invalid \
+                                and prev_client == client_order_id:
                             if self._payload_fingerprint(prev) != _fp:
                                 logger.error(
                                     f"client_order_id 落盘载荷冲突, 拒绝: "
@@ -601,6 +631,77 @@ class OrderService:
                 error_code="CANCEL_ERROR"
             )
 
+    @staticmethod
+    def _classify_cancel_result(order_id, result) -> str:
+        """撤单回执分类 success/pending/failed:身份须与请求一致,
+        error_code/失败标记计 failed,degraded/partial/persist_pending/
+        reconciliation_required/cancel 未确认计 pending(不报成功、
+        不诱发重试),TIMEOUT/PENDING/UNKNOWN 计 pending。"""
+        from core.bool_parsing import markers_bad as _mb_co, \
+            _negative_marker_bad as _nmb_co, strict_bool as _sb_co, \
+            is_valid_bool_value as _ivb_co
+        if isinstance(result, dict):
+            _get = result.get
+            _present = lambda _k: _k in result
+        elif result is None or isinstance(result, (bool, str, int, float)):
+            return 'failed'
+        else:
+            _get = lambda _k: getattr(result, _k, None)
+            _present = lambda _k: hasattr(result, _k)
+        _rid = _get('order_id')
+        if not isinstance(_rid, str) or _rid.strip() != str(order_id).strip():
+            return 'failed'  # 错单回执不得记到本单
+        _status = _get('status')
+        _stv = getattr(_status, 'value', _status)
+        if not isinstance(_stv, str):
+            return 'failed'
+        _stv = _stv.strip().lower()
+        if _present('error_code') and _nmb_co(_get('error_code')):
+            # 超时类错误码与 TIMEOUT 同口径 pending,其余失败证据计 failed
+            return 'pending' if _stv in ('timeout', 'pending', 'unknown') \
+                else 'failed'
+        _details = _get('details') if _present('details') else None
+        if _details is not None and not isinstance(_details, dict):
+            return 'failed'
+        _details = _details or {}
+        # details 负向/降级标记:pending 类(待对账/落盘/降级)不报成功
+        _pending_keys = ('degraded', 'partial', 'persist_pending',
+                         'reconciliation_required', 'is_degraded')
+        _detail_pending = any(
+            _k in _details and _mb_co(
+                _details.get, lambda _kk, _k=_k: _kk == _k)
+            for _k in _pending_keys)
+        _detail_bad = _mb_co(_details.get, lambda _k: _k in _details)
+        _top_bad = _mb_co(_get, _present)
+        if _stv in ('pending', 'unknown', 'timeout'):
+            return 'pending'
+        if _stv in ('success', 'simulated'):
+            if _detail_pending or _top_bad:
+                # 顶层 degraded 等同 details;cancel_confirmed=False
+                # 由 _top_bad/_detail_bad 覆盖(模拟撤单除外见下)
+                if _stv == 'simulated' and not _detail_pending \
+                        and _details.get('cancel_confirmed') is False \
+                        and not _mb_co(
+                            {k: v for k, v in _details.items()
+                             if k != 'cancel_confirmed'}.get,
+                            lambda _k: _k in _details
+                            and _k != 'cancel_confirmed'):
+                    return 'success'
+                return 'pending'
+            if _detail_bad:
+                if _stv == 'simulated' \
+                        and set(_details) <= {'operation', 'cancel_confirmed',
+                                              'simulated'} \
+                        and _details.get('cancel_confirmed') is False:
+                    return 'success'  # 模拟撤单本无券商确认
+                return 'pending'
+            for _k in ('success', 'ok'):
+                if _present(_k) and (not _ivb_co(_get(_k))
+                                     or not _sb_co(_get(_k))):
+                    return 'failed'
+            return 'success'
+        return 'failed'
+
     def cancel_orders_batch(self, order_ids: List[str]) -> Dict[str, bool]:
         """
         批量取消订单
@@ -637,11 +738,14 @@ class OrderService:
                     # 迭代101: 批量撤单此前绕过单订单锁, 与submit/modify竞态
                     with self._get_order_lock(order_id):
                         result = self.executor.cancel_order(order_id)
-                    results[order_id] = result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED)
-
-                    if result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
+                    # 全标记互核:只看 status 会把错 order_id/error_code/
+                    # details.degraded/reconciliation_required 报成功。
+                    # TIMEOUT=结果未知计 pending 防误重试重复撤单。
+                    _cls = self._classify_cancel_result(order_id, result)
+                    results[order_id] = _cls == 'success'
+                    if _cls == 'success':
                         success_count += 1
-                    elif result.status in (ExecutionStatus.PENDING, ExecutionStatus.UNKNOWN):
+                    elif _cls == 'pending':
                         pending_count += 1  # 已受理未确认 != 失败,防调用方误重试
                     else:
                         failed_count += 1
@@ -1132,6 +1236,7 @@ class OrderService:
             self.last_check_error = _err
             return -1
         _orders=list(_active); _seen={o.order_id for o in _orders}
+        _scan_err = None
         try:  # 终态但标reconciliation_required的单也须消费,否则永不对账
             from core.trading.order_repository import OrderQuery as _OQ
             for _o in self.repository.iter_orders(_OQ(sort_order='asc'), max_total=200000):
@@ -1139,24 +1244,73 @@ class OrderService:
                 if _o.order_id not in _seen and (_md.get('reconciliation_required') or _md.get('fill_pending_reconcile')):
                     _orders.append(_o); _seen.add(_o.order_id)
         except Exception as e:
-            self.last_reconcile_error=f'terminal_reconcile_scan_failed:{e}'
+            _scan_err=f'terminal_reconcile_scan_failed:{e}'
+            self.last_reconcile_error=_scan_err
             logger.warning(f"终态待对账扫描失败: {e}")
+        # 扫描失败 error 不得被本轮清零洗白
+        _scan_failed = _scan_err is not None
         _resolved=_failed=_degraded=0
+        from core.bool_parsing import strict_bool as _sb_rec, \
+            is_valid_bool_value as _vb_rec, markers_bad as _mb_rec
+        _terminal_ok = ('filled', 'cancelled', 'canceled', 'expired')
         for order in _orders:
             try:
                 _r=self.query_order_status(order.order_id)
-                _st=str(getattr(getattr(_r,'status',None),'value',getattr(_r,'status',''))).lower()
-                _det=getattr(_r,'details',None) or {}
-                if _r is None or _st in ('failed','error','unknown') or _det.get('stale') or _det.get('reconciliation_required') or _det.get('degraded'):
-                    if _det.get('stale') or _det.get('reconciliation_required') or _det.get('degraded'): _degraded+=1
-                    else: _failed+=1
-                else: _resolved+=1
+                if _r is None:
+                    _failed+=1; continue
+                # 错单号回执不得对平本单(分类在标记互核后:
+                # 带降级标记计 degraded,否则计 failed)
+                _rid = getattr(_r, 'order_id', None)
+                _id_ok = isinstance(_rid, str) and \
+                    _rid.strip() == str(order.order_id).strip()
+                _st=str(getattr(getattr(_r,'status',None),'value',getattr(_r,'status','')) or '').strip().lower()
+                _det=getattr(_r,'details',None)
+                if _det is None:
+                    _det = {}
+                if not isinstance(_det, dict):
+                    _degraded+=1; continue
+                # 标记 strict 互核:degraded/stale/reconciliation_
+                # required/error/partial 等真值或歧义一律降级,
+                # 'false'/False 不误杀;success/ok 出现须 strict 真
+                _marker_bad = _mb_rec(_det.get, lambda _k: _k in _det)
+                for _k in ('success', 'ok'):
+                    if _k in _det and (not _vb_rec(_det.get(_k))
+                                       or not _sb_rec(_det.get(_k))):
+                        _marker_bad = True
+                _sim = getattr(_r, 'simulated', None)
+                if (_sim is not None and (not _vb_rec(_sim) or _sb_rec(_sim))) \
+                        or ('simulated' in _det and (
+                            not _vb_rec(_det.get('simulated'))
+                            or _sb_rec(_det.get('simulated')))):
+                    _marker_bad = True  # 模拟回执不对平真实待对账单
+                if getattr(_r, 'error_code', None):
+                    _marker_bad = True
+                _ost = _det.get('order_status', _det.get('status'))
+                _ost = str(getattr(_ost, 'value', _ost) or '').strip().lower()
+                if _marker_bad:
+                    _degraded+=1
+                elif not _id_ok:
+                    _failed+=1
+                    logger.warning(f"查单回执order_id不匹配拒绝resolved: {_rid!r}!={order.order_id!r}")
+                elif _st in _terminal_ok and _ost in ('', _st) + _terminal_ok:
+                    _resolved+=1  # 明确终态(拒单/失败不算对平)
+                elif _st in ('success', 'succeeded', 'ok', 'completed', 'done') \
+                        and _ost in _terminal_ok:
+                    _resolved+=1  # 成功查单+明确终态才对平
+                elif _st in ('failed', 'error', 'rejected'):
+                    _failed+=1
+                else:
+                    # pending/timeout/simulated/submitted/partially_
+                    # filled/unknown/无终态的success:未对平,降级保留
+                    _degraded+=1
             except Exception as e:
                 _failed+=1
                 logger.warning(f"查单对账失败 {order.order_id}: {e}")
         self.last_reconcile_detail={'resolved':_resolved,'failed':_failed,'degraded':_degraded,'total':len(_orders)}
-        if _failed or _degraded:
-            self.last_reconcile_error=f'reconcile_incomplete:failed={_failed},degraded={_degraded}'
+        if _failed or _degraded or _scan_failed:
+            self.last_reconcile_error=(
+                f'reconcile_incomplete:failed={_failed},degraded={_degraded}'
+                + (f';{_scan_err}' if _scan_failed else ''))
         else:
             self.last_reconcile_error=None
         return _resolved

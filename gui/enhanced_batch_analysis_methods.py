@@ -19,7 +19,7 @@ from core.cache_freshness import is_fresh_ts
 class EnhancedBatchAnalysisMixin:
     """增强版批量分析功能混入类"""
 
-    def _post_to_ui(self, fn):
+    def _post_to_ui(self, fn, generation=None):
         """Queue fn for the GUI thread. QTimer.singleShot from a plain
         threading.Thread never fires (no Qt event loop there), which
         lost progress/finished callbacks and left the UI 'running'."""
@@ -27,6 +27,12 @@ class EnhancedBatchAnalysisMixin:
         if q is None:
             q = self._batch_ui_queue = []
             self._batch_ui_lock = threading.Lock()
+        if generation is not None:
+            _fn = fn
+            def fn(_fn=_fn, _gen=generation):
+                # 旧批次回调不得写新批次 UI(停止后立刻重开时串批)
+                if getattr(self, '_batch_generation', None) == _gen:
+                    _fn()
         with self._batch_ui_lock:
             q.append(fn)
 
@@ -268,77 +274,100 @@ class EnhancedBatchAnalysisMixin:
             return False
 
     def _run_enhanced_batch_analysis(self):
-        """运行增强版批量分析"""
+        """运行增强版批量分析(generation 隔离:停止后重开,旧 worker
+        的结果/计数/UI 回调/完成通知一律丢弃,不串入新批次)。"""
+        generation = getattr(self, '_batch_generation', 0) + 1
+        self._batch_generation = generation
+        config = dict(getattr(self, 'enhanced_batch_analysis_config', {}) or {})
+
+        def _current():
+            return (getattr(self, '_batch_generation', None) == generation
+                    and getattr(self, '_batch_analysis_running', False))
+
         def batch_analysis_worker():
             try:
-                stocks = self.enhanced_batch_analysis_config.get('stocks', [])
-                strategies = self.enhanced_batch_analysis_config.get('strategies', [])
+                stocks = config.get('stocks', [])
+                strategies = config.get('strategies', [])
                 total_tasks = len(stocks) * len(strategies)
                 completed_tasks = 0
-
                 max_workers = getattr(self, '_batch_parallel_workers', 4)
-
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     task_futures = {}
                     for stock in stocks:
                         for strategy in strategies:
                             future = executor.submit(
                                 self._run_real_backtest_analysis_safe,
-                                stock, strategy
-                            )
+                                stock, strategy)
                             task_futures[future] = (stock, strategy)
-
                     for future in as_completed(task_futures):
                         stock, strategy = task_futures[future]
-
-                        if not getattr(self, '_batch_analysis_running', True):
+                        if not _current():
                             future.cancel()
-                            self._batch_cancelled_count = getattr(self, '_batch_cancelled_count', 0) + 1
                             continue
-
                         try:
                             result = future.result()
+                            if not _current():
+                                continue
                             if result:
                                 with self._batch_results_lock:
+                                    if not _current():
+                                        continue
                                     self.enhanced_batch_results.append(result)
-                                # error/data_unavailable 结果不是成功:此前一律计入
-                                # 成功数且任务表恒显"完成100%",失败被假完成掩盖
                                 if result.get('error') or result.get('data_unavailable'):
                                     self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
-                                self._schedule_ui_update(result, completed_tasks, total_tasks, stock, strategy)
+                                self._schedule_ui_update(
+                                    result, completed_tasks, total_tasks,
+                                    stock, strategy, generation=generation)
                             else:
                                 self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
-
                             completed_tasks += 1
-
-                            if self._should_update_ui():
+                            if total_tasks and self._should_update_ui():
                                 progress = int(completed_tasks / total_tasks * 100)
-                                self._post_to_ui(lambda p=progress: self._update_batch_progress(p))
-
+                                self._post_to_ui(
+                                    lambda p=progress: self._update_batch_progress(p),
+                                    generation=generation)
                         except Exception as e:
+                            if not _current():
+                                continue
                             self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
-                            self._post_to_ui(lambda es=e, sc=stock, st=strategy: self._add_batch_log(
-                                f"分析失败: {sc['code']} - {st}: {str(es)}"))
-
-                self._post_to_ui(self._on_enhanced_batch_analysis_finished)
-
+                            self._post_to_ui(
+                                lambda es=e, sc=stock, st=strategy: self._add_batch_log(
+                                    f"分析失败: {sc['code']} - {st}: {str(es)}"),
+                                generation=generation)
+                self._post_to_ui(
+                    lambda: self._on_enhanced_batch_analysis_finished(generation),
+                    generation=generation)
             except Exception as e:
-                self._post_to_ui(lambda es=str(e): self._add_batch_log(f"批量分析错误: {es}"))
-                self._post_to_ui(self._reset_batch_ui_state)
+                def _err(es=str(e)):
+                    self._batch_analysis_running = False
+                    self._add_batch_log(f"批量分析错误: {es}")
+                    self._reset_batch_ui_state()
+                self._post_to_ui(_err, generation=generation)
 
         self._batch_analysis_running = True
         self._batch_failed_count = 0
         self._batch_cancelled_count = 0
-        self._batch_ui_queue = []
-        self._batch_ui_lock = threading.Lock()
+        if not hasattr(self, '_batch_results_lock'):
+            self._batch_results_lock = threading.Lock()
+        if getattr(self, '_batch_ui_queue', None) is None:
+            self._batch_ui_queue = []
+            self._batch_ui_lock = threading.Lock()
+        _old_timer = getattr(self, '_batch_ui_timer', None)
+        if _old_timer is not None:
+            try:
+                _old_timer.stop()
+            except Exception:
+                pass
         try:
             self._batch_ui_timer = QTimer(self)
             self._batch_ui_timer.timeout.connect(self._drain_batch_ui_queue)
             self._batch_ui_timer.start(100)
         except Exception:
             self._batch_ui_timer = None
-        self.enhanced_batch_worker = threading.Thread(target=batch_analysis_worker, daemon=True)
+        self.enhanced_batch_worker = threading.Thread(
+            target=batch_analysis_worker, daemon=True)
         self.enhanced_batch_worker.start()
+        return generation
 
     def _get_backtest_engine(self):
         """Per-thread engine: a shared engine's self.trades/state was
@@ -376,15 +405,82 @@ class EnhancedBatchAnalysisMixin:
             return True
         return False
 
-    def _schedule_ui_update(self, result, completed, total, stock, strategy):
+    def _schedule_ui_update(self, result, completed, total, stock, strategy, generation=None):
         """调度UI更新（带节流）"""
         if self._should_update_ui():
-            self._post_to_ui(lambda r=result: self._update_batch_task_result(r))
+            self._post_to_ui(lambda r=result: self._update_batch_task_result(r),
+                             generation=generation)
             self._post_to_ui(lambda: self._add_batch_log(
-                f"完成分析: {stock['code']} - {strategy}"))
+                f"完成分析: {stock['code']} - {strategy}"), generation=generation)
+
+    @staticmethod
+    def _kline_quality_flags(data):
+        """attrs 降级/陈旧/部分/错误标记严格判定;垃圾值按未评估降级。"""
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+        _a = getattr(data, 'attrs', {}) or {}
+        _flags = {'degraded': False, 'stale': False, 'partial': False,
+                  'error': None, 'reasons': []}
+        for _k, _target in (('degraded', 'degraded'), ('is_degraded', 'degraded'),
+                            ('stale', 'stale'), ('partial', 'partial')):
+            if _k in _a and _a[_k] is not None:
+                if not _ivb(_a[_k]):
+                    _flags[_target] = True
+                    _flags['reasons'].append(f'{_k}=unevaluated')
+                elif _sb(_a[_k]):
+                    _flags[_target] = True
+                    _flags['reasons'].append(_k)
+        _status = str(_a.get('status') or '').strip().lower()
+        if _status in ('degraded', 'partial', 'stale', 'error', 'failed'):
+            _flags['degraded'] = True
+            _flags['reasons'].append(f'status={_status}')
+        if 'complete' in _a and _a['complete'] is not None and \
+                (not _ivb(_a['complete']) or not _sb(_a['complete'])):
+            _flags['degraded'] = True
+            _flags['partial'] = True
+            _flags['reasons'].append('complete=unevaluated_or_false')
+        if _a.get('error'):
+            _flags['error'] = str(_a['error'])
+            _flags['reasons'].append('error')
+        if _flags['stale'] or _flags['partial']:
+            _flags['degraded'] = True
+        return _flags
+
+    @staticmethod
+    def _validate_kline_identity(data, stock_code):
+        """返回帧身份(列大小写/别名+attrs)与请求互核;错票/多标的/空身份
+        返回错误字符串,无身份信息或一致返回 None。"""
+        import re as _re
+        def _canon(c):
+            if not isinstance(c, str):
+                return c
+            _k = _re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', c.strip().lower())
+            return {'symbol': 'symbol', 'code': 'code',
+                    'stockcode': 'stock_code', 'tscode': 'ts_code',
+                    'ticker': 'ticker', 'securitycode': 'stock_code'}.get(_k, c)
+        from core.symbol_identity import identity_conflict as _ic
+        _vals = [str(stock_code)]
+        _cols = list(getattr(data, 'columns', [])) if hasattr(data, 'columns') else []
+        for _c in _cols:
+            if _canon(_c) in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+                _raw = list(data[_c])
+                if any(v is None or str(v).strip() in ('', 'nan', 'None', 'NaN', '<NA>')
+                       for v in _raw):
+                    return f'K线身份列{_c}含空身份行,拒绝交付'
+                _uniq = list(dict.fromkeys(str(v).strip() for v in _raw))
+                if len(_uniq) != 1:
+                    return f'K线身份列{_c}多标的面板,拒绝交付批量回测: {_uniq[:5]!r}'
+                _vals.append(_uniq[0])
+        _a = getattr(data, 'attrs', {}) or {}
+        for _k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+            if _a.get(_k) is not None and str(_a[_k]).strip() != '':
+                _vals.append(str(_a[_k]).strip())
+        if len(_vals) > 1 and _ic(_vals):
+            return f'K线身份与请求不一致,错票拒绝交付: 请求{stock_code!r} 数据{_vals[1:]!r}'
+        return None
 
     def _get_cached_kline_data(self, stock_code, period='D', count=250):
-        """获取K线数据（带缓存）"""
+        """获取K线数据（带缓存）:身份互核错票拒绝;degraded/stale/partial
+        不入缓存且 attrs 规范化标记,供回测结果传导降级披露;error 拒绝交付。"""
         if not hasattr(self, '_kline_cache'):
             self._kline_cache = {}
 
@@ -393,10 +489,20 @@ class EnhancedBatchAnalysisMixin:
 
         if cache_key in self._kline_cache:
             cached_data, cached_time = self._kline_cache[cache_key]
-            import time
             if is_fresh_ts(cached_time, timeout):
-                logger.debug(f"使用缓存K线数据: {stock_code}")
-                return cached_data.copy() if hasattr(cached_data, 'copy') else cached_data
+                _id_err = self._validate_kline_identity(cached_data, stock_code)
+                _flags = self._kline_quality_flags(cached_data)
+                if _id_err or _flags['error']:
+                    logger.error(f"缓存K线拒绝交付: {stock_code}: {_id_err or _flags['error']}")
+                    self._kline_cache.pop(cache_key, None)
+                    self._last_kline_error = _id_err or _flags['error']
+                    return None
+                if _flags['degraded']:
+                    # 缓存已被污染为降级:淘汰并重新取数,不原样当正常交付
+                    self._kline_cache.pop(cache_key, None)
+                else:
+                    logger.debug(f"使用缓存K线数据: {stock_code}")
+                    return cached_data.copy() if hasattr(cached_data, 'copy') else cached_data
 
         try:
             from core.containers import get_service_container
@@ -407,10 +513,28 @@ class EnhancedBatchAnalysisMixin:
                 if stock_service and hasattr(stock_service, 'get_kline_data'):
                     data = stock_service.get_kline_data(stock_code, period, count)
                     import time
-                    _a=getattr(data,'attrs',{}) or {}
-                    if data is not None and not (hasattr(data, 'empty') and data.empty) and not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
-                        self._kline_cache[cache_key] = (data.copy() if hasattr(data, 'copy') else data, time.time())
-                        while len(self._kline_cache) > 128: self._kline_cache.pop(next(iter(self._kline_cache)))
+                    if data is None or (hasattr(data, 'empty') and data.empty):
+                        return data
+                    _id_err = self._validate_kline_identity(data, stock_code)
+                    _flags = self._kline_quality_flags(data)
+                    if _id_err or _flags['error']:
+                        logger.error(f"K线拒绝交付: {stock_code}: {_id_err or _flags['error']}")
+                        self._last_kline_error = _id_err or _flags['error']
+                        return None
+                    if _flags['degraded']:
+                        # 降级数据可交付但必须显式标记,结果层传导披露;不入缓存
+                        try:
+                            data = data.copy()
+                            data.attrs = dict(getattr(data, 'attrs', {}) or {})
+                            data.attrs['degraded'] = True
+                            data.attrs['stale'] = bool(_flags['stale'])
+                            data.attrs['partial'] = bool(_flags['partial'])
+                            data.attrs['data_quality_reasons'] = list(_flags['reasons'])
+                        except Exception:
+                            pass
+                        return data
+                    self._kline_cache[cache_key] = (data.copy() if hasattr(data, 'copy') else data, time.time())
+                    while len(self._kline_cache) > 128: self._kline_cache.pop(next(iter(self._kline_cache)))
                     return data
         except Exception as e:
             logger.warning(f"获取K线数据失败: {stock_code}: {str(e)}")
@@ -452,6 +576,10 @@ class EnhancedBatchAnalysisMixin:
                                     count=max(250, min(_need, 8000))
                                 )
                                 _coverage = None
+                                _dq = self._kline_quality_flags(kline_data) \
+                                    if kline_data is not None else \
+                                    {'degraded': False, 'stale': False,
+                                     'partial': False, 'error': None, 'reasons': []}
                                 if kline_data is not None and len(kline_data) > 0:
                                     kline_data, _coverage = self._crop_kline_to_range(kline_data, _sd, _ed)
                                     if kline_data is None or len(kline_data) == 0:
@@ -509,7 +637,10 @@ class EnhancedBatchAnalysisMixin:
                                                 'initial_capital': initial_capital,
                                                 'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
                                                 'coverage': _coverage,
-                                                'degraded': bool(_coverage and _coverage.get('partial')),
+                                                'degraded': bool((_coverage and _coverage.get('partial')) or _dq['degraded']),
+                                                'stale': bool(_dq['stale']),
+                                                'partial': bool(_dq['partial'] or (_coverage and _coverage.get('partial'))),
+                                                'data_quality_reasons': list(_dq['reasons']),
                                                 'signal_basis': 'generic_name_rule_not_strategy_config',
                                             }
                                             self._publish_batch_analysis_event(analysis_result)
@@ -527,7 +658,10 @@ class EnhancedBatchAnalysisMixin:
                                                 'total_trades': metrics.get('total_trades'),
                                                 'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
                                                 'coverage': _coverage,
-                                                'degraded': bool(_coverage and _coverage.get('partial')),
+                                                'degraded': bool((_coverage and _coverage.get('partial')) or _dq['degraded']),
+                                                'stale': bool(_dq['stale']),
+                                                'partial': bool(_dq['partial'] or (_coverage and _coverage.get('partial'))),
+                                                'data_quality_reasons': list(_dq['reasons']),
                                                 'signal_basis': 'generic_name_rule_not_strategy_config',
                                             }
                                             self._publish_batch_analysis_event(analysis_result)
@@ -685,13 +819,17 @@ class EnhancedBatchAnalysisMixin:
         }
 
     def stop_enhanced_batch_analysis(self):
-        """停止增强版批量分析"""
+        """请求停止:已执行任务无法强制中断,generation 作废后其结果
+        丢弃;文案只报已请求,不冒充线程已停。"""
+        if not getattr(self, '_batch_analysis_running', False):
+            self._reset_batch_ui_state()
+            self._add_batch_log("批量分析未在运行")
+            return False
+        self._batch_generation = getattr(self, '_batch_generation', 0) + 1
         self._batch_analysis_running = False
         self._reset_batch_ui_state()
-        self._add_batch_log("批量分析已停止")
-        # 注(H5): 已提交且正在执行的回测任务无法强制中断 (future.cancel() 仅对未开始
-        # 的任务有效), worker 循环会检查 _batch_analysis_running 标志, 已取消的任务
-        # 结果不再写入结果列表, 线程将在当前任务完成后自然退出。
+        self._add_batch_log("批量分析停止已请求,正在执行的任务结果将丢弃")
+        return True
 
     def _reset_batch_ui_state(self):
         """重置批量分析UI状态"""
@@ -746,8 +884,11 @@ class EnhancedBatchAnalysisMixin:
         self.batch_results_table.setItem(row, 6, QTableWidgetItem(self._format_pct(result['win_rate'], 1)))
         self.batch_results_table.setItem(row, 7, QTableWidgetItem(str(result['total_trades'])))
 
-    def _on_enhanced_batch_analysis_finished(self):
-        """增强版批量分析完成处理"""
+    def _on_enhanced_batch_analysis_finished(self, generation=None):
+        """增强版批量分析完成处理(旧批次完成通知丢弃)"""
+        if generation is not None and generation != getattr(self, '_batch_generation', None):
+            return
+        self._batch_analysis_running = False
         self._reset_batch_ui_state()
         self._update_batch_results_statistics()
         self.batch_tabs.setCurrentIndex(2)

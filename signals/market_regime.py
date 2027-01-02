@@ -63,8 +63,8 @@ def _check_time_axis(_vals, _col):
         raise ValueError(f'{_col} 日期重复拒绝')
     if not _vals.is_monotonic_increasing:
         raise ValueError(f'{_col} 日期非单调递增拒绝')
-    _now = pd.Timestamp.now(tz=_vals.tz) if _vals.tz is not None else pd.Timestamp.now()
-    if (_vals > _now + pd.Timedelta(days=1)).any():
+    from core.future_gate import axis_has_future as _ahf_sig
+    if _ahf_sig(_vals):
         raise ValueError(f'{_col} 未来日期拒绝')
 
 

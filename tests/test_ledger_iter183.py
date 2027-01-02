@@ -76,7 +76,7 @@ def test_quality_monitor_good_data_not_zero_and_nan_not_full(tmp_path):
     assert rep2.overall_score < rep.overall_score
     mon.shutdown()
     rep3 = mon.check_data_quality(good, 'test', 'kline')
-    assert rep3.overall_score == 0.0  # dispose 后拒绝复活,不冒充已评估
+    assert rep3.overall_score is None  # dispose 后拒绝复活,未评估=None不冒充0分(iter210口径)
 
 
 def test_money_manager_param_error_not_whitewashed():

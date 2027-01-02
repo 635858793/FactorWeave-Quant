@@ -86,6 +86,8 @@ class AssetFallbackLoader:
 
         # 缓存 HTTP session
         self._http_session = None
+        self._api_cache = {}  # (asset_type, market) -> (fetched_at, DataFrame)
+        self.last_reload_error = None
 
     def get_asset_list(self,
                        asset_type: AssetType,
@@ -125,6 +127,9 @@ class AssetFallbackLoader:
                 _e = _empty_assets(f'unsupported_filter:{_k}'); _e.attrs.update(_attrs)
                 _e.attrs['degraded'] = True; return _e
             df = df[df[_k].astype(str) == str(_v)]
+            if df.empty:
+                _attrs.update(degraded=True, partial=True,
+                              error=f'no_assets_for_filter:{_k}={_v}')
         df = df.copy(); df.attrs.update(_attrs)
         return df
 
@@ -201,7 +206,12 @@ class AssetFallbackLoader:
                             # 过滤市场
                             if valid_markets and 'market' in df.columns:
                                 df['market'] = df['market'].astype(str).str.upper().str.strip()
-                                df = df[df['market'].isin(valid_markets)]
+                                df = df[df['market'].isin(
+                                    [str(_m).upper() for _m in valid_markets])]
+                                if df.empty:
+                                    df = df.copy()
+                                    df.attrs.update(degraded=True, partial=True,
+                                        error=f'no_assets_for_market:{valid_markets}')
 
                             logger.debug(f"从 StockService 获取 {asset_type.value} 资产列表: {len(df)} 条")
                             return df
@@ -381,6 +391,11 @@ class AssetFallbackLoader:
                                 **filters) -> pd.DataFrame:
         """获取加密货币资产列表"""
         try:
+            _cached = getattr(self, '_api_cache', {}).get((asset_type, market)) \
+                or getattr(self, '_api_cache', {}).get((asset_type, None))
+            if _cached is not None:
+                _df = _cached[1].copy(); _df.attrs.update(dict(_cached[1].attrs))
+                return _df
             # 1. 如果启用 API，尝试从外部 API 获取
             if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.crypto_api_config.get('enabled', False), default=False):
                 crypto_list = self._fetch_crypto_from_api()
@@ -1015,56 +1030,57 @@ class AssetFallbackLoader:
                           asset_type: AssetType,
                           market: str = None,
                           **filters) -> pd.DataFrame:
-        """
-        异步获取资产列表
-
-        Args:
-            asset_type: 资产类型
-            market: 市场代码
-            **filters: 其他过滤条件
-
-        Returns:
-            DataFrame: 资产列表数据
-        """
-        loop = asyncio.get_event_loop()
+        """异步获取资产列表:filters以kwargs真传(partial),不作位置参数误传。"""
+        from functools import partial
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            None,
-            self.get_asset_list,
-            asset_type,
-            market,
-            filters
-        )
+            None, partial(self.get_asset_list, asset_type, market, **filters))
 
     def reload_from_api(self,
                         asset_type: AssetType,
                         market: str = None) -> bool:
-        """
-        从 API 重新加载资产数据
-
-        Args:
-            asset_type: 资产类型
-            market: 市场代码
-
-        Returns:
-            bool: 是否成功
-        """
+        """从API重载并真写缓存(get_asset_list可读);失败返False+last_reload_error。"""
         try:
-            if asset_type == AssetType.CRYPTO:
-                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.crypto_api_config.get('enabled', False), default=False):
-                    crypto_data = self._fetch_crypto_from_api()
-                    if crypto_data is not None and not crypto_data.empty:
-                        logger.info(f"成功从 API 获取 {asset_type.value} 资产数据: {len(crypto_data)} 条")
-                        return True
-
-            logger.warning(f"⚠️ 无法从 API 重新加载 {asset_type.value} 资产数据")
-            return False
-
+            if asset_type != AssetType.CRYPTO:
+                self.last_reload_error = f'reload_unsupported_asset_type:{asset_type}'
+                logger.warning(f"无法从API重新加载 {asset_type}:仅crypto支持")
+                return False
+            if not __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(
+                    self.crypto_api_config.get('enabled', False), default=False):
+                self.last_reload_error = 'crypto_api_disabled'
+                return False
+            crypto_data = self._fetch_crypto_from_api()
+            if crypto_data is None or crypto_data.empty:
+                self.last_reload_error = 'crypto_api_empty'
+                return False
+            df = crypto_data.copy()
+            df.attrs.update(dict(getattr(crypto_data, 'attrs', {}) or {}))
+            if 'asset_type' not in df.columns:
+                df['asset_type'] = asset_type.value
+            if market:
+                if 'market' not in df.columns:
+                    self.last_reload_error = 'market_column_missing'
+                    return False
+                df = df[df['market'].astype(str).str.strip().str.upper()
+                        == str(market).strip().upper()].copy()
+                if df.empty:
+                    self.last_reload_error = f'no_assets_for_market:{market}'
+                    return False
+            if not hasattr(self, '_api_cache') or self._api_cache is None:
+                self._api_cache = {}
+            self._api_cache[(asset_type, market)] = (datetime.now(), df.copy())
+            self.last_reload_error = None
+            logger.info(f"成功从API获取并缓存 {asset_type.value} 资产数据: {len(df)} 条")
+            return True
         except Exception as e:
-            logger.error(f"❌ 从 API 重新加载 {asset_type.value} 资产数据失败: {e}")
+            self.last_reload_error = str(e)
+            logger.error(f"从API重新加载 {asset_type} 资产数据失败: {e}")
             return False
 
     def clear_cache(self):
-        """清理缓存"""
+        """清理缓存(含API重载缓存)"""
+        if hasattr(self, '_api_cache') and self._api_cache is not None:
+            self._api_cache.clear()
         if self._http_session:
             try:
                 from utils.async_utils import run_async_safe

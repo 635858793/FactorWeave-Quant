@@ -8,6 +8,10 @@
 
 import os
 import json
+from core.strict_json import strict_json_loads, strict_json_load_file
+
+# iter220B: 告警渠道配置上限 1MiB(6 渠道配置远小于此,超限拒绝全量物化)
+MAX_CONFIG_BYTES = 1024 * 1024
 import threading
 from typing import Dict, Any, Optional
 from pathlib import Path
@@ -139,8 +143,7 @@ class ExternalAlertConfigPersistence:
                 self.last_load_degraded = False
                 return {}
 
-            with open(self.config_file, 'r', encoding='utf-8') as f:
-                configs = json.load(f)
+            configs = strict_json_load_file(self.config_file, MAX_CONFIG_BYTES)
             if not isinstance(configs, dict):
                 raise ValueError("配置格式错误:必须是字典")
             self.last_load_error = None
@@ -162,17 +165,18 @@ class ExternalAlertConfigPersistence:
                     logger.warning(f"损坏配置副本保存失败: {_ce}")
                 if self._save_all_configs(restored):
                     self.last_load_error = None
-                    self.last_load_degraded = False
+                    self.last_load_degraded = True  # 主文件曾损坏(含重复键),恢复后仍披露本次降级
                     logger.info("配置已从备份恢复并回写主文件")
                     return restored
                 self.last_load_degraded = True
                 self.last_load_error = 'restored_from_backup_degraded'
                 return restored
-            self.last_load_degraded = False
+            self.last_load_degraded = True
             self.last_load_error = str(e)
             return restored
         except Exception as e:
             logger.error(f"加载所有渠道配置失败: {e}")
+            self.last_load_degraded = True
             self.last_load_error = str(e)
             return {}
 
@@ -244,8 +248,7 @@ class ExternalAlertConfigPersistence:
             是否导入成功
         """
         try:
-            with open(import_path, 'r', encoding='utf-8') as f:
-                configs = json.load(f)
+            configs = strict_json_load_file(import_path, MAX_CONFIG_BYTES)
 
             if not isinstance(configs, dict) or not configs:
                 raise ValueError("配置格式错误:必须是非空字典,拒绝清空全部配置")
@@ -270,7 +273,10 @@ class ExternalAlertConfigPersistence:
             return self.save_all_configs(merged)
 
         except Exception as e:
+            # 导入类拒绝(含重复键)不落盘,并披露 degraded
             logger.error(f"导入配置失败: {e}")
+            self.last_load_degraded = True
+            self.last_load_error = str(e)
             return False
 
     @staticmethod
@@ -379,8 +385,7 @@ class ExternalAlertConfigPersistence:
 
             for _bf in backup_files:
                 try:
-                    with open(_bf, 'r', encoding='utf-8') as f:
-                        configs = json.load(f)
+                    configs = strict_json_load_file(_bf, MAX_CONFIG_BYTES)
                     if isinstance(configs, dict) and configs:
                         logger.info(f"从备份恢复配置: {_bf}")
                         return configs

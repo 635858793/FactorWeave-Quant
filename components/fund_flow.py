@@ -205,25 +205,95 @@ class FlowDataCalculationWorker(QThread):
 
         return None
 
+    # 精确列名白名单:子串匹配会让别名列互相覆盖取末值
+    _FLOW_ALIASES = {
+        'industry': {
+            'name': ('sector_name', 'industry_name', '行业名称', '行业',
+                     '板块名称', '板块', 'name', '名称'),
+            'net': ('main_net_inflow', 'net_inflow', '主力净流入',
+                    '净流入', '净流入额'),
+            'inflow': ('inflow', 'main_inflow', '资金流入', '主力流入', '流入'),
+            'outflow': ('outflow', 'main_outflow', '资金流出', '主力流出', '流出'),
+        },
+        'concept': {
+            'name': ('concept_name', '概念名称', '概念', 'sector_name',
+                     '板块名称', '板块', 'name', '名称'),
+            'net': ('main_net_inflow', 'net_inflow', '主力净流入',
+                    '净流入', '净流入额'),
+            'inflow': ('inflow', 'main_inflow', '资金流入', '主力流入', '流入'),
+            'outflow': ('outflow', 'main_outflow', '资金流出', '主力流出', '流出'),
+        },
+    }
+    _FLOW_TYPE_COLS = ('flow_type', 'sector_type', '板块类型', '类型', 'type')
+    _FLOW_TYPE_VALUES = {'industry': 'industry', '行业': 'industry',
+                         'sector': 'industry', 'concept': 'concept',
+                         '概念': 'concept'}
+
+    @classmethod
+    def _flow_type_filter(cls, flow_type, df):
+        """按 flow_type 分源:有类型列/attrs 只留匹配行;无类型证据时
+        板块排行仅作行业口径,概念不得同源冒充。返过滤后 df 或 None。"""
+        for _col in cls._FLOW_TYPE_COLS:
+            if _col in df.columns:
+                _norm = df[_col].astype(str).str.strip().str.lower().map(
+                    lambda v: cls._FLOW_TYPE_VALUES.get(v))
+                _keep = _norm == flow_type
+                if not _keep.any():
+                    logger.warning(
+                        f"资金流类型列 {_col} 无 {flow_type} 行,拒绝同源冒充")
+                    return None
+                return df[_keep]
+        _attr = str((getattr(df, 'attrs', {}) or {}).get('flow_type', '')
+                    ).strip().lower()
+        if _attr:
+            if cls._FLOW_TYPE_VALUES.get(_attr) != flow_type:
+                logger.warning(f"资金流 attrs flow_type={_attr} 与 {flow_type} 不符,拒绝")
+                return None
+            return df
+        if flow_type != 'industry':
+            logger.warning("概念资金流无类型证据,拒绝用行业/板块排行同源冒充")
+            return None
+        return df
+
+    @classmethod
+    def _pick_alias_col(cls, df, candidates, numeric=False):
+        """白名单精确取列;多别名并存且值冲突整批拒绝(返 False)。"""
+        _present = [c for c in candidates if c in df.columns]
+        if not _present:
+            return None
+        if df.columns.duplicated().any() and any(
+                list(df.columns).count(c) > 1 for c in _present):
+            return False
+        _first = _present[0]
+        for _other in _present[1:]:
+            if numeric:
+                _a = pd.to_numeric(df[_first], errors='coerce')
+                _b = pd.to_numeric(df[_other], errors='coerce')
+                _both = _a.notna() & _b.notna()
+                if (_a[_both] != _b[_both]).any() or \
+                        (_a.isna() != _b.isna()).any():
+                    return False
+            elif (df[_first].astype(str) != df[_other].astype(str)).any():
+                return False
+        return _first
+
     def _convert_ranking_to_flow_result(self, flow_type: str, df: pd.DataFrame) -> Optional[dict]:
-        """将真实板块资金流排名数据转换为统一格式"""
+        """将真实板块资金流排名数据转换为统一格式(分源+别名冲突拒绝)"""
         try:
-            name_col = None
-            net_inflow_col = None
-            inflow_col = None
-            outflow_col = None
-
-            for col in df.columns:
-                col_lower = str(col).lower()
-                if 'name' in col_lower or '板块' in col or '概念' in col or '行业' in col:
-                    name_col = col
-                elif '净流入' in col or 'net_inflow' in col_lower:
-                    net_inflow_col = col
-                elif '流入' in col and '净' not in col:
-                    inflow_col = col
-                elif '流出' in col:
-                    outflow_col = col
-
+            if flow_type not in self._FLOW_ALIASES or df is None or df.empty:
+                return None
+            df = self._flow_type_filter(flow_type, df)
+            if df is None or df.empty:
+                return None
+            _alias = self._FLOW_ALIASES[flow_type]
+            name_col = self._pick_alias_col(df, _alias['name'])
+            net_inflow_col = self._pick_alias_col(df, _alias['net'], numeric=True)
+            inflow_col = self._pick_alias_col(df, _alias['inflow'], numeric=True)
+            outflow_col = self._pick_alias_col(df, _alias['outflow'], numeric=True)
+            if name_col is False or net_inflow_col is False or \
+                    inflow_col is False or outflow_col is False:
+                logger.warning(f"资金流别名列冲突整批拒绝: {list(df.columns)}")
+                return None
             if name_col is None or net_inflow_col is None:
                 logger.debug(f"真实数据列格式不匹配，可用列: {list(df.columns)}")
                 return None
@@ -255,6 +325,7 @@ class FlowDataCalculationWorker(QThread):
             key = 'industries' if flow_type == 'industry' else 'concepts'
 
             return {
+                'flow_type': flow_type,
                 'table_data': {
                     key: names,
                     'inflows': inflows_arr,
@@ -908,7 +979,7 @@ class FundFlowWidget(BaseAnalysisTab):
             # 处理主力资金数据
             if 'main_fund_flow' in data and not data['main_fund_flow'].empty:
                 main_df = data['main_fund_flow']
-                processed_data['concept_flow'] = main_df
+                processed_data['main_flow'] = main_df  # 主力资金≠概念资金流,不冒充
                 logger.info(f" 获取主力资金数据: {len(main_df)} 条记录")
 
             processed_data['timestamp'] = datetime.now()

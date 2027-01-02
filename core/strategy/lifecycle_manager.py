@@ -60,7 +60,11 @@ _ALLOWED_BACK = {(LifecycleStage.PAUSED, LifecycleStage.RUNNING),
 
 def _stage_transition_allowed(old, new) -> bool:
     """同一转移表:add_event 与 update_strategy_stage 共用,
-    直跳 RUNNING/终态复活/非法回退一律不允许。"""
+    直跳 RUNNING/终态复活/非法回退一律不允许。未知 old/new
+    (非 LifecycleStage,如被直改成字符串/None)拒绝转移。"""
+    if not isinstance(old, LifecycleStage) \
+            or not isinstance(new, LifecycleStage):
+        return False
     if old in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
         return new == old
     if new in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED):
@@ -103,13 +107,91 @@ class StrategyInstance:
             raise ValueError('event_type须非空字符串')
         if details is not None and not isinstance(details, dict):
             raise ValueError('details须dict')
-        # 成功事件执行同一转移表:非法迁移记失败事件、阶段不变、返False
+        # success 与失败标记互核(迭代215):error_message 非空或
+        # details 带 success=False/degraded/error/status失败标记时
+        # 不推进阶段,记失败事件返 False,不被 success=True 洗白
+        _fail_marker = bool(
+            error_message is not None
+            and str(error_message).strip() != '')
+        if details:
+            from core.bool_parsing import (
+                markers_bad as _mb_lc,
+                is_valid_bool_value as _ivb_lc,
+                strict_bool as _sb_lc)
+            if _mb_lc(details.get,
+                      lambda _k: _k in details
+                      and details.get(_k) is not None):
+                _fail_marker = True
+            for _k in ('success', 'ok'):
+                if details.get(_k) is not None and (
+                        not _ivb_lc(details.get(_k))
+                        or not _sb_lc(details.get(_k))):
+                    _fail_marker = True
+            # iter220:status/state/order_status 全别名互核,旧版只
+            # 查 status,state/order_status=failed 被 success 洗白。
+            # 任一别名失败态/未知/非字符串,或别名具体状态互相
+            # 冲突(ok 泛称与 completed+filled 窄兼容除外)即失败。
+            _canon_lc = {
+                'success': 'ok', 'succeeded': 'ok', 'ok': 'ok',
+                'done': 'completed', 'completed': 'completed',
+                'complete': 'completed', 'running': 'running',
+                'active': 'running', 'created': 'created',
+                'configured': 'configured',
+                'validated': 'validated', 'deployed': 'deployed',
+                'paused': 'paused', 'optimizing': 'optimizing',
+                'monitoring': 'monitoring', 'archived': 'archived',
+                'terminated': 'terminated', 'stopped': 'stopped',
+                'filled': 'filled',
+                'partially_filled': 'partially_filled',
+                'partial': 'partially_filled',
+                'accepted': 'submitted', 'submitted': 'submitted',
+                'pending': 'pending', 'queued': 'pending',
+                'open': 'live', 'working': 'live', 'new': 'live',
+                'ready': 'ready', 'healthy': 'ready',
+                'enabled': 'ready',
+                'failed': 'failed', 'failure': 'failed',
+                'error': 'failed', 'cancelled': 'cancelled',
+                'canceled': 'cancelled', 'rejected': 'rejected',
+                'expired': 'expired', 'degraded': 'degraded',
+                'unknown': 'unknown', 'timeout': 'timeout',
+                'disabled': 'disabled',
+            }
+            _fail_canons = {'failed', 'cancelled', 'rejected',
+                            'expired', 'degraded', 'unknown',
+                            'timeout', 'disabled'}
+            _alias_canons = set()
+            for _ak in ('status', 'state', 'order_status'):
+                if _ak not in details or details.get(_ak) is None:
+                    continue
+                _av = getattr(details[_ak], 'value', details[_ak])
+                if not isinstance(_av, str) or not _av.strip():
+                    _fail_marker = True
+                    continue
+                _canon = _canon_lc.get(
+                    _av.strip().lower().replace('-', '_')
+                    .replace(' ', '_'))
+                if _canon is None or _canon in _fail_canons:
+                    _fail_marker = True
+                else:
+                    _alias_canons.add(_canon)
+            _specific_lc = _alias_canons - {'ok'}
+            if len(_specific_lc) > 1 and _specific_lc not in (
+                    {'completed', 'filled'}, {'ready', 'running'}):
+                _fail_marker = True
+        if success and _fail_marker:
+            success = False
+            error_message = error_message or (
+                'success_with_failure_marker')
+        # 成功事件执行同一转移表:非法迁移记失败事件、阶段不变、返False;
+        # 未知 old stage 同样拒绝转移
         _illegal = success and not _stage_transition_allowed(
             self.current_stage, stage)
         if _illegal:
             success = False
+            _old_label = getattr(self.current_stage, 'value',
+                                 repr(self.current_stage))
             error_message = error_message or (
-                f'illegal_stage_transition:{self.current_stage.value}'
+                f'illegal_stage_transition:{_old_label}'
                 f'->{stage.value}')
         event = StrategyLifecycleEvent(
             timestamp=datetime.now(),
@@ -180,6 +262,10 @@ class StrategyLifecycleManager:
         Returns:
             策略实例信息或None
         """
+        if not isinstance(strategy_name, str) \
+                or not strategy_name.strip():
+            return None
+        strategy_name = strategy_name.strip()  # 与注册同口径
         with self._lock:
             _inst = self._strategy_instances.get(strategy_name)
             import copy as _c
@@ -202,6 +288,20 @@ class StrategyLifecycleManager:
         if strategy is None or not isinstance(_name, str) or not _name:
             self.logger.error(f"注册策略实例失败: strategy/name无效 {strategy!r}")
             return False
+        # iter219:终态策略不得注册复活为 CREATED。status 存在时经
+        # normalize 归一(枚举/字符串别名 terminated/failed/done 等);
+        # 未知状态 fail-closed 拒绝;无 status 属性的轻量对象兼容放行。
+        if hasattr(strategy, 'status') \
+                and getattr(strategy, 'status') is not None:
+            from .base_strategy import normalize_strategy_status, \
+                StrategyStatus as _SS
+            _st = normalize_strategy_status(strategy.status)
+            if _st is None or _st in (_SS.STOPPED, _SS.COMPLETED,
+                                      _SS.ERROR):
+                self.logger.error(
+                    f"终态/未知状态策略拒绝注册复活: {_name} "
+                    f"{strategy.status!r}")
+                return False
         try:
             with self._lock:
                 if _name in self._strategy_instances or _name in getattr(self,'_terminal_tombstones',set()):
@@ -261,6 +361,10 @@ class StrategyLifecycleManager:
         Returns:
             是否更新成功
         """
+        if not isinstance(strategy_name, str) \
+                or not strategy_name.strip():
+            return False
+        strategy_name = strategy_name.strip()  # 与注册同口径
         try:
             with self._lock:
                 if not isinstance(stage, LifecycleStage):
@@ -272,17 +376,29 @@ class StrategyLifecycleManager:
                     return False
 
                 _old = instance.current_stage
+                if not isinstance(_old, LifecycleStage):
+                    self.logger.warning(
+                        f"策略当前阶段未知拒绝转移: {strategy_name} "
+                        f"{_old!r}->{stage.value}")
+                    return False
                 from core.bool_parsing import strict_bool as _sb
                 success = _sb(success)
                 if success and not _stage_transition_allowed(_old, stage):
                     self.logger.warning(f"策略阶段非法迁移拒绝: {strategy_name} {_old.value}->{stage.value}")
                     return False
-                instance.add_event(
+                _receipt = instance.add_event(
                     stage,
                     event_type or f"stage_changed_to_{stage.value}",
                     details or {},
                     success=success
                 )
+                if success and _receipt is not True:
+                    # details 失败标记等致 add_event 未推进:如实返
+                    # False,不假报阶段已更新
+                    self.logger.warning(
+                        f"策略 {strategy_name} 阶段事件未推进,"
+                        f"阶段保持 {_old.value}")
+                    return False
                 if not success:
                     self.logger.warning(f"策略 {strategy_name} 阶段事件失败,阶段保持 {_old.value}")
                     return False
@@ -313,6 +429,10 @@ class StrategyLifecycleManager:
         """
         if getattr(self,'_shutdown',False):
             return False
+        if not isinstance(strategy_name, str) \
+                or not strategy_name.strip():
+            return False
+        strategy_name = strategy_name.strip()  # 与注册同口径
         try:
             with self._lock:
                 if strategy_name in self._strategy_instances:
@@ -323,11 +443,22 @@ class StrategyLifecycleManager:
                             and len(self._terminal_tombstones)>=4096):
                         self.logger.error('终态墓碑容量耗尽(4096),拒绝移除防复活')
                         return False
-                    instance.add_event(
+                    _receipt = instance.add_event(
                         LifecycleStage.TERMINATED,
                         "strategy_removed",
                         success=True
                     )
+                    if _receipt is not True:
+                        # 终态迁移回执失败(如 ARCHIVED->TERMINATED
+                        # 非法迁移):如实返 False 且保留实例,不假移除
+                        self.last_remove_error = (
+                            f'terminal_transition_failed:'
+                            f'{instance.current_stage.value}->terminated')
+                        self.logger.warning(
+                            f"策略实例移除终态迁移失败保留实例: "
+                            f"{strategy_name} {self.last_remove_error}")
+                        return False
+                    self.last_remove_error = None
                     del self._strategy_instances[strategy_name]
                     self._terminal_tombstones[strategy_name]=True  # 非终态移除同样留墓碑防同名复活
                     if not _was_terminal:

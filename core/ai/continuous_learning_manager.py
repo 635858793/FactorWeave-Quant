@@ -6,6 +6,7 @@ AI模型持续学习机制
 from core.bool_parsing import strict_bool
 from loguru import logger
 import json
+from core.strict_json import strict_json_loads
 import pickle
 import hashlib
 from typing import Dict, List, Any, Optional, Tuple, Callable, Union
@@ -403,6 +404,7 @@ class ModelVersionManager:
         self.active_versions = {}  # model_id -> version
         self._lock = threading.RLock()
         self._load_degraded = False
+        Path(self.storage_path).mkdir(parents=True, exist_ok=True)
         self._load_versions()
 
     def _get_default_storage_path(self) -> str:
@@ -416,8 +418,8 @@ class ModelVersionManager:
         try:
             versions_file = Path(self.storage_path) / "versions.json"
             if versions_file.exists():
-                with open(versions_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
+                from core.strict_json import strict_json_load_file as _sjf221
+                data = _sjf221(versions_file, 1024 * 1024)
 
                 for model_id, version_list in data.items():
                     self.versions[model_id] = []
@@ -646,8 +648,38 @@ class ModelVersionManager:
             logger.warning(f"get_best_version未知指标拒绝: {metric!r}")
             return None
 
-    def activate_version(self, model_id: str, version_id: str) -> bool:
-        """激活指定版本"""
+    @classmethod
+    def _activation_evidence(cls, version, min_samples: int = 1):
+        """激活证据门统一判定,返回(硬门失败列表, 证据失败列表)。
+        硬门:metadata非dict/文件不存在或空/metadata-only,override也不得绕;
+        证据门:metrics非法/未评估/无评估出处/样本不足,默认拒绝。"""
+        _hard, _soft = [], []
+        if not isinstance(getattr(version, 'metadata', None), dict):
+            _hard.append('metadata_not_dict')
+        elif strict_bool(version.metadata.get('metadata_only')):
+            _hard.append('metadata_only')
+        _fp = Path(str(getattr(version, 'file_path', '') or ''))
+        try:
+            if not _fp.is_file() or _fp.stat().st_size <= 0:
+                _hard.append('model_file_missing_or_empty')
+        except OSError:
+            _hard.append('model_file_missing_or_empty')
+        if not cls._metrics_valid(version):
+            _soft.append('metrics_invalid')
+        else:
+            _m = version.metrics
+            if _m.assessed is not True:
+                _soft.append('not_assessed')
+            if not isinstance(_m.evaluation_source, str) or not _m.evaluation_source.strip():
+                _soft.append('no_evaluation_source')
+            if isinstance(_m.sample_count, bool) or not isinstance(_m.sample_count, int) \
+                    or _m.sample_count < max(1, min_samples):
+                _soft.append('insufficient_samples')
+        return _hard, _soft
+
+    def activate_version(self, model_id: str, version_id: str,
+                         allow_unassessed_override: bool = False) -> bool:
+        """激活指定版本;未评估默认拒绝,override须显式传True并标unassessed_override。"""
         try:
             with self._lock:
                 if model_id not in self.versions:
@@ -663,8 +695,10 @@ class ModelVersionManager:
                 if not target_version:
                     return False
 
-                if not isinstance(target_version.metadata, dict):
-                    logger.error("激活拒绝:目标版本metadata非dict")
+                _hard, _soft = self._activation_evidence(target_version)
+                _override = allow_unassessed_override is True
+                if _hard or (_soft and not _override):
+                    logger.error(f"激活拒绝(证据门): {model_id} v{version_id} hard={_hard} soft={_soft}")
                     return False
                 prev_id = self.active_versions.get(model_id)
                 prev_version = next((v for v in self.versions[model_id]
@@ -684,6 +718,8 @@ class ModelVersionManager:
                     'f1_score': target_version.metrics.f1_score,
                     'sample_count': target_version.metrics.sample_count,
                     'activated_at': datetime.now().isoformat(),
+                    'unassessed_override': bool(_soft and _override),
+                    'evidence_gaps': list(_soft),
                 }
                 if not self._save_versions():
                     # 落盘失败完整回滚内存状态,不报激活成功
@@ -960,7 +996,11 @@ class ContinuousLearningManager:
                 'degradation_status': degradation_result,
                 'last_training': version_history[-1].created_at.isoformat() if version_history else None,
                 'active_tasks': [task_id for task_id, task in self.active_tasks.items() if task.model_id == model_id],
-                'status': self._determine_model_status(model_id)
+                'status': self._determine_model_status(model_id),
+                'unassessed_override': bool(
+                    active_version and isinstance(active_version.metadata, dict)
+                    and isinstance(active_version.metadata.get('activation'), dict)
+                    and active_version.metadata['activation'].get('unassessed_override') is True)
             }
 
         except Exception as e:
@@ -1149,7 +1189,8 @@ class ContinuousLearningManager:
                 metadata={
                     'learning_mode': task.learning_mode.value,
                     'trigger': task.trigger.value,
-                    'task_id': task.task_id
+                    'task_id': task.task_id,
+                    'metadata_only': _model_obj is None,
                 },
                 is_active=False,  # 新版本默认不激活
                 is_baseline=False
@@ -1172,33 +1213,16 @@ class ContinuousLearningManager:
             # 无样本/指标非法/仅 accuracy 单指标胜出不得自动换模型。
             if _model_obj is not None and strict_bool(self.config.get('auto_activation', True)):
                 current_active = self.version_manager.get_active_version(task.model_id)
-                min_samples = int(self.config.get('auto_activation_min_samples', 30))
-                import math as _math
-                _acc_ok = (
-                    not isinstance(metrics.accuracy, bool)
-                    and isinstance(metrics.accuracy, (int, float))
-                    and _math.isfinite(metrics.accuracy)
-                    and 0.0 < metrics.accuracy <= 1.0
-                )
-                _f1_ok = (
-                    not isinstance(metrics.f1_score, bool)
-                    and isinstance(metrics.f1_score, (int, float))
-                    and _math.isfinite(metrics.f1_score)
-                    and 0.0 <= metrics.f1_score <= 1.0
-                )
-                if not _acc_ok or not _f1_ok or isinstance(metrics.sample_count, bool) \
-                        or metrics.sample_count < min_samples \
-                        or metrics.assessed is not True or not metrics.evaluation_source:
+                _ms = self.config.get('auto_activation_min_samples', 30)
+                min_samples = _ms if isinstance(_ms, int) and not isinstance(_ms, bool) and _ms >= 1 else 30
+                _hard, _soft = self.version_manager._activation_evidence(version, min_samples)
+                if _hard or _soft:
                     logger.warning(
                         f"自动激活被证据门拒绝: {task.model_id} v{metrics.version} "
-                        f"accuracy={metrics.accuracy} f1={metrics.f1_score} "
-                        f"sample_count={metrics.sample_count} < {min_samples} 或指标非法,保持未激活"
-                    )
+                        f"hard={_hard} soft={_soft},保持未激活")
                 elif not current_active:
-                    # 首个版本无对照基线:不无条件激活,须人工确认
                     logger.warning(
-                        f"自动激活跳过: {task.model_id} v{metrics.version} 无现行激活版本作基线对照,保持未激活待人工确认"
-                    )
+                        f"自动激活跳过: {task.model_id} v{metrics.version} 无现行激活版本作基线对照,保持未激活待人工确认")
                 elif (metrics.accuracy > current_active.metrics.accuracy
                       and metrics.f1_score >= current_active.metrics.f1_score):
                     if self.version_manager.activate_version(task.model_id, metrics.version):
@@ -1208,8 +1232,7 @@ class ContinuousLearningManager:
                 else:
                     logger.info(
                         f"自动激活跳过: {task.model_id} v{metrics.version} "
-                        f"accuracy/f1 未同时胜出现行版本,保持未激活"
-                    )
+                        f"accuracy/f1 未同时胜出现行版本,保持未激活")
 
             # 清理旧版本
             removed_count = self.version_manager.cleanup_old_versions(
@@ -1301,9 +1324,14 @@ class ContinuousLearningManager:
             if active_task_count > 0:
                 return ModelStatus.TRAINING.value
 
-            # 检查是否有活跃版本
+            # 检查是否有活跃版本:文件不存在/metadata-only/未评估(无override标记)不报READY
             active_version = self.version_manager.get_active_version(model_id)
             if not active_version:
+                return ModelStatus.ERROR.value
+            _hard, _soft = self.version_manager._activation_evidence(active_version)
+            _act = active_version.metadata.get('activation') if isinstance(active_version.metadata, dict) else None
+            _overridden = isinstance(_act, dict) and _act.get('unassessed_override') is True
+            if _hard or (_soft and not _overridden):
                 return ModelStatus.ERROR.value
 
             # 检查性能状态

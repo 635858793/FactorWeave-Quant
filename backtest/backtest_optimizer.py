@@ -399,9 +399,8 @@ class VectorizedBacktestEngine:
                 raise ValueError(
                     f'日期轴{_name}倒序/重复,拒绝回测(防跨段拼接)')
             _mx = _idx.max()
-            _now = (pd.Timestamp.now(tz=_mx.tzinfo)
-                    if _mx.tzinfo is not None else pd.Timestamp.now())
-            if _mx > _now + pd.Timedelta(days=1):
+            from core.future_gate import axis_has_future as _ahf_bo
+            if _ahf_bo(_idx):
                 raise ValueError(f'日期轴{_name}含未来日期: {_mx}')
         _names = list(_full)
         for _i in range(len(_names)):

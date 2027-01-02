@@ -41,6 +41,48 @@ def _sina_text_capped(response):
     return response_text_capped(response)
 
 
+
+def _sina_list_fields(item):
+    """列表行数值/名称域校验:trade正数或None(0=停牌)、volume非负、
+    changepercent>=-100、name字符串;坏值置None/''并返回bad标partial。"""
+    import math as _m
+    _bad = False
+    def _num(v):
+        nonlocal _bad
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        if isinstance(v, bool):
+            _bad = True
+            return None
+        try:
+            _f = float(v)
+        except (TypeError, ValueError):
+            _bad = True
+            return None
+        if not _m.isfinite(_f):
+            _bad = True
+            return None
+        return _f
+    _trade = _num(item.get('trade'))
+    if _trade is not None and _trade < 0:
+        _bad = True
+        _trade = None
+    elif _trade == 0:
+        _trade = None  # 停牌无成交价,不冒充0价
+    _volume = _num(item.get('volume')) if 'volume' in item else None
+    if _volume is not None and _volume < 0:
+        _bad = True
+        _volume = None
+    _chg = _num(item.get('changepercent'))
+    if _chg is not None and (_chg < -100.0 or (_chg == -100.0 and _trade)):
+        _bad = True
+        _chg = None
+    _name = item.get('name', '')
+    if not isinstance(_name, str) or not _name.strip():
+        _bad = True
+        _name = _name.strip() if isinstance(_name, str) else ''
+    return _trade, _chg, _volume, _name, _bad
+
 class SinaConfig(PluginConfig):
     """新浪插件配置"""
 
@@ -207,7 +249,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
             # 测试连接 - 获取上证指数
             test_url = f"{self.config.quote_endpoint}sh000001"
-            response = self._session.get(test_url, timeout=self.config.timeout, stream=True)
+            response = self._session.get(test_url, timeout=self.config.timeout, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 content = _sina_text_capped(response)
@@ -249,7 +291,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             if not self._session:
                 return False
             test_url = f"{self.config.quote_endpoint}sh000001"
-            response = self._session.get(test_url, timeout=self.config.timeout, stream=True)
+            response = self._session.get(test_url, timeout=self.config.timeout, stream=True, allow_redirects=False)
             if response.status_code == 200:
                 content = _sina_text_capped(response)
                 return 'sh000001' in content and len(content) > 50
@@ -492,7 +534,8 @@ class SinaPlugin(StandardDataSourcePlugin):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
             _n0=len(df)
             import numpy as _np
-            _bad=(df['datetime'].isna() | (df['datetime']>pd.Timestamp.now()+pd.Timedelta(hours=1))
+            from core.future_gate import future_mask as _fm221
+            _bad=(df['datetime'].isna() | _fm221(df['datetime'])
                   | ~_np.isfinite(df[['open','high','low','close','volume']].astype(float)).all(axis=1)
                   | (df[['open','high','low','close']]<=0).any(axis=1)
                   | (df['volume']<0) | (df['high']<df[['open','close']].max(axis=1))
@@ -588,7 +631,8 @@ class SinaPlugin(StandardDataSourcePlugin):
             if _src_ts:
                 try:
                     _ts=datetime.strptime(_src_ts,'%Y-%m-%d %H:%M:%S')
-                    if _ts>datetime.now()+timedelta(hours=1):
+                    from core.future_gate import moment_is_future as _mif221
+                    if _mif221(_ts):
                         return None
                     _stale_unknown=False
                 except ValueError:
@@ -672,7 +716,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
     def _get_stock_list(self, market: str = None) -> List[Dict[str, Any]]:
         """获取股票列表（使用真实API，支持分页获取所有股票）"""
-        stocks = []; self.last_error=None; self.last_partial=False
+        stocks = []; self.last_error=None; self.last_partial=False; _seen_symbols=set()
 
         try:
             # 使用新浪真实的股票列表API
@@ -694,14 +738,14 @@ class SinaPlugin(StandardDataSourcePlugin):
                 }
 
                 try:
-                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
+                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True, allow_redirects=False)
                     if response.status_code != 200:
                         self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.error(f"获取股票列表第{page}页失败: HTTP {response.status_code}")
                         break
 
-                    import json
-                    data = json.loads(_sina_text_capped(response))
+                    from core.strict_json import strict_json_loads as _sj
+                    data = _sj(_sina_text_capped(response))
 
                     if not isinstance(data, list):
                         self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
@@ -716,6 +760,8 @@ class SinaPlugin(StandardDataSourcePlugin):
                     page_stocks = 0
                     for item in data:
                         if not isinstance(item, dict) or 'symbol' not in item:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='malformed_rows_dropped'
                             continue
 
                         # 解析股票信息
@@ -726,7 +772,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                         from core.symbol_identity import a_share_market_code as _amc, identity_conflict as _idc
                         # symbol/code 全身份互核:冲突整行剔除标 partial,不静默改标
                         _id_vals=[v for v in (symbol, code) if v is not None and str(v).strip()!='']
-                        if not _id_vals or _idc(_id_vals):
+                        if not isinstance(symbol, str) or not _id_vals or _idc(_id_vals):
                             self.last_partial=True
                             if not self.last_error: self.last_error='identity_conflict_rows_dropped'
                             continue
@@ -739,21 +785,25 @@ class SinaPlugin(StandardDataSourcePlugin):
                         code=_bare
                         if market and stock_market != market:
                             continue
-                        def _num(v):
-                            if isinstance(v,bool): return None
-                            try:
-                                import math as _mm; _f=float(v)
-                                return _f if _mm.isfinite(_f) else None
-                            except (TypeError,ValueError): return None
+                        _canon = f"{code}.{stock_market}"
+                        if _canon in _seen_symbols:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='duplicate_symbols_dropped'
+                            continue
+                        _seen_symbols.add(_canon)
+                        _trade, _chg, _vol, _name, _bad = _sina_list_fields(item)
+                        if _bad:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='invalid_list_fields_sanitized'
                         stocks.append({
-                            'symbol': f"{code}.{stock_market}",
+                            'symbol': _canon,
                             'code': code,
-                            'name': name,
+                            'name': _name,
                             'market': stock_market,
                             'asset_type': 'STOCK',
-                            'trade': _num(item.get('trade')),
-                            'changepercent': _num(item.get('changepercent')),
-                            'volume': _num(item.get('volume'))
+                            'trade': _trade,
+                            'changepercent': _chg,
+                            'volume': _vol
                         })
                         page_stocks += 1
 
@@ -784,7 +834,7 @@ class SinaPlugin(StandardDataSourcePlugin):
 
     def _get_index_list(self, market: str = None) -> List[Dict[str, Any]]:
         """获取指数列表（使用真实API，支持分页获取所有指数）"""
-        indices = []; self.last_error=None; self.last_partial=False
+        indices = []; self.last_error=None; self.last_partial=False; _seen_symbols=set()
 
         try:
             # 新浪指数列表API
@@ -805,14 +855,14 @@ class SinaPlugin(StandardDataSourcePlugin):
                 }
 
                 try:
-                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
+                    response = self._session.get(url, params=params, timeout=self.config.timeout, stream=True, allow_redirects=False)
                     if response.status_code != 200:
                         self.last_error=f'partial_page_{page}: http_{response.status_code}'; self.last_partial=True
                         self.logger.warning(f"获取指数列表第{page}页失败: HTTP {response.status_code}")
                         break
 
-                    import json
-                    data = json.loads(_sina_text_capped(response))
+                    from core.strict_json import strict_json_loads as _sj
+                    data = _sj(_sina_text_capped(response))
 
                     if not isinstance(data, list):
                         self.last_error=f'partial_page_{page}: bad_format'; self.last_partial=True
@@ -827,6 +877,8 @@ class SinaPlugin(StandardDataSourcePlugin):
                     page_indices = 0
                     for item in data:
                         if not isinstance(item, dict) or 'symbol' not in item:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='malformed_rows_dropped'
                             continue
 
                         # 解析指数信息
@@ -849,21 +901,25 @@ class SinaPlugin(StandardDataSourcePlugin):
                         # 市场过滤
                         if market and index_market != market:
                             continue
-
-                        def _num2(v):
-                            if isinstance(v,bool): return None
-                            try:
-                                import math as _mm2; _f=float(v)
-                                return _f if _mm2.isfinite(_f) else None
-                            except (TypeError,ValueError): return None
+                        _canon = f"{code}.{index_market}"
+                        if _canon in _seen_symbols:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='duplicate_symbols_dropped'
+                            continue
+                        _seen_symbols.add(_canon)
+                        _trade, _chg, _vol, _name, _bad = _sina_list_fields(item)
+                        if _bad:
+                            self.last_partial=True
+                            if not self.last_error: self.last_error='invalid_list_fields_sanitized'
                         indices.append({
-                            'symbol': f"{code}.{index_market}",
+                            'symbol': _canon,
                             'code': code,
-                            'name': name,
+                            'name': _name,
                             'market': index_market,
                             'asset_type': 'INDEX',
-                            'trade': _num2(item.get('trade')),
-                            'changepercent': _num2(item.get('changepercent'))
+                            'trade': _trade,
+                            'changepercent': _chg,
+                            'volume': _vol
                         })
                         page_indices += 1
 
@@ -946,8 +1002,8 @@ class SinaPlugin(StandardDataSourcePlugin):
             self._last_request_time = time.time()
             try:
                 if params:
-                    return self._session.get(url, params=params, timeout=self.config.timeout, stream=True)
-                return self._session.get(url, timeout=self.config.timeout, stream=True)
+                    return self._session.get(url, params=params, timeout=self.config.timeout, stream=True, allow_redirects=False)
+                return self._session.get(url, timeout=self.config.timeout, stream=True, allow_redirects=False)
             except requests.RequestException as e:
                 self.logger.error(f"请求失败: {url} - {e}")
                 raise PluginConnectionError(f"网络请求失败: {str(e)}")
@@ -971,7 +1027,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                 'num': _days
             }
 
-            response = self._session.get(url, params=params_dict, timeout=self.config.timeout, stream=True)
+            response = self._session.get(url, params=params_dict, timeout=self.config.timeout, stream=True, allow_redirects=False)
             if response.status_code != 200:
                 self.logger.error(f"资金流API请求失败: HTTP {response.status_code}")
                 return _empty_marked()
@@ -1016,7 +1072,8 @@ class SinaPlugin(StandardDataSourcePlugin):
                         _n0=len(df)
                         _num_cols=[c for c in df.columns if c not in ('date','symbol')]
                         for _c in _num_cols: df[_c]=pd.to_numeric(df[_c],errors='coerce')
-                        _bad=df['date'].isna() | (df['date']>pd.Timestamp.now()+pd.Timedelta(hours=1)) | df.duplicated(subset=['date'],keep=False)
+                        from core.future_gate import future_mask as _fm221
+                        _bad=df['date'].isna() | _fm221(df['date'], date_only=True) | df.duplicated(subset=['date'],keep=False)
                         if 'close_price' in df: _bad=_bad | ~_np.isfinite(df['close_price'].astype(float)) | (df['close_price']<=0)
                         if 'turnover' in df: _bad=_bad | (df['turnover']<0)
                         df=df.loc[~_bad].sort_values('date')

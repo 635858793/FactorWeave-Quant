@@ -107,7 +107,8 @@ class AccountManager:
         Returns:
             bool: 是否初始化成功
         """
-        return bool(getattr(self, '_initialized', False))
+        from core.bool_parsing import strict_bool as _sb_am
+        return _sb_am(getattr(self, '_initialized', False))
 
     def refresh_accounts(self) -> bool:
         """从数据库刷新所有账户数据
@@ -398,11 +399,16 @@ class AccountManager:
             return False
         try:
             import math as _m
-            for _f in ('available_balance','total_balance','frozen_balance'):
-                _v = getattr(account, _f, None)
-                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
-                    logger.error(f"账户余额非法拒绝更新: {_f}")
-                    return False
+            _money_fields = ('balance', 'available_balance',
+                             'frozen_balance', 'market_value',
+                             'total_assets', 'profit_loss',
+                             'profit_loss_ratio', 'total_balance')
+            for _f in _money_fields:
+                if hasattr(account, _f):
+                    _v = getattr(account, _f)
+                    if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
+                        logger.error(f"账户余额非法拒绝更新: {_f}")
+                        return False
             with self._account_lock:
                 if account.account_id not in self._accounts:
                     logger.warning(f"账户不存在: {account.account_id}")
@@ -421,6 +427,33 @@ class AccountManager:
                     _iv=getattr(_iv,'value',_iv); _cv=getattr(_cv,'value',_cv)
                     if _iv is not None and _iv != _cv:
                         logger.error(f"update_account不接受{_f}变更须走专用方法: {account.account_id}")
+                        return False
+                # 余额类与现值不同显式拒绝:此前静默忽略返True假成功,
+                # 调用方以为新余额已生效。资金变更须走资金同步/
+                # update_fund_info,配置更新须带现值快照。
+                for _f in _money_fields:
+                    if not hasattr(account, _f):
+                        continue
+                    # total_balance 是 balance 别名:现值取同名字段,
+                    # 缺失时与 balance 互核
+                    _cv = getattr(_cur, _f, getattr(_cur, 'balance', None)
+                                  if _f == 'total_balance' else None)
+                    if not hasattr(_cur, _f) and _f != 'total_balance':
+                        continue
+                    if _f == 'total_balance' and not hasattr(_cur, _f) \
+                            and not hasattr(_cur, 'balance'):
+                        continue
+                    _iv = getattr(account, _f)
+                    if _iv is None or _cv is None:
+                        if _iv is not _cv:
+                            logger.error(f"update_account不接受{_f}变更(现值{_cv!r}->传入{_iv!r})须走资金同步: {account.account_id}")
+                            return False
+                        continue
+                    if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) \
+                            or not _m.isfinite(_cv) \
+                            or not _m.isclose(float(_iv), float(_cv),
+                                              rel_tol=1e-9, abs_tol=1e-9):
+                        logger.error(f"update_account不接受{_f}变更(现值{_cv!r}->传入{_iv!r})须走资金同步: {account.account_id}")
                         return False
                 _merged = copy.deepcopy(account)
                 for _f in ('balance','available_balance','frozen_balance','market_value',
@@ -615,9 +648,51 @@ class AccountManager:
                 if position.position_id not in self._positions:
                     logger.warning(f"持仓不存在: {position.position_id}")
                     return False
-                if self._positions[position.position_id].account_id != position.account_id:
+                _cur_pos = self._positions[position.position_id]
+                if _cur_pos.account_id != position.account_id:
                     logger.warning("持仓更新不得变更account_id(移仓拒绝)")
                     return False
+                # 身份不可变:stock_code 规范化后同股才放行(裸码/
+                # 后缀合并,错市场不合并),side/asset_type 变更拒绝
+                def _sym_key(_v):
+                    from core.symbol_identity import canonical_key as _ck, \
+                        a_share_market_code as _amc
+                    _k = _ck(_v)
+                    if _k is None:
+                        return None
+                    if '.' not in _k:
+                        _mkt, _code = _amc(_v)
+                        if _mkt:
+                            return f'{_code}.{_mkt}'
+                    return _k
+                _cur_key = _sym_key(getattr(_cur_pos, 'stock_code', None))
+                _new_key = _sym_key(getattr(position, 'stock_code', None))
+                if _cur_key is None or _new_key is None or _cur_key != _new_key:
+                    logger.warning(f"持仓更新不得变更stock_code: {getattr(_cur_pos,'stock_code',None)!r}->{getattr(position,'stock_code',None)!r}")
+                    return False
+                for _f in ('side', 'asset_type'):
+                    _iv = getattr(position, _f, None)
+                    _cv = getattr(_cur_pos, _f, None)
+                    _iv = str(getattr(_iv, 'value', _iv) or '').strip().lower()
+                    _cv = str(getattr(_cv, 'value', _cv) or '').strip().lower()
+                    if not _iv or not _cv or _iv != _cv:
+                        logger.warning(f"持仓更新不得变更{_f}: {_cv!r}->{_iv!r}")
+                        return False
+                # 陈旧 LWW 拒绝:update_time 须 datetime 且不早于现值
+                _new_t = getattr(position, 'update_time', None)
+                _cur_t = getattr(_cur_pos, 'update_time', None)
+                if not isinstance(_new_t, datetime):
+                    logger.warning(f"持仓update_time须datetime拒绝: {_new_t!r}")
+                    return False
+                if isinstance(_cur_t, datetime):
+                    try:
+                        _stale = _new_t < _cur_t
+                    except TypeError:
+                        logger.warning("持仓update_time时区不兼容拒绝")
+                        return False
+                    if _stale:
+                        logger.warning("陈旧持仓更新拒绝覆盖新数据")
+                        return False
 
                 if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.repository.save_position(position)):
                     logger.error(f"保存持仓到数据库失败: {position.position_id}")
@@ -757,18 +832,52 @@ class AccountManager:
                 if _acct is None or str(getattr(_acct.status,'value',_acct.status)).lower() not in ('active',):
                     logger.warning(f"资金信息账户不存在/状态异常拒绝: {fund_info.account_id}")
                     return False
+                # update_time 须 datetime:字符串/None/数值不得绕
+                # 陈旧门覆盖资金(无时间戳=新鲜度未知)
+                if not isinstance(getattr(fund_info, 'update_time', None),
+                                  datetime):
+                    logger.warning(f"资金update_time须datetime拒绝: {getattr(fund_info,'update_time',None)!r}")
+                    return False
                 _old_fund = self._fund_infos.get(fund_info.account_id)
-                if _old_fund is not None and getattr(fund_info,'update_time',None) is not None and getattr(_old_fund,'update_time',None) is not None and fund_info.update_time < _old_fund.update_time:
-                    if _force_restore is not True:
-                        logger.warning("陈旧资金信息拒绝覆盖新数据")
-                        return False
-                    # 内部回滚专用:陈旧门不拦恢复旧值,保留审计痕迹
-                    self.last_fund_restore_audit = {
-                        'account_id': fund_info.account_id,
-                        'reason': 'force_restore_rollback',
-                        'restored_update_time': str(fund_info.update_time),
-                        'overwritten_update_time': str(_old_fund.update_time)}
-                    logger.warning(f"资金回滚force-restore: {self.last_fund_restore_audit}")
+                if _old_fund is not None:
+                    _old_t = getattr(_old_fund, 'update_time', None)
+                    if not isinstance(_old_t, datetime):
+                        if _force_restore is not True:
+                            logger.warning("现存资金update_time非datetime,新鲜度未知拒绝覆盖")
+                            return False
+                    else:
+                        try:
+                            _cmp = (fund_info.update_time > _old_t) - \
+                                   (fund_info.update_time < _old_t)
+                        except TypeError:
+                            logger.warning("资金update_time时区不兼容拒绝")
+                            return False
+                        _content_fields = (
+                            'total_balance', 'available_balance',
+                            'frozen_balance', 'market_value',
+                            'total_assets', 'profit_loss',
+                            'profit_loss_ratio', 'margin_used',
+                            'margin_available', 'maintenance_margin',
+                            'metadata')
+                        _diff = any(
+                            getattr(fund_info, _f, None)
+                            != getattr(_old_fund, _f, None)
+                            for _f in _content_fields)
+                        if _cmp < 0 or (_cmp == 0 and _diff):
+                            # 陈旧或等时异内容覆盖拒绝;等时同内容
+                            # 幂等放行。force 仅内部回滚专用+审计。
+                            if _force_restore is not True:
+                                logger.warning(
+                                    "陈旧/等时异内容资金信息拒绝覆盖"
+                                    if _cmp == 0 else
+                                    "陈旧资金信息拒绝覆盖新数据")
+                                return False
+                            self.last_fund_restore_audit = {
+                                'account_id': fund_info.account_id,
+                                'reason': 'force_restore_rollback',
+                                'restored_update_time': str(fund_info.update_time),
+                                'overwritten_update_time': str(_old_t)}
+                            logger.warning(f"资金回滚force-restore: {self.last_fund_restore_audit}")
                 if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.repository.save_fund_info(fund_info)):
                     logger.error(f"保存资金信息到数据库失败: {fund_info.account_id}")
                     return False
@@ -1163,8 +1272,11 @@ class AccountManager:
                 _internal = self._accounts.get(account_id)
                 if _internal is None:
                     logger.error(f"账户同步中消失: {account_id}"); return False
+                # iter222: 快照含metadata(day_start写入在落盘前,
+                # 回滚不恢复会留假日初基准掩盖/误报日亏损)
                 _snap = (_internal.available_balance, _internal.frozen_balance, _internal.balance,
-                         _internal.market_value, _internal.total_assets, _internal.update_time)
+                         _internal.market_value, _internal.total_assets, _internal.update_time,
+                         copy.deepcopy(getattr(_internal, 'metadata', None)))
                 # 日初权益写入方:当日首次同步以同步前总资产为日初基准
                 # (含浮亏口径),此前只有读取方恒走已实现
                 try:
@@ -1189,7 +1301,8 @@ class AccountManager:
                 _internal.update_time = (_snap[5] if (_assessed and (_unassessed('market_value_assessed') or _unassessed('profit_assessed')) and _old_fund is not None) else (getattr(fund_info,'update_time',None) or _snap[5]))
                 if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.repository.save_account(copy.deepcopy(_internal))):
                     (_internal.available_balance, _internal.frozen_balance, _internal.balance,
-                     _internal.market_value, _internal.total_assets, _internal.update_time) = _snap
+                     _internal.market_value, _internal.total_assets, _internal.update_time,
+                     _internal.metadata) = _snap
                     # 资金已落盘而账户失败=部分应用: 回滚旧资金(无旧则清内存并标记)
                     if _old_fund is not None:
                         self.last_sync_error = 'fund_rollback_failed' if not self.update_fund_info(_old_fund, _force_restore=True) else self.last_sync_error
@@ -1314,6 +1427,25 @@ class AccountManager:
                 _existing = self.get_position(position.position_id)
                 if _existing is not None:
                     position.open_time = _existing.open_time  # 同步不重置开仓时间
+                else:
+                    # 旧裸码 position_id 迁移到规范键:同股同向本地仓
+                    # 继承 open_time,随后旧 id 在删除阶段清掉不拆仓
+                    for _local in list(self._positions.values()):
+                        if _local.account_id == account_id and \
+                                self._canonical_position_code(
+                                    _local.stock_code) == \
+                                self._canonical_position_code(
+                                    position.stock_code) and \
+                                str(getattr(_local.side, 'value',
+                                            _local.side)).lower() == \
+                                str(getattr(position.side, 'value',
+                                            position.side)).lower() and \
+                                str(getattr(_local.asset_type, 'value',
+                                            _local.asset_type)).lower() == \
+                                str(getattr(position.asset_type, 'value',
+                                            position.asset_type)).lower():
+                            position.open_time = _local.open_time
+                            break
                 ok = (self.update_position(position) if _existing
                       else self.create_position(position))
                 if not ok:
@@ -1359,6 +1491,144 @@ class AccountManager:
             raise ValueError(f"非有限/非法金额: {v!r}")
         return float(v)
 
+    @classmethod
+    def _alias_numeric(cls, raw, names, tol=0.01):
+        """数值别名互核:并存须等值(容差内),冲突抛错整批拒绝。
+
+        旧逻辑 raw.get(a, raw.get(b)) 取首值,total_assets 与
+        total_asset 冲突时静默用首值落盘;且首键为 None 时不回退
+        次键。无任一别名返回 None,由调用方决定缺失口径。"""
+        _present = [(k, raw[k]) for k in names
+                    if k in raw and raw[k] is not None]
+        if not _present:
+            return None
+        _vals = [cls._finite_or_raise(v) for _, v in _present]
+        if max(_vals) - min(_vals) > tol + 1e-9 * max(1.0, abs(max(_vals))):
+            raise ValueError(
+                f'别名字段冲突拒绝归一: {[(k, v) for k, v in _present]!r}')
+        return _vals[0]
+
+    _BROKER_TIME_ALIASES = ('update_time', 'updated_at', 'timestamp')
+
+    @classmethod
+    def _broker_time_aliases(cls, source):
+        """券商时间别名全列解析(iter221):update_time/updated_at/
+        timestamp 任一出现即须可解析,不得只认 update_time 让
+        一年前的 timestamp 被盖 now 冒新鲜。dict 读键、对象读
+        属性;值支持 datetime/ISO字符串/epoch秒(或毫秒)。
+        返回 (有效时间或None, 是否任一别名出现);形态非法抛
+        ValueError。有效时间取各别名最旧者(保守不冒新鲜),
+        归一为本地 naive datetime。"""
+        _vals = []
+        for _k in cls._BROKER_TIME_ALIASES:
+            if isinstance(source, dict):
+                if _k not in source or source[_k] is None:
+                    continue
+                _v = source[_k]
+            else:
+                if not hasattr(source, _k):
+                    continue
+                _v = getattr(source, _k)
+                if _v is None:
+                    continue
+            if isinstance(_v, datetime):
+                _dt = _v
+            elif isinstance(_v, str) and _v.strip():
+                try:
+                    _dt = datetime.fromisoformat(
+                        _v.strip().replace('Z', '+00:00'))
+                except ValueError:
+                    raise ValueError(f'{_k}非法: {_v!r}') from None
+            elif isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool) \
+                    and math.isfinite(_v) and _v > 0:
+                _epoch = float(_v) / 1000.0 if _v > 4102444800 else float(_v)
+                try:
+                    _dt = datetime.fromtimestamp(_epoch)
+                except (OverflowError, OSError, ValueError):
+                    raise ValueError(f'{_k}非法: {_v!r}') from None
+            else:
+                raise ValueError(f'{_k}非法: {_v!r}')
+            if _dt.tzinfo is not None:
+                _dt = _dt.astimezone().replace(tzinfo=None)
+            _vals.append(_dt)
+        if not _vals:
+            return None, False
+        # 每列别名逐一过陈旧/未来门:任一列一年前/未来即整批
+        # 拒绝,不得被另一列新鲜时间洗白
+        _now = datetime.now()
+        for _dt in _vals:
+            _age = (_now - _dt).total_seconds()
+            if _age < -60 or _age > 900:
+                raise ValueError(
+                    f'broker_snapshot_stale_or_future: age={_age:.0f}s')
+        return min(_vals), True
+
+    @staticmethod
+    def _stale_unknown_sentinel(now=None):
+        """缺时间哨兵:now-901s 刚过陈旧门——不冒新鲜、LWW
+        不覆盖更新的真实快照,又保留后续同步更新能力。"""
+        return (now or datetime.now()) - timedelta(seconds=901)
+
+    @staticmethod
+    def _simulated_marker_bad(mapping) -> bool:
+        """模拟标记判定:顶层/metadata 的 is_simulated/simulated
+        为真或形态歧义(非合法bool)即拒绝;合法 False 放行。"""
+        if not isinstance(mapping, dict):
+            # 空 metadata 不误杀;非空非 dict 形态不明拒绝
+            if mapping is None:
+                return False
+            if isinstance(mapping, (str, list, tuple, dict)) \
+                    and len(mapping) == 0:
+                return False
+            return True
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        for _k in ('is_simulated', 'simulated'):
+            if _k in mapping and mapping[_k] is not None:
+                if not is_valid_bool_value(mapping[_k]) or \
+                        strict_bool(mapping[_k]):
+                    return True
+        return False
+
+    @staticmethod
+    def _broker_identity_bad(raw, account, accept_user=False) -> bool:
+        """顶层+metadata 的 account_id/owner_id/user_id 互核。
+
+        任一非空身份与本户不一致即整批拒绝(异户行不得落盘);
+        资金行 accept_user 时 user_id/owner_id 等于账户 user_id
+        亦合法(内部 dict 的 user_id 本就不同于 account_id)。"""
+        _accept = {str(account.account_id).strip()}
+        if accept_user:
+            _uid = getattr(account, 'user_id', None)
+            if _uid is not None and str(_uid).strip():
+                _accept.add(str(_uid).strip())
+        for _src in (raw, raw.get('metadata') if isinstance(raw, dict)
+                     else None):
+            if not isinstance(_src, dict):
+                continue
+            for _k in ('account_id', 'owner_id', 'user_id'):
+                _v = _src.get(_k)
+                if _v is None or (isinstance(_v, str) and not _v.strip()):
+                    continue
+                if isinstance(_v, bool) or str(_v).strip() not in _accept:
+                    return True
+        return False
+
+    @staticmethod
+    def _canonical_position_code(code) -> str:
+        """持仓身份规范键:600000/600000.SH/SH600000 同键,裸码按
+        代码段补市场;非 A 股裸码保持原样。position_id 用此键,
+        同股别名行不再拆仓、同步去重能识别重复行。"""
+        from core.symbol_identity import canonical_key, a_share_market_code
+        _k = canonical_key(code)
+        if _k is None:
+            return str(code).strip().upper()
+        if '.' not in _k:
+            _mkt, _bare = a_share_market_code(code)
+            if _mkt:
+                return f'{_bare}.{_mkt}'
+        return _k
+
     def _normalize_broker_fund(self, account, raw) -> Optional[FundInfo]:
         """券商资金 dict/对象 -> FundInfo; error dict/缺失返回 None 不假成功。"""
         try:
@@ -1366,9 +1636,17 @@ class AccountManager:
                 if raw.account_id and raw.account_id != account.account_id:
                     logger.warning("资金对象账户不匹配拒绝归一")
                     return None
-                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((raw.metadata or {}).get('is_simulated')):
+                if self._simulated_marker_bad(raw.metadata) or \
+                        self._simulated_marker_bad(
+                            {'is_simulated': getattr(raw, 'is_simulated', None),
+                             'simulated': getattr(raw, 'simulated', None)}):
+                    self.last_sync_error = 'simulated_fund_rejected'
                     return None
                 _md=raw.metadata or {}
+                if isinstance(_md, dict) and self._broker_identity_bad(
+                        {'metadata': _md}, account, accept_user=True):
+                    self.last_sync_error = 'broker_fund_account_mismatch'
+                    return None
                 if self._stale_or_local(_md) or self._stale_or_local({'stale': getattr(raw, 'stale', None), 'source': getattr(raw, 'source', None)}):
                     self.last_sync_error = 'stale_or_local_fund_rejected'
                     return None
@@ -1381,21 +1659,37 @@ class AccountManager:
                 if raw.total_assets and raw.available_balance > raw.total_assets + _tol:
                     logger.warning("资金对象可用大于总资产拒绝归一")
                     self.last_sync_error = 'fund_relation_invalid'; return None
-                _ut=getattr(raw,'update_time',None)
-                if _ut is not None:
-                    try:
-                        _age=(datetime.now()-_ut).total_seconds()
-                    except Exception:
-                        return None
-                    if _age < -60 or _age > 900:
-                        self.last_sync_error='stale_fund_snapshot_rejected'; return None
-                import copy as _c; return _c.deepcopy(raw)
+                # 时间别名全列互核(iter221):timestamp/updated_at
+                # 一年前不得被忽略盖新鲜;缺时间标 stale_unknown
+                # +哨兵时间,不冒新鲜
+                try:
+                    _ut, _ut_present = self._broker_time_aliases(raw)
+                except ValueError:
+                    self.last_sync_error='stale_fund_snapshot_rejected'; return None
+                import copy as _c; _fund_copy = _c.deepcopy(raw)
+                if _ut_present:
+                    _fund_copy.update_time = _ut
+                else:
+                    _fund_copy.update_time = self._stale_unknown_sentinel()
+                    _md_copy = dict(_fund_copy.metadata or {}) \
+                        if isinstance(_fund_copy.metadata, dict) else {}
+                    _md_copy['stale_unknown'] = True
+                    _fund_copy.metadata = _md_copy
+                return _fund_copy
             if not isinstance(raw, dict) or raw.get('error'):
                 return None
             if self._stale_or_local(raw) or self._stale_or_local(raw.get('metadata')):
                 self.last_sync_error = 'stale_or_local_fund_rejected'
                 return None
-            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(raw.get('is_simulated')):
+            # 模拟标记顶层+metadata 双查(歧义形态亦拒),身份
+            # account/owner/user 顶层+metadata 互核异户整批拒绝
+            if self._simulated_marker_bad(raw) or \
+                    self._simulated_marker_bad(raw.get('metadata')):
+                self.last_sync_error = 'simulated_fund_rejected'
+                return None
+            if self._broker_identity_bad(raw, account, accept_user=True):
+                self.last_sync_error = 'broker_fund_account_mismatch'
+                logger.warning("券商资金账户/owner/user不一致拒绝归一")
                 return None
             # 字段全缺失的空dict不得归一成零资金覆盖真实余额
             _fund_keys = ('total_assets', 'total_asset', 'total_balance',
@@ -1409,13 +1703,24 @@ class AccountManager:
             if not (_has_avail and (_has_total or raw.get('market_value') is not None)):
                 logger.warning("资金dict字段不全, 拒绝部分归一覆盖余额")
                 return None
-            if raw.get('account_id') and raw.get('account_id') != account.account_id:
-                return None
-            total = self._finite_or_raise(raw.get('total_assets', raw.get('total_asset',
-                                  raw.get('total_balance'))))
-            avail = self._finite_or_raise(raw.get('available_balance',
-                                  raw.get('available_cash', raw.get('cash'))))
-            frozen = self._finite_or_raise(raw.get('frozen_balance', raw.get('frozen_cash')))
+            # 别名并存冲突整批拒绝(等值放行);total_balance 是资金
+            # 余额(含冻结不含市值)与 total_assets 语义不同,不作
+            # 别名互核,只在总资产缺失时作回退;cash 同理只作可用
+            # 缺失回退,不与 available_* 互核
+            _tb_raw = raw.get('total_balance')
+            _tb_val = self._finite_or_raise(_tb_raw) \
+                if _tb_raw is not None else None
+            total = self._alias_numeric(raw, ('total_assets', 'total_asset'))
+            if total is None:
+                total = _tb_val if _tb_val is not None else 0.0
+            avail = self._alias_numeric(
+                raw, ('available_balance', 'available_cash'))
+            if avail is None:
+                avail = self._finite_or_raise(raw.get('cash'))
+            frozen = self._alias_numeric(
+                raw, ('frozen_balance', 'frozen_cash'))
+            if frozen is None:
+                frozen = 0.0
             mv = self._finite_or_raise(raw.get('market_value'))
             if avail < 0 or frozen < 0 or mv < 0 or total < 0:
                 logger.warning("资金字段为负拒绝归一")
@@ -1423,29 +1728,24 @@ class AccountManager:
             for _mf in ('margin_used','margin_available','maintenance_margin'):
                 if self._finite_or_raise(raw.get(_mf)) < 0:
                     logger.warning("保证金字段为负拒绝归一"); return None
-            _ut = raw.get('update_time')
-            if _ut is not None:
-                if isinstance(_ut, str):
-                    try: _ut = datetime.fromisoformat(_ut)
-                    except ValueError: return None
-                if not isinstance(_ut, datetime):
-                    return None
-                _age = (datetime.now() - _ut).total_seconds()
-                if _age < -60 or _age > 900:
-                    self.last_sync_error = 'stale_fund_snapshot_rejected'; return None
+            # 时间别名全列互核(iter221):timestamp/updated_at
+            # 陈旧/未来整批拒绝;缺时间不盖now,哨兵+stale_unknown
+            try:
+                _ut, _ut_present = self._broker_time_aliases(raw)
+            except ValueError:
+                self.last_sync_error = 'stale_fund_snapshot_rejected'; return None
             _tol = max(1.0, total * 0.01)
             if total > 0 and avail > total + _tol:
                 logger.warning("可用资金大于总资产关系非法拒绝归一")
                 self.last_sync_error = 'fund_relation_invalid'
                 return None
-            _tb = raw.get('total_balance')
-            if _tb is not None and avail + frozen > float(_tb) + _tol:
+            if _tb_val is not None and avail + frozen > _tb_val + _tol:
                 logger.warning("可用+冻结大于资金余额关系非法拒绝归一")
                 self.last_sync_error = 'fund_relation_invalid'
                 return None
             return FundInfo(
                 account_id=account.account_id,
-                total_balance=self._finite_or_raise(raw.get('total_balance'), avail + frozen),
+                total_balance=_tb_val if _tb_val is not None else avail + frozen,
                 available_balance=avail, frozen_balance=frozen,
                 market_value=mv, total_assets=total or (avail + frozen + mv),
                 profit_loss=self._finite_or_raise(raw.get('profit_loss')),
@@ -1453,9 +1753,12 @@ class AccountManager:
                 margin_used=self._finite_or_raise(raw.get('margin_used')),
                 margin_available=self._finite_or_raise(raw.get('margin_available'), avail),
                 maintenance_margin=self._finite_or_raise(raw.get('maintenance_margin')),
-                # 保留券商update_time,不刷新now把陈旧快照洗成新鲜
-                update_time=_ut if isinstance(_ut, datetime) else datetime.now())
+                # 保留券商时间(别名最旧者),缺时间哨兵不冒新鲜
+                update_time=_ut if _ut_present
+                else self._stale_unknown_sentinel(),
+                metadata={} if _ut_present else {'stale_unknown': True})
         except Exception as e:
+            self.last_sync_error = f'broker_fund_normalize_failed:{e}'
             logger.warning(f"资金归一失败: {e}")
             return None
 
@@ -1466,6 +1769,16 @@ class AccountManager:
                 if raw.account_id and raw.account_id != account.account_id:
                     return None
                 _md = raw.metadata or {}
+                if self._simulated_marker_bad(raw.metadata) or \
+                        self._simulated_marker_bad(
+                            {'is_simulated': getattr(raw, 'is_simulated', None),
+                             'simulated': getattr(raw, 'simulated', None)}):
+                    self.last_sync_error = 'simulated_position_rejected'
+                    return None
+                if isinstance(_md, dict) and self._broker_identity_bad(
+                        {'metadata': _md}, account):
+                    self.last_sync_error = 'broker_position_account_mismatch'
+                    return None
                 if self._stale_or_local(_md) or self._stale_or_local({'stale': getattr(raw, 'stale', None), 'source': getattr(raw, 'source', None)}):
                     self.last_sync_error = 'stale_or_local_position_rejected'
                     return None
@@ -1492,20 +1805,32 @@ class AccountManager:
                     pos.quantity = abs(pos.quantity)
                     pos.side = PositionSide.SHORT
                 _now = datetime.now()
-                for _tf in ('open_time', 'update_time'):
-                    _tv = getattr(pos, _tf, None)
-                    if isinstance(_tv, datetime) and _tv > _now + timedelta(minutes=5):
-                        raise ValueError(f'{_tf}未来时间拒绝同步')
-                _ut = getattr(pos, 'update_time', None)
-                if isinstance(_ut, datetime) and (_now - _ut).total_seconds() > 900:
+                _ot = getattr(pos, 'open_time', None)
+                if isinstance(_ot, datetime) and _ot > _now + timedelta(minutes=5):
+                    raise ValueError('open_time未来时间拒绝同步')
+                # 时间别名全列互核(iter221):timestamp/updated_at
+                # 陈旧/未来整批拒绝;缺时间哨兵+stale_unknown
+                try:
+                    _ut, _ut_present = self._broker_time_aliases(pos)
+                except ValueError:
                     self.last_sync_error = 'stale_position_snapshot_rejected'
-                    return None  # 迭代127: 持仓年龄检查与资金对齐
+                    return None
+                if _ut_present:
+                    pos.update_time = _ut
+                else:
+                    pos.update_time = self._stale_unknown_sentinel(_now)
+                    _md_pos = dict(pos.metadata or {}) \
+                        if isinstance(pos.metadata, dict) else {}
+                    _md_pos['stale_unknown'] = True
+                    pos.metadata = _md_pos
                 pos.account_id = account.account_id
                 _at = getattr(getattr(pos, 'asset_type', None), 'value',
                               getattr(pos, 'asset_type', 'stock_a'))
                 _sd = getattr(getattr(pos, 'side', None), 'value',
                               getattr(pos, 'side', 'long'))
-                pos.position_id = f"{account.account_id}:{_at}:{_sd}:{pos.stock_code}"
+                pos.position_id = (
+                    f"{account.account_id}:{_at}:{_sd}:"
+                    f"{self._canonical_position_code(pos.stock_code)}")
                 return pos
             if not isinstance(raw, dict):
                 logger.warning(f"未知持仓形态, 跳过: {type(raw)}")
@@ -1513,14 +1838,17 @@ class AccountManager:
             if self._stale_or_local(raw) or self._stale_or_local(raw.get('metadata')):
                 self.last_sync_error = 'stale_or_local_position_rejected'
                 return None
-            # 账户身份核验:account_id/owner_id/user_id任一与本户不一致整批拒绝
-            # (返回None触发同步中止保留本地,不删本地持仓)
-            for _ak in ('account_id', 'owner_id', 'user_id'):
-                _av = raw.get(_ak)
-                if _av is not None and str(_av).strip() != '' and str(_av).strip() != str(account.account_id).strip():
-                    self.last_sync_error = f'broker_position_account_mismatch:{_ak}'
-                    logger.warning(f"券商持仓账户不一致拒绝同步: {_ak}={_av!r}")
-                    return None
+            # 模拟标记顶层+metadata 双查;账户身份核验:
+            # account_id/owner_id/user_id 顶层+metadata 任一与本户
+            # 不一致整批拒绝(返回None触发同步中止保留本地)
+            if self._simulated_marker_bad(raw) or \
+                    self._simulated_marker_bad(raw.get('metadata')):
+                self.last_sync_error = 'simulated_position_rejected'
+                return None
+            if self._broker_identity_bad(raw, account):
+                self.last_sync_error = 'broker_position_account_mismatch'
+                logger.warning("券商持仓账户/owner/user不一致拒绝同步")
+                return None
             # 多身份列互核:symbol/stock_code/code/ts_code冲突不得只取首列串号
             _id_vals = [raw.get(_k) for _k in ('symbol', 'stock_code', 'code', 'ts_code')
                         if raw.get(_k) is not None and str(raw.get(_k)).strip() != '']
@@ -1533,30 +1861,43 @@ class AccountManager:
                 return None
             code = _id_vals[0]
             from core.plugin_types import AssetType
-            _qty_raw = raw.get('quantity', raw.get('volume'))
-            if isinstance(_qty_raw, bool) or _qty_raw is None:
-                raise ValueError(f'持仓量非法: {_qty_raw!r}')
-            _qty_f = self._finite_or_raise(_qty_raw)
+            # 数值别名并存冲突整批拒绝(等值放行):量精确互核,
+            # 价格容差 1e-6(分位差异即冲突,不取首值)
+            _qty_f = self._alias_numeric(
+                raw, ('quantity', 'volume'), tol=0.0)
+            if _qty_f is None:
+                raise ValueError('持仓量缺失拒绝编造')
             if _qty_f != int(_qty_f):
                 raise ValueError('持仓量非整数拒绝截断')
             qty = int(_qty_f)
-            _avail_raw = raw.get('available_quantity', raw.get('can_use_volume'))
-            if _avail_raw is None:
+            # available/can_use 仅数值形态作可用量别名互核;bool
+            # 形态可能是可交易标志,不误杀整批同步
+            _avail_src = {
+                k: v for k, v in raw.items()
+                if k not in ('available', 'can_use')
+                or (isinstance(v, (int, float))
+                    and not isinstance(v, bool))}
+            _av_f = self._alias_numeric(
+                _avail_src, ('available_quantity', 'can_use_volume',
+                             'available', 'can_use'), tol=0.0)
+            if _av_f is None:
                 logger.warning(f"持仓可用量缺失,按未知0处理不假设全可卖: {code}")
                 avail = 0
             else:
-                if isinstance(_avail_raw, bool):
-                    raise ValueError('可用量非法')
-                _av_f = self._finite_or_raise(_avail_raw)
                 if _av_f != int(_av_f) or _av_f < 0 or _av_f > abs(qty):
                     raise ValueError('可用量越界')
                 avail = int(_av_f)
-            open_price = self._finite_or_raise(raw.get('avg_price', raw.get('open_price')))
+            _open_f = self._alias_numeric(
+                raw, ('avg_price', 'open_price'), tol=1e-6)
+            open_price = _open_f if _open_f is not None else 0.0
             if open_price <= 0:
                 raise ValueError('成本价缺失拒绝编造0')
-            _cur_raw = raw.get('current_price', raw.get('last_price'))
-            _cur_unknown = _cur_raw is None
-            cur_price = self._finite_or_raise(_cur_raw, open_price)
+            _cur_f = self._alias_numeric(
+                raw, ('current_price', 'last_price'), tol=1e-6)
+            _cur_unknown = _cur_f is None
+            cur_price = _cur_f if _cur_f is not None else open_price
+            if cur_price < 0:
+                raise ValueError('现价为负拒绝同步')
             now = datetime.now()
             _at_raw = raw.get('asset_type')
             if _at_raw is None:
@@ -1568,23 +1909,31 @@ class AccountManager:
                     _asset_type = AssetType(str(_at_raw).lower())
                 except ValueError:
                     raise ValueError(f'未知资产类型拒绝硬编码STOCK_A: {_at_raw!r}')
-            _side_raw = str(raw.get('side') or raw.get('position_side') or '').lower()
-            if _side_raw in ('short', 'sell', '空', '空头'):
+            # 方向别名归一后互核:side=long 与 position_side=short
+            # 并存冲突整批拒绝;long/buy/多 等同义等值放行
+            _side_norms = set()
+            for _sk in ('side', 'position_side'):
+                _sv = raw.get(_sk)
+                if _sv is None or (isinstance(_sv, str) and not _sv.strip()):
+                    continue
+                _sv = str(getattr(_sv, 'value', _sv)).strip().lower()
+                if _sv in ('short', 'sell', '空', '空头'):
+                    _side_norms.add('short')
+                elif _sv in ('long', 'buy', '多', '多头'):
+                    _side_norms.add('long')
+                else:
+                    raise ValueError(f'未知持仓方向: {_sv!r}')
+            if len(_side_norms) > 1:
+                raise ValueError(f'持仓方向别名冲突拒绝同步: {_side_norms!r}')
+            if _side_norms == {'short'}:
                 _side = PositionSide.SHORT
-            elif _side_raw in ('long', 'buy', '多', '多头', ''):
-                _side = PositionSide.LONG if qty >= 0 else PositionSide.SHORT
+            elif _side_norms == {'long'}:
+                _side = PositionSide.LONG
             else:
-                raise ValueError(f'未知持仓方向: {_side_raw!r}')
-            _ut = raw.get('update_time')
-            if _ut is not None:
-                if isinstance(_ut, str):
-                    try: _ut = datetime.fromisoformat(_ut)
-                    except ValueError: raise ValueError('update_time非法')
-                if not isinstance(_ut, datetime):
-                    raise ValueError('update_time非法')
-                _age = (now - _ut).total_seconds()
-                if _age < -60 or _age > 900:
-                    raise ValueError('持仓快照陈旧/未来拒绝同步')
+                _side = PositionSide.LONG if qty >= 0 else PositionSide.SHORT
+            # 时间别名全列互核(iter221):timestamp/updated_at
+            # 陈旧/未来整批拒绝;缺时间哨兵+stale_unknown不盖now
+            _ut, _ut_present = self._broker_time_aliases(raw)
             # market_value与量价互核:负数/与|qty|*现价不一致拒绝(现价未知时
             # 至少拒负数;qty=0时市值须约0)
             _mv_raw = raw.get('market_value')
@@ -1610,7 +1959,9 @@ class AccountManager:
             elif _open_time > now + timedelta(minutes=5):
                 raise ValueError('open_time未来时间拒绝同步')
             return Position(
-                position_id=f"{account.account_id}:{_asset_type.value}:{_side.value}:{code}",
+                position_id=(
+                    f"{account.account_id}:{_asset_type.value}:"
+                    f"{_side.value}:{self._canonical_position_code(code)}"),
                 account_id=account.account_id,
                 asset_type=_asset_type,
                 stock_code=str(code),
@@ -1626,9 +1977,13 @@ class AccountManager:
                 profit_loss=self._finite_or_raise(raw.get('profit_loss')),
                 profit_loss_ratio=self._finite_or_raise(raw.get('profit_loss_ratio')),
                 open_time=_open_time,
-                update_time=_ut if isinstance(_ut, datetime) else now,
-                metadata={'current_price_unknown': True,
-                          'price_source': 'cost_fallback'} if _cur_unknown else {},
+                update_time=_ut if _ut_present
+                else self._stale_unknown_sentinel(now),
+                metadata={**({'current_price_unknown': True,
+                              'price_source': 'cost_fallback'}
+                             if _cur_unknown else {}),
+                          **({} if _ut_present
+                             else {'stale_unknown': True})},
             )
         except Exception as e:
             self.last_sync_error = f'broker_position_normalize_failed:{e}'

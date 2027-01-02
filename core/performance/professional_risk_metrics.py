@@ -100,33 +100,55 @@ class ProfessionalRiskMetrics:
             confidence_levels = [0.95, 0.99]
         if time_horizons is None:
             time_horizons = [1, 10, 22, 252]
+        # iter224a:参数域校验——horizon=0 曾报 VaR=0 假零、空列表
+        # 只回 metadata 冒充成功、confidence=1.5/horizon=-5 出 NaN、
+        # bool 置信出 inf。非法一律 ValueError,重复项去重保序。
+        confidence_levels = self._validate_confidence_levels(confidence_levels)
+        time_horizons = self._validate_time_horizons(time_horizons)
+        if random_state is not None and (
+                isinstance(random_state, bool)
+                or not isinstance(random_state, (int, np.integer))
+                or not (0 <= int(random_state) < 2 ** 32)):
+            raise ValueError(f"random_state须[0,2^32)整数: {random_state!r}")
 
-        # 输入验证
-        self._validate_returns_input(returns)
+        # 输入验证 + 非有限清洗(iter224a):有效样本<2 或非有限占比
+        # >50% 抛错,不带成功 metadata;sample_size 报有效数。
+        clean, dropped = self._clean_returns(returns)
 
         results = {}
 
         try:
             if method == 'parametric':
-                results = self._calculate_parametric_var(returns, confidence_levels, time_horizons)
+                results = self._calculate_parametric_var(clean, confidence_levels, time_horizons)
             elif method == 'historical':
-                results = self._calculate_historical_var(returns, confidence_levels, time_horizons)
+                results = self._calculate_historical_var(clean, confidence_levels, time_horizons)
             elif method == 'monte_carlo':
-                results = self._calculate_monte_carlo_var(returns, confidence_levels, time_horizons,
+                results = self._calculate_monte_carlo_var(clean, confidence_levels, time_horizons,
                                                           random_state=random_state)
             else:
                 raise ValueError(f"不支持的VaR计算方法: {method}")
 
+            if not results:
+                raise ValueError("VaR无结果(数据不足),拒绝拼metadata冒充成功")
+            for _k, _v in results.items():
+                for _f in ('relative_var', 'absolute_var'):
+                    if not np.isfinite(_v.get(_f, np.nan)):
+                        raise ValueError(f"VaR结果非有限拒绝交付: {_k}.{_f}={_v.get(_f)!r}")
+
             # 添加计算元数据
             results['metadata'] = {
                 'method': method,
-                'sample_size': len(returns),
+                'sample_size': len(clean),
+                'raw_sample_size': len(returns),
+                'dropped_nonfinite': dropped,
+                'degraded': dropped > 0,
+                'assessed': True,
                 'calculation_date': pd.Timestamp.now(),
                 'risk_free_rate': self.risk_free_rate,
                 'standards_compliance': 'CFA/FRM'
             }
 
-            logger.info(f"VaR计算完成: 方法={method}, 样本数={len(returns)}")
+            logger.info(f"VaR计算完成: 方法={method}, 样本数={len(clean)}")
 
         except Exception as e:
             # 批次7: 不再回退编造 VaR=2%, 失败如实上抛
@@ -244,17 +266,22 @@ class ProfessionalRiskMetrics:
         rng = np.random.RandomState(random_state)
         results = {}
 
-        # 过滤NaN并估计返回分布参数
-        clean_returns = returns.dropna()
+        # 入口已清洗非有限(iter224a);此处再守一道,数据不足抛错
+        # 不返空 dict 让上层拼 metadata 冒充成功。
+        clean_returns = returns[np.isfinite(returns)]
         if len(clean_returns) < 2:
-            logger.warning("蒙特卡洛VaR: 清理后数据不足")
-            return results
+            raise ValueError("蒙特卡洛VaR: 有效样本<2,未评估")
 
         daily_mean = clean_returns.mean()
         daily_vol = clean_returns.std()
 
-        # 检验正态性假设
-        _, p_value = stats.normaltest(clean_returns)
+        # 检验正态性假设(normaltest 须 n>=8,小样本走经验分布)
+        if len(clean_returns) >= 8:
+            _, p_value = stats.normaltest(clean_returns)
+            if not np.isfinite(p_value):
+                p_value = 0.0
+        else:
+            p_value = 0.0
         distribution_type = 'normal' if p_value > 0.05 else 'empirical'
 
         for conf in confidence_levels:
@@ -323,16 +350,35 @@ class ProfessionalRiskMetrics:
         """
         if method not in ('arithmetic','geometric','weighted','all'):
             raise ValueError(f'未知profit_factor method拒绝假零: {method!r}')
-        # 输入验证
+        # iter224a:非有限/≤-100% 整批未评估——旧版 inf 赢单被静默
+        # 丢弃报 PF=0、亏损<-100% 几何 PF 假值、纯赢 inf 直出且
+        # 缺主字段 profit_factor/assessed。
         self._validate_returns_input(returns)
-        returns = returns[np.isfinite(returns)]
+        _vals = pd.to_numeric(returns, errors='coerce')
+        _invalid = int((~np.isfinite(_vals) | (_vals <= -1.0)).sum())
+        results = {}
+        if _invalid:
+            results.update({
+                'sample_size': int(len(returns) - _invalid),
+                'raw_sample_size': len(returns),
+                'dropped_invalid': _invalid,
+                'win_rate': None, 'loss_rate': None,
+                'avg_win': None, 'avg_loss': None,
+                'profit_factor_arithmetic': None,
+                'profit_factor_geometric': None,
+                'profit_factor_weighted': None,
+                'profit_factor': None, 'assessed': False,
+                'degraded': True,
+                'reason': 'nonfinite_or_le_minus_100pct_returns'})
+            return results
+        returns = _vals
         winning_trades = returns[returns > 0]
         losing_trades = returns[returns < 0]
 
-        results = {}
-
         # 基础统计信息
         results['sample_size'] = len(returns)
+        results['raw_sample_size'] = len(returns)
+        results['dropped_invalid'] = 0
         results['win_rate'] = len(winning_trades) / len(returns) if len(returns) > 0 else 0
         results['loss_rate'] = len(losing_trades) / len(returns) if len(returns) > 0 else 0
         results['avg_win'] = winning_trades.mean() if len(winning_trades) > 0 else 0
@@ -343,18 +389,23 @@ class ProfessionalRiskMetrics:
             results.update({'profit_factor_arithmetic': None,
                             'profit_factor_geometric': None,
                             'profit_factor_weighted': None,
-                            'profit_factor': None, 'assessed': False})
+                            'profit_factor': None, 'assessed': False,
+                            'reason': 'no_winning_or_losing_trades'})
             return results
         if len(losing_trades) == 0:
-            results['profit_factor_arithmetic'] = float('inf')
-            results['profit_factor_geometric'] = float('inf')
-            results['profit_factor_weighted'] = float('inf')
+            # 纯赢 PF 无定义(inf 不直出),主字段与 assessed 补齐
+            results.update({'profit_factor_arithmetic': None,
+                            'profit_factor_geometric': None,
+                            'profit_factor_weighted': None,
+                            'profit_factor': None, 'assessed': False,
+                            'reason': 'no_losing_trades_pf_undefined'})
             return results
 
         if len(winning_trades) == 0:
-            results['profit_factor_arithmetic'] = 0.0
-            results['profit_factor_geometric'] = 0.0
-            results['profit_factor_weighted'] = 0.0
+            results.update({'profit_factor_arithmetic': 0.0,
+                            'profit_factor_geometric': 0.0,
+                            'profit_factor_weighted': 0.0,
+                            'profit_factor': 0.0, 'assessed': True})
             return results
 
         try:
@@ -373,7 +424,7 @@ class ProfessionalRiskMetrics:
                     pf_geometric = geometric_wins / geometric_losses
                     results['profit_factor_geometric'] = pf_geometric
                 else:
-                    results['profit_factor_geometric'] = float('inf')
+                    results['profit_factor_geometric'] = None
 
             # 3. 加权方法（按收益规模加权）
             if method in ['weighted', 'all']:
@@ -388,11 +439,18 @@ class ProfessionalRiskMetrics:
                     pf_weighted = weighted_win_sum / weighted_loss_sum
                     results['profit_factor_weighted'] = pf_weighted
                 else:
-                    results['profit_factor_weighted'] = float('inf')
+                    results['profit_factor_weighted'] = None
 
-            # 如果只计算单一方法，返回主要结果
-            if method != 'all':
-                results['profit_factor'] = results.get(f'profit_factor_{method}')
+            # 主字段恒存在(all 取算术口径);非有限结果未评估不直出
+            for _k in ('profit_factor_arithmetic', 'profit_factor_geometric',
+                       'profit_factor_weighted'):
+                if _k in results and results[_k] is not None \
+                        and not np.isfinite(results[_k]):
+                    results[_k] = None
+            results['profit_factor'] = results.get(
+                'profit_factor_arithmetic' if method == 'all'
+                else f'profit_factor_{method}')
+            results['assessed'] = results['profit_factor'] is not None
 
             # 质量指标
             results['confidence_score'] = self._calculate_pf_confidence(winning_trades, losing_trades)
@@ -545,65 +603,96 @@ class ProfessionalRiskMetrics:
         """
         # 输入验证
         self._validate_returns_input(returns)
+        # iter224a:时序门——DatetimeIndex 乱序/重复/NaT 抛错(旧版
+        # 乱序负持续期、重复索引崩 TypeError);非日期索引重复/乱序
+        # 按位置计算并披露 index_mode。NaN/inf/≤-100% 棒降级
+        # assessed=False,不静默跳过冒充完整回撤。
+        _idx = returns.index
+        _is_dt = isinstance(_idx, pd.DatetimeIndex)
+        if _is_dt:
+            if _idx.isna().any() or _idx.duplicated().any() \
+                    or not _idx.is_monotonic_increasing:
+                raise ValueError("回撤收益索引须单调唯一无NaT,乱序/重复拒绝")
+            _index_mode = 'datetime'
+        elif _idx.duplicated().any() or not _idx.is_monotonic_increasing:
+            _index_mode = 'positional'
+        else:
+            _index_mode = 'label'
+        _vals = pd.to_numeric(returns, errors='coerce')
+        _invalid = int((~np.isfinite(_vals) | (_vals <= -1.0)).sum())
+        if _invalid:
+            return {
+                'max_drawdown': None, 'max_drawdown_pct': None,
+                'peak_date': None, 'trough_date': None,
+                'recovery_date': None,
+                'drawdown_duration_days': None,
+                'recovery_duration_days': None,
+                'current_drawdown': None, 'current_drawdown_pct': None,
+                'avg_drawdown': None, 'avg_drawdown_pct': None,
+                'peak_to_trough_return': None,
+                'num_drawdown_periods': None,
+                'severity_rating': 'Unknown',
+                'assessed': False, 'degraded': True,
+                'dropped_invalid': _invalid,
+                'sample_size': int(len(returns) - _invalid),
+                'raw_sample_size': len(returns),
+                'index_mode': _index_mode,
+                'reason': 'nonfinite_or_le_minus_100pct_returns'}
 
         try:
-            # 计算累计净值曲线；峰值含初始净值 1.0，首日亏损计入回撤
-            cumulative_returns = (1 + returns).cumprod()
-            rolling_max = cumulative_returns.expanding().max().clip(lower=1.0)
-
-            # 计算回撤序列
-            drawdowns = (cumulative_returns - rolling_max) / rolling_max
-
-            # 最大回撤
-            max_drawdown = drawdowns.min()
+            # 位置计算(重复标签不崩);峰值含初始净值1.0,首日亏损计入
+            _r = _vals.to_numpy(dtype=float)
+            _cum = np.cumprod(1.0 + _r)
+            _peak_curve = np.maximum.accumulate(
+                np.concatenate(([1.0], _cum)))[1:]
+            _peak_curve = np.maximum(_peak_curve, 1.0)
+            _dd = (_cum - _peak_curve) / _peak_curve
+            _trough_pos = int(np.argmin(_dd))
+            max_drawdown = float(_dd[_trough_pos])
             max_dd_abs = abs(max_drawdown)
-
-            # 回撤期间分析
-            max_dd_idx = drawdowns.idxmin()
-            peak_idx = rolling_max[:max_dd_idx].idxmax()
-
-            # 寻找回复点
-            recovery_idx = None
-            if max_dd_idx in cumulative_returns.index and max_dd_abs > 0:
-                peak_value = float(rolling_max[max_dd_idx])  # 含初始净值1.0
-                post_trough = cumulative_returns[max_dd_idx:]
-                recovery_mask = post_trough >= peak_value
-                if recovery_mask.any():
-                    recovery_idx = post_trough[recovery_mask].index[0]
-
-            # 计算回撤期间长度
-            if isinstance(returns.index, pd.DatetimeIndex):
-                if recovery_idx is not None:
-                    drawdown_duration = (recovery_idx - peak_idx).days
-                    recovery_duration = (recovery_idx - max_dd_idx).days
+            # 峰位:谷前累计净值最高处(含初始净值时峰位记谷位,持续期0)
+            _pre = _cum[:_trough_pos + 1]
+            _peak_pos = int(np.argmax(_pre)) if len(_pre) and _pre.max() >= 1.0 \
+                else _trough_pos
+            _peak_value = float(_peak_curve[_trough_pos])
+            _recovery_pos = None
+            if max_dd_abs > 0:
+                _post = np.flatnonzero(_cum[_trough_pos:] >= _peak_value)
+                if len(_post):
+                    _recovery_pos = _trough_pos + int(_post[0])
+            if _is_dt:
+                _peak_date = _idx[_peak_pos]
+                _trough_date = _idx[_trough_pos]
+                _recovery_date = (_idx[_recovery_pos]
+                                   if _recovery_pos is not None else None)
+                if _recovery_pos is not None:
+                    drawdown_duration = (_recovery_date - _peak_date).days
+                    recovery_duration = (_recovery_date - _trough_date).days
                 else:
-                    drawdown_duration = (max_dd_idx - peak_idx).days
+                    drawdown_duration = (_trough_date - _peak_date).days
                     recovery_duration = None
             else:
-                # 非日期索引，使用位置计算
-                peak_pos = returns.index.get_loc(peak_idx)
-                trough_pos = returns.index.get_loc(max_dd_idx)
-                drawdown_duration = trough_pos - peak_pos
-
-                if recovery_idx is not None:
-                    recovery_pos = returns.index.get_loc(recovery_idx)
-                    recovery_duration = recovery_pos - trough_pos
-                else:
-                    recovery_duration = None
-
-            # 当前回撤
-            current_drawdown = abs(drawdowns.iloc[-1])
-
-            # 平均回撤
-            negative_drawdowns = drawdowns[drawdowns < 0]
-            avg_drawdown = abs(negative_drawdowns.mean()) if len(negative_drawdowns) > 0 else 0
-
+                _peak_date = _idx[_peak_pos]
+                _trough_date = _idx[_trough_pos]
+                _recovery_date = (_idx[_recovery_pos]
+                                   if _recovery_pos is not None else None)
+                drawdown_duration = int(
+                    (_recovery_pos if _recovery_pos is not None
+                     else _trough_pos) - _peak_pos)
+                recovery_duration = (int(_recovery_pos - _trough_pos)
+                                     if _recovery_pos is not None else None)
+            current_drawdown = float(abs(_dd[-1]))
+            _neg = _dd[_dd < 0]
+            avg_drawdown = float(abs(_neg.mean())) if len(_neg) else 0.0
+            _in_dd = _dd < 0
+            _periods = int((_in_dd & ~np.concatenate(
+                ([False], _in_dd[:-1]))).sum())
             results = {
                 'max_drawdown': max_dd_abs,
                 'max_drawdown_pct': max_dd_abs * 100,
-                'peak_date': peak_idx,
-                'trough_date': max_dd_idx,
-                'recovery_date': recovery_idx,
+                'peak_date': _peak_date,
+                'trough_date': _trough_date,
+                'recovery_date': _recovery_date,
                 'drawdown_duration_days': drawdown_duration,
                 'recovery_duration_days': recovery_duration,
                 'current_drawdown': current_drawdown,
@@ -611,10 +700,13 @@ class ProfessionalRiskMetrics:
                 'avg_drawdown': avg_drawdown,
                 'avg_drawdown_pct': avg_drawdown * 100,
                 'peak_to_trough_return': max_drawdown,
-                'num_drawdown_periods': int(((drawdowns < 0) & ~(drawdowns < 0).shift(1, fill_value=False)).sum())
+                'num_drawdown_periods': _periods,
+                'assessed': True, 'degraded': False,
+                'dropped_invalid': 0,
+                'sample_size': len(returns),
+                'raw_sample_size': len(returns),
+                'index_mode': _index_mode,
             }
-
-            # 回撤严重程度评级
             if max_dd_abs > 0.5:
                 results['severity_rating'] = 'Severe'
             elif max_dd_abs > 0.3:
@@ -625,7 +717,6 @@ class ProfessionalRiskMetrics:
                 results['severity_rating'] = 'Low'
             else:
                 results['severity_rating'] = 'Minimal'
-
             logger.info(f"最大回撤计算完成: {max_dd_abs:.1%}")
 
         except Exception as e:
@@ -657,24 +748,28 @@ class ProfessionalRiskMetrics:
         CVaR = E[R | R ≤ VaR]
         即超过VaR阈值的期望损失
         """
-        # 输入验证
-        self._validate_returns_input(returns)
+        # iter224a:confidence 域校验 + 非有限清洗(全NaN 曾报
+        # CVaR=NaN 成功);有效<2 或非有限占比>50% 抛错。
+        confidence = self._validate_confidence_levels([confidence])[0]
+        clean, dropped = self._clean_returns(returns)
 
         try:
             alpha = 1 - confidence
 
             # 计算VaR阈值
-            var_threshold = np.percentile(returns, alpha * 100)
+            var_threshold = np.percentile(clean, alpha * 100)
 
             # 计算条件VaR:质量加权尾部,并列值不整段吞入稀释
-            _sorted = np.sort(returns[np.isfinite(returns)].values)
+            _sorted = np.sort(clean.values)
             _mass = alpha * len(_sorted)
             _full = int(np.floor(_mass)); _frac = _mass - _full
             _tail_sum = _sorted[:_full].sum() + (_frac * _sorted[_full] if _full < len(_sorted) else 0.0)
             cvar = _tail_sum / _mass if _mass > 0 else var_threshold
-            tail_losses = returns[returns <= var_threshold]
+            tail_losses = clean[clean <= var_threshold]
             # 有符号损失: 尾部仍盈利时 CVaR 为负, 不 abs 编造
             cvar_signed = -float(cvar)
+            if not np.isfinite(cvar_signed):
+                raise ValueError("CVaR结果非有限拒绝交付")
 
             results = {
                 'conditional_var': cvar_signed,
@@ -683,7 +778,12 @@ class ProfessionalRiskMetrics:
                 'tail_expectation': cvar,
                 'tail_observations': len(tail_losses),
                 'tail_percentage': alpha * 100,
-                'confidence': confidence
+                'confidence': confidence,
+                'sample_size': len(clean),
+                'raw_sample_size': len(returns),
+                'dropped_nonfinite': dropped,
+                'degraded': dropped > 0,
+                'assessed': True
             }
 
             logger.info(f"CVaR计算完成: {cvar_signed:.1%} (置信度{confidence:.0%})")
@@ -695,15 +795,70 @@ class ProfessionalRiskMetrics:
         return results
 
     # 辅助方法
+    @staticmethod
+    def _validate_confidence_levels(levels) -> List[float]:
+        """confidence 列表:非空、逐项有限非 bool 且∈(0,1),去重保序。"""
+        if isinstance(levels, (str, bytes)) or not isinstance(
+                levels, (list, tuple)) or len(levels) == 0:
+            raise ValueError(f"confidence_levels须非空列表: {levels!r}")
+        out = []
+        for _c in levels:
+            if isinstance(_c, bool) or not isinstance(
+                    _c, (int, float, np.integer, np.floating)) \
+                    or not np.isfinite(float(_c)) \
+                    or not (0.0 < float(_c) < 1.0):
+                raise ValueError(f"confidence须有限且∈(0,1): {_c!r}")
+            if float(_c) not in out:
+                out.append(float(_c))
+        return out
+
+    @staticmethod
+    def _validate_time_horizons(horizons) -> List[int]:
+        """horizon 列表:非空、正 int 非 bool、上限2520(10年),去重保序。"""
+        if isinstance(horizons, (str, bytes)) or not isinstance(
+                horizons, (list, tuple)) or len(horizons) == 0:
+            raise ValueError(f"time_horizons须非空列表: {horizons!r}")
+        out = []
+        for _h in horizons:
+            if isinstance(_h, bool) or not isinstance(
+                    _h, (int, np.integer)) or not (1 <= int(_h) <= 2520):
+                raise ValueError(f"horizon须正int且≤2520: {_h!r}")
+            if int(_h) not in out:
+                out.append(int(_h))
+        return out
+
+    def _clean_returns(self, returns):
+        """非有限清洗:返回(有效Series, dropped数)。有效<2 或
+        非有限占比>50% 抛 ValueError(未评估,不拼成功结果)。"""
+        self._validate_returns_input(returns)
+        _vals = pd.to_numeric(returns, errors='coerce')
+        _mask = np.isfinite(_vals)
+        dropped = int((~_mask).sum())
+        clean = _vals[_mask]
+        if len(clean) < 2:
+            raise ValueError(
+                f"有效收益样本<2(原始{len(returns)},非有限{dropped}),未评估")
+        if dropped > len(returns) * 0.5:
+            raise ValueError(
+                f"非有限收益占比过高({dropped}/{len(returns)}),未评估")
+        return clean, dropped
+
     def _validate_returns_input(self, returns: pd.Series) -> None:
         """验证收益率输入数据"""
+        if not isinstance(returns, pd.Series):
+            raise ValueError(f"returns须pd.Series: {type(returns).__name__}")
         if returns.empty:
             raise ValueError("收益率序列不能为空")
+        if returns.dtype == bool or returns.map(
+                lambda v: isinstance(v, (bool, np.bool_))).any():
+            raise ValueError("returns bool拒绝冒充收益率")
 
         if returns.isna().sum() > len(returns) * 0.1:
             warnings.warn("数据缺失比例过高(>10%)")
 
-        if abs(returns).max() > 1.0:
+        _num = pd.to_numeric(returns, errors='coerce')
+        if len(_num) and np.isfinite(_num).any() \
+                and abs(_num[np.isfinite(_num)]).max() > 1.0:
             warnings.warn("发现异常大的收益率值(>100%)")
 
         if len(returns) < 30:

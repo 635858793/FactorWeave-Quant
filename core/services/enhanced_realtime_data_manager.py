@@ -867,9 +867,22 @@ class EnhancedRealtimeDataManager:
         """
         获取指定时间点的订单簿快照
         从DuckDB或其他历史数据库中查询
+
+        DB 行回读复核:身份/未来戳/空盘/交叉/乱序/重复/bool/非有限
+        一律 error+degraded,不标新鲜成功;depth 有上限并披露截断。
         """
         logger.info(f"从历史数据源获取订单簿快照: {symbol} 在 {timestamp}")
-
+        _MAX_DEPTH = 400
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth <= 0:
+            return {'error': 'invalid_depth', 'degraded': True}
+        if not isinstance(symbol, str) or not symbol.strip():
+            return {'error': 'invalid_symbol', 'degraded': True}
+        try:
+            from datetime import datetime as _dt, timezone as _tz
+            _req = timestamp if isinstance(timestamp, _dt) else _dt.fromisoformat(str(timestamp))
+        except Exception:
+            return {'error': 'invalid_timestamp', 'degraded': True}
+        _effective_depth = min(depth, _MAX_DEPTH)
         try:
             manager = get_connection_manager()
             query = """
@@ -881,25 +894,85 @@ class EnhancedRealtimeDataManager:
             """
 
             with manager.get_connection(MAIN_DATABASE_PATH) as conn:
-                result = conn.execute(query, [symbol, timestamp.isoformat()]).fetchone()
+                result = conn.execute(query, [symbol, _req.isoformat()]).fetchone()
 
-            if result is not None:
-                if isinstance(depth,bool) or not isinstance(depth,int) or depth<=0: raise ValueError('depth须正整数')
-                _sym,_ts,_bids,_asks,_src = (result['symbol'],result['timestamp'],result['bids'],result['asks'],result['source']) if isinstance(result,dict) else result[:5]
-                _bids=json.loads(_bids) if isinstance(_bids,str) else _bids
-                _asks=json.loads(_asks) if isinstance(_asks,str) else _asks
-                from datetime import datetime as _dt
-                _tsdt=_ts if isinstance(_ts,_dt) else _dt.fromisoformat(str(_ts))
-                _req=timestamp if isinstance(timestamp,_dt) else _dt.fromisoformat(str(timestamp))
-                _age=(_req.replace(tzinfo=None)-_tsdt.replace(tzinfo=None)).total_seconds()
-                return {"symbol":_sym,"timestamp":_ts,"bids":list(_bids or [])[:depth],"asks":list(_asks or [])[:depth],
-                        "source":_src,"age_seconds":_age,"stale":_age>300,"degraded":_age>300}
-            else:
+            if result is None:
                 logger.warning(f"未找到 {symbol} 在 {timestamp} 的订单簿数据")
-                return {'error':'no_data','degraded':True}
+                return {'error': 'no_data', 'degraded': True}
+            if isinstance(result, dict):
+                _sym, _ts, _bids, _asks, _src = (
+                    result.get('symbol'), result.get('timestamp'),
+                    result.get('bids'), result.get('asks'), result.get('source'))
+            else:
+                _sym, _ts, _bids, _asks, _src = result[:5]
+            # 身份复核:DB 行错票不得冒充请求标的(裸码/后缀等价可)
+            try:
+                from core.symbol_identity import symbols_match as _sm213
+                _id_ok = isinstance(_sym, str) and _sm213(_sym, symbol)
+            except Exception:
+                _id_ok = str(_sym).strip().upper() == symbol.strip().upper()
+            if not _id_ok:
+                return {'error': 'order_book_symbol_mismatch', 'degraded': True}
+            # bids/asks JSON 文本严格解析(重复键/NaN 拒绝),已是 list 则复核
+            def _parse_side(_raw, _desc):
+                if isinstance(_raw, str):
+                    from core.strict_json import strict_json_loads as _sj213
+                    _raw = _sj213(_raw)
+                if not isinstance(_raw, (list, tuple)) or not _raw or len(_raw) > 10000:
+                    raise ValueError('empty_or_oversized_side')
+                _out = []
+                for _row in _raw:
+                    if isinstance(_row, dict):
+                        _price = _row.get('price', _row.get('p'))
+                        _qty = _row.get('quantity', _row.get('qty', _row.get('volume', _row.get('q'))))
+                        if _price is None or _qty is None:
+                            raise ValueError('bad_level')
+                        _row = (_price, _qty)
+                    if isinstance(_row, (str, bytes)) \
+                            or not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad_level')
+                    if isinstance(_row[0], bool) or isinstance(_row[1], bool):
+                        raise ValueError('bool_level')
+                    _p, _q = float(_row[0]), float(_row[1])
+                    if _p != _p or abs(_p) == float('inf') or _p <= 0 \
+                            or _q != _q or abs(_q) == float('inf') or _q < 0:
+                        raise ValueError('nonfinite_level')
+                    _out.append([_p, _q])
+                _prices = [x[0] for x in _out]
+                if len(set(_prices)) != len(_prices):
+                    raise ValueError('duplicate_price')
+                if _prices != sorted(_prices, reverse=_desc):
+                    raise ValueError('unordered_side')
+                return _out
+            try:
+                _bids_v = _parse_side(_bids, True)
+                _asks_v = _parse_side(_asks, False)
+            except Exception as _e213:
+                return {'error': f'order_book_invalid:{_e213}', 'degraded': True}
+            if _bids_v[0][0] >= _asks_v[0][0]:
+                return {'error': 'crossed_book', 'degraded': True}
+            _tsdt = _ts if isinstance(_ts, _dt) else _dt.fromisoformat(str(_ts))
+            def _naive_utc(_d):
+                return _d.astimezone(_tz.utc).replace(tzinfo=None) if _d.tzinfo else _d
+            _age = (_naive_utc(_req) - _naive_utc(_tsdt)).total_seconds()
+            if _age < -5:  # DB 行未来于请求时点,不得标新鲜
+                return {'error': 'order_book_future_timestamp', 'degraded': True,
+                        'age_seconds': _age, 'stale': True}
+            _stale = _age > 300
+            _truncated = depth > _MAX_DEPTH
+            return {"symbol": _sym, "timestamp": _ts,
+                    "bids": _bids_v[:_effective_depth],
+                    "asks": _asks_v[:_effective_depth],
+                    "source": _src, "age_seconds": _age,
+                    "stale": _stale,
+                    "requested_depth": depth,
+                    "effective_depth": _effective_depth,
+                    "truncated": _truncated,
+                    "partial": _truncated,
+                    "degraded": bool(_stale or _truncated)}
         except Exception as e:
             logger.error(f"获取订单簿历史数据失败: {e}")
-            return {'error':str(e),'degraded':True}
+            return {'error': str(e), 'degraded': True}
 
     async def unsubscribe_realtime_data(self, symbols: List[str], data_types: List[DataType], source_plugin_id: Optional[str] = None):
         """取消订阅:逐插件真退订查回执,成功才翻本地状态;空参报错。"""

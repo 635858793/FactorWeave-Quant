@@ -47,6 +47,28 @@ _CLOSE_LONG_SIDES = frozenset({'sell', 'close_long', 'close', 'reduce'})
 _CLOSE_SHORT_SIDES = frozenset({'cover', 'close_short'})
 
 
+_LONG_SIDE_ALIASES = frozenset({'long', 'buy', 'open_long', '多', '多头'})
+_SHORT_SIDE_ALIASES = frozenset({'short', 'sell', 'open_short', '空', '空头'})
+
+
+def _position_side(pos):
+    """持仓方向归一化:只认 long/short 及明确别名(iter209)。
+
+    未知/缺失/None/非字符串返 None=未评估,调用方不得当多头
+    豁免/计数/生成平仓单。
+    """
+    _raw = getattr(pos, 'side', None)
+    _raw = getattr(_raw, 'value', _raw)
+    if not isinstance(_raw, str):
+        return None
+    _s = _raw.strip().lower()
+    if _s in _LONG_SIDE_ALIASES:
+        return 'long'
+    if _s in _SHORT_SIDE_ALIASES:
+        return 'short'
+    return None
+
+
 def _asset_str(obj) -> str:
     _at = getattr(obj, 'asset_type', None)
     return str(getattr(_at, 'value', _at) or '').strip().lower()
@@ -210,6 +232,13 @@ class MockTradingInterface(TradingInterface):
                                    message="订单价格/数量无效,拒绝模拟成交", error_code="INVALID_ORDER")
         if not getattr(self,'_connected',False) or not getattr(self,'_logged_in',False):
             return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='模拟接口未连接/未登录,拒绝成交', error_code='NOT_CONNECTED')
+        # 未知 order_type/category 不得默认买入/限价模拟成交:
+        # 只认枚举本体(构造后篡改/鸭子对象一律拒绝)
+        if not isinstance(getattr(order, 'order_type', None), OrderType) \
+                or not isinstance(getattr(order, 'order_category', None),
+                                  OrderCategory):
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                   message='订单类型/类别未知,拒绝模拟成交', error_code='INVALID_ORDER_TYPE')
         if getattr(order,'is_completed',False):
             return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='订单已终态,拒绝模拟成交', error_code='ORDER_TERMINAL')
         if order.order_id in self._orders:
@@ -220,12 +249,11 @@ class MockTradingInterface(TradingInterface):
 
             commission_pct, slippage_pct = self._get_trading_config(order)
             asset_type = getattr(order, 'asset_type', None)
-            is_sell = order.order_type.value in ('sell', 'short')
-            is_buy = not is_sell
+            is_sell = order.order_type in (OrderType.SELL, OrderType.SHORT)
+            is_buy = order.order_type in (OrderType.BUY, OrderType.COVER)
 
-            order_category = getattr(order, 'order_category', None)
-            order_category_value = getattr(order_category, 'value', '') if order_category else ''
-            is_market_order = (order_category_value.upper() == 'MARKET')
+            order_category_value = order.order_category.value
+            is_market_order = (order.order_category is OrderCategory.MARKET)
 
             if is_market_order:
                 spread_pct = 0.001
@@ -663,6 +691,112 @@ class OrderExecutor:
         # 设置故障转移映射（当主接口失败时，切换到备用接口）
         self._setup_failover_mapping()
 
+    def _apply_interface_credentials(self, interface, asset_type,
+                                     bound_account_id, build_fields,
+                                     label, allow_unbind=False,
+                                     force_invalidate=False) -> bool:
+        """原子灌 XTP/XTP Pro/CTP 凭据:先全量读取校验再变更。
+
+        读取/校验失败不改任何字段(旧会话身份仍成立);确有变更时
+        已登录/已连接接口先 disconnect(失败拒绝带活会话改绑定),
+        变更前失效连接/登录健康与实盘身份,全部凭据写完才最后
+        写 bound_account_id,写入失败回滚旧凭据+旧绑定且健康
+        保持失效,防半应用新旧混合凭据冒充已登录/串号。
+        无变更重载不失效健康(force_invalidate 除外:未知身份
+        清理即使字段已空也须断开活会话)。凭据值允许 None
+        (模拟模式)或 bool(use_simulation),其余非 str 拒绝。
+        allow_unbind=True 时 bound_account_id 须为 None(解绑清理)。
+        """
+        try:
+            fields = build_fields()
+        except Exception as e:
+            logger.error(f"{label}凭据读取失败,未变更接口: {e}")
+            return False
+        _bound_ok = (bound_account_id is None if allow_unbind else
+                     isinstance(bound_account_id, str)
+                     and bool(bound_account_id.strip()))
+        if not _bound_ok \
+                or not isinstance(fields, dict) or not fields \
+                or any(v is not None and not isinstance(v, (str, bool))
+                       for v in fields.values()):
+            logger.error(f"{label}凭据校验失败,未变更接口: "
+                         f"bound={bound_account_id!r}")
+            return False
+        _keys = list(fields) + ['bound_account_id']
+        try:
+            _snapshot = {k: getattr(interface, k, None) for k in _keys}
+        except Exception as e:
+            logger.error(f"{label}凭据快照失败,未变更接口: {e}")
+            return False
+        _new = dict(fields, bound_account_id=bound_account_id)
+        from core.bool_parsing import strict_bool as _sb_cred
+        _live = any(_sb_cred(getattr(interface, _f, None))
+                    for _f in ('_connected', '_logged_in',
+                               '_quote_connected'))
+        if all(_snapshot[k] == _new[k] for k in _keys) \
+                and not (force_invalidate and _live):
+            if force_invalidate:
+                # 字段已是目标态但健康可能仍标已登录:失效健康
+                _health0 = getattr(self, '_interface_health', None)
+                if not isinstance(_health0, dict):
+                    _health0 = self._interface_health = {}
+                _h0 = dict(_health0.get(asset_type) or {})
+                _h0.update({'connected': False, 'logged_in': False,
+                            'last_error': f'{label}身份未核实拒绝连接'})
+                _health0[asset_type] = _h0
+            return True
+        _health = getattr(self, '_interface_health', None)
+        if not isinstance(_health, dict):
+            _health = self._interface_health = {}
+        _h = dict(_health.get(asset_type) or {})
+        # 已登录换绑/改凭据先断开活会话;断开失败不改任何绑定
+        if _live:
+            try:
+                _disc = interface.disconnect()
+            except Exception as e:
+                _h['last_error'] = f'凭据变更前disconnect失败拒绝改绑定: {e}'
+                _health[asset_type] = _h
+                logger.error(f"{label}disconnect失败拒绝改绑定: {e}")
+                return False
+            from core.bool_parsing import receipt_ok as _rok_disc
+            if not _rok_disc(_disc, none_ok=True):
+                _h['last_error'] = '凭据变更前disconnect未确认拒绝改绑定'
+                _health[asset_type] = _h
+                logger.error(f"{label}disconnect未确认拒绝改绑定")
+                return False
+        # 变更前失效旧健康:新凭据未重连验证前不得沿用已登录
+        for _flag in ('_connected', '_logged_in', '_quote_connected',
+                      '_callbacks_ok', '_authenticated'):
+            if hasattr(interface, _flag):
+                try:
+                    setattr(interface, _flag, False)
+                except Exception:
+                    pass
+        try:
+            interface.is_real_broker = False
+            interface.is_simulated = True
+            interface._simulation_mode = True
+            interface._is_mock_interface = True
+        except Exception:
+            pass
+        _h.update({'connected': False, 'logged_in': False,
+                   'last_error': '凭据已更新待重连'})
+        _health[asset_type] = _h
+        try:
+            # bound_account_id 最后写:中途失败绑定仍是旧账户
+            for _k in list(fields) + ['bound_account_id']:
+                setattr(interface, _k, _new[_k])
+        except Exception as e:
+            for _k in list(fields) + ['bound_account_id']:
+                try:
+                    setattr(interface, _k, _snapshot[_k])
+                except Exception:
+                    pass
+            _h['last_error'] = f'凭据应用失败已回滚待重连: {e}'
+            logger.error(f"{label}凭据应用失败已回滚: {e}")
+            return False
+        return True
+
     def _load_account_info_to_interfaces(self):
         """从账户管理器加载账户信息到交易接口"""
         try:
@@ -693,57 +827,74 @@ class OrderExecutor:
                     if not _type_ok:
                         logger.error(f"账户接口类型与已装接口不匹配拒绝绑定: {account.account_id} {account.trading_interface_type}")
                         continue
-                    trading_interface.bound_account_id = account.account_id
-
                     if account.trading_interface_type == TradingInterfaceType.XTP_PRO:
                         if isinstance(trading_interface, XTPProTradingInterface):
-                            trading_interface.account_id = account.xtp_account_id
-                            trading_interface.password = account.xtp_password
-                            trading_interface.server_address = account.xtp_server_address
-                            trading_interface.trade_server = account.xtp_server_address
-                            trading_interface.quote_server = account.xtp_server_address
-                            logger.info(f"使用账户信息初始化XTP Pro接口: {account.account_id}, 机构: {account.institution_name}")
+                            if self._apply_interface_credentials(
+                                    trading_interface, asset_type,
+                                    account.account_id,
+                                    lambda: {
+                                        'account_id': account.xtp_account_id,
+                                        'password': account.xtp_password,
+                                        'server_address': account.xtp_server_address,
+                                        'trade_server': account.xtp_server_address,
+                                        'quote_server': account.xtp_server_address},
+                                    'XTP Pro'):
+                                logger.info(f"使用账户信息初始化XTP Pro接口: {account.account_id}")
                     elif account.trading_interface_type == TradingInterfaceType.CTP:
                         if isinstance(trading_interface, CTPTradingInterface):
-                            # 身份先核实再灌凭据:未知时清旧凭据/重置use_simulation,
-                            # 不得带凭据进_initialize的connect/login标健康
+                            # 身份先核实再灌凭据,全程走原子路径:先校验
+                            # 快照、已登录先disconnect、失效健康、写完
+                            # 才绑账户,失败回滚旧凭据健康保持失效。
+                            # 未知时原子清旧凭据+解绑,不得带凭据进
+                            # _initialize 的 connect/login 标健康。
                             _sim = _ctp_simulation_identity(account)
                             if _sim is None:
                                 logger.error(f"CTP模拟身份未知拒绝绑定共享接口: {account.account_id}")
-                                for _cf in ('broker_id','investor_id','password',
-                                            'trade_front','quote_front','app_id',
-                                            'auth_code','product_info'):
-                                    try: setattr(trading_interface, _cf, None)
-                                    except Exception: pass
-                                trading_interface.use_simulation = None
-                                trading_interface.bound_account_id = None
+                                _cleared = self._apply_interface_credentials(
+                                    trading_interface, asset_type, None,
+                                    lambda: {k: None for k in (
+                                        'broker_id', 'investor_id',
+                                        'password', 'trade_front',
+                                        'quote_front', 'app_id',
+                                        'auth_code', 'product_info')},
+                                    'CTP未知身份清理',
+                                    allow_unbind=True,
+                                    force_invalidate=True)
                                 _h = self._interface_health.get(asset_type) or {}
-                                _h.update({'connected': False, 'logged_in': False,
-                                           'last_error': 'CTP模拟身份未知拒绝连接'})
+                                _h.update({'connected': False,
+                                           'logged_in': False})
+                                if _cleared:
+                                    _h['last_error'] = 'CTP模拟身份未知拒绝连接'
                                 self._interface_health[asset_type] = _h
                                 continue
-                            trading_interface.broker_id = account.ctp_broker_id
-                            trading_interface.investor_id = account.ctp_investor_id
-                            trading_interface.password = account.ctp_password
-                            trading_interface.trade_front = account.ctp_trade_front
-                            trading_interface.quote_front = account.ctp_quote_front
-                            trading_interface.app_id = account.ctp_app_id
-                            trading_interface.auth_code = account.ctp_auth_code
-                            trading_interface.product_info = account.ctp_product_info
-                            trading_interface.use_simulation = _sim
-                            # 灌凭据后旧会话身份失效,健康不得沿用已登录假象
-                            _h = self._interface_health.get(asset_type) or {}
-                            _h.update({'connected': False, 'logged_in': False,
-                                       'last_error': '凭据已更新待重连'})
-                            self._interface_health[asset_type] = _h
-                            logger.info(f"使用账户信息初始化CTP接口: {account.account_id}, 机构: {account.institution_name}")
+                            if self._apply_interface_credentials(
+                                    trading_interface, asset_type,
+                                    account.account_id,
+                                    lambda: {
+                                        'broker_id': account.ctp_broker_id,
+                                        'investor_id': account.ctp_investor_id,
+                                        'password': account.ctp_password,
+                                        'trade_front': account.ctp_trade_front,
+                                        'quote_front': account.ctp_quote_front,
+                                        'app_id': account.ctp_app_id,
+                                        'auth_code': account.ctp_auth_code,
+                                        'product_info': account.ctp_product_info,
+                                        'use_simulation': _sim},
+                                    'CTP'):
+                                logger.info(f"使用账户信息初始化CTP接口: {account.account_id}, 机构: {account.institution_name}")
                     elif account.trading_interface_type == TradingInterfaceType.XTP:
                         if isinstance(trading_interface, XTPTradingInterface):
-                            trading_interface.account_id = account.xtp_account_id
-                            trading_interface.password = account.xtp_password
-                            trading_interface.server_address = account.xtp_server_address
-                            logger.info(f"使用账户信息初始化XTP接口: {account.account_id}, 机构: {account.institution_name}")
+                            if self._apply_interface_credentials(
+                                    trading_interface, asset_type,
+                                    account.account_id,
+                                    lambda: {
+                                        'account_id': account.xtp_account_id,
+                                        'password': account.xtp_password,
+                                        'server_address': account.xtp_server_address},
+                                    'XTP'):
+                                logger.info(f"使用账户信息初始化XTP接口: {account.account_id}")
                     else:
+                        trading_interface.bound_account_id = account.account_id
                         logger.debug(f"账户 {account.account_id} 使用模拟交易接口或自定义接口")
             
         except Exception as e:
@@ -975,6 +1126,11 @@ class OrderExecutor:
             for field_name, field_value in required_fields.items():
                 if field_value is None:
                     return f"必要字段 {field_name} 为 None"
+            # 未知 order_type/category 不得进方向判定默认买入
+            if not isinstance(order.order_type, OrderType):
+                return f"订单类型未知: {order.order_type!r}"
+            if not isinstance(order.order_category, OrderCategory):
+                return f"订单类别未知: {order.order_category!r}"
             # 验证数据类型和值
             if isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float)) or not math.isfinite(order.order_price) or order.order_price <= 0:
                 return f"订单价格无效: {order.order_price}"
@@ -1150,6 +1306,7 @@ class OrderExecutor:
         want_short = side in _CLOSE_SHORT_SIDES
         from core.symbol_identity import symbols_match as _sm
         _total = 0
+        _unknown_side = False
         for pos in positions:
             if not _sm(getattr(pos, 'stock_code', None),
                        getattr(order, 'stock_code', None)):
@@ -1157,8 +1314,10 @@ class OrderExecutor:
             _pat, _oat = _asset_str(pos), _asset_str(order)
             if _pat and _oat and _pat != _oat:
                 continue  # 同代码不同资产类型不串用可用量
-            pos_side = str(getattr(getattr(pos, 'side', None), 'value',
-                                   getattr(pos, 'side', 'long'))).lower()
+            pos_side = _position_side(pos)
+            if pos_side is None:
+                _unknown_side = True
+                continue  # 方向未知/缺失不计可用量,不当多头豁免
             if want_short != (pos_side == 'short'):
                 continue
             avail = getattr(pos, 'available_quantity', None)
@@ -1170,6 +1329,8 @@ class OrderExecutor:
                     or float(avail) != int(float(avail)):
                 return True, 0, f"可用量非法: {avail!r}"
             _total += int(avail)
+        if _total <= 0 and _unknown_side:
+            return True, 0, '持仓方向未知/缺失,平仓可用量未评估'
         return True, _total, None
 
     def _pending_closing_qty(self, order):
@@ -1346,7 +1507,8 @@ class OrderExecutor:
         """
         import uuid
         result = {'orders': [], 'submitted': 0, 'skipped': [], 'failed': 0,
-                  'pending_reconcile': 0, 'accounts': 0, 'positions': 0}
+                  'pending_reconcile': 0, 'accounts': 0, 'positions': 0,
+                  'degraded': False}
         try:
             from core.trading.account_manager import AccountManager
             account_manager = self.service_container.try_resolve(AccountManager)
@@ -1363,6 +1525,12 @@ class OrderExecutor:
                 result['positions'] += len(positions)
                 for pos in positions:
                   try:
+                      if _position_side(pos) is None:
+                          result['degraded'] = True
+                          result['skipped'].append(
+                              {'stock_code': getattr(pos, 'stock_code', None),
+                               'reason': '持仓方向未知/缺失,紧急平仓跳过未评估(degraded)'})
+                          continue
                       _avail = getattr(pos, 'available_quantity', None)
                       if _avail is None and getattr(self, '_trading_mode', 'paper') == 'live':
                           result['skipped'].append(
@@ -1372,8 +1540,7 @@ class OrderExecutor:
                                   else getattr(pos, 'quantity', 0) or 0)
                       # 扣在途平仓余量防重复紧急平仓双倍卖单
                       try:
-                          _side0 = str(getattr(getattr(pos, 'side', None), 'value',
-                                               getattr(pos, 'side', 'long'))).lower()
+                          _side0 = _position_side(pos)
                           _want_short = _side0 == 'short'
                           from core.symbol_identity import symbols_match as _sm_e
                           _repo_e = getattr(self, 'repository', None)
@@ -1416,8 +1583,7 @@ class OrderExecutor:
                           result['skipped'].append(
                               {'stock_code': pos.stock_code, 'reason': '现价缺失, 不编造平仓价'})
                           continue
-                      side = str(getattr(getattr(pos, 'side', None), 'value',
-                                         getattr(pos, 'side', 'long'))).lower()
+                      side = _position_side(pos)  # 上方已校验非None
                       order = Order(
                           order_id=f"EMERG-{uuid.uuid4().hex[:12]}",
                           strategy_id='emergency_liquidation',
@@ -1920,6 +2086,8 @@ class OrderExecutor:
                     raise ValueError(f'账户资金非法: {v!r}')
                 return float(v)
             for _p in positions:
+                if _position_side(_p) is None:
+                    return False  # 方向未知不以long同步风控,敞口未评估
                 _f(getattr(_p, 'current_price', None))
                 if not _p.current_price:
                     return False  # 现价未知不以成本价冒充同步
@@ -1948,8 +2116,7 @@ class OrderExecutor:
                     'price': p.current_price,
                     'price_stale': (_age(p) is None or _age(p) < -300 or _age(p) > 900),
                     'fallback_price': (p.open_price or getattr(p, 'cost_price', None)),
-                    'side': str(getattr(getattr(p, 'side', None), 'value',
-                                        getattr(p, 'side', 'long'))).lower(),
+                    'side': _position_side(p),
                 }
                 for p in positions
             ], total_assets=total_assets, cash=cash, account_id=account_id,
@@ -2435,8 +2602,14 @@ class OrderExecutor:
                 details={"operation": "submit",
                          "existing_status": order.order_status.value})
         keys = {f"order:{order.order_id}"}
-        client_id = (getattr(order, 'client_order_id', None)
-                     or (order.metadata or {}).get('client_order_id'))
+        _md_gate = getattr(order, 'metadata', None)
+        _raw_client = (getattr(order, 'client_order_id', None)
+                       or (_md_gate.get('client_order_id')
+                           if isinstance(_md_gate, dict) else None))
+        # 空白变体规范后占键,防 'abc'/' abc ' 双报;非法类型不占键
+        # (完整性校验/建单层已拒绝,此处不把 int 等转 str 冒充幂等键)
+        client_id = _raw_client.strip() \
+            if isinstance(_raw_client, str) and _raw_client.strip() else None
         if client_id:
             keys.add(f"client:{order.account_id}:{client_id}")
         import threading as _th
@@ -3717,10 +3890,12 @@ class OrderExecutor:
         from core.symbol_identity import symbols_match as _sm
         _want_asset = str(getattr(asset_type, 'value', asset_type) or '').strip().lower()
         _want_side = str(getattr(side, 'value', side) or '').strip().lower()
-        if _want_side in ('buy', 'open_long'):
+        if _want_side in _LONG_SIDE_ALIASES:
             _want_side = 'long'
-        elif _want_side in ('short', 'open_short'):
+        elif _want_side in _SHORT_SIDE_ALIASES:
             _want_side = 'short'
+        elif _want_side:
+            raise ValueError(f'查询方向未知: {_want_side!r}')
         groups = {}
         for pos in positions:
             if not _sm(getattr(pos, 'stock_code', None), stock_code):
@@ -3728,10 +3903,10 @@ class OrderExecutor:
             _pat = _asset_str(pos)
             if _want_asset and _pat and _pat != _want_asset:
                 continue
-            pos_side = str(getattr(getattr(pos, 'side', None), 'value',
-                                   getattr(pos, 'side', 'long'))).lower()
-            if pos_side not in ('long', 'short'):
-                raise ValueError(f'持仓方向未知: {pos_side!r}')
+            pos_side = _position_side(pos)
+            if pos_side is None:
+                raise ValueError(
+                    f"持仓方向未知/缺失: {getattr(pos, 'side', None)!r}")
             if _want_side and pos_side != _want_side:
                 continue
             _q = getattr(pos, 'quantity', None)
@@ -3892,8 +4067,9 @@ class OrderExecutor:
                 _pat, _oat = _asset_str(pos), _asset_str(order)
                 if _pat and _oat and _pat != _oat:
                     continue
-                pos_side = str(getattr(getattr(pos, 'side', None), 'value',
-                                       getattr(pos, 'side', 'long'))).lower()
+                pos_side = _position_side(pos)
+                if pos_side is None:
+                    continue  # 方向未知不计入场量,不足则返None未评估
                 if want_short != (pos_side == 'short'):
                     continue
                 _q = getattr(pos, 'quantity', None)

@@ -48,7 +48,8 @@ def test_node_expired_revive_but_tombstone_not():
     svc = object.__new__(DistributedTaskScheduler)
     import threading
     svc.nodes = {}; svc._lock = threading.RLock()
-    n = NodeInfo(node_id='n1', ip_address='10.0.0.2', port=9000, status='inactive')
+    n = NodeInfo(node_id='n1', ip_address='10.0.0.2', port=9000, status='inactive',
+                 cpu_usage=10.0, memory_usage=20.0, task_count=0)  # active须指标齐全
     n.expired = True
     svc.nodes['n1'] = n
     assert svc.node_heartbeat({'node_id': 'n1', 'host': '10.0.0.2', 'port': 9000,

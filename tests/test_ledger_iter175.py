@@ -274,7 +274,8 @@ def test_resource_cleanup_no_del_fake_success():
     mgr.last_cleanup_errors = []
     import threading
     mgr._lock = threading.Lock()
-    mgr.register_resource(object())
+    # iter207: 注册期已拒绝无 cleanup 资源;直注模拟存量毒化测清理不假成功
+    mgr._resources.append({'resource': object(), 'cleanup_func': None})
     mgr._cleanup_resources()
     assert len(mgr._resources) == 1
     assert mgr.last_cleanup_errors

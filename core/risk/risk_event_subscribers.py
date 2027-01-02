@@ -153,23 +153,55 @@ class RiskEventSubscriber:
         _s = str(value).strip()
         return _s or None
 
+    _ACCOUNT_ALIASES = ('account_id', 'owner_id', 'user_id', 'id')
+
+    @classmethod
+    def _account_alias_scope(cls, obj):
+        """单对象账户身份全列互核(iter221):account_id/owner_id/
+        user_id/id 任一出现即须有效且全列一致;冲突或形态非法
+        返回 (None, True) 作用域不可信,不得取首列。无任一列
+        返回 (None, False)。"""
+        if obj is None or isinstance(obj, (str, bytes, list, tuple, set)):
+            return None, False
+        _vals = set()
+        for _k in cls._ACCOUNT_ALIASES:
+            if isinstance(obj, dict):
+                if _k not in obj or obj[_k] is None:
+                    continue
+                _v = obj[_k]
+            else:
+                if not hasattr(obj, _k):
+                    continue
+                _v = getattr(obj, _k)
+                if _v is None:
+                    continue
+            _n = cls._norm_account_id(_v)
+            if _n is None or isinstance(_v, (dict, list, tuple, set)):
+                return None, True  # 身份列出现但空白/bool/容器=不可信
+            _vals.add(_n)
+        if len(_vals) > 1:
+            return None, True
+        return (next(iter(_vals)) if _vals else None), False
+
     @classmethod
     def _alert_account_id(cls, event):
         # alert 非 dict(字符串/列表/鸭子)不得 .get 崩溃:作用域未知返回 None,
         # 紧急平仓走只熔断路径,熔断/审计照常执行
         _alert = event.get('alert') if isinstance(event, dict) else getattr(event, 'alert', None)
-        if isinstance(_alert, dict):
-            return cls._norm_account_id(_alert.get('account_id'))
-        return cls._norm_account_id(getattr(_alert, 'account_id', None))
+        _val, _conflict = cls._account_alias_scope(_alert)
+        return None if _conflict else _val
 
     @classmethod
     def _event_account_scope(cls, event):
-        """返回 (account_id, conflict):event 与 alert 同时带账户且不一致=冲突,
-        作用域不可信,调用方只熔断+审计失败,不得任选其一撤单/平仓。"""
-        _ev = cls._norm_account_id(
-            event.get('account_id') if isinstance(event, dict)
-            else getattr(event, 'account_id', None))
-        _al = cls._alert_account_id(event)
+        """返回 (account_id, conflict):event/alert 任一内部别名冲突,
+        或两者账户不一致=冲突,作用域不可信,调用方只熔断+审计失败,
+        不得任选其一撤单/平仓。"""
+        _ev, _ev_conflict = cls._account_alias_scope(event)
+        _alert = event.get('alert') if isinstance(event, dict) \
+            else getattr(event, 'alert', None)
+        _al, _al_conflict = cls._account_alias_scope(_alert)
+        if _ev_conflict or _al_conflict:
+            return None, True
         if _ev and _al and _ev != _al:
             return None, True
         return _ev or _al, False
@@ -191,12 +223,12 @@ class RiskEventSubscriber:
             if len(_live) != 1:
                 return None
             _one = _live[0]
-            if isinstance(_one, dict):
-                return cls._norm_account_id(_one.get('account_id') or _one.get('id'))
             if isinstance(_one, str):
                 return cls._norm_account_id(_one)
-            return cls._norm_account_id(
-                getattr(_one, 'account_id', None) or getattr(_one, 'id', None))
+            # 别名全列互核(iter221):account_id 与 id/owner/user
+            # 冲突不得取首钉定,作用域未知只熔断
+            _val, _conflict = cls._account_alias_scope(_one)
+            return None if _conflict else _val
         except Exception:
             return None
 

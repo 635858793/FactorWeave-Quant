@@ -64,13 +64,19 @@ class ScheduledTaskExecutor(QObject):
         logger.info("导入引擎已绑定到定时任务执行器")
 
     def start(self) -> bool:
-        """启动定时任务执行器;定时器建不起来不假报已启动"""
-        if self.running:
-            logger.warning("定时任务执行器已在运行")
-            return True
+        """启动:running且timer真active才报已运行;timer死了真重启,起不来返False。"""
+        _timer = getattr(self, 'check_timer', None)
+        if self.running and _timer is not None:
+            try:
+                if _timer.isActive():
+                    logger.warning("定时任务执行器已在运行")
+                    return True
+            except Exception:
+                pass
+            logger.warning("定时任务执行器timer已死,尝试真重启")
         if not self._start_timer():
             self.running = False
-            logger.error("定时任务执行器启动失败:定时器未创建")
+            logger.error("定时任务执行器启动失败:定时器未创建/未激活")
             return False
         self.running = True
         logger.info("定时任务执行器已启动")
@@ -91,10 +97,11 @@ class ScheduledTaskExecutor(QObject):
             if QApplication.instance() is None:
                 logger.warning("QApplication未初始化，无法创建定时器")
                 return False
-            self.check_timer = QTimer()
-            self.check_timer.timeout.connect(self.check_and_execute)
+            if self.check_timer is None:
+                self.check_timer = QTimer(self)
+                self.check_timer.timeout.connect(self.check_and_execute)
             self.check_timer.start(60000)  # 每分钟检查一次
-            return self.check_timer.isActive()
+            return bool(self.check_timer.isActive())
         except Exception as e:
             logger.error(f"启动定时器失败: {e}")
             self.check_timer = None
@@ -232,11 +239,13 @@ class ScheduledTaskExecutor(QObject):
             return False
 
     def get_scheduled_tasks(self) -> List[Dict]:
-        """获取所有定时任务"""
+        """获取定时任务;列表故障抛RuntimeError不返裸[]冒充无任务(无生产调用方依赖裸[])。"""
         try:
             tasks = self.config_manager.get_import_tasks()
+            if tasks is None or isinstance(tasks, (str, bytes, dict)) \
+                    or not isinstance(tasks, (list, tuple)):
+                raise TypeError(f"get_import_tasks返回非法: {type(tasks).__name__}")
             scheduled = []
-
             for task in tasks:
                 if hasattr(task, 'schedule_cron') and task.schedule_cron and strict_bool(getattr(task, 'enabled', False)):
                     scheduled.append({
@@ -247,12 +256,12 @@ class ScheduledTaskExecutor(QObject):
                         'data_source': task.data_source,
                         'asset_type': task.asset_type
                     })
-
+            self.last_list_error = None
             return scheduled
-
         except Exception as e:
+            self.last_list_error = str(e)
             logger.error(f"获取定时任务列表失败: {e}")
-            return []
+            raise RuntimeError(f"获取定时任务列表失败: {e}") from e
 
     def trigger_now(self, task_id: str) -> bool:
         """立即触发任务"""

@@ -27,6 +27,14 @@ from core.bool_parsing import strict_bool
 _order_repository_instance = None
 _order_repository_lock = threading.Lock()
 
+# iter222: 终态集单源共用(守卫/删除SQL同集);partially_cancelled
+# 是终态(部分成交后余量已撤),此前守卫漏列可被改写复活。
+TERMINAL_ORDER_STATUSES = frozenset({
+    'filled', 'cancelled', 'partially_cancelled', 'rejected',
+    'expired', 'failed'})
+KNOWN_ORDER_STATUSES = TERMINAL_ORDER_STATUSES | frozenset({
+    'pending', 'submitted', 'partially_filled', 'cancel_pending'})
+
 
 def get_order_repository(service_container: Optional[ServiceContainer] = None,
                          event_bus: Optional[EventBus] = None) -> 'OrderRepository':
@@ -131,7 +139,8 @@ class OrderRepository:
         return None
 
 
-    _TERMINAL = ('filled', 'cancelled', 'rejected', 'expired', 'failed')
+    _TERMINAL = TERMINAL_ORDER_STATUSES
+    _KNOWN = KNOWN_ORDER_STATUSES
     _RANK = {'pending': 0, 'submitted': 1, 'partially_filled': 2}
     _KEY_FIELDS = ('stock_code', 'order_price', 'order_quantity',
                    'filled_price', 'filled_quantity', 'commission', 'user_id',
@@ -171,8 +180,15 @@ class OrderRepository:
             if not rows:
                 return True, None  # 不存在交零行守卫判定
             cur = rows[0]
-            cur_status = str(cur.get('order_status') or '')
-            new_status = str(d.get('order_status') or '')
+            cur_status = str(cur.get('order_status') or '').strip().lower()
+            new_status = str(d.get('order_status') or '').strip().lower()
+            # iter222: 未知状态fail-closed——库中脏状态/新状态拼写
+            # 不得按非终态放行改写(此前未知cur走非终态分支可复活)
+            if cur_status not in self._KNOWN or new_status not in self._KNOWN:
+                logger.error(
+                    f"订单状态未知拒绝更新: {order.order_id} "
+                    f"{cur_status!r}->{new_status!r}")
+                return False, None
             if cur_status in self._TERMINAL:
                 if new_status != cur_status:
                     logger.error(f"终态订单状态变更拒绝: {order.order_id} {cur_status}->{new_status}")
@@ -182,7 +198,9 @@ class OrderRepository:
                     if f in ('tags', 'metadata'):
                         def _norm(v):
                             if isinstance(v, str):
-                                try: return json.loads(v)
+                                try:
+                                    from core.strict_json import strict_json_loads as _sjl
+                                    return _sjl(v)
                                 except Exception: return v
                             return v if v is not None else ([] if f == 'tags' else {})
                         cv, nv = _norm(cv), _norm(nv)
@@ -225,7 +243,8 @@ class OrderRepository:
                         return False, None
             # 迭代129: 通用整行更新不得回滚资金台账单调量(陈旧副本刷update_time绕过)
             try:
-                _cm = json.loads(cur.get('metadata') or '{}') if isinstance(cur.get('metadata'), str) else (cur.get('metadata') or {})
+                # 严格解析:metadata 重复键藏台账回滚拒绝(迭代212)
+                _cm = __import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(cur.get('metadata') or '{}') if isinstance(cur.get('metadata'), str) else (cur.get('metadata') or {})
                 _nm = d.get('metadata') or {}
                 for _k in ('reserved_released','reserved_settled','sell_settled_qty','reserved_amount','margin_held_amount','restricted_proceeds_amount','close_settled_qty'):
                     _cv, _nv = _cm.get(_k), _nm.get(_k)
@@ -253,7 +272,15 @@ class OrderRepository:
                     _allowed=set()
                 # 落盘更新允许跳过中间态的真实回报(如pending直达filled须有满量成交)
                 _jump_ok = (new_status=='filled' and fq>=float(cur.get('order_quantity') or 0)>0) or \
-                    (new_status=='partially_filled' and 0<fq<float(cur.get('order_quantity') or 0))
+                    (new_status=='partially_filled' and 0<fq<float(cur.get('order_quantity') or 0)) or \
+                    (new_status=='partially_cancelled'
+                     and cur_status in ('submitted', 'partially_filled')
+                     and 0<fq<float(cur.get('order_quantity') or 0)) or \
+                    (new_status=='cancel_pending'
+                     and cur_status in ('submitted', 'partially_filled')) or \
+                    (cur_status=='cancel_pending'
+                     and new_status in ('cancelled', 'partially_cancelled',
+                                        'filled', 'partially_filled'))
                 if new_status not in _allowed and not _jump_ok:
                     logger.error(f"订单状态非法迁移拒绝: {order.order_id} {cur_status}->{new_status}")
                     return False, None
@@ -609,11 +636,11 @@ class OrderRepository:
                 expiry_date = ?,
                 option_type = ?
             WHERE order_id = ?
-              AND (order_status NOT IN ('filled','cancelled','rejected','expired','failed')
+              AND (order_status NOT IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')
                    OR order_status = ?)
               AND COALESCE(filled_quantity,0) <= ?
               AND ? <= order_quantity
-              AND (order_status NOT IN ('filled','cancelled','rejected','expired','failed')
+              AND (order_status NOT IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')
                    OR (COALESCE(metadata,'{}') = ? AND COALESCE(tags,'[]') = ?))
             """
 
@@ -723,7 +750,8 @@ class OrderRepository:
                     self.last_query_error = 'ledger_ambiguous_rows'; return False
                 _raw = rows[0].get('metadata')
                 try:
-                    _old = json.loads(_raw) if isinstance(_raw, str) else (_raw or {})
+                    # 严格解析:重复键/非有限 metadata 按损坏拒绝覆写
+                    _old = __import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(_raw) if isinstance(_raw, str) else (_raw or {})
                 except Exception:
                     _old = None
                 if not isinstance(_old, dict):
@@ -822,11 +850,11 @@ class OrderRepository:
                             expiry_date = ?,
                             option_type = ?
                         WHERE order_id = ?
-                          AND (order_status NOT IN ('filled','cancelled','rejected','expired','failed')
+                          AND (order_status NOT IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')
                                OR order_status = ?)
                           AND COALESCE(filled_quantity,0) <= ?
                           AND ? <= order_quantity
-                          AND (order_status NOT IN ('filled','cancelled','rejected','expired','failed')
+                          AND (order_status NOT IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')
                                OR (COALESCE(metadata,'{}') = ? AND COALESCE(tags,'[]') = ?))
                         """
 
@@ -1433,8 +1461,10 @@ class OrderRepository:
             from core.services.database_service import DatabaseService
             db_service = self.service_container.resolve(DatabaseService)
 
+            _term_sql = ','.join(
+                f"'{_s}'" for _s in sorted(TERMINAL_ORDER_STATUSES))
             sql = ("DELETE FROM orders WHERE order_id = ? AND lower(COALESCE(order_status,'')) "
-                   "IN ('filled','cancelled','partially_cancelled','rejected','expired','failed')")
+                   f"IN ({_term_sql})")
             parameters = [order_id]
             if account_id:
                 sql += " AND account_id = ?"; parameters.append(account_id)

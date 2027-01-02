@@ -308,6 +308,52 @@ class EnhancedIndicatorService:
             if definition.status != IndicatorStatus.ENABLED:
                 raise ValueError(f"指标 {indicator_name} 已禁用")
                 
+            # iter223B: 身份三方互核(参数/attrs/身份列),错票不贴标:
+            # 任一冲突拒绝计算(error_message 标明),不取首
+            _id_keys = ('symbol', 'code', 'ts_code', 'stock_code', 'ticker')
+            _ids = []
+            def _add_id(_v):
+                if _v is None:
+                    return
+                if isinstance(_v, float) and _v == int(_v):
+                    _v = int(_v)
+                _s = str(_v).strip().upper()
+                if _s and _s not in ('NONE', 'NAN', '<NA>'):
+                    _ids.append(_s)
+            _add_id(symbol)
+            if isinstance(data, pd.DataFrame):
+                for _k in _id_keys:
+                    if _k in (data.attrs or {}):
+                        _add_id(data.attrs.get(_k))
+                    if _k in data.columns:
+                        for _v in pd.unique(data[_k].dropna()):
+                            _add_id(_v)
+            elif isinstance(data, dict):
+                for _k in _id_keys:
+                    if isinstance(data.get(_k), str):
+                        _add_id(data.get(_k))
+            def _id_compat(_a, _b):
+                if _a == _b:
+                    return True
+                # 仅 A 股 6 位裸码与带后缀同票兼容(600000~600000.SH),
+                # 异后缀(000001.SH vs 000001.SZ)仍冲突
+                _ba, _, _sa = _a.partition('.')
+                _bb, _, _sb = _b.partition('.')
+                return (_ba == _bb and len(_ba) == 6 and _ba.isdigit()
+                        and (not _sa or not _sb or _sa == _sb))
+            for _i in range(len(_ids)):
+                for _j in range(_i + 1, len(_ids)):
+                    if not _id_compat(_ids[_i], _ids[_j]):
+                        raise ValueError(
+                            f'指标身份冲突拒绝贴标: {_ids!r}')
+            # 规范标的:优先带后缀形态
+            _resolved_symbol = None
+            for _s in _ids:
+                if '.' in _s:
+                    _resolved_symbol = _s; break
+            if _resolved_symbol is None and _ids:
+                _resolved_symbol = _ids[0]
+
             # 准备数据
             if isinstance(data, pd.DataFrame):
                 arrays = IndicatorDataPreparer.prepare_talib_inputs(data)
@@ -332,7 +378,7 @@ class EnhancedIndicatorService:
             
             # 构建结果
             import hashlib as _hl
-            _symbol = symbol or (data.attrs.get('symbol') if isinstance(data, pd.DataFrame) else None)
+            _symbol = _resolved_symbol
             _as_of = None
             _fp_src = ''
             if isinstance(data, pd.DataFrame):
@@ -375,15 +421,20 @@ class EnhancedIndicatorService:
             with self._lock:
                 if cache_key not in self._results_cache:
                     self._results_cache[cache_key] = deque(maxlen=100)
-                self._results_cache[cache_key].append(indicator_result)
+                # iter223B: 缓存存副本,返回亦副本,外部改返回对象
+                # 不得毒化缓存历史
+                import copy as _copy223
+                self._results_cache[cache_key].append(
+                    _copy223.deepcopy(indicator_result))
                 self._results_cache.move_to_end(cache_key)
                 while len(self._results_cache) > self._results_cache_max_keys:
                     self._results_cache.popitem(last=False)
             
             # 重置错误计数
             self._error_counters[indicator_name] = 0
-            
-            return indicator_result
+
+            import copy as _copy223b
+            return _copy223b.deepcopy(indicator_result)
             
         except Exception as e:
             # 增加错误计数

@@ -63,14 +63,36 @@ class BaseMixin:
             self._processing_update_queue = False
 
 
-    def queue_update(self, update_func, *args):
+    def queue_update(self, update_func, *args) -> bool:
+        """入队更新任务,返回是否成功;队列满拒绝新任务不静默丢最旧。
+
+        满/非法时计数 _update_queue_dropped_count、置
+        _update_queue_overflow 状态标记并记日志,调用方可据返回值处理。
+        """
+        if not callable(update_func):
+            self._update_queue_dropped_count = self.__dict__.get(
+                '_update_queue_dropped_count', 0) + 1
+            self._update_queue_overflow = True
+            logger.warning(f"queue_update 拒绝非可调用任务: {update_func!r}")
+            return False
         with QMutexLocker(self._update_lock):
+            capacity = getattr(self._update_queue, 'maxlen', None) or getattr(
+                self, '_update_queue_capacity', 100)
+            if len(self._update_queue) >= capacity:
+                self._update_queue_dropped_count = self.__dict__.get(
+                    '_update_queue_dropped_count', 0) + 1
+                self._update_queue_overflow = True
+                logger.warning(
+                    f"queue_update 队列已满({capacity}),拒绝新任务,"
+                    f"累计拒绝 {self._update_queue_dropped_count} 个")
+                return False
             self._update_queue.append((update_func, args))
         # 此前只入队无人消费（add_indicator 永不执行）：调度主线程处理
         try:
             QTimer.singleShot(0, self._process_update_queue)
         except Exception:
             self._process_update_queue()
+        return True
 
     def update_loading_progress(self, value: int, message: str = None):
         """更新加载进度，保证数值安全"""

@@ -72,8 +72,8 @@ def _check_time_axis(_vals, _col):
         raise ValueError(f'{_col} 日期重复拒绝')
     if not _vals.is_monotonic_increasing:
         raise ValueError(f'{_col} 日期非单调递增拒绝')
-    _now = pd.Timestamp.now(tz=_vals.tz) if _vals.tz is not None else pd.Timestamp.now()
-    if (_vals > _now + pd.Timedelta(days=1)).any():
+    from core.future_gate import axis_has_future as _ahf_sig
+    if _ahf_sig(_vals):
         raise ValueError(f'{_col} 未来日期拒绝')
 
 
@@ -193,6 +193,39 @@ def _restore_order(parts_with_pos, df):
 _STALE_SIGNAL_COLS = ('signal', 'position', 'final_signal',
                       'optimized_signal', 'trade_signal', 'signal_change')
 
+def _degraded_reasons(value):
+    """attrs degraded 值归一为原因列表:bool True/字符串/列表均保留,
+    False/'false'/空为无降级。"""
+    if value is None or value is False:
+        return []
+    if value is True:
+        return ['degraded']
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(',')
+                if v.strip() and v.strip().lower() not in ('false', '0')]
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for v in value:
+            out.extend(_degraded_reasons(v))
+        return out
+    return [str(value)]
+
+
+def _merge_degraded_attrs(df, reasons, partial=None):
+    """拼接保留上游 degraded 标记(迭代212):本轮原因与上游原因
+    合并去重写入 attrs,不得覆写洗掉上游降级;partial 任一为真
+    保留 True。"""
+    merged = []
+    for r in _degraded_reasons(df.attrs.get('degraded')) + list(reasons):
+        if r not in merged:
+            merged.append(r)
+    if merged:
+        df.attrs['degraded'] = ','.join(merged)
+    if partial or df.attrs.get('partial') is True:
+        df.attrs['partial'] = True
+    return df
+
+
 def _clear_stale_signals(df):
     """degraded 返回前清零陈旧 signal/position 列,旧信号不得
     被下游当本轮信号消费。"""
@@ -257,7 +290,7 @@ def generate_enhanced_trading_signals(df):
         _r = _clear_stale_signals(_r)
         if 'signal' not in _r.columns:
             _r['signal'] = pd.Series(dtype=int)
-        _r.attrs['degraded'] = 'empty_input'
+        _merge_degraded_attrs(_r, ['empty_input'], partial=True)
         _r.attrs['assessed'] = False
         return _r
     _guard_time_axis(df)
@@ -294,7 +327,21 @@ def generate_enhanced_trading_signals(df):
     if _groups:
         _parts = [(generate_enhanced_trading_signals(df.iloc[_positions].copy()),
                    _positions) for _positions in _groups]
-        return _restore_order(_parts, df)
+        _out = _restore_order(_parts, df)
+        # panel 分组 degraded/坏行计数汇总披露(iter223),
+        # concat 不得洗掉各组降级标记
+        _reasons, _partial, _bad_total = [], False, 0
+        _out.attrs.update(df.attrs)
+        for _part, _ in _parts:
+            _reasons.extend(_degraded_reasons(_part.attrs.get('degraded')))
+            _partial = _partial or _part.attrs.get('partial') is True
+            _bad_total += int(_part.attrs.get('market_state_bad_rows', 0) or 0)
+            if _part.attrs.get('stale'):
+                _out.attrs['stale'] = True
+        if _bad_total:
+            _out.attrs['market_state_bad_rows'] = _bad_total
+        _merge_degraded_attrs(_out, _reasons, partial=_partial)
+        return _out
     # 优先使用概率进行信号生成（如果有的话）
     if all(col in df.columns for col in ['buy_prob', 'sell_prob']):
         for _pc in ('buy_prob','sell_prob'):
@@ -369,7 +416,15 @@ def generate_enhanced_trading_signals(df):
             _bool_mask = _ms_raw.map(lambda v: isinstance(v, bool))
             if _bool_mask.any():
                 _ms = _ms.mask(_bool_mask)
-        result_df.loc[~_ms.isin([-1,0,1]), 'signal'] = 0
+        _ms_bad = ~_ms.isin([-1, 0, 1])
+        if _ms_bad.any():
+            # market_state=99 等坏行置0须计数披露(iter223),
+            # 不静默冒充正常无信号;stale 标记防下游当新鲜信号
+            result_df.attrs['market_state_bad_rows'] = int(_ms_bad.sum())
+            result_df.attrs['stale'] = True
+            _merge_degraded_attrs(
+                result_df, ['market_state_bad_rows'], partial=True)
+        result_df.loc[_ms_bad, 'signal'] = 0
         # 在熊市中减少买入信号
         bear_market = _ms == -1  # 数值口径,字符串'-1'不绕熊市过滤
         result_df.loc[bear_market & (result_df['signal'] == 1), 'signal'] = 0
@@ -403,7 +458,7 @@ def optimize_signal_generation(df):
         _r = df.copy() if df is not None else df
         if _r is not None:
             _r = _clear_stale_signals(_r)
-            _r.attrs['degraded'] = 'empty_input'
+            _merge_degraded_attrs(_r, ['empty_input'], partial=True)
         return _r
     _guard_time_axis(df)  # 与enhanced同门:未来/降序/组内重复拒绝
     _idvals=[]
@@ -421,14 +476,24 @@ def optimize_signal_generation(df):
         _parts = [(optimize_signal_generation(df.iloc[_positions].copy()),
                    _positions) for _positions in _groups]
         _out = _restore_order(_parts, df)
+        _group_reasons = []
+        _group_partial = False
+        for _part, _ in _parts:
+            _group_reasons.extend(
+                _degraded_reasons(_part.attrs.get('degraded')))
+            _group_partial = _group_partial or \
+                _part.attrs.get('partial') is True
         _out.attrs.update(df.attrs)
+        _merge_degraded_attrs(_out, _group_reasons,
+                              partial=_group_partial)
         return _out
     # 确保DataFrame包含预测概率
     required_cols = ['buy_prob', 'sell_prob', 'hold_prob']
     if not all(col in df.columns for col in required_cols):
         logger.info("缺少概率列，无法优化信号")
         _r=_clear_stale_signals(df.copy())
-        _r.attrs['degraded']='prob_cols_missing'; return _r
+        _merge_degraded_attrs(_r, ['prob_cols_missing'], partial=True)
+        return _r
 
     result_df = df.copy()
     for _pc in required_cols:
@@ -475,8 +540,14 @@ def optimize_signal_generation(df):
     if 'market_state' in result_df.columns:
         _ms_raw = result_df['market_state']
         _ms = pd.to_numeric(_ms_raw, errors='coerce')
-        if _ms_raw.dtype == bool or _ms_raw.map(lambda v: isinstance(v, bool)).any() or not _ms.isin([-1, 0, 1]).all():
+        _ms_bad_opt = ~_ms.isin([-1, 0, 1]) | _ms_raw.map(
+            lambda v: isinstance(v, bool))
+        if _ms_raw.dtype == bool or _ms_bad_opt.any():
             _degraded.append('market_state_invalid')  # 非法状态不调整且披露,不静默忽略
+            result_df.attrs['market_state_bad_rows'] = int(
+                len(result_df) if _ms_raw.dtype == bool
+                else _ms_bad_opt.sum())
+            result_df.attrs['stale'] = True
         # 数值口径比较,字符串'-1'/'1'不绕市场状态调整
         result_df.loc[_ms == 1, 'buy_threshold'] -= 0.05
         result_df.loc[_ms == 1, 'sell_threshold'] += 0.05
@@ -623,6 +694,8 @@ def optimize_signal_generation(df):
     result_df['signal'] = result_df['final_signal'].astype(int)
     result_df['signal_change'] = result_df['signal'].diff().fillna(0)
     if _degraded:
-        result_df.attrs['degraded'] = ','.join(_degraded)
-        result_df.attrs['partial'] = True
+        _merge_degraded_attrs(result_df, _degraded, partial=True)
+    elif _degraded_reasons(result_df.attrs.get('degraded')):
+        # 本轮无新增降级:上游标记原样保留并标 partial
+        _merge_degraded_attrs(result_df, [], partial=True)
     return result_df

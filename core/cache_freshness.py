@@ -66,31 +66,57 @@ def is_fresh_dt(moment, ttl, now=None, skew_seconds=SKEW_SECONDS) -> bool:
 
 
 def attrs_cacheable(attrs) -> bool:
-    """DataFrame/dict attrs 是否干净可入正缓存:error/degraded/partial/
-    stale/is_degraded/complete=False/status异常一律不可(防降级冒充新鲜)。"""
+    """DataFrame/dict attrs 是否干净可入正缓存:统一走 bool_parsing
+    全标记互核(success=False/failed=True/assessed=False/degraded=1/
+    error=dict 等一律不可;degraded='false' 为未降级不误杀)。
+    attrs 特有 status 白名单含 ready/complete 等弱状态。"""
     if not isinstance(attrs, dict):
         return attrs is None
-    if any(attrs.get(k) for k in ('error','errors','error_message','degraded','partial','stale','is_degraded','_degraded','_error')):
+    from core.bool_parsing import _markers_verdict, markers_bad
+    if markers_bad(attrs.get, lambda _k: _k in attrs):
         return False
-    # error_code 非空非0 即带错结果,不得入正缓存(0/'0'/0.0/''/None 为无错)
-    if 'error_code' in attrs:
-        _ec = attrs.get('error_code')
-        if _ec is not None and _ec is not False:
-            if isinstance(_ec, str):
-                if _ec.strip() not in ('', '0'):
-                    return False
-            elif isinstance(_ec, (int, float)):
-                import math as _m
-                if not _m.isfinite(_ec) or _ec != 0:
-                    return False
-            else:
-                return False
-    if 'complete' in attrs:
-        # complete 歧义(garbage/None/2/'yes')按未完整处理,只认 strict 真
-        from core.bool_parsing import strict_bool as _sb
-        if not _sb(attrs.get('complete')):
+    _rest = dict(attrs)
+    _st = _rest.pop('status', None)
+    if _st is not None:
+        _stv = getattr(_st, 'value', _st)
+        if not isinstance(_stv, str) or _stv.strip().lower() not in (
+                'ok', 'success', 'complete', 'completed', 'ready'):
             return False
-    _st = attrs.get('status')
-    if _st is not None and str(_st).lower() not in ('ok','success','complete','completed','ready'):
-        return False
-    return True
+    # success/ok 出现须 strict 真;仅负向标记且干净按无标记可缓存
+    return _markers_verdict(_rest.get, lambda _k: _k in _rest) is not False
+
+
+def attrs_degraded_reason(attrs):
+    """data.attrs 降级原因统一判定(迭代212):attrs_cacheable 全标记
+    互核 + 负向标记明细 + coverage/completeness 数值覆盖率。
+
+    degraded/partial/stale/error/assessed=False/success=False/
+    status 异常/dropped_rows>0/coverage<1 任一命中返原因串;
+    degraded='false'/assessed=True/coverage=1.0/status='ok' 等
+    干净标记返 None 不误杀。coverage 为 dict 等非数值形态不判
+    (部分上游以 dict 披露覆盖区间,非覆盖率)。"""
+    if not isinstance(attrs, dict) or not attrs:
+        return None
+    reasons = []
+    try:
+        if not attrs_cacheable(attrs):
+            reasons.append('attrs_not_cacheable')
+    except Exception:
+        reasons.append('attrs_unverifiable')
+    from core.bool_parsing import _negative_marker_bad
+    for _k in ('degraded', 'partial', 'stale', 'is_degraded', '_degraded',
+               'error', 'errors', 'error_code', 'dropped_rows',
+               'dropped_bad_rows', 'failed', 'persist_pending',
+               'identity_conflict', 'reconciliation_required'):
+        if _k in attrs and _negative_marker_bad(attrs.get(_k)):
+            reasons.append(f'{_k}={attrs.get(_k)!r}')
+    for _k in ('coverage', 'completeness'):
+        if _k not in attrs:
+            continue
+        _v = attrs.get(_k)
+        if _v is None or isinstance(_v, (dict, list, tuple)):
+            continue
+        _num = _finite_number(_v)
+        if _num is None or not (0.0 <= _num <= 1.0) or _num < 1.0 - 1e-9:
+            reasons.append(f'{_k}={_v!r}')
+    return ';'.join(dict.fromkeys(reasons)) or None

@@ -91,7 +91,7 @@ class AkShareNetworkConfig:
             test_session.timeout = (5, 10)
 
             # 测试连接到百度
-            response = test_session.get('https://www.baidu.com', timeout=10)
+            response = test_session.get('https://www.baidu.com', timeout=10, allow_redirects=False)
             return response.status_code == 200
 
         except Exception:
@@ -179,6 +179,7 @@ class AkShareNetworkConfig:
         # 设置超时
         if 'timeout' not in kwargs:
             kwargs['timeout'] = self.timeout
+        kwargs.setdefault('allow_redirects', False)  # 3xx不跟随,防凭据头跨主机
 
         max_retries = 3
         retry_delay = 1.0

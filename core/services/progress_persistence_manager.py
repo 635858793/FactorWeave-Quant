@@ -30,6 +30,111 @@ class ProgressStatus(Enum):
     FAILED = "failed"  # 已失败
     CANCELLED = "cancelled"  # 已取消
 
+def _parse_progress_ts(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{field}须非空ISO时间字符串: {value!r}')
+    try:
+        ts = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        raise ValueError(f'{field}不可解析: {value!r}')
+    from ..future_gate import moment_is_future
+    if moment_is_future(ts):
+        raise ValueError(f'{field}为未来时间拒绝: {value!r}')
+    return ts
+
+def _check_count(value, field):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'{field}须非负整数: {value!r}')
+    return value
+
+def _check_pct(value, field='progress_percentage'):
+    import math as _math
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not _math.isfinite(float(value)) or not (0 <= float(value) <= 100):
+        raise ValueError(f'{field}须有限0-100: {value!r}')
+    return float(value)
+
+def _check_json_dict(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f'{field}须dict: {type(value).__name__}')
+    from ..strict_json import reject_nonfinite_values
+    reject_nonfinite_values(value)
+    json.dumps(value, ensure_ascii=False, allow_nan=False)  # 可序列化校验
+    return value
+
+def _validate_checkpoint(cp, expected_task_id=None):
+    """检查点共用校验(iter224B):身份互核/计数/pct/未来时间/snapshot。"""
+    if not isinstance(getattr(cp, 'checkpoint_id', None), str) or not cp.checkpoint_id.strip():
+        raise ValueError(f'checkpoint_id须非空字符串: {getattr(cp, "checkpoint_id", None)!r}')
+    if not isinstance(getattr(cp, 'task_id', None), str) or not cp.task_id.strip():
+        raise ValueError(f'checkpoint task_id须非空字符串: {getattr(cp, "task_id", None)!r}')
+    if expected_task_id is not None and cp.task_id != expected_task_id:
+        raise ValueError(f'checkpoint task_id与任务不一致: {cp.task_id!r} != {expected_task_id!r}')
+    if not isinstance(getattr(cp, 'status', None), ProgressStatus):
+        raise ValueError(f'checkpoint status非法: {getattr(cp, "status", None)!r}')
+    _parse_progress_ts(cp.timestamp, 'checkpoint timestamp')
+    _check_pct(cp.progress_percentage)
+    _check_count(cp.processed_count, 'processed_count')
+    _check_count(cp.total_count, 'total_count')
+    if cp.processed_count > cp.total_count:
+        raise ValueError(f'checkpoint processed_count>total_count: {cp.processed_count}>{cp.total_count}')
+    if not isinstance(cp.current_item, str):
+        raise ValueError('checkpoint current_item须字符串')
+    _check_json_dict(cp.data_snapshot, 'data_snapshot')
+    return cp
+
+def _validate_task_progress(progress):
+    """任务进度共用校验(iter224B):save/load/from_dict同一口径。
+
+    计数非负且和<=total(total=0时三计数须0);completed须total>0、
+    processed+failed+skipped=total且pct=100,终态假计数不得落盘/回读;
+    created/updated/checkpoint时间过future_gate;checkpoint身份互核。
+    """
+    if not isinstance(getattr(progress, 'task_id', None), str) or not progress.task_id.strip():
+        raise ValueError(f'task_id须非空字符串: {getattr(progress, "task_id", None)!r}')
+    for _f in ('task_name', 'task_type', 'current_phase', 'current_item'):
+        if not isinstance(getattr(progress, _f, None), str):
+            raise ValueError(f'{_f}须字符串')
+    if not isinstance(getattr(progress, 'status', None), ProgressStatus):
+        raise ValueError(f'status非法: {getattr(progress, "status", None)!r}')
+    _created = _parse_progress_ts(progress.created_at, 'created_at')
+    _updated = _parse_progress_ts(progress.updated_at, 'updated_at')
+    if (_created.tzinfo is None) != (_updated.tzinfo is None):
+        raise ValueError('created_at/updated_at时区口径不一致')
+    if _updated < _created:
+        raise ValueError('updated_at早于created_at')
+    _check_count(progress.total_items, 'total_items')
+    _check_count(progress.processed_items, 'processed_items')
+    _check_count(progress.failed_items, 'failed_items')
+    _check_count(progress.skipped_items, 'skipped_items')
+    _done = progress.processed_items + progress.failed_items + progress.skipped_items
+    if _done > progress.total_items:
+        raise ValueError(f'计数和超过total: {_done}>{progress.total_items}')
+    _pct = _check_pct(progress.progress_percentage)
+    if progress.status is ProgressStatus.COMPLETED:
+        if progress.total_items <= 0 or _done != progress.total_items:
+            raise ValueError(f'completed计数未闭合: processed+failed+skipped={_done} total={progress.total_items}')
+        if abs(_pct - 100.0) > 1e-9:
+            raise ValueError(f'completed progress_percentage须100: {_pct}')
+    _eta = getattr(progress, 'estimated_remaining_time', None)
+    if _eta is not None:
+        import math as _math
+        if isinstance(_eta, bool) or not isinstance(_eta, (int, float)) \
+                or not _math.isfinite(float(_eta)) or float(_eta) < 0:
+            raise ValueError(f'estimated_remaining_time须有限非负或None: {_eta!r}')
+    _check_json_dict(progress.metadata if progress.metadata is not None else {}, 'metadata')
+    _cps = progress.checkpoints if progress.checkpoints is not None else []
+    if not isinstance(_cps, list):
+        raise ValueError('checkpoints须list')
+    _seen = set()
+    for _cp in _cps:
+        _validate_checkpoint(_cp, expected_task_id=progress.task_id)
+        if _cp.checkpoint_id in _seen:
+            raise ValueError(f'重复checkpoint_id: {_cp.checkpoint_id}')
+        _seen.add(_cp.checkpoint_id)
+    return progress
+
+
 @dataclass
 class ProgressCheckpoint:
     """进度检查点"""
@@ -51,9 +156,13 @@ class ProgressCheckpoint:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'ProgressCheckpoint':
-        """从字典创建"""
+        """从字典创建(deepcopy不篡改入参,共用校验)"""
+        if not isinstance(data, dict):
+            raise ValueError('checkpoint data须dict')
+        import copy as _copy
+        data = _copy.deepcopy(data)
         status = ProgressStatus(data.pop('status'))
-        return cls(status=status, **data)
+        return _validate_checkpoint(cls(status=status, **data))
 
 @dataclass
 class TaskProgress:
@@ -98,13 +207,18 @@ class TaskProgress:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'TaskProgress':
-        """从字典创建"""
+        """从字典创建(deepcopy不篡改入参,共用校验含checkpoint互核)"""
+        if not isinstance(data, dict):
+            raise ValueError('task progress data须dict')
+        import copy as _copy
+        data = _copy.deepcopy(data)
         checkpoints_data = data.pop('checkpoints', [])
+        if not isinstance(checkpoints_data, list):
+            raise ValueError('checkpoints须list')
         status = ProgressStatus(data.pop('status'))
-
         checkpoints = [ProgressCheckpoint.from_dict(cp_data) for cp_data in checkpoints_data]
-
-        return cls(status=status, checkpoints=checkpoints, **data)
+        return _validate_task_progress(
+            cls(status=status, checkpoints=checkpoints, **data))
 
 class ProgressDatabase:
     """进度数据库管理器"""
@@ -172,11 +286,9 @@ class ProgressDatabase:
     def save_progress(self, progress: TaskProgress) -> bool:
         """保存任务进度"""
         try:
+            _validate_task_progress(progress)  # iter224B 假计数/未来时间不落盘
             with self._lock:
                 db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
-                if any(getattr(c,'task_id',None) != progress.task_id for c in (progress.checkpoints or [])):
-                    logger.error("checkpoint task_id mismatch, refuse save")
-                    return False
                 with db.get_connection() as conn:
                     # 未来updated_at拒绝落盘,防压住后续正常写入
                     try:
@@ -210,7 +322,7 @@ class ProgressDatabase:
                         progress.failed_items, progress.skipped_items,
                         progress.progress_percentage, progress.current_phase,
                         progress.current_item, progress.estimated_remaining_time,
-                        json.dumps(progress.metadata)
+                        json.dumps(progress.metadata, ensure_ascii=False, allow_nan=False)
                     ))
 
                     # 保存检查点
@@ -225,7 +337,7 @@ class ProgressDatabase:
                             checkpoint.checkpoint_id, checkpoint.task_id,
                             checkpoint.timestamp, checkpoint.progress_percentage,
                             checkpoint.current_item, checkpoint.processed_count,
-                            checkpoint.total_count, json.dumps(checkpoint.data_snapshot),
+                            checkpoint.total_count, json.dumps(checkpoint.data_snapshot, ensure_ascii=False, allow_nan=False),
                             checkpoint.status.value
                         ))
 
@@ -266,7 +378,7 @@ class ProgressDatabase:
                             current_item=cp_row['current_item'],
                             processed_count=cp_row['processed_count'],
                             total_count=cp_row['total_count'],
-                            data_snapshot=json.loads(cp_row['data_snapshot']),
+                            data_snapshot=__import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(cp_row['data_snapshot']),
                             status=ProgressStatus(cp_row['status'])
                         )
                         checkpoints.append(checkpoint)
@@ -288,10 +400,12 @@ class ProgressDatabase:
                         current_item=row['current_item'],
                         estimated_remaining_time=row['estimated_remaining_time'],
                         checkpoints=checkpoints,
-                        metadata=json.loads(row['metadata'])
+                        metadata=__import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(row['metadata'])
                     )
 
-                    return progress
+                    if progress.task_id != task_id:
+                        raise ValueError(f'回读task_id不一致: {progress.task_id!r} != {task_id!r}')
+                    return _validate_task_progress(progress)
 
         except Exception as e:
             logger.error(f"加载任务进度失败: {e}")
@@ -417,6 +531,9 @@ class ProgressPersistenceManager(QObject):
                              total_items: int = 0) -> TaskProgress:
         """创建任务进度"""
         try:
+            _check_count(total_items, 'total_items')
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError(f'task_id须非空字符串: {task_id!r}')
             now = datetime.now().isoformat()
 
             progress = TaskProgress(
@@ -464,6 +581,12 @@ class ProgressPersistenceManager(QObject):
             for _v in (processed_items,failed_items):
                 if _v is not None and (isinstance(_v,bool) or not isinstance(_v,int) or _v<0 or (progress.total_items>0 and _v>progress.total_items)):
                     return False
+            _new_processed = processed_items if processed_items is not None else progress.processed_items
+            _new_failed = failed_items if failed_items is not None else progress.failed_items
+            if _new_processed + _new_failed + progress.skipped_items > progress.total_items:
+                return False  # 计数和超total不污染内存态
+            if metadata is not None:
+                _check_json_dict({**progress.metadata, **metadata}, 'metadata')
             progress.updated_at = datetime.now().isoformat()
 
             if processed_items is not None:

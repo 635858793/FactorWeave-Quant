@@ -946,6 +946,7 @@ class PluginManagerDialogUnified(BaseDialog):
         layout.addLayout(control_layout)
 
         self.logs_text = QTextEdit()
+        self.logs_text.document().setMaximumBlockCount(2000)
         self.logs_text.setReadOnly(True)
         self.logs_text.setFont(QFont("Courier", 9))
         layout.addWidget(self.logs_text)
@@ -1092,70 +1093,74 @@ class PluginManagerDialogUnified(BaseDialog):
                 item.setHidden(not (text_match and type_match and status_match))
 
     def enable_plugin(self, plugin_name: str):
-        """启用插件"""
+        """启用插件:回执统一 receipt_ok,失败 dict 不裸真值假启用。"""
         try:
+            from core.bool_parsing import receipt_ok as _rok_en
             if hasattr(self.plugin_manager, 'enable_plugin'):
-                success = self.plugin_manager.enable_plugin(plugin_name)
-                if success:
-                    self.plugin_enabled.emit(plugin_name)
-                    self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u5df2\u6210\u529f\u542f\u7528")
-
+                if _rok_en(self.plugin_manager.enable_plugin(plugin_name)):
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         if self.db_service.update_plugin_status(
-                            plugin_name, DbPluginStatus.ENABLED, "\u7528\u6237\u624b\u52a8\u542f\u7528"
+                            plugin_name, DbPluginStatus.ENABLED, "用户手动启用"
                         ) is not True:
-                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
-
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')
+                    self.plugin_enabled.emit(plugin_name)
+                    self.add_log(f" 插件 '{plugin_name}' 已成功启用")
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.ENABLED)
                     QTimer.singleShot(100, self.refresh_plugins)
                 else:
-                    self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u542f\u7528\u5931\u8d25")
-                    QMessageBox.warning(self, "\u8b66\u544a", f"\u63d2\u4ef6 '{plugin_name}' \u542f\u7528\u5931\u8d25")
+                    self.add_log(f" 插件 '{plugin_name}' 启用失败")
+                    QMessageBox.warning(self, "警告", f"插件 '{plugin_name}' 启用失败")
+            elif hasattr(self.plugin_manager, 'load_plugin'):
+                if _rok_en(self.plugin_manager.load_plugin(plugin_name)):
+                    self.plugin_enabled.emit(plugin_name)
+                    self.add_log(f" 插件 '{plugin_name}' 已加载")
+                    self.refresh_plugins()
+                else:
+                    self.add_log(f" 插件 '{plugin_name}' 加载失败")
+                    QMessageBox.warning(self, "警告", f"插件 '{plugin_name}' 加载失败")
             else:
-                if hasattr(self.plugin_manager, 'load_plugin'):
-                    success = self.plugin_manager.load_plugin(plugin_name)
-                    if success:
-                        self.plugin_enabled.emit(plugin_name)
-                        self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u5df2\u52a0\u8f7d")
-                        self.refresh_plugins()
+                self.add_log(f" 插件管理器不支持启用/加载 '{plugin_name}'")
+                QMessageBox.warning(self, "警告", "插件管理器不支持启用插件")
         except Exception as e:
-            logger.error(f"\u542f\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
-            self.add_log(f" \u542f\u7528\u63d2\u4ef6 '{plugin_name}' \u65f6\u53d1\u751f\u9519\u8bef: {str(e)}")
-            show_user_error(self, "\u9519\u8bef", e, context='启用插件失败:', level='critical')
+            logger.error(f"启用插件失败: {e}")
+            self.add_log(f" 启用插件 '{plugin_name}' 时发生错误: {str(e)}")
+            show_user_error(self, "错误", e, context='启用插件失败:', level='critical')
 
     def disable_plugin(self, plugin_name: str):
-        """禁用插件"""
+        """禁用插件:回执统一 receipt_ok。"""
         try:
+            from core.bool_parsing import receipt_ok as _rok_dis
             if hasattr(self.plugin_manager, 'disable_plugin'):
-                success = self.plugin_manager.disable_plugin(plugin_name)
-                if success:
-                    self.plugin_disabled.emit(plugin_name)
-                    self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u5df2\u6210\u529f\u7981\u7528")
-
+                if _rok_dis(self.plugin_manager.disable_plugin(plugin_name)):
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         if self.db_service.update_plugin_status(
-                            plugin_name, DbPluginStatus.DISABLED, "\u7528\u6237\u624b\u52a8\u7981\u7528"
+                            plugin_name, DbPluginStatus.DISABLED, "用户手动禁用"
                         ) is not True:
-                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')  # 迭代129
-
+                            raise RuntimeError('插件状态落盘失败,重启后将按旧状态恢复')
+                    self.plugin_disabled.emit(plugin_name)
+                    self.add_log(f" 插件 '{plugin_name}' 已成功禁用")
                     self._immediate_update_plugin_status(plugin_name, PluginStatus.DISABLED)
                     QTimer.singleShot(100, self.refresh_plugins)
                 else:
-                    self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u7981\u7528\u5931\u8d25")
-                    QMessageBox.warning(self, "\u8b66\u544a", f"\u63d2\u4ef6 '{plugin_name}' \u7981\u7528\u5931\u8d25")
+                    self.add_log(f" 插件 '{plugin_name}' 禁用失败")
+                    QMessageBox.warning(self, "警告", f"插件 '{plugin_name}' 禁用失败")
+            elif hasattr(self.plugin_manager, 'unload_plugin'):
+                if _rok_dis(self.plugin_manager.unload_plugin(plugin_name)):
+                    self.plugin_disabled.emit(plugin_name)
+                    self.add_log(f" 插件 '{plugin_name}' 已卸载")
+                    self.refresh_plugins()
+                else:
+                    self.add_log(f" 插件 '{plugin_name}' 卸载失败")
+                    QMessageBox.warning(self, "警告", f"插件 '{plugin_name}' 卸载失败")
             else:
-                if hasattr(self.plugin_manager, 'unload_plugin'):
-                    success = self.plugin_manager.unload_plugin(plugin_name)
-                    if success:
-                        self.plugin_disabled.emit(plugin_name)
-                        self.add_log(f" \u63d2\u4ef6 '{plugin_name}' \u5df2\u5378\u8f7d")
-                        self.refresh_plugins()
+                self.add_log(f" 插件管理器不支持禁用/卸载 '{plugin_name}'")
+                QMessageBox.warning(self, "警告", "插件管理器不支持禁用插件")
         except Exception as e:
-            logger.error(f"\u7981\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
-            self.add_log(f" \u7981\u7528\u63d2\u4ef6 '{plugin_name}' \u65f6\u53d1\u751f\u9519\u8bef: {str(e)}")
-            show_user_error(self, "\u9519\u8bef", e, context='禁用插件失败:', level='critical')
+            logger.error(f"禁用插件失败: {e}")
+            self.add_log(f" 禁用插件 '{plugin_name}' 时发生错误: {str(e)}")
+            show_user_error(self, "错误", e, context='禁用插件失败:', level='critical')
 
     def configure_plugin(self, plugin_name: str):
         """配置插件"""
@@ -1192,6 +1197,7 @@ class PluginManagerDialogUnified(BaseDialog):
         try:
             success_count = 0
             error_count = 0
+            cancelled = False
 
             progress = QProgressDialog("\u6b63\u5728\u6279\u91cf\u542f\u7528\u63d2\u4ef6...", "\u53d6\u6d88", 0, len(plugin_names), self)
             progress.setWindowTitle("\u6279\u91cf\u64cd\u4f5c\u8fdb\u5ea6")
@@ -1200,6 +1206,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
             for i, plugin_name in enumerate(plugin_names):
                 if progress.wasCanceled():
+                    cancelled = True
                     break
 
                 progress.setValue(i)
@@ -1225,15 +1232,21 @@ class PluginManagerDialogUnified(BaseDialog):
                     error_count += 1
                     self.add_log(f" \u542f\u7528\u63d2\u4ef6 '{plugin_name}' \u5931\u8d25: {e}")
 
-            progress.setValue(len(plugin_names))
+            unprocessed = len(plugin_names) - success_count - error_count
+            progress.setValue(success_count + error_count)
             progress.close()
-
+            self.last_batch_enable_result = {
+                'success': success_count, 'failed': error_count,
+                'unprocessed': unprocessed, 'cancelled': cancelled}
             QTimer.singleShot(100, self.refresh_plugins)
-
-            if error_count == 0:
-                self.add_log(f" \u6279\u91cf\u542f\u7528\u5b8c\u6210\uff0c\u6210\u529f\u542f\u7528 {success_count} \u4e2a\u63d2\u4ef6")
+            if cancelled:
+                self.add_log(
+                    f" 批量启用已取消，成功 {success_count} 个，"
+                    f"失败 {error_count} 个，未处理 {unprocessed} 个")
+            elif error_count == 0:
+                self.add_log(f" 批量启用完成，成功启用 {success_count} 个插件")
             else:
-                self.add_log(f" \u6279\u91cf\u542f\u7528\u5b8c\u6210\uff0c\u6210\u529f {success_count} \u4e2a\uff0c\u5931\u8d25 {error_count} \u4e2a")
+                self.add_log(f" 批量启用完成，成功 {success_count} 个，失败 {error_count} 个")
 
         except Exception as e:
             logger.error(f"\u6279\u91cf\u542f\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
@@ -1244,6 +1257,7 @@ class PluginManagerDialogUnified(BaseDialog):
         try:
             success_count = 0
             error_count = 0
+            cancelled = False
 
             progress = QProgressDialog("\u6b63\u5728\u6279\u91cf\u7981\u7528\u63d2\u4ef6...", "\u53d6\u6d88", 0, len(plugin_names), self)
             progress.setWindowTitle("\u6279\u91cf\u64cd\u4f5c\u8fdb\u5ea6")
@@ -1252,6 +1266,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
             for i, plugin_name in enumerate(plugin_names):
                 if progress.wasCanceled():
+                    cancelled = True
                     break
 
                 progress.setValue(i)
@@ -1277,15 +1292,21 @@ class PluginManagerDialogUnified(BaseDialog):
                     error_count += 1
                     self.add_log(f" \u7981\u7528\u63d2\u4ef6 '{plugin_name}' \u5931\u8d25: {e}")
 
-            progress.setValue(len(plugin_names))
+            unprocessed = len(plugin_names) - success_count - error_count
+            progress.setValue(success_count + error_count)
             progress.close()
-
+            self.last_batch_disable_result = {
+                'success': success_count, 'failed': error_count,
+                'unprocessed': unprocessed, 'cancelled': cancelled}
             QTimer.singleShot(100, self.refresh_plugins)
-
-            if error_count == 0:
-                self.add_log(f" \u6279\u91cf\u7981\u7528\u5b8c\u6210\uff0c\u6210\u529f\u7981\u7528 {success_count} \u4e2a\u63d2\u4ef6")
+            if cancelled:
+                self.add_log(
+                    f" 批量禁用已取消，成功 {success_count} 个，"
+                    f"失败 {error_count} 个，未处理 {unprocessed} 个")
+            elif error_count == 0:
+                self.add_log(f" 批量禁用完成，成功禁用 {success_count} 个插件")
             else:
-                self.add_log(f" \u6279\u91cf\u7981\u7528\u5b8c\u6210\uff0c\u6210\u529f {success_count} \u4e2a\uff0c\u5931\u8d25 {error_count} \u4e2a")
+                self.add_log(f" 批量禁用完成，成功 {success_count} 个，失败 {error_count} 个")
 
         except Exception as e:
             logger.error(f"\u6279\u91cf\u7981\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
@@ -1440,34 +1461,40 @@ class PluginManagerDialogUnified(BaseDialog):
             show_user_error(self, "\u9519\u8bef", e, context='测试数据源失败:', level='critical')
 
     def test_all_data_sources(self):
-        """测试所有数据源连接"""
+        """测试所有数据源连接:取消如实报已测/未处理,不报完成。"""
         try:
             if hasattr(self.plugin_manager, 'get_data_source_plugins'):
                 ds_plugins = self.plugin_manager.get_data_source_plugins()
                 count = len(ds_plugins)
                 if count == 0:
-                    QMessageBox.information(self, "\u63d0\u793a", "\u6ca1\u6709\u53ef\u6d4b\u8bd5\u7684\u6570\u636e\u6e90\u63d2\u4ef6")
+                    QMessageBox.information(self, "提示", "没有可测试的数据源插件")
                     return
-
-                progress = QProgressDialog("\u6b63\u5728\u6d4b\u8bd5\u6240\u6709\u6570\u636e\u6e90...", "\u53d6\u6d88", 0, count, self)
-                progress.setWindowTitle("\u6d4b\u8bd5\u8fdb\u5ea6")
+                progress = QProgressDialog("正在测试所有数据源...", "取消", 0, count, self)
+                progress.setWindowTitle("测试进度")
                 progress.setWindowModality(Qt.WindowModal)
                 progress.show()
-
+                tested = 0
+                cancelled = False
                 for i, (source_id, adapter) in enumerate(ds_plugins.items()):
                     if progress.wasCanceled():
+                        cancelled = True
                         break
                     progress.setValue(i)
-                    progress.setLabelText(f"\u6b63\u5728\u6d4b\u8bd5: {source_id}")
+                    progress.setLabelText(f"正在测试: {source_id}")
                     QApplication.processEvents()
                     self.test_data_source_plugin(source_id)
-
-                progress.setValue(count)
+                    tested += 1
+                progress.setValue(tested)
                 progress.close()
-                self.add_log(" \u6240\u6709\u6570\u636e\u6e90\u6d4b\u8bd5\u5b8c\u6210")
-
+                self.last_batch_test_result = {
+                    'tested': tested, 'unprocessed': count - tested,
+                    'cancelled': cancelled}
+                if cancelled:
+                    self.add_log(f" 数据源批量测试已取消，已测 {tested} 个，未处理 {count - tested} 个")
+                else:
+                    self.add_log(" 所有数据源测试完成")
         except Exception as e:
-            logger.error(f"\u6d4b\u8bd5\u6240\u6709\u6570\u636e\u6e90\u5931\u8d25: {e}")
+            logger.error(f"测试所有数据源失败: {e}")
 
     def configure_data_source_plugin(self, source_id: str):
         """配置数据源插件"""
@@ -1494,6 +1521,51 @@ class PluginManagerDialogUnified(BaseDialog):
         except Exception as e:
             logger.error(f"\u914d\u7f6e\u6307\u6807/\u7b56\u7565\u5931\u8d25: {e}")
 
+    _CONFIG_IMPORT_MAX_BYTES = 1024 * 1024
+    _BOOL_CONFIG_KEYS = frozenset({
+        'enabled', 'is_enabled', 'active', 'is_active', 'disabled',
+        'is_disabled', 'visible', 'is_visible', 'auto_start',
+        'auto_update', 'auto_reconnect', 'cache_enabled', 'use_cache'})
+
+    @staticmethod
+    def _normalize_config_bools(obj, _depth=0):
+        """导入配置 bool 键 strict_bool 归一(iter222B):"false" 字符串
+        不得原样进 update_plugin_config 被真值强转复活启用;歧义值拒绝。"""
+        if _depth > 32:
+            raise ValueError("配置嵌套过深拒绝")
+        from core.bool_parsing import strict_bool as _sb_cfg, is_valid_bool_value as _ivb_cfg
+        if isinstance(obj, dict):
+            _out = {}
+            for _k, _v in obj.items():
+                _lk = str(_k).strip().lower()
+                if _lk in PluginManagerDialogUnified._BOOL_CONFIG_KEYS:
+                    if not _ivb_cfg(_v):
+                        raise ValueError(f"配置布尔键 {_k} 值非法: {_v!r}")
+                    _out[_k] = _sb_cfg(_v, default=False)
+                elif (_lk.startswith(('enable_', 'is_', 'use_', 'auto_'))
+                      and _ivb_cfg(_v) and not isinstance(_v, bool)):
+                    _out[_k] = _sb_cfg(_v, default=False)
+                else:
+                    _out[_k] = PluginManagerDialogUnified._normalize_config_bools(
+                        _v, _depth + 1)
+            return _out
+        if isinstance(obj, list):
+            return [PluginManagerDialogUnified._normalize_config_bools(
+                _v, _depth + 1) for _v in obj]
+        return obj
+
+    @staticmethod
+    def _load_config_file(file_path):
+        """插件配置导入:大小上限+严格JSON+顶层对象+bool归一。"""
+        from core.strict_json import strict_json_load_file as _sjf_cfg
+        _cfg = _sjf_cfg(file_path,
+                        PluginManagerDialogUnified._CONFIG_IMPORT_MAX_BYTES)
+        if not isinstance(_cfg, dict):
+            raise ValueError("配置须为 JSON 对象")
+        if len(_cfg) > 512:
+            raise ValueError("配置插件数超上限 512")
+        return PluginManagerDialogUnified._normalize_config_bools(_cfg)
+
     @staticmethod
     def _redact_config(obj):
         if isinstance(obj,dict):
@@ -1508,6 +1580,7 @@ class PluginManagerDialogUnified(BaseDialog):
         for name,config in cfg.items():
             if not isinstance(config,dict): fail+=1; failed.append(name); continue
             try:
+                config=self._normalize_config_bools(config)
                 if self.plugin_manager.update_plugin_config(name,config): ok+=1
                 else: fail+=1; failed.append(name)
             except Exception: fail+=1; failed.append(name)
@@ -1535,11 +1608,7 @@ class PluginManagerDialogUnified(BaseDialog):
         try:
             file_path, _ = QFileDialog.getOpenFileName(self, "\u5bfc\u5165\u914d\u7f6e", "", "JSON Files (*.json)")
             if file_path:
-                import json as _json
-                with open(file_path, encoding="utf-8") as _f:
-                    _cfg = _json.load(_f)
-                if not isinstance(_cfg, dict):
-                    raise ValueError("配置须为 JSON 对象")
+                _cfg = self._load_config_file(file_path)
                 self._imported_config = _cfg
                 self.add_log(f"从 {file_path} 导入配置 {len(_cfg)} 项")
                 QMessageBox.information(self, "成功", f"配置已导入（{len(_cfg)} 项，待应用）")
@@ -1818,8 +1887,7 @@ class PluginManagerDialogUnified(BaseDialog):
         try:
             file_path, _ = QFileDialog.getOpenFileName(self, "\u5bfc\u5165\u914d\u7f6e", "", "JSON Files (*.json)")
             if file_path:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    configs = json.load(f)
+                configs = self._load_config_file(file_path)
 
                 imported_count = 0; failed=[]
                 for plugin_name, config in configs.items():

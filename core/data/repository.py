@@ -56,13 +56,30 @@ def _valid_market_dict(d):
         if abs(float(_pct) - _p) > max(0.15, abs(_p) * 0.05) \
                 and abs(float(_pct) - _p / 100) > max(0.0015, abs(_p) * 0.0005):
             return False
-    # prev_close/pre_close存在时与change互核
-    _prev = d.get('prev_close', d.get('pre_close'))
-    if _prev is not None:
-        if isinstance(_prev,bool) or not isinstance(_prev,(int,float)) or not _m.isfinite(_prev) or _prev <= 0:
+    # prev_close/pre_close双列互核(iter222):任一在场须合法,
+    # 双在场须等值不得取首;与change/change_pct互核
+    _prevs = []
+    for _k in ('prev_close', 'pre_close'):
+        if _k not in d or d.get(_k) is None:
+            continue
+        _v = d.get(_k)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                or not _m.isfinite(_v) or _v <= 0:
             return False
-        if _ch is not None and abs(float(_ch) - (_c - float(_prev))) > max(0.02, _c * 0.001):
+        _prevs.append(float(_v))
+    if len(_prevs) == 2 and abs(_prevs[0] - _prevs[1]) > max(
+            1e-9, _prevs[0] * 1e-9):
+        return False
+    if _prevs:
+        _prev = _prevs[0]
+        if _ch is not None and abs(float(_ch) - (_c - _prev)) > max(0.02, _c * 0.001):
             return False
+        if _pct is not None:
+            _exp_pct = (_c - _prev) / _prev * 100
+            if abs(float(_pct) - _exp_pct) > max(0.15, abs(_exp_pct) * 0.05) \
+                    and abs(float(_pct) - _exp_pct / 100) > max(
+                        0.0015, abs(_exp_pct) * 0.0005):
+                return False
     return True
 
 
@@ -121,6 +138,31 @@ def _identity_matches(got, req):
     alias = {'SH': 'SH', 'SSE': 'SH', 'SHANGHAI': 'SH', 'SZ': 'SZ', 'SZSE': 'SZ',
              'SHENZHEN': 'SZ', 'BJ': 'BJ', 'BSE': 'BJ', 'BEIJING': 'BJ'}
     return bool(inferred) and alias.get(inferred, inferred) == alias.get(suffix, suffix)
+
+def _alias_identity_value(item, keys):
+    """身份别名全互核(iter222B):返回 (规范值|None, 是否冲突)。
+
+    键存在但值空/无效/与他别名冲突即冲突,不再 or-chain 取首遮盖;
+    全部缺失返回 (None, False)。
+    """
+    _present = []
+    for _k in keys:
+        if isinstance(item, dict):
+            if _k in item and item.get(_k) is not None:
+                _present.append(item.get(_k))
+        elif hasattr(item, _k):
+            _v = getattr(item, _k)
+            if _v is not None:
+                _present.append(_v)
+    if not _present:
+        return None, False
+    if any(not isinstance(v, str) or not _norm_identity(v) for v in _present):
+        return None, True
+    from core.symbol_identity import identity_conflict as _icf_alias
+    if _icf_alias(_present):
+        return None, True
+    return str(_present[0]).strip(), False
+
 
 def _norm_period(v):
     """周期lower后normalize(Daily/DAILY/1h等),失败None。"""
@@ -197,14 +239,14 @@ def _validate_stock_update(stock_code, data):
     if not isinstance(stock_code, str) or not stock_code.strip() \
             or not isinstance(data, dict) or not data:
         return None
-    _allowed = {'code', 'symbol', 'ts_code', 'stock_code', 'name', 'market',
+    _allowed = {'code', 'symbol', 'ts_code', 'stock_code', 'ticker', 'name', 'market',
                 'industry', 'sector', 'list_date', 'market_cap', 'pe_ratio',
                 'pb_ratio', 'is_favorite'}
     if set(data) - _allowed:
         return None
     out = {}
     for k, v in data.items():
-        if k in ('code', 'symbol', 'ts_code', 'stock_code'):
+        if k in ('code', 'symbol', 'ts_code', 'stock_code', 'ticker'):
             if not _identity_matches(v, stock_code):
                 return None
             out[k] = v
@@ -238,7 +280,7 @@ def _validate_stock_update(stock_code, data):
             StockInfo(code=stock_code, name=out.get('name', 'x'), market=out['market'])
         except Exception:
             return None
-    if not any(k not in ('code', 'symbol', 'ts_code', 'stock_code') for k in out):
+    if not any(k not in ('code', 'symbol', 'ts_code', 'stock_code', 'ticker') for k in out):
         return None  # 只有身份键=无实际更新,不假成功
     return out
 
@@ -293,6 +335,358 @@ def _validate_market_update(index_code, data):
     elif 'close' in out and out.get('change') is not None and out['close'] - out['change'] <= 0:
         return None
     return out
+
+
+def _parse_date_value(v):
+    """date/datetime/ISO字符串 -> date;非法/bool/未来由调用方判。"""
+    from datetime import date as _date213
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, _date213):
+        return v
+    if isinstance(v, str) and v.strip():
+        try:
+            return datetime.fromisoformat(v.strip()).date()
+        except ValueError:
+            return None
+    return None
+
+
+def _validate_stock_add(data):
+    """add_stock 复用 update 校验+字段映射:list_date字符串/status/
+    delist_date/revive_delisted 映射校验,未知键/身份冲突整批拒绝。
+    返回可下传 dict 或 None。"""
+    from datetime import date as _date213
+    if not isinstance(data, dict) or not data:
+        return None
+    _allowed = {'code', 'symbol', 'ts_code', 'stock_code', 'ticker', 'name',
+                'market', 'industry', 'sector', 'list_date', 'market_cap',
+                'pe_ratio', 'pb_ratio', 'is_favorite', 'status',
+                'delist_date', 'revive_delisted'}
+    if set(data) - _allowed:
+        return None
+    _id_keys = [k for k in ('code', 'symbol', 'stock_code', 'ts_code', 'ticker')
+                if k in data]
+    if not _id_keys:
+        return None
+    _id_vals = [data[k] for k in _id_keys]
+    if any(not isinstance(v, str) or not v.strip() for v in _id_vals):
+        return None
+    try:
+        from core.symbol_identity import identity_conflict as _ic213
+        if _ic213(_id_vals):
+            return None
+    except Exception:
+        return None
+    _code = data.get('code') or _id_vals[0]
+    _core = {k: v for k, v in data.items()
+             if k in ('code', 'symbol', 'ts_code', 'stock_code', 'name',
+                      'market', 'industry', 'sector', 'list_date',
+                      'market_cap', 'pe_ratio', 'pb_ratio', 'is_favorite')}
+    _core['code'] = _code
+    if 'list_date' in _core and _core['list_date'] is not None:
+        _ld = _parse_date_value(_core['list_date'])
+        if _ld is None or _ld > _date213.today():
+            return None
+        _core['list_date'] = _ld
+    _status = None
+    if 'status' in data and data['status'] is not None:
+        if not isinstance(data['status'], str) or not data['status'].strip():
+            return None
+        _status = data['status'].strip().lower()
+        if _status not in ('active', 'listed', 'normal', 'trading', '上市',
+                           '正常', 'delisted', 'delist', 'inactive', '退市',
+                           '已退市', 'suspended', '停牌', 'unknown'):
+            return None
+    _delist = None
+    if 'delist_date' in data and data['delist_date'] not in (None, ''):
+        _delist = _parse_date_value(data['delist_date'])
+        if _delist is None:
+            return None
+    _revive = None
+    if 'revive_delisted' in data and data['revive_delisted'] is not None:
+        from core.bool_parsing import strict_bool as _sb213, is_valid_bool_value as _ivb213
+        if not _ivb213(data['revive_delisted']):
+            return None
+        _revive = _sb213(data['revive_delisted'])
+    _validated = _validate_stock_update(_code, _core)
+    if _validated is None:
+        # 仅身份+status 的 add:status 是实际字段,不冒充无更新
+        if _status is None or set(_core) - {'code', 'symbol', 'ts_code', 'stock_code'}:
+            return None
+        _validated = {'code': _code}
+    _out = dict(_validated)
+    _out['code'] = _code
+    if isinstance(_out.get('list_date'), _date213):
+        _out['list_date'] = _out['list_date'].isoformat()
+    if _status is not None:
+        _out['status'] = _status
+    if 'delist_date' in data:
+        _out['delist_date'] = _delist.isoformat() if _delist else None
+    if _revive is not None:
+        _out['revive_delisted'] = _revive
+    return _out
+
+
+def _validate_market_add(data):
+    """add_market_data 复用 update 校验+契约映射:index_code/date 与
+    下游 code/trade_date 双映射,全 OHLC+量额必填互核,未知键拒绝。"""
+    from datetime import date as _date213
+    if not isinstance(data, dict) or not data:
+        return None
+    _allowed = {'index_code', 'symbol', 'code', 'ts_code', 'index_name',
+                'date', 'trade_date', 'open', 'high', 'low', 'close',
+                'volume', 'amount', 'change', 'change_pct', 'pct_change',
+                'turnover', 'prev_close', 'pre_close'}
+    if set(data) - _allowed:
+        return None
+    _id_keys = [k for k in ('index_code', 'code', 'symbol', 'ts_code')
+                if k in data]
+    if not _id_keys:
+        return None
+    _id_vals = [data[k] for k in _id_keys]
+    if any(not isinstance(v, str) or not v.strip() for v in _id_vals):
+        return None
+    try:
+        from core.symbol_identity import identity_conflict as _ic213
+        if _ic213(_id_vals):
+            return None
+    except Exception:
+        return None
+    _code = data.get('index_code') or _id_vals[0]
+    _dates = []
+    for _k in ('date', 'trade_date'):
+        if _k in data and data[_k] is not None:
+            _d = _parse_date_value(data[_k])
+            if _d is None or _d > _date213.today():
+                return None
+            _dates.append(_d)
+    if not _dates or len(set(_dates)) != 1:
+        return None
+    _day = _dates[0]
+    if any(k not in data or data[k] is None
+           for k in ('open', 'high', 'low', 'close', 'volume', 'amount')):
+        return None
+    _core = {k: data[k] for k in
+             ('index_name', 'open', 'high', 'low', 'close', 'volume',
+              'amount', 'change') if k in data}
+    _core['index_code'] = _code
+    _core['date'] = datetime(_day.year, _day.month, _day.day)
+    _pct_vals = [data[k] for k in ('change_pct', 'pct_change')
+                 if k in data and data[k] is not None]
+    if len(_pct_vals) == 2:
+        import math as _m213
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               or not _m213.isfinite(v) for v in _pct_vals) \
+                or float(_pct_vals[0]) != float(_pct_vals[1]):
+            return None
+    if _pct_vals:
+        _core['change_pct'] = _pct_vals[0]
+    _validated = _validate_market_update(_code, _core)
+    if _validated is None:
+        return None
+    _probe = {'date': _core['date'], **_validated}
+    for _k in ('prev_close', 'pre_close'):
+        if data.get(_k) is not None:
+            _probe[_k] = data[_k]
+    if not _valid_market_dict(_probe):
+        return None
+    _turnover = data.get('turnover')
+    if _turnover is not None:
+        import math as _m213
+        if isinstance(_turnover, bool) or not isinstance(_turnover, (int, float)) \
+                or not _m213.isfinite(_turnover) or _turnover < 0:
+            return None
+    _out = dict(_validated)
+    _out['index_code'] = _code
+    _out['code'] = _code  # 下游 UDM 契约字段
+    _out['trade_date'] = _day.isoformat()  # 下游 UDM 契约字段
+    if _turnover is not None:
+        _out['turnover'] = float(_turnover)
+    for _k in ('prev_close', 'pre_close'):
+        if data.get(_k) is not None:
+            _out[_k] = float(data[_k])
+    return _out
+
+
+_STOCK_IDENTITY_KEYS = ('code', 'symbol', 'stock_code', 'ts_code', 'ticker')
+
+
+def _convert_stock_items(items):
+    """股票列表三处共用转换:别名身份互核+坏行计数+重复冲突拒绝。
+
+    返回 (StockInfo列表, dropped原因列表)。code/symbol/stock_code/
+    ts_code/ticker 任一冲突整行拒绝不取首;坏行/空码/不支持类型
+    计入 dropped 供调用方置 partial+error,不静默丢;重复 code
+    异名/异 market 拒绝后行并计 dropped,完全相同去重不算丢失,
+    unknown 名/市场可被后行已知值补齐。
+    """
+    from core.symbol_identity import identity_conflict, parse_symbol
+    out, dropped, seen = [], [], {}
+    _items213, _trunc213 = _bounded_items(items) if items is not None else ([], False)
+    if _trunc213:
+        dropped.append('truncated')
+    for item in _items213:
+        try:
+            if isinstance(item, StockInfo):
+                _alias_val, _alias_bad = _alias_identity_value(
+                    item, _STOCK_IDENTITY_KEYS)
+                if _alias_bad or identity_conflict([item.code]):
+                    dropped.append('identity_conflict')
+                    continue
+                info = _copy.deepcopy(item)
+            elif isinstance(item, str):
+                if identity_conflict([item]):
+                    dropped.append('identity_conflict')
+                    continue
+                info = StockInfo(code=item.strip(), name='', market='')
+            elif hasattr(item, 'get') or hasattr(item, 'code') \
+                    or any(hasattr(item, k) for k in _STOCK_IDENTITY_KEYS):
+                def _get(k, _item=item):
+                    return _item.get(k) if hasattr(_item, 'get') \
+                        else getattr(_item, k, None)
+                _code, _alias_bad = _alias_identity_value(
+                    item if isinstance(item, dict) else
+                    {k: _get(k) for k in _STOCK_IDENTITY_KEYS
+                     if _get(k) is not None},
+                    _STOCK_IDENTITY_KEYS)
+                if _alias_bad:
+                    dropped.append('identity_conflict')
+                    continue
+                if not _code:
+                    dropped.append('missing_code')
+                    continue
+                # name/market 别名互核:stock_name/exchange 等冲突不取首
+                def _text_alias(keys):
+                    _vals = [str(_get(k)).strip() for k in keys
+                             if _get(k) is not None and str(_get(k)).strip()]
+                    if len(set(_vals)) > 1:
+                        raise ValueError('text alias conflict')
+                    return _vals[0] if _vals else ''
+                info = StockInfo(
+                    code=_code,
+                    name=_text_alias(('name', 'stock_name')),
+                    market=_text_alias(('market', 'exchange', 'market_code')),
+                    industry=_get('industry'), sector=_get('sector'))
+            else:
+                dropped.append(f'unsupported_type:{type(item).__name__}')
+                continue
+        except Exception:
+            dropped.append('invalid_row')
+            continue
+        _mkt, _bare = parse_symbol(info.code)
+        _key = _bare or info.code.strip().upper()
+        _prev = seen.get(_key)
+        if _prev is not None:
+            _name_conflict = (_prev.name != 'unknown' and info.name != 'unknown'
+                              and _prev.name != info.name)
+            _mkt_conflict = (_prev.market != 'unknown'
+                             and info.market != 'unknown'
+                             and _prev.market.upper() != info.market.upper())
+            if _name_conflict or _mkt_conflict:
+                dropped.append('duplicate_conflict')
+                continue
+            if _prev.name == 'unknown' and info.name != 'unknown':
+                _prev.name = info.name
+            if _prev.market == 'unknown' and info.market != 'unknown':
+                _prev.market = info.market
+            if _prev.industry is None:
+                _prev.industry = info.industry
+            if _prev.sector is None:
+                _prev.sector = info.sector
+            continue
+        seen[_key] = info
+        out.append(info)
+    return out, dropped
+
+
+def _partial_disclosure(prefix, dropped):
+    if not dropped:
+        return None
+    from collections import Counter
+    _counts = ','.join(f'{k}={v}' for k, v in sorted(Counter(dropped).items()))
+    return f'{prefix}_partial:dropped={len(dropped)}:{_counts}'
+
+
+_MAX_LIST_ITEMS = 20000
+
+
+def _canonical_identity_key(code):
+    """规范身份键:600000 与 600000.SH 同键;000001.SH 与 .SZ 异键。"""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    try:
+        from core.symbol_identity import parse_symbol, identity_conflict
+        if identity_conflict([code]):
+            return None
+        _mkt, _bare = parse_symbol(code)
+    except Exception:
+        return None
+    if not _bare:
+        return None
+    if _mkt is None and len(_bare) == 6 and _bare.isdigit():
+        try:
+            from core.quant_rules import infer_market as _infer213
+            _mkt = _infer213(_bare)
+        except Exception:
+            _mkt = None
+    return f'{_bare}.{_mkt}' if _mkt else _bare
+
+
+def _invalidate_equivalent_cache(cache, code, keep_key=None, date_suffix=None):
+    """失效等价身份缓存键:删别名后带后缀键不得复活旧值。
+
+    market 缓存键可为 code 或 code_YYYYMMDD/code_YYYY-MM-DD;
+    date_suffix 给定时只失效同日键与无日期键,未给定时全失效。
+    返回失效数量。"
+    """
+    if not isinstance(cache, dict):
+        return 0
+    try:
+        from core.symbol_identity import symbols_match as _sm213
+    except Exception:
+        _sm213 = lambda a, b: str(a).upper() == str(b).upper()
+    _removed = 0
+    for _key in list(cache.keys()):
+        if keep_key is not None and _key == keep_key:
+            continue
+        if not isinstance(_key, str):
+            continue
+        _code_part, _suffix = _key, None
+        if '_' in _key:
+            _head, _, _tail = _key.rpartition('_')
+            _tail_digits = _tail.replace('-', '')
+            if _head and len(_tail_digits) == 8 and _tail_digits.isdigit():
+                _code_part, _suffix = _head, _tail_digits
+        if date_suffix is not None and _suffix is not None \
+                and _suffix != str(date_suffix).replace('-', ''):
+            continue
+        if _sm213(_code_part, code):
+            cache.pop(_key, None); _removed += 1
+    return _removed
+
+
+def _bounded_items(raw, cap=_MAX_LIST_ITEMS):
+    """有界物化:generator/迭代器最多取 cap+1 判截断,不无界 list()。"""
+    if raw is None:
+        return [], False
+    if isinstance(raw, (list, tuple)):
+        return list(raw[:cap]), len(raw) > cap
+    try:
+        import pandas as _pd213
+        if isinstance(raw, _pd213.DataFrame):
+            return (raw.head(cap).to_dict(orient='records')
+                    if not raw.empty else []), len(raw) > cap
+    except Exception:
+        pass
+    if isinstance(raw, (str, bytes, dict)):
+        return [raw], False
+    try:
+        import itertools as _it213
+        _items = list(_it213.islice(iter(raw), cap + 1))
+    except TypeError:
+        return [raw], False
+    return _items[:cap], len(_items) > cap
 
 
 class BaseRepository(ABC):
@@ -468,65 +862,26 @@ class StockRepository(BaseRepository):
                 # 主路径也后过滤:上游接受参数但忽略过滤时不得拿全池冒充子集
                 raw_list = self._apply_market_filter(raw_list, market)
 
-            stock_list: List[StockInfo] = []
-
-            # 统一不同返回类型到StockInfo
-            try:
-                import pandas as pd
-                if isinstance(raw_list, pd.DataFrame):
-                    if raw_list.empty:
-                        iter_items = []
-                    else:
-                        iter_items = raw_list.to_dict(orient='records')
-                else:
-                    iter_items = raw_list if raw_list is not None else []
-            except Exception:
-                iter_items = raw_list if raw_list is not None else []
-
-            # 安全处理迭代项
-            if iter_items is None:
-                iter_items = []
-
-            for item in iter_items:
-                try:
-                    if isinstance(item, StockInfo):
-                        stock_info = item
-                    elif hasattr(item, 'get'):
-                        stock_info = StockInfo(
-                            code=item.get('code', '') or item.get('symbol', ''),
-                            name=item.get('name', ''),
-                            market=item.get('market', ''),
-                            industry=item.get('industry'),
-                            sector=item.get('sector')
-                        )
-                    elif hasattr(item, 'code'):
-                        stock_info = StockInfo(
-                            code=getattr(item, 'code', ''),
-                            name=getattr(item, 'name', ''),
-                            market=getattr(item, 'market', ''),
-                            industry=getattr(item, 'industry', None),
-                            sector=getattr(item, 'sector', None)
-                        )
-                    elif isinstance(item, str):
-                        stock_info = StockInfo(
-                            code=item,
-                            name='',
-                            market='',
-                            industry=None,
-                            sector=None
-                        )
-                    else:
-                        self.logger.warning(f"跳过不支持的股票数据类型: {type(item)}")
-                        continue
-
-                    stock_list.append(stock_info)
-                except Exception as inner_e:
-                    self.logger.warning(f"跳过异常股票项: {inner_e}")
-                    continue
-
             _attrs = getattr(raw_list, 'attrs', {}) or {}
-            self.last_stock_list_error = _attrs.get('error')
-            self.last_stock_list_partial = bool(_attrs.get('partial') or _attrs.get('markets_missing'))
+            _filter_trunc = bool(getattr(self, '_market_filter_truncated', False))
+            iter_items = self._normalize_to_records(raw_list)
+            _trunc213 = _filter_trunc or bool(
+                getattr(self, '_normalize_truncated', False))
+            stock_list, _dropped = _convert_stock_items(iter_items)
+            if _trunc213 and 'truncated' not in _dropped:
+                _dropped = list(_dropped) + ['truncated']
+            from core.bool_parsing import strict_bool as _sb_sl
+            self.last_stock_list_dropped_count = len(_dropped)
+            self.last_stock_list_truncated = _trunc213
+            self.last_stock_list_partial = bool(
+                _sb_sl(_attrs.get('partial')) or _attrs.get('markets_missing')
+                or _dropped)
+            self.last_stock_list_error = _attrs.get('error') or _partial_disclosure(
+                'stock_list', _dropped)
+            if _trunc213 and self.last_stock_list_error \
+                    and 'truncated' not in str(self.last_stock_list_error):
+                self.last_stock_list_error = (
+                    f"{self.last_stock_list_error};truncated_at={_MAX_LIST_ITEMS}")
             return stock_list
 
         except Exception as e:
@@ -545,54 +900,34 @@ class StockRepository(BaseRepository):
                 search_results = self.data_manager.search_stocks(keyword)
                 # 主路径后过滤:上游忽略 keyword 返全量不得冒充搜索结果
                 _kw = str(keyword).strip().lower()
+                _search_trunc = False
                 if _kw and search_results is not None:
                     _recs = self._normalize_to_records(search_results)
+                    _search_trunc = bool(getattr(self, '_normalize_truncated', False))
                     def _hit2(r):
                         if hasattr(r, 'get'):
-                            c = r.get('code', '') or r.get('symbol', ''); n = r.get('name', '')
+                            _ids = [r.get(k) for k in _STOCK_IDENTITY_KEYS]; n = r.get('name', '')
+                        elif isinstance(r, str):
+                            _ids = [r]; n = ''
                         else:
-                            c = getattr(r, 'code', ''); n = getattr(r, 'name', '')
-                        return _kw in str(c).lower() or _kw in str(n).lower()
+                            _ids = [getattr(r, k, '') for k in _STOCK_IDENTITY_KEYS]
+                            n = getattr(r, 'name', '')
+                        return any(_kw in str(c).lower() for c in _ids if c) \
+                            or _kw in str(n).lower()
                     search_results = [r for r in _recs if _hit2(r)]
             else:
                 search_results = self._search_stocks_fallback(keyword)
 
-            stock_list = []
-
-            for stock_dict in search_results:
-                if isinstance(stock_dict, StockInfo):
-                    stock_list.append(stock_dict)
-                elif isinstance(stock_dict, str):
-                    stock_info = StockInfo(
-                        code=stock_dict,
-                        name='',
-                        market='',
-                        industry=None,
-                        sector=None
-                    )
-                elif hasattr(stock_dict, 'get'):
-                    stock_info = StockInfo(
-                        code=stock_dict.get('code', ''),
-                        name=stock_dict.get('name', ''),
-                        market=stock_dict.get('market', ''),
-                        industry=stock_dict.get('industry'),
-                        sector=stock_dict.get('sector')
-                    )
-                elif hasattr(stock_dict, 'code'):
-                    stock_info = StockInfo(
-                        code=getattr(stock_dict, 'code', ''),
-                        name=getattr(stock_dict, 'name', ''),
-                        market=getattr(stock_dict, 'market', ''),
-                        industry=getattr(stock_dict, 'industry', None),
-                        sector=getattr(stock_dict, 'sector', None)
-                    )
-                else:
-                    self.logger.warning(f"Skipping unsupported stock data type: {type(stock_dict)}")
-                    continue
-
-                stock_list.append(stock_info)
-
-            self.last_search_error = None
+            stock_list, _dropped = _convert_stock_items(
+                self._normalize_to_records(search_results))
+            _trunc213 = bool(getattr(self, '_normalize_truncated', False)
+                             or locals().get('_search_trunc', False))
+            if _trunc213 and 'truncated' not in _dropped:
+                _dropped = list(_dropped) + ['truncated']
+            self.last_search_truncated = _trunc213
+            self.last_search_partial = bool(_dropped)
+            self.last_search_dropped_count = len(_dropped)
+            self.last_search_error = _partial_disclosure('search', _dropped)
             return stock_list
 
         except Exception as e:
@@ -612,10 +947,14 @@ class StockRepository(BaseRepository):
                     recs = self._normalize_to_records(raw)
                     def _hit(r):
                         if hasattr(r, 'get'):
-                            c = r.get('code', '') or r.get('symbol', ''); n = r.get('name', '')
+                            _ids = [r.get(k) for k in _STOCK_IDENTITY_KEYS]; n = r.get('name', '')
+                        elif isinstance(r, str):
+                            _ids = [r]; n = ''
                         else:
-                            c = getattr(r, 'code', ''); n = getattr(r, 'name', '')
-                        return keyword_lower in str(c).lower() or keyword_lower in str(n).lower()
+                            _ids = [getattr(r, k, '') for k in _STOCK_IDENTITY_KEYS]
+                            n = getattr(r, 'name', '')
+                        return any(keyword_lower in str(c).lower() for c in _ids if c) \
+                            or keyword_lower in str(n).lower()
                     return [r for r in recs if _hit(r)]
             except TypeError:
                 pass
@@ -627,18 +966,14 @@ class StockRepository(BaseRepository):
             if isinstance(all_stocks, pd.DataFrame):
                 if all_stocks.empty:
                     return []
-                code_col = 'code' if 'code' in all_stocks.columns else ('symbol' if 'symbol' in all_stocks.columns else None)
-                name_col = 'name' if 'name' in all_stocks.columns else None
-
-                if code_col and name_col:
-                    mask = (
-                        all_stocks[code_col].astype(str).str.lower().str.contains(keyword_lower, na=False) |
-                        all_stocks[name_col].astype(str).str.lower().str.contains(keyword_lower, na=False)
-                    )
-                elif code_col:
-                    mask = all_stocks[code_col].astype(str).str.lower().str.contains(keyword_lower, na=False)
-                elif name_col:
-                    mask = all_stocks[name_col].astype(str).str.lower().str.contains(keyword_lower, na=False)
+                _search_cols = [c for c in _STOCK_IDENTITY_KEYS
+                                + ('name', 'stock_name')
+                                if c in all_stocks.columns]
+                if _search_cols:
+                    mask = pd.Series(False, index=all_stocks.index)
+                    for _sc in _search_cols:
+                        mask = mask | all_stocks[_sc].astype(str).str.lower(
+                        ).str.contains(keyword_lower, na=False)
                 else:
                     mask = pd.Series(False, index=all_stocks.index)
 
@@ -651,10 +986,14 @@ class StockRepository(BaseRepository):
             code = ''
             name = ''
             if hasattr(stock, 'get'):
-                code = stock.get('code', '') or stock.get('symbol', '')
-                name = stock.get('name', '')
+                _ids = [stock.get(k) for k in _STOCK_IDENTITY_KEYS if stock.get(k)]
+                code = ' '.join(str(c) for c in _ids)
+                name = ' '.join(str(stock.get(k)) for k in ('name', 'stock_name')
+                                if stock.get(k))
             elif hasattr(stock, 'code'):
-                code = getattr(stock, 'code', '')
+                _ids = [getattr(stock, k, '') for k in _STOCK_IDENTITY_KEYS
+                        if getattr(stock, k, '')]
+                code = ' '.join(str(c) for c in _ids)
                 name = getattr(stock, 'name', '')
             elif isinstance(stock, str):
                 code = stock
@@ -665,83 +1004,100 @@ class StockRepository(BaseRepository):
         return search_results
 
     def _normalize_to_records(self, raw: Any) -> List[Any]:
+        """有界转换:generator/DF/列表最多 _MAX_LIST_ITEMS 条,
+        截断置 _normalize_truncated 供调用方 partial 披露。"""
+        self._normalize_truncated = False
         try:
             import pandas as pd
             if isinstance(raw, pd.DataFrame):
-                return [] if raw.empty else raw.to_dict(orient='records')
-            if isinstance(raw, list):
-                return raw
-            return [raw] if raw is not None else []
+                if raw.empty:
+                    return []
+                self._normalize_truncated = len(raw) > _MAX_LIST_ITEMS
+                return raw.head(_MAX_LIST_ITEMS).to_dict(orient='records')
+            if raw is None:
+                return []
+            if isinstance(raw, (str, dict, StockInfo)):
+                return [raw]
+            _items, _trunc = _bounded_items(raw)
+            self._normalize_truncated = _trunc
+            return _items
         except Exception:
-            return raw if isinstance(raw, list) else []
+            if isinstance(raw, (list, tuple)):
+                self._normalize_truncated = len(raw) > _MAX_LIST_ITEMS
+                return list(raw[:_MAX_LIST_ITEMS])
+            return []
 
     def _apply_market_filter(self, raw_all: Any, market: str) -> Any:
         market_lower = str(market).lower()
+        self._market_filter_truncated = False
 
         try:
             import pandas as pd
             if isinstance(raw_all, pd.DataFrame):
                 if raw_all.empty:
                     return raw_all
+                if len(raw_all) > _MAX_LIST_ITEMS:
+                    self._market_filter_truncated = True
+                    raw_all = raw_all.head(_MAX_LIST_ITEMS)
+                _id_cols = [c for c in _STOCK_IDENTITY_KEYS
+                            if c in raw_all.columns]
+                def _row_market_ok(row):
+                    _code, _bad = _alias_identity_value(
+                        {c: row[c] for c in _id_cols if row[c] is not None},
+                        _STOCK_IDENTITY_KEYS)
+                    if _bad or not _code:
+                        return False
+                    from core.quant_rules import infer_market as _infer_row
+                    return (_infer_row(_code) or '').lower() == market_lower
                 if 'market' in raw_all.columns:
                     _m = raw_all['market'].astype(str).str.strip().str.lower()
                     _mask = _m == market_lower
-                    _code_col2 = 'code' if 'code' in raw_all.columns else ('symbol' if 'symbol' in raw_all.columns else None)
-                    if _code_col2 is not None:
-                        from core.quant_rules import infer_market as _infer2
-                        _mask = _mask | ((_m.isin(['', 'nan', 'none'])) & raw_all[_code_col2].map(
-                            lambda c: (_infer2(str(c)) or '').lower() == market_lower))
+                    if _id_cols:
+                        _inferred = raw_all.apply(_row_market_ok, axis=1)
+                        _mask = _mask | ((_m.isin(['', 'nan', 'none'])) & _inferred)
+                        # market 与身份推导冲突行不交付
+                        _mask = _mask & ~((_m != market_lower)
+                                          & (~_m.isin(['', 'nan', 'none']))
+                                          & _inferred)
                     return raw_all[_mask]
-                # 无 market 列不得原样返回全池冒充已过滤: 按代码前缀推导
-                _code_col = 'code' if 'code' in raw_all.columns else ('symbol' if 'symbol' in raw_all.columns else None)
-                if _code_col is None:
+                if not _id_cols:
                     self.last_stock_list_error = 'market_filter_unapplied:no_market_or_code_column'
                     return raw_all.iloc[0:0]
-                from core.quant_rules import infer_market as _infer
-                _mask = raw_all[_code_col].map(
-                    lambda c: (_infer(str(c)) or '').lower() == market_lower)
-                return raw_all[_mask]
-            if isinstance(raw_all, list) and len(raw_all) > 500:
-                records = []
-                for item in raw_all:
-                    if hasattr(item, 'get'):
-                        records.append({
-                            'market': item.get('market', ''),
-                            '_raw': item,
-                        })
-                    elif hasattr(item, 'market'):
-                        records.append({
-                            'market': getattr(item, 'market', ''),
-                            '_raw': item,
-                        })
-                    else:
-                        records.append({'market': '', '_raw': item})
-                if not records:
-                    return raw_all
-                df = pd.DataFrame(records)
-                filtered = df[df['market'].astype(str).str.lower() == market_lower]
-                return [r['_raw'] for r in filtered.to_dict(orient='records')]
+                return raw_all[raw_all.apply(_row_market_ok, axis=1)]
         except Exception:
             pass
 
         def _mkt_match(s):
             if hasattr(s, 'get'):
-                m = str(s.get('market', '') or '').strip().lower()
-                c = s.get('code', '') or s.get('symbol', '')
+                _mkts = {str(s.get(k)).strip().lower()
+                         for k in ('market', 'exchange', 'market_code')
+                         if s.get(k)}
+                if len(_mkts) > 1:
+                    return False
+                m = next(iter(_mkts), '')
+                c, _bad_id = _alias_identity_value(s, _STOCK_IDENTITY_KEYS)
+                if _bad_id:
+                    return False
+                c = c or ''
             elif hasattr(s, 'market'):
                 m = str(getattr(s, 'market', '') or '').strip().lower()
-                c = getattr(s, 'code', '')
+                c, _bad_id = _alias_identity_value(s, _STOCK_IDENTITY_KEYS)
+                if _bad_id:
+                    return False
+                c = c or ''
             elif isinstance(s, str):
                 m, c = '', s
             else:
-                return False
+                return True  # 不支持类型交转换器计数披露,不在过滤层静默吞
             if m == market_lower:
                 return True
             if m in ('', 'nan', 'none'):
                 from core.quant_rules import infer_market as _infer3
                 return (_infer3(str(c)) or '').lower() == market_lower
             return False
-        return [s for s in raw_all if _mkt_match(s)]
+        _items213, _trunc213 = _bounded_items(raw_all)
+        self._market_filter_truncated = _trunc213
+        return [s for s in _items213 if _mkt_match(s)]
 
     def update_stock(self, stock_code: str, data: Dict[str, Any]) -> bool:
         """更新股票信息"""
@@ -772,6 +1128,11 @@ class StockRepository(BaseRepository):
                         setattr(cached, key, value)
                 # 更新不刷新缓存时间戳,陈旧不得洗新鲜;保持原缓存形状
                 self._stock_cache[stock_code] = (cached, _old_ts) if isinstance(_c, tuple) else cached
+                # 等价别名键(带后缀/裸码)失效,不得复活更新前旧值
+                _invalidate_equivalent_cache(
+                    self._stock_cache, stock_code, keep_key=stock_code)
+            else:
+                _invalidate_equivalent_cache(self._stock_cache, stock_code)
             return True
 
         except Exception as e:
@@ -788,7 +1149,7 @@ class StockRepository(BaseRepository):
             if hasattr(self.data_manager, 'delete_stock'):
                 if not _receipt_ok(self.data_manager.delete_stock(stock_code)):
                     return False
-                self._stock_cache.pop(stock_code, None)
+                _invalidate_equivalent_cache(self._stock_cache, stock_code)
                 return True
             else:
                 self.logger.warning("数据管理器不支持delete_stock方法")
@@ -799,71 +1160,96 @@ class StockRepository(BaseRepository):
             return False
 
     def add_stock(self, stock_data: Dict[str, Any]) -> bool:
-        """添加股票信息"""
+        """添加股票信息:复用 update 校验+字段映射,不绕校验直写。"""
         try:
-            if not stock_data or 'code' not in stock_data:
-                self.logger.error("股票数据无效，缺少code字段")
+            _validated = _validate_stock_add(stock_data)
+            if _validated is None:
+                self.logger.error("add_stock字段白名单/类型/身份校验失败整批拒绝")
+                self.last_add_stock_error = 'invalid_stock_data'
                 return False
-
-            stock_code = stock_data['code']
-
             if hasattr(self.data_manager, 'add_stock'):
-                result = _receipt_ok(self.data_manager.add_stock(stock_data))
+                result = _receipt_ok(self.data_manager.add_stock(_validated))
                 if result:
                     self._stock_cache.clear()
+                    self.last_add_stock_error = None
                 return result
             else:
                 self.logger.warning("数据管理器不支持add_stock方法")
                 return False
-
         except Exception as e:
             self.logger.error(f"添加股票信息失败: {e}")
             return False
 
     def batch_update_stocks(self, updates: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """批量更新股票信息:先整批预校验,任一坏整批拒绝不部分毒化"""
-        if not isinstance(updates, (list, tuple)):
-            return 0, 1
+        """批量更新:整批预校验+规范身份分组,等价身份冲突整批拒绝,
+        完全相同重复去重不双计。"""
+        if not isinstance(updates, (list, tuple)) or len(updates) > _MAX_LIST_ITEMS:
+            return 0, 1 if not isinstance(updates, (list, tuple)) else len(updates)
+        _groups = {}
+        _unique = []
         for update in updates:
-            if not isinstance(update, dict) or not update.get('code') \
-                    or _validate_stock_update(update.get('code'), update) is None:
+            _upd_code, _upd_bad = (_alias_identity_value(
+                update, _STOCK_IDENTITY_KEYS) if isinstance(update, dict)
+                else (None, True))
+            if not isinstance(update, dict) or _upd_bad or not _upd_code \
+                    or _validate_stock_update(_upd_code, update) is None:
                 self.logger.error("batch_update_stocks整批预校验失败,整批拒绝")
                 return 0, len(updates)
-        success = 0
-        failed = 0
-        for update in updates:
-            if not isinstance(update, dict):
-                failed += 1; continue
-            stock_code = update.get('code')
-            if stock_code:
-                if self.update_stock(stock_code, update):
-                    success += 1
-                else:
-                    failed += 1
+            update = {**update, 'code': _upd_code}
+            _key = _canonical_identity_key(_upd_code)
+            if _key is None:
+                return 0, len(updates)
+            _payload = {k: v for k, v in
+                        _validate_stock_update(_upd_code, update).items()
+                        if k not in ('code', 'symbol', 'ts_code', 'stock_code', 'ticker')}
+            if _key in _groups:
+                if _groups[_key] != _payload:
+                    self.logger.error(
+                        f"batch_update_stocks等价身份冲突整批拒绝: {_key}")
+                    self.last_batch_error = f'duplicate_identity_conflict:{_key}'
+                    return 0, len(updates)
+                continue  # 完全相同去重
+            _groups[_key] = _payload
+            _unique.append(update)
+        self.last_batch_dedup_count = len(updates) - len(_unique)
+        success = failed = 0
+        for update in _unique:
+            if self.update_stock(update.get('code'), update):
+                success += 1
             else:
                 failed += 1
         self.logger.info(f"批量更新完成: 成功={success}, 失败={failed}")
         return success, failed
 
     def batch_delete_stocks(self, stock_codes: List[str]) -> Tuple[int, int]:
-        """批量删除股票"""
-        if not isinstance(stock_codes, (list, tuple)):
-            return 0, 1
-        success = 0
-        failed = 0
-        for stock_code in stock_codes:
+        """批量删除:等价身份去重不双计,非法项计失败。"""
+        if not isinstance(stock_codes, (list, tuple)) or len(stock_codes) > _MAX_LIST_ITEMS:
+            return 0, 1 if not isinstance(stock_codes, (list, tuple)) else len(stock_codes)
+        _seen, _unique, _invalid = set(), [], 0
+        for _code in stock_codes:
+            _key = _canonical_identity_key(_code)
+            if _key is None:
+                _invalid += 1; continue
+            if _key in _seen:
+                continue
+            _seen.add(_key); _unique.append(_code)
+        self.last_batch_dedup_count = len(stock_codes) - len(_unique) - _invalid
+        success, failed = 0, _invalid
+        for stock_code in _unique:
             if self.delete_stock(stock_code):
                 success += 1
             else:
                 failed += 1
-        self.logger.info(f"批量删除完成: 成功={success}, 失败={failed}")
         return success, failed
 
     def get_stocks_by_industry(self, industry: str) -> List[StockInfo]:
         """根据行业获取股票列表"""
         try:
-            if not industry:
-                return self.get_stock_list()
+            if not isinstance(industry, str) or not industry.strip():
+                self.last_industry_error = 'invalid_industry:empty'
+                self.last_industry_partial = True
+                return []
+            industry = industry.strip()
 
             get_list_fn = getattr(self.data_manager, 'get_stock_list', None)
             if get_list_fn is not None:
@@ -873,6 +1259,12 @@ class StockRepository(BaseRepository):
                         # R3: data_manager 可能忽略 industry 参数返回全量,
                         # 转换后统一后过滤, 不信任上游过滤。
                         converted = self._convert_raw_to_stock_list(raw)
+                        self.last_industry_truncated = bool(
+                            getattr(self, 'last_convert_truncated', False))
+                        self.last_industry_partial = bool(
+                            getattr(self, 'last_convert_partial', False))
+                        if getattr(self, 'last_convert_partial', False):
+                            self.last_industry_error = self.last_convert_error
                         il = industry.lower()
                         filtered = [x for x in converted
                                     if x.industry and il in x.industry.lower()]
@@ -898,37 +1290,27 @@ class StockRepository(BaseRepository):
     def _convert_raw_to_stock_list(self, raw: Any) -> List[StockInfo]:
         try:
             import pandas as pd
-            if isinstance(raw, pd.DataFrame):
-                items = [] if raw.empty else raw.to_dict(orient='records')
-            elif isinstance(raw, list):
-                items = raw
-            else:
-                self.last_convert_error = f'未知股票列表类型: {type(raw).__name__}'
-                return []
-
-            stock_list = []
-            for item in items:
-                if isinstance(item, StockInfo):
-                    stock_list.append(item)
-                elif hasattr(item, 'get'):
-                    stock_list.append(StockInfo(
-                        code=item.get('code', '') or item.get('symbol', ''),
-                        name=item.get('name', ''),
-                        market=item.get('market', ''),
-                        industry=item.get('industry'),
-                        sector=item.get('sector')
-                    ))
-                elif hasattr(item, 'code'):
-                    stock_list.append(StockInfo(
-                        code=getattr(item, 'code', ''),
-                        name=getattr(item, 'name', ''),
-                        market=getattr(item, 'market', ''),
-                        industry=getattr(item, 'industry', None),
-                        sector=getattr(item, 'sector', None)
-                    ))
-            self.last_convert_error = None
+            if raw is not None and not isinstance(
+                    raw, (pd.DataFrame, list, tuple, dict, str, StockInfo)):
+                try:
+                    iter(raw)
+                except TypeError:
+                    self.last_convert_partial = True
+                    self.last_convert_dropped_count = 1
+                    self.last_convert_error = f'未知股票列表类型: {type(raw).__name__}'
+                    return []
+            stock_list, _dropped = _convert_stock_items(
+                self._normalize_to_records(raw))
+            _trunc213 = bool(getattr(self, '_normalize_truncated', False))
+            if _trunc213 and 'truncated' not in _dropped:
+                _dropped = list(_dropped) + ['truncated']
+            self.last_convert_truncated = _trunc213
+            self.last_convert_partial = bool(_dropped)
+            self.last_convert_dropped_count = len(_dropped)
+            self.last_convert_error = _partial_disclosure('convert', _dropped)
             return stock_list
         except Exception as e:
+            self.last_convert_partial = True
             self.last_convert_error = str(e)
             return []
 
@@ -1347,8 +1729,9 @@ class KlineRepository(BaseRepository):
             if _dcol is not None:
                 import pandas as _pd0
                 _dts = _pd0.to_datetime(kline_df[_dcol], errors='coerce')
+                from core.future_gate import axis_has_future as _ahf221
                 if _dts.isna().any() or _dts.duplicated().any() \
-                        or (_dts > _pd0.Timestamp.now() + _pd0.Timedelta(days=1)).any():
+                        or _ahf221(_dts, date_only=_dcol in ('date','trade_date')):
                     self.logger.error(f"K线日期坏/重复/未来拒绝交付: {params.stock_code}")
                     return None
                 kline_df = kline_df.assign(**{_dcol: _dts}).sort_values(_dcol).reset_index(drop=True)
@@ -1596,10 +1979,12 @@ class KlineRepository(BaseRepository):
                     return None
         if val is None:
             return None
-        code = getattr(val, 'stock_code', None) or getattr(val, 'symbol', None)
+        code, _code_bad = _alias_identity_value(
+            val, ('stock_code', 'symbol', 'code', 'ts_code', 'ticker'))
+        if _code_bad:
+            return None
         per = getattr(val, 'period', None)
         if isinstance(val, dict):
-            code = code or val.get('stock_code') or val.get('symbol') or val.get('code')
             per = per or val.get('period')
         if code:
             meta = (str(code), str(per) if per is not None else None)
@@ -1766,10 +2151,24 @@ class MarketRepository(BaseRepository):
                 self.last_market_data_error = 'invalid_fields'
                 self.logger.error(f"指数行情字段缺失/非法,拒绝编0价: {index_code}")
                 return None
+            if not isinstance(market_dict, dict):
+                self.last_market_data_error = 'invalid_market_row'; return None
             _id_vals = [market_dict.get(c) for c in ('index_code', 'symbol', 'code', 'ts_code')
                         if _norm_identity(market_dict.get(c))]
-            if _id_vals and any(not _identity_matches(v, index_code) for v in _id_vals):
+            if not _id_vals:
+                self.last_market_data_error = 'index_identity_missing'; return None
+            try:
+                from core.symbol_identity import identity_conflict as _ic213
+                _alias_conflict = _ic213(_id_vals)
+            except Exception:
+                _alias_conflict = True
+            if _alias_conflict or any(
+                    not _identity_matches(v, index_code) for v in _id_vals):
                 self.last_market_data_error='index_code_mismatch'; return None
+            if market_dict.get('index_name') is not None and (
+                    not isinstance(market_dict.get('index_name'), str)
+                    or not market_dict.get('index_name').strip()):
+                self.last_market_data_error = 'invalid_index_name'; return None
             try:
                 _d=market_dict['date']; _d=_d if isinstance(_d,datetime) else datetime.fromisoformat(str(_d))
                 if (_d.replace(tzinfo=None)-datetime.now()).total_seconds() > 86400:
@@ -1785,10 +2184,10 @@ class MarketRepository(BaseRepository):
                     return None
             self.last_market_data_error = None
 
-            # 转换为MarketData对象
+            # 转换为MarketData对象(date字符串映射为datetime,不盖now)
             market_data = MarketData(
-                date=market_dict.get('date', datetime.now()),
-                index_code=market_dict.get('index_code', index_code),
+                date=_d,
+                index_code=market_dict.get('index_code') or _id_vals[0],
                 index_name=market_dict.get('index_name') or index_code,
                 open=market_dict.get('open', 0.0),
                 high=market_dict.get('high', 0.0),
@@ -1824,7 +2223,10 @@ class MarketRepository(BaseRepository):
             if isinstance(_idx, list):
                 for x in _idx:
                     if isinstance(x, dict):
-                        x = x.get('code') or x.get('index_code') or x.get('symbol')
+                        x, _x_bad = _alias_identity_value(
+                            x, ('code', 'index_code', 'symbol', 'ts_code'))
+                        if _x_bad:
+                            x = None
                     _codes.append(x)
             if not isinstance(_idx, list) or any(
                     not isinstance(x, str) or not x.strip() or x != x.strip()
@@ -1858,6 +2260,10 @@ class MarketRepository(BaseRepository):
                 return False
             if not _receipt_ok(self.data_manager.update_market_data(index_code, data)):
                 return False
+            _date_suffix = None
+            if data.get('date') is not None:
+                _dd = _parse_date_value(data.get('date'))
+                _date_suffix = _dd.strftime('%Y%m%d') if _dd else None
             if cache_key in self._market_cache:
                 cached = self._market_cache[cache_key]
                 for key, value in data.items():
@@ -1865,6 +2271,12 @@ class MarketRepository(BaseRepository):
                         continue
                     if hasattr(cached, key):
                         setattr(cached, key, value)
+                _invalidate_equivalent_cache(
+                    self._market_cache, index_code, keep_key=cache_key,
+                    date_suffix=_date_suffix)
+            else:
+                _invalidate_equivalent_cache(
+                    self._market_cache, index_code, date_suffix=_date_suffix)
             return True
 
         except Exception as e:
@@ -1886,7 +2298,12 @@ class MarketRepository(BaseRepository):
             if hasattr(self.data_manager, 'delete_market_data'):
                 if not _receipt_ok(self.data_manager.delete_market_data(index_code, date)):
                     return False
-                self._market_cache.pop(cache_key, None)
+                _ds213 = None
+                if date is not None:
+                    _dd213 = _parse_date_value(date)
+                    _ds213 = _dd213.strftime('%Y%m%d') if _dd213 else None
+                _invalidate_equivalent_cache(
+                    self._market_cache, index_code, date_suffix=_ds213)
                 return True
             else:
                 self.logger.warning("数据管理器不支持delete_market_data方法")
@@ -1897,106 +2314,183 @@ class MarketRepository(BaseRepository):
             return False
 
     def add_market_data(self, market_data: Dict[str, Any]) -> bool:
-        """添加市场数据"""
+        """添加市场数据:复用 update 校验+index_code/date 到
+        code/trade_date 契约映射,不绕校验直写。"""
         try:
-            if not market_data or 'index_code' not in market_data:
-                self.logger.error("市场数据无效，缺少index_code字段")
+            _validated = _validate_market_add(market_data)
+            if _validated is None:
+                self.logger.error("add_market_data字段白名单/类型/身份/OHLC校验失败整批拒绝")
+                self.last_add_market_error = 'invalid_market_data'
                 return False
-
-            index_code = market_data['index_code']
-
             if hasattr(self.data_manager, 'add_market_data'):
-                result = _receipt_ok(self.data_manager.add_market_data(market_data))
+                result = _receipt_ok(self.data_manager.add_market_data(_validated))
                 if result:
                     self._market_cache.clear()
+                    self.last_add_market_error = None
                 return result
             else:
                 self.logger.warning("数据管理器不支持add_market_data方法")
                 return False
-
         except Exception as e:
             self.logger.error(f"添加市场数据失败: {e}")
             return False
 
     def batch_update_market_data(self, updates: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """批量更新市场数据:先整批预校验,任一坏整批拒绝"""
-        if not isinstance(updates, (list, tuple)):
-            return 0, 1
+        """批量更新市场数据:整批预校验+规范身份/日期分组,
+        等价身份同日冲突整批拒绝,完全相同去重不双计。"""
+        if not isinstance(updates, (list, tuple)) or len(updates) > _MAX_LIST_ITEMS:
+            return 0, 1 if not isinstance(updates, (list, tuple)) else len(updates)
+        _groups, _unique = {}, []
         for update in updates:
-            if not isinstance(update, dict) or not update.get('index_code') \
-                    or _validate_market_update(update.get('index_code'), update) is None:
+            _upd_idx, _upd_bad = (_alias_identity_value(
+                update, ('index_code', 'code', 'symbol', 'ts_code'))
+                if isinstance(update, dict) else (None, True))
+            if not isinstance(update, dict) or _upd_bad or not _upd_idx \
+                    or _validate_market_update(_upd_idx, update) is None:
                 self.logger.error("batch_update_market_data整批预校验失败,整批拒绝")
                 return 0, len(updates)
-        success = 0
-        failed = 0
-        for update in updates:
-            if not isinstance(update, dict):
-                failed += 1; continue
-            index_code = update.get('index_code')
-            if index_code:
-                if self.update_market_data(index_code, update):
-                    success += 1
-                else:
-                    failed += 1
+            update = {**update, 'index_code': _upd_idx}
+            _key_id = _canonical_identity_key(_upd_idx)
+            if _key_id is None:
+                return 0, len(updates)
+            _validated = _validate_market_update(_upd_idx, update)
+            _day = _parse_date_value(_validated.get('date')) \
+                if _validated.get('date') is not None else None
+            _key = (_key_id, _day.isoformat() if _day else None)
+            _payload = {k: (v.isoformat() if hasattr(v, 'isoformat') else v)
+                        for k, v in _validated.items()
+                        if k not in ('index_code', 'symbol', 'code', 'ts_code')}
+            if _key in _groups:
+                if _groups[_key] != _payload:
+                    self.logger.error(
+                        f"batch_update_market_data等价身份冲突整批拒绝: {_key}")
+                    self.last_batch_error = f'duplicate_identity_conflict:{_key}'
+                    return 0, len(updates)
+                continue
+            _groups[_key] = _payload
+            _unique.append(update)
+        self.last_batch_dedup_count = len(updates) - len(_unique)
+        success = failed = 0
+        for update in _unique:
+            if self.update_market_data(update.get('index_code'), update):
+                success += 1
             else:
                 failed += 1
         self.logger.info(f"批量更新市场数据完成: 成功={success}, 失败={failed}")
         return success, failed
 
     def get_market_data_range(self, index_code: str, start_date: datetime, end_date: datetime) -> List[MarketData]:
-        """获取指定时间段的市场数据"""
+        """时间段市场数据:身份全互核/重复日期冲突剔除/升序交付/
+        倒置区间明确错误/有界物化截断披露。"""
+        _start_day = _parse_date_value(start_date)
+        _end_day = _parse_date_value(end_date)
+        if _start_day is None or _end_day is None:
+            self.last_market_range_error = 'invalid_range_date'
+            self.last_market_range_dropped = 0
+            self.last_market_range_partial = True
+            return []
+        if _start_day > _end_day:
+            self.last_market_range_error = (
+                f'invalid_range_inverted:start={_start_day} end={_end_day}')
+            self.last_market_range_dropped = 0
+            self.last_market_range_partial = True
+            self.logger.error(f"市场数据区间倒置拒绝: {self.last_market_range_error}")
+            return []
         try:
-            if hasattr(self.data_manager, 'get_market_data_range'):
-                raw_data = self.data_manager.get_market_data_range(index_code, start_date, end_date)
-            else:
+            if not hasattr(self.data_manager, 'get_market_data_range'):
                 self.logger.warning("数据管理器不支持get_market_data_range方法")
+                self.last_market_range_error = 'get_market_data_range_unsupported'
                 return []
-
-            result = []
-            _dropped = 0
-            for item in raw_data or []:
-                if isinstance(item, MarketData):
-                    _d = {'date': item.date, 'index_code': item.index_code,
-                          'open': item.open, 'high': item.high, 'low': item.low,
-                          'close': item.close, 'volume': item.volume,
-                          'amount': item.amount}
-                    if not _valid_market_dict(_d) or item.index_code != index_code \
-                            or not (start_date <= item.date <= end_date):
+            raw_data = self.data_manager.get_market_data_range(
+                index_code, start_date, end_date)
+            if isinstance(raw_data, (str, bytes)):
+                self.last_market_range_error = 'invalid_range_payload'
+                self.last_market_range_partial = True
+                return []
+            _items, _truncated = _bounded_items(
+                [raw_data] if isinstance(raw_data, (dict, MarketData)) else raw_data)
+            result, _dropped, _by_day, _dedup = [], 0, {}, 0
+            for item in _items:
+                try:
+                    if isinstance(item, MarketData):
+                        _id_vals = [item.index_code]
+                        _d = {'date': item.date, 'index_code': item.index_code,
+                              'open': item.open, 'high': item.high,
+                              'low': item.low, 'close': item.close,
+                              'volume': item.volume, 'amount': item.amount,
+                              'change': item.change,
+                              'change_pct': item.change_pct}
+                        if not _valid_market_dict(_d):
+                            _dropped += 1; continue
+                        _day = _parse_date_value(item.date)
+                        _row = _copy.deepcopy(item)
+                    elif isinstance(item, dict):
+                        _id_vals = [item.get(c) for c in
+                                    ('index_code', 'symbol', 'code', 'ts_code')
+                                    if _norm_identity(item.get(c))]
+                        if not _valid_market_dict(item) \
+                                or item.get('volume') is None \
+                                or item.get('amount') is None:
+                            _dropped += 1; continue
+                        _day = _parse_date_value(item.get('date'))
+                        if _day is None:
+                            _dropped += 1; continue
+                        if item.get('index_name') is not None and (
+                                not isinstance(item.get('index_name'), str)
+                                or not item.get('index_name').strip()):
+                            _dropped += 1; continue
+                        _row = MarketData(
+                            date=datetime(_day.year, _day.month, _day.day),
+                            index_code=item.get('index_code') or (_id_vals[0] if _id_vals else index_code),
+                            index_name=item.get('index_name') or index_code,
+                            open=item.get('open'), high=item.get('high'),
+                            low=item.get('low'), close=item.get('close'),
+                            volume=item.get('volume'), amount=item.get('amount'),
+                            change=item.get('change'),
+                            change_pct=item.get('change_pct'))
+                    else:
                         _dropped += 1; continue
-                    result.append(item)
-                elif hasattr(item, 'get') and not _valid_market_dict(item):
-                    _dropped += 1
+                except Exception:
+                    _dropped += 1; continue
+                # 身份缺失/别名冲突/与请求不一致整行剔除披露
+                if not _id_vals:
+                    _dropped += 1; continue
+                try:
+                    from core.symbol_identity import identity_conflict as _ic213
+                    _alias_conflict = _ic213(_id_vals)
+                except Exception:
+                    _alias_conflict = True
+                if _alias_conflict or any(
+                        not _identity_matches(v, index_code) for v in _id_vals):
+                    _dropped += 1; continue
+                if _day is None or not (_start_day <= _day <= _end_day):
+                    _dropped += 1; continue
+                _payload = (_row.open, _row.high, _row.low, _row.close,
+                            _row.volume, _row.amount, _row.change,
+                            _row.change_pct)
+                if _day in _by_day:
+                    if _by_day[_day] == _payload:
+                        _dedup += 1  # 完全相同重复日期去重不双计
+                    else:
+                        _dropped += 1  # 同日冲突剔后行披露
                     continue
-                elif hasattr(item, 'get'):
-                    if item.get('index_code', index_code) != index_code \
-                            or item.get('volume') is None or item.get('amount') is None:
-                        _dropped += 1; continue
-                    _dt = item.get('date')
-                    try:
-                        _dtv = _dt if isinstance(_dt, datetime) else datetime.fromisoformat(str(_dt))
-                    except Exception:
-                        _dropped += 1; continue
-                    if not (start_date <= _dtv <= end_date):
-                        _dropped += 1; continue
-                    result.append(MarketData(
-                        date=item.get('date', datetime.now()),
-                        index_code=item.get('index_code', index_code),
-                        index_name=item.get('index_name') or index_code,
-                        open=item.get('open', 0.0),
-                        high=item.get('high', 0.0),
-                        low=item.get('low', 0.0),
-                        close=item.get('close', 0.0),
-                        volume=item.get('volume', 0.0),
-                        amount=item.get('amount', 0.0),
-                        change=item.get('change'),
-                        change_pct=item.get('change_pct')
-                    ))
-            self.last_market_range_error = f'dropped_invalid:{_dropped}' if _dropped else None
+                _by_day[_day] = _payload
+                result.append(_row)
+            result.sort(key=lambda x: _parse_date_value(x.date))
+            self.last_market_range_truncated = _truncated
+            self.last_market_range_dedup_count = _dedup
+            self.last_market_range_partial = bool(_dropped or _truncated)
+            _err_parts = []
+            if _dropped:
+                _err_parts.append(f'dropped_invalid:{_dropped}')
+            if _truncated:
+                _err_parts.append(f'truncated_at={_MAX_LIST_ITEMS}')
+            self.last_market_range_error = ';'.join(_err_parts) or None
             self.last_market_range_dropped = _dropped
             return result
-
         except Exception as e:
             self.last_market_range_error = str(e)
+            self.last_market_range_partial = True
             self.logger.error(f"获取时间段市场数据失败: {e}")
             return []
 

@@ -741,72 +741,79 @@ class TradingPanel(QWidget):
         return {'total_assets':float(getattr(pf,'total_assets',0) or 0) or None,'positions':pos}
 
     def _compute_exposure(self) -> Dict[str, float]:
-        """R272: 计算多空敞口市值 (long/short/net), 供展示文本与预警比例共用。
-
-        适配: PositionManager.calculate_exposure (position_manager.py:101-102) 消费
-        position_type 字段; 系统 Position 模型 (account_models.Position :364 side /
-        trading_service.Position :127-137 无方向) 结构不同 → 统一转换为 position_type。
-        数据源1: 账户真实持仓 (含 side); 数据源2: 内存持仓 (无方向, 全按多头)。
-        失败返回全 0 (不抛异常, 风控降级放行原则)。
-        """
+        """多空敞口:已选账户以账户持仓为准;空列表=真空仓,查询失败/未知side
+        =未评估(degraded),不得回退内存持仓冒充已评估,查询错误不被回退清掉。"""
+        def _unassessed(error):
+            return {'long': None, 'short': None, 'net': None,
+                    'assessed': False, 'degraded': True, 'error': str(error)}
         try:
             monitor = self._resolve_position_risk_monitor()
             if monitor is None:
-                return {'long': None, 'short': None, 'net': None,
-                        'assessed': False, 'error': 'monitor_unavailable'}
-
+                return _unassessed('monitor_unavailable')
             from core.trading_engine import PositionType
-
+            account_id = None
+            _combo = self.__dict__.get('ctp_account_combo')
+            if _combo is not None:
+                try:
+                    account_id = _combo.currentData()
+                except Exception as e:
+                    self._exposure_query_error = str(e)
+                    return _unassessed(e)
+            if account_id:
+                # 已选账户:查询结果即真相,失败不回退内存
+                try:
+                    if self._service_container is None:
+                        raise RuntimeError('service_container_unavailable')
+                    from core.trading.account_manager import AccountManager
+                    resolve_am = getattr(self._service_container, 'try_resolve', None) \
+                        or getattr(self._service_container, 'resolve', None)
+                    if resolve_am is None:
+                        raise RuntimeError('account_manager_resolver_unavailable')
+                    account_manager = resolve_am(AccountManager)
+                    if account_manager is None:
+                        raise RuntimeError('account_manager_unavailable')
+                    account_positions = account_manager.get_account_positions(account_id)
+                    if account_positions is None or not isinstance(
+                            account_positions, (list, tuple)):
+                        raise RuntimeError('account_positions_unknown')
+                except Exception as e:
+                    logger.warning(f"AccountManager 持仓查询失败,敞口未评估: {e}")
+                    self._exposure_query_error = str(e)
+                    return _unassessed(e)
+                positions = []
+                for pos in account_positions:
+                    _side = getattr(pos, 'side', None)
+                    _raw = getattr(_side, 'value', _side)
+                    _norm = _raw.strip().lower() if isinstance(_raw, str) else None
+                    if _norm not in ('long', 'short'):
+                        _err = f'unknown_position_side:{_raw!r}'
+                        self._exposure_query_error = _err
+                        return _unassessed(_err)  # 未知方向整组未评估,不默认空头
+                    positions.append(types.SimpleNamespace(
+                        quantity=pos.quantity,
+                        current_price=float(pos.current_price),
+                        position_type=(PositionType.LONG if _norm == 'long'
+                                       else PositionType.SHORT)))
+                self._exposure_query_error = None  # 账户查询真成功(含真空仓)才清
+                if not positions:
+                    return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
+                return monitor.calculate_exposure(positions)
+            # 未选账户:内存持仓(无方向全多头);不清除既往账户查询错误
             positions = []
-            # 数据源1: AccountManager 账户持仓 (account_models.Position, 含 side)
-            account_positions = None
-            if self._service_container is not None:
-                account_id = None
-                if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
-                    try:
-                        account_id = self.ctp_account_combo.currentData()
-                    except Exception:
-                        account_id = None
-                if account_id:
-                    try:
-                        from core.trading.account_manager import AccountManager
-                        resolve_am = getattr(
-                            self._service_container, 'try_resolve', self._service_container.resolve)
-                        account_manager = resolve_am(AccountManager)
-                        if account_manager is not None:
-                            account_positions = account_manager.get_account_positions(account_id)
-                    except Exception as e:
-                        logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
-                        self._exposure_query_error = str(e)
-
-            if account_positions:
-                for p in account_positions:
-                    side_val = getattr(getattr(p, 'side', None), 'value', None)
+            if self._portfolio and self._portfolio.positions:
+                for pos in self._portfolio.positions.values():
                     positions.append(types.SimpleNamespace(
-                        quantity=p.quantity,
-                        current_price=float(p.current_price),
-                        position_type=(
-                            PositionType.LONG if side_val == 'long' else PositionType.SHORT)))
-            elif self._portfolio and self._portfolio.positions:
-                # 数据源2: 内存持仓 (trading_service.Position 无 side, 全按多头)
-                for p in self._portfolio.positions.values():
-                    positions.append(types.SimpleNamespace(
-                        quantity=p.quantity,
-                        current_price=float(p.current_price),
+                        quantity=pos.quantity,
+                        current_price=float(pos.current_price),
                         position_type=PositionType.LONG))
-
             if not positions:
                 if getattr(self, '_exposure_query_error', None):
-                    return {'long': None, 'short': None, 'net': None,
-                            'assessed': False, 'error': self._exposure_query_error}
+                    return _unassessed(self._exposure_query_error)
                 return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
-
-            self._exposure_query_error = None
             return monitor.calculate_exposure(positions)
         except Exception as e:
             logger.warning(f"敞口计算失败: {e}")
-            return {'long': None, 'short': None, 'net': None,
-                    'assessed': False, 'error': str(e)}
+            return _unassessed(e)
 
     def _compute_exposure_display(self) -> str:
         """R271: 资金管理生产消费点 — calculate_exposure 多空敞口市值展示 (文本格式保持 R271)。"""

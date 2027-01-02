@@ -37,9 +37,9 @@ class LLMProvider(Enum):
 
 @dataclass
 class LLMConfig:
-    """LLM配置"""
+    """LLM配置(iter221B 构造校验:域外/类型错整包拒绝不静默钳改)"""
     provider: LLMProvider
-    api_key: str
+    api_key: str = ""
     api_secret: Optional[str] = None
     base_url: Optional[str] = None
     model: str = "gpt-3.5-turbo"
@@ -50,23 +50,72 @@ class LLMConfig:
     proxy: Optional[str] = None
     extra_params: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        import copy as _copy
+        import math as _math
+        if isinstance(self.provider, str):
+            try:
+                self.provider = LLMProvider(self.provider.strip().lower())
+            except ValueError:
+                raise ValueError(f"未知LLM provider拒绝: {self.provider!r}")
+        if not isinstance(self.provider, LLMProvider):
+            raise ValueError(f"provider须LLMProvider/合法字符串: {self.provider!r}")
+        for _f in ('api_key', 'api_secret', 'base_url', 'proxy'):
+            _v = getattr(self, _f)
+            if _v is not None and not isinstance(_v, str):
+                raise ValueError(f"{_f}须字符串或None")
+        if self.api_key is None:
+            self.api_key = ""
+        if not isinstance(self.model, str) or not self.model.strip() \
+                or len(self.model) > 256:
+            raise ValueError(f"model须非空字符串: {self.model!r}")
+        self.model = self.model.strip()
+        if isinstance(self.temperature, bool) or not isinstance(
+                self.temperature, (int, float)) \
+                or not _math.isfinite(float(self.temperature)) \
+                or not (0.0 <= float(self.temperature) <= 2.0):
+            raise ValueError(f"temperature须0..2有限数: {self.temperature!r}")
+        self.temperature = float(self.temperature)
+        for _f, _hi in (('max_tokens', 1000000), ('timeout', 3600)):
+            _v = getattr(self, _f)
+            if isinstance(_v, bool) or not isinstance(_v, int) \
+                    or not (1 <= _v <= _hi):
+                raise ValueError(f"{_f}须1..{_hi}正整数: {_v!r}")
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"enabled须真bool: {self.enabled!r}")
+        if not isinstance(self.extra_params, dict):
+            raise ValueError("extra_params须dict")
+        from core.strict_json import reject_nonfinite_values as _rnf
+        _rnf(self.extra_params)
+        self.extra_params = _copy.deepcopy(self.extra_params)
+
     def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
+        """转换为字典(深拷贝,改返回值不毒化配置)"""
         result = asdict(self)
-        result['provider'] = self.provider.value if isinstance(self.provider, LLMProvider) else self.provider
+        result['provider'] = self.provider.value
         return result
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'LLMConfig':
-        """从字典创建"""
-        provider_data = data.get('provider')
-        if isinstance(provider_data, str):
-            provider = LLMProvider(provider_data)
+        """从字典创建;未知键/坏enabled拒绝,不静默忽略假应用。"""
+        if not isinstance(data, dict):
+            raise ValueError(f"LLM配置须dict: {type(data).__name__}")
+        _allowed = {'provider', 'api_key', 'api_secret', 'base_url',
+                    'model', 'temperature', 'max_tokens', 'timeout',
+                    'enabled', 'proxy', 'extra_params'}
+        _unknown = set(data) - _allowed
+        if _unknown:
+            raise ValueError(f"LLM配置未知键拒绝: {sorted(_unknown)}")
+        if 'enabled' in data and data['enabled'] is not None:
+            from core.bool_parsing import strict_bool as _sb, \
+                is_valid_bool_value as _ivb
+            if not _ivb(data['enabled']):
+                raise ValueError(f"enabled非法: {data['enabled']!r}")
+            _enabled = _sb(data['enabled'])
         else:
-            provider = provider_data
-        
+            _enabled = True
         return cls(
-            provider=provider,
+            provider=data.get('provider'),
             api_key=data.get('api_key', ''),
             api_secret=data.get('api_secret'),
             base_url=data.get('base_url'),
@@ -74,10 +123,9 @@ class LLMConfig:
             temperature=data.get('temperature', 0.7),
             max_tokens=data.get('max_tokens', 2000),
             timeout=data.get('timeout', 30),
-            enabled=(data.get('enabled') is True or data.get('enabled') == 1 or str(data.get('enabled')).lower() in ('true','1')),
+            enabled=_enabled,
             proxy=data.get('proxy'),
-            extra_params=data.get('extra_params', {})
-        )
+            extra_params=data.get('extra_params', {}))
 
 
 @dataclass
@@ -255,10 +303,28 @@ class LLMConfigService(ConfigurableService):
         try:
             configs_dict = self._config_manager.get_all_configs()
             
+            if not isinstance(configs_dict, dict):
+                raise ValueError('LLM配置集合须dict')
             _new={}
             for provider_str, config_data in configs_dict.items():
                 provider = LLMProvider(provider_str)
-                _new[provider] = LLMConfig.from_dict(config_data)
+                if not isinstance(config_data, dict):
+                    raise ValueError(f'LLM配置{provider_str}须dict')
+                _declared = config_data.get('provider')
+                if _declared is not None:
+                    _declared_val = (_declared.value if isinstance(
+                        _declared, LLMProvider) else str(_declared).strip().lower())
+                    if _declared_val != provider.value:
+                        raise ValueError(
+                            f'LLM配置身份串绑拒绝: key={provider.value} '
+                            f'data.provider={_declared_val}')
+                    _cfg = LLMConfig.from_dict(config_data)
+                else:
+                    _cfg = LLMConfig.from_dict(
+                        {**config_data, 'provider': provider.value})
+                if _cfg.provider is not provider:
+                    raise ValueError(f'LLM配置身份不一致: {provider_str}')
+                _new[provider] = _cfg
             current_provider_str = self._config_manager.get_current_provider()
             _cur=LLMProvider(current_provider_str) if current_provider_str else None
             if _cur is not None and _cur not in _new: raise ValueError('当前提供商配置缺失')
@@ -287,7 +353,10 @@ class LLMConfigService(ConfigurableService):
         return __import__('copy').deepcopy(_c) if _c is not None else None
 
     def set_config(self, config: LLMConfig) -> None:
-        """设置提供商配置"""
+        """设置提供商配置(构造后被改坏的配置落盘前复验拒绝)"""
+        if not isinstance(config, LLMConfig):
+            raise ValueError('config须LLMConfig')
+        config = LLMConfig.from_dict(config.to_dict())
         config_dict = config.to_dict()
         
         if __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self._config_manager.save_config(config_dict)):
@@ -492,7 +561,7 @@ class LLMConfigService(ConfigurableService):
         """健康检查"""
         return {
             'service': 'LLMConfigService',
-            'status': 'unverified' if (self._configs and self._current_provider and not self.last_load_error and self._configs.get(self._current_provider) is not None and self._configs[self._current_provider].enabled is True) else 'degraded', 'last_load_error': self.last_load_error, 'verified': False,  # 有配置!=连接健康,health不发真请求
+            'status': 'unverified' if (self._configs and self._current_provider and not getattr(self,'last_load_error',None) and self._configs.get(self._current_provider) is not None and self._configs[self._current_provider].enabled is True) else 'degraded', 'last_load_error': getattr(self,'last_load_error',None), 'verified': False,  # 有配置!=连接健康,health不发真请求
             'current_provider': self._current_provider.value if self._current_provider else None,
             'configured_providers': len(self._configs),
             'providers': [p.value for p in self._configs.keys()]

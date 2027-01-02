@@ -67,6 +67,37 @@ def depth_timestamp_flags(raw, now=None, max_age_seconds=60.0, future_skew_secon
             'timestamp_status': 'fresh', 'timestamp_age_seconds': _age}
 
 
+def depth_alias_flags(response, keys, now=None):
+    """盘口时间戳别名互核(iter221B):多别名解析后相差>1秒或任一
+    不可解析判冲突,标 degraded/stale_unknown 不静默取首。
+
+    返回 (flags, chosen_raw_or_None, conflict_bool)。
+    """
+    _present = [(k, response.get(k)) for k in keys
+                if isinstance(response, dict)
+                and response.get(k) not in (None, '')]
+    if not _present:
+        return depth_timestamp_flags(None, now=now), None, False
+    _parsed = [parse_source_timestamp(v) for _k, v in _present]
+    if any(v is None for v in _parsed) or (
+            len(_parsed) > 1 and max(_parsed) - min(_parsed) > 1.0):
+        return ({'stale': False, 'stale_unknown': True, 'degraded': True,
+                 'timestamp_status': 'timestamp_alias_conflict',
+                 'timestamp_age_seconds': None}, None, True)
+    return depth_timestamp_flags(_present[0][1], now=now), _present[0][1], False
+
+
+def valid_sequence_id(value):
+    """lastUpdateId/sequence 校验:非负整数(数字字符串可)返 int,否则 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def validate_kline_df(df, start_date=None, end_date=None, limit=None):
     """整批校验:坏行/假空返带error标记空表,不冒充正常数据。"""
     def _err(msg):
@@ -78,8 +109,8 @@ def validate_kline_df(df, start_date=None, end_date=None, limit=None):
     if not isinstance(df.index, pd.DatetimeIndex):
         return _err('invalid_kline_rows')  # 整数索引不得按epoch纳秒冒充日期
     idx = df.index
-    _now = pd.Timestamp.now(tz=idx.tz) if idx.tz is not None else pd.Timestamp.now()
-    if idx.isna().any() or idx.duplicated().any() or (idx > _now + pd.Timedelta(hours=1)).any():
+    from core.future_gate import axis_has_future as _ahf221
+    if idx.isna().any() or idx.duplicated().any() or _ahf221(idx):
         return _err('invalid_kline_rows')
     for _bound, _is_start in ((start_date,True),(end_date,False)):
         if _bound is not None:
@@ -113,8 +144,8 @@ def validate_kline_df(df, start_date=None, end_date=None, limit=None):
                 return _err('invalid_kline_rows')
     if start_date is not None:
         _sb=pd.Timestamp(start_date)
-        _now2 = pd.Timestamp.now(tz=_sb.tz) if _sb.tz is not None else pd.Timestamp.now()
-        if _sb > _now2 + pd.Timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if _mif221(_sb):
             return _err('future_start_date')
     _out=df.sort_index()
     return _out.tail(limit) if limit is not None else _out

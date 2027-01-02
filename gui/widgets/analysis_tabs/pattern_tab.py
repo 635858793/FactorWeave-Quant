@@ -581,7 +581,8 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                     'pattern_breakdown': pattern_stats.get('pattern_breakdown', {}),
                     'generated_time': datetime.now().isoformat(),
                     'backtest_method': 'professional_engine',
-                    'data_quality': 'real_pattern_recognition'
+                    'data_quality': 'real_pattern_recognition' if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pattern_stats.get('assessed')) else 'unevaluated',
+                    'unevaluable_count': pattern_stats.get('unevaluable_count')
                 }
 
                 # 保存回测结果到 BacktestResultManager
@@ -607,7 +608,8 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                     logger.warning(f"保存回测结果失败: {save_error}")
 
                 if True:  # 使用Loguru日志
-                    logger.info(f" 专业回测完成: {final_results['total_signals']}个信号，成功率{final_results['success_rate']:.2%}")
+                    _sr213 = final_results.get('success_rate')
+                    logger.info(f" 专业回测完成: {final_results['total_signals']}个信号，成功率{_sr213:.2%}" if isinstance(_sr213, (int, float)) else f" 专业回测完成: {final_results['total_signals']}个信号，成功率未评估")
 
                 return {'backtest': final_results}
 
@@ -876,7 +878,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 'pattern_breakdown': pattern_stats.get('pattern_breakdown', {}),
                 'generated_time': datetime.now().isoformat(),
                 'backtest_method': 'simplified',
-                'data_quality': 'real_pattern_recognition' if pattern_stats.get('assessed') else 'unevaluated',
+                'data_quality': 'real_pattern_recognition' if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pattern_stats.get('assessed')) else 'unevaluated',
                 'unevaluable_count': pattern_stats.get('unevaluable_count')
             }
 

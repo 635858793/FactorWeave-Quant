@@ -27,7 +27,10 @@ class AIMarketNewsAnalyzer:
             logger.warning(f"URL 主机解析失败，拒绝抓取: {url} ({e})")
             return ""
         try:
-            resp = requests.get(url, timeout=10)
+            resp = requests.get(url, timeout=10, allow_redirects=False)
+            if resp.status_code != 200:
+                logger.warning(f"抓取失败 HTTP {resp.status_code}(含3xx不跟随): {url}")
+                return ""
             resp.encoding = resp.apparent_encoding
             return resp.text
         except Exception as e:

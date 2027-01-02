@@ -278,6 +278,9 @@ class SmartRecommendationEngine:
         self.database_service = database_service
         self.last_recommendation_status = None
         self.last_recommendation_error = None
+        self.last_load_partial = False
+        self.last_load_degraded = False
+        self.last_load_error = None
         self._subroute_errors = []
 
         # 推荐模型
@@ -318,6 +321,22 @@ class SmartRecommendationEngine:
         }
 
         logger.info("智能推荐引擎初始化完成")
+
+    def _invalidate_load(self, kind, reason):
+        """加载失败/空结果:清旧数据+缓存+模型失效,标 degraded/partial,
+        旧数据不得冒充本次加载结果。"""
+        if kind == 'interactions':
+            self.interactions = []
+        elif kind == 'content_items':
+            self.content_items = {}
+        elif kind == 'user_profiles':
+            self.user_profiles = {}
+        self.recommendation_cache.clear()
+        self._model_trained = False
+        self.last_load_partial = True
+        self.last_load_degraded = True
+        self.last_load_error = reason
+        self._bump_data_version()
 
     def _bump_data_version(self):
         self._data_version = getattr(self, '_data_version', 0) + 1
@@ -415,6 +434,7 @@ class SmartRecommendationEngine:
         try:
             if db_manager is None:
                 logger.warning("数据库管理器未提供，无法加载交互数据")
+                self._invalidate_load('interactions', 'db_manager_none')
                 return 0
             
             logger.info("开始从数据库加载交互数据...")
@@ -435,6 +455,7 @@ class SmartRecommendationEngine:
             
             if not result:
                 logger.warning("数据库中没有找到交互数据")
+                self._invalidate_load('interactions', 'empty_result')
                 return 0
             
             self.interactions=[]; self.recommendation_cache.clear(); self.last_load_partial=False
@@ -456,7 +477,7 @@ class SmartRecommendationEngine:
                     _failed+=1; logger.warning(f"解析交互记录失败: {e}")
                     continue
             
-            self.last_load_partial=bool(_failed)
+            self.last_load_partial=bool(_failed); self.last_load_degraded=bool(_failed); self.last_load_error=None
             logger.info(f"成功从数据库加载 {loaded_count} 条交互数据")
             
             # 标记需要重新训练
@@ -470,6 +491,7 @@ class SmartRecommendationEngine:
             logger.error(f"从数据库加载交互数据失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            self._invalidate_load('interactions', f'load_failed:{e}')
             return 0
 
     def load_content_items_from_database(self, db_manager=None, limit: int = None) -> int:
@@ -486,6 +508,7 @@ class SmartRecommendationEngine:
         try:
             if db_manager is None:
                 logger.warning("数据库管理器未提供，无法加载内容项数据")
+                self._invalidate_load('content_items', 'db_manager_none')
                 return 0
             
             logger.info("开始从数据库加载内容项数据...")
@@ -506,6 +529,7 @@ class SmartRecommendationEngine:
             
             if not result:
                 logger.warning("数据库中没有找到内容项数据")
+                self._invalidate_load('content_items', 'empty_result')
                 return 0
             
             self.content_items={}; self.last_load_partial=False
@@ -536,7 +560,7 @@ class SmartRecommendationEngine:
                     _failed+=1; logger.warning(f"解析内容项记录失败: {e}")
                     continue
             
-            self.last_load_partial=bool(_failed); loaded_count=len(self.content_items)
+            self.last_load_partial=bool(_failed); self.last_load_degraded=bool(_failed); self.last_load_error=None; loaded_count=len(self.content_items)
             logger.info(f"成功从数据库加载 {loaded_count} 条内容项数据")
             
             self._model_trained = False
@@ -548,6 +572,7 @@ class SmartRecommendationEngine:
             logger.error(f"从数据库加载内容项数据失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            self._invalidate_load('content_items', f'load_failed:{e}')
             return 0
 
     def load_user_profiles_from_database(self, db_manager=None, limit: int = None) -> int:
@@ -564,6 +589,7 @@ class SmartRecommendationEngine:
         try:
             if db_manager is None:
                 logger.warning("数据库管理器未提供，无法加载用户画像数据")
+                self._invalidate_load('user_profiles', 'db_manager_none')
                 return 0
             
             logger.info("开始从数据库加载用户画像数据...")
@@ -584,6 +610,7 @@ class SmartRecommendationEngine:
             
             if not result:
                 logger.warning("数据库中没有找到用户画像数据")
+                self._invalidate_load('user_profiles', 'empty_result')
                 return 0
             
             self.user_profiles={}; self.recommendation_cache.clear(); self.last_load_partial=False
@@ -611,7 +638,7 @@ class SmartRecommendationEngine:
                     _failed+=1; logger.warning(f"解析用户画像记录失败: {e}")
                     continue
             
-            self.last_load_partial=bool(_failed); loaded_count=len(self.user_profiles)
+            self.last_load_partial=bool(_failed); self.last_load_degraded=bool(_failed); self.last_load_error=None; loaded_count=len(self.user_profiles)
             logger.info(f"成功从数据库加载 {loaded_count} 条用户画像数据")
             self._model_trained = False
             self.recommendation_cache.clear()
@@ -623,6 +650,7 @@ class SmartRecommendationEngine:
             logger.error(f"从数据库加载用户画像数据失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            self._invalidate_load('user_profiles', f'load_failed:{e}')
             return 0
 
     def get_user_profile(self, user_id: str) -> Optional[UserProfile]:
@@ -691,6 +719,9 @@ class SmartRecommendationEngine:
         # 每调用重置状态, 旧error/degraded不残留冒充本次
         self.last_recommendation_status = None
         self.last_recommendation_error = None
+        self.last_load_partial = False
+        self.last_load_degraded = False
+        self.last_load_error = None
         self._subroute_errors = []
         try:
             import time
@@ -1539,7 +1570,8 @@ class SmartRecommendationEngine:
                 if _ta is not None:
                     try:
                         _t=pd.to_datetime(_ta)
-                        if pd.isna(_t) or _t>pd.Timestamp.now()+pd.Timedelta(days=1):
+                        from core.future_gate import moment_is_future as _mif221
+                        if pd.isna(_t) or _mif221(_t):
                             self._model_trained=False; return False
                     except Exception:
                         self._model_trained=False; return False

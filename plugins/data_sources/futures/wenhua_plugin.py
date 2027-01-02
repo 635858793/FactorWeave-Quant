@@ -192,6 +192,41 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
 
         return headers
 
+    @staticmethod
+    def _ping_ok(response) -> bool:
+        """探活正向证据 fail-closed:{} / success=0/'failed'/'error'
+        等无正向标记一律失败;须 success 真值或 status ok 类或
+        code 成功码,且无 error/degraded 冲突标记。"""
+        if not isinstance(response, dict) or not response:
+            return False
+        if response.get('error') or response.get('error_message'):
+            return False
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        for _k in ('degraded', 'stale'):
+            if _k in response and response[_k] is not None and (
+                    not is_valid_bool_value(response[_k])
+                    or strict_bool(response[_k])):
+                return False
+        _positive = False
+        if 'success' in response:
+            if not is_valid_bool_value(response['success']) \
+                    or not strict_bool(response['success']):
+                return False
+            _positive = True
+        _status = response.get('status', response.get('state'))
+        if _status is not None:
+            if str(_status).strip().lower() not in (
+                    'ok', 'success', 'succeeded', 'healthy', '200', 'up'):
+                return False
+            _positive = True
+        _code = response.get('code')
+        if _code is not None:
+            if isinstance(_code, bool) or str(_code).strip() not in (
+                    '0', '200', '00000'):
+                return False
+            _positive = True
+        return _positive
+
     def _test_connection(self) -> bool:
         """测试连接"""
         try:
@@ -199,14 +234,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             ping_endpoint = self.config['api_endpoints']['ping']
             ping_response = self._request('GET', ping_endpoint, use_cache=False)
 
-            _bad = ping_response is None or (isinstance(ping_response, dict) and bool(
-                ping_response.get('error')
-                or ping_response.get('success') is False
-                or (isinstance(ping_response.get('success'), str)
-                    and ping_response['success'].strip().lower() in ('false','0','no'))
-                or (ping_response.get('code') is not None
-                    and str(ping_response.get('code')) not in ('0','200','00000'))))
-            if _bad:
+            if not self._ping_ok(ping_response):
                 self.logger.warning("文华财经API Ping失败，服务器不可达或业务错误")
                 # R248: 原实现"ping失败也返回True"导致连接验证形同虚设，
                 # 与 R247 验证标准不一致（服务器不可达应判连接失败）
@@ -265,6 +293,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
         Returns:
             Dict: 合约信息
         """
+        force_refresh = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force_refresh, default=False)  # "false"/垃圾值不强制刷新
         try:
             def _valid_instruments(resp):
                 if not isinstance(resp, dict) or not resp:
@@ -635,34 +664,75 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 self.logger.warning(f"{symbol} 深度缺源时间戳,不盖now冒充新鲜")
                 self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
                 return {'error': self.last_error, 'degraded': True}
-            def _levels(rows):
+            def _levels(rows, _desc):
+                # 全档校验(含截断外):乱序/重复价/bool/隐藏交叉不放行;
+                # 量不 int() 截断(1.9 不得变1),整数值才归一 int。
+                if not isinstance(rows, list) or not rows or len(rows) > 10000:
+                    raise ValueError('empty_or_oversized_side')
                 out=[]
-                for price, volume in rows:
+                for _row in rows:
+                    if isinstance(_row, (str, bytes, dict)) \
+                            or not isinstance(_row, (list, tuple)) or len(_row) < 2:
+                        raise ValueError('bad level')
+                    price, volume = _row[0], _row[1]
                     if isinstance(price,bool) or isinstance(volume,bool):
                         raise ValueError('bool level')
                     fp=float(price); fv=float(volume)
                     if fp!=fp or abs(fp)==float('inf') or fp<=0 or fv!=fv or abs(fv)==float('inf') or fv<0:
                         raise ValueError('nonfinite level')
-                    out.append([fp, int(fv)])
+                    out.append([fp, int(fv) if fv.is_integer() else fv])
+                _prices=[x[0] for x in out]
+                if len(set(_prices)) != len(_prices):
+                    raise ValueError('duplicate price')
+                if _prices != sorted(_prices, reverse=_desc):
+                    raise ValueError('unordered side')
                 return out
             _rsym = data.get('symbol')
             if _rsym is not None and str(_rsym).strip().upper() != str(symbol).strip().upper():
                 self.last_error='depth_symbol_mismatch'; return {'error': self.last_error, 'degraded': True}
-            import pandas as _pd
-            _ts_parsed = (_pd.to_datetime(_ts, unit='ms', errors='coerce', utc=True)
-                          if isinstance(_ts,(int,float)) and not isinstance(_ts,bool) and abs(_ts)>1e11
-                          else _pd.to_datetime(_ts, errors='coerce', utc=True))
-            if pd.isna(_ts_parsed) or _ts_parsed > _pd.Timestamp.now(tz='UTC') + _pd.Timedelta(hours=1):
+            if isinstance(_ts, bool):
                 self.last_error='depth_timestamp_invalid_or_future'; return {'error': self.last_error, 'degraded': True}
+            import pandas as _pd
+            _ts_num = None
+            if isinstance(_ts, str) and _ts.strip().replace('.', '', 1).replace('-', '', 1).isdigit():
+                try:
+                    _ts_num = float(_ts)
+                except ValueError:
+                    _ts_num = None
+            _ts_eff = _ts_num if _ts_num is not None else _ts
+            _ts_parsed = (_pd.to_datetime(_ts_eff, unit='ms', errors='coerce', utc=True)
+                          if isinstance(_ts_eff,(int,float)) and not isinstance(_ts_eff,bool) and abs(_ts_eff)>1e11
+                          else _pd.to_datetime(_ts_eff, errors='coerce', utc=True))
+            from core.future_gate import moment_is_future as _mif221
+            if pd.isna(_ts_parsed) or _mif221(_ts_parsed):
+                self.last_error='depth_timestamp_invalid_or_future'; return {'error': self.last_error, 'degraded': True}
+            try:
+                _all_bids = _levels(data.get('bids'), True)
+                _all_asks = _levels(data.get('asks'), False)
+            except (ValueError, TypeError) as _e213:
+                self.last_error = f'depth_invalid:{_e213}'
+                return {'error': self.last_error, 'degraded': True}
+            if _all_bids[0][0] >= _all_asks[0][0]:
+                self.last_error='crossed_book'; return {'error': self.last_error, 'degraded': True}
+            # 极旧盘口标 stale/degraded,不冒充新鲜;level 真截断并披露
+            from plugins.data_sources.crypto._kline_validation import depth_timestamp_flags as _dtf213
+            _flags213 = _dtf213(_ts_eff)
+            _trunc213 = len(_all_bids) > level or len(_all_asks) > level
             depth_data = {
                 'symbol': symbol,
-                'bids': _levels(data.get('bids', [])),
-                'asks': _levels(data.get('asks', [])),
+                'bids': _all_bids[:level],
+                'asks': _all_asks[:level],
                 'timestamp': _ts,
                 'received_at': int(time.time() * 1000),
+                'stale': _flags213['stale'],
+                'stale_unknown': _flags213['stale_unknown'],
+                'timestamp_status': _flags213['timestamp_status'],
+                'timestamp_age_seconds': _flags213['timestamp_age_seconds'],
+                'requested_level': level,
+                'truncated': _trunc213,
+                'partial': _trunc213,
+                'degraded': bool(_flags213['degraded'] or _trunc213),
             }
-            if depth_data['bids'] and depth_data['asks'] and depth_data['bids'][0][0] >= depth_data['asks'][0][0]:
-                self.last_error='crossed_book'; return {'error': self.last_error, 'degraded': True}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

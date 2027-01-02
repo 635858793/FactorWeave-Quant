@@ -542,6 +542,8 @@ class CacheableService(BaseService):
         self._cache_size = cache_size
         self._cache_hits = 0
         self._cache_misses = 0
+        self._cache_write_failures = 0
+        self.last_cache_error = None
         self._namespace = namespace or self.__class__.__name__.lower().replace('service', '')
         self._unified_cache = None
 
@@ -560,22 +562,45 @@ class CacheableService(BaseService):
             self._unified_cache = None
             logger.debug(f"{self.__class__.__name__} 统一缓存服务未注册，缓存功能降级为空操作")
 
+    _CACHE_MISS = object()
+
     def get_from_cache(self, key: str) -> Optional[Any]:
+        """读缓存:空值([],{},0,False,None)命中与 miss 区分(iter222B)。
+
+        此前以 value is not None 判命中,缓存的 None/空结果与未命中
+        不可分且误计 miss;读异常记录 last_cache_error 后按 miss 回源,
+        不让缓存故障毒化业务取数。
+        """
         if getattr(self,'_disposed',False):
+            self.last_cache_error = 'disposed'
             return None  # iter178 dispose后不读旧缓存
         if self._unified_cache is None:
             self._cache_misses += 1
+            self.last_cache_error = 'cache_unavailable'
             return None
-
-        value = self._unified_cache.get(key, namespace=self._namespace)
-        if value is not None:
-            self._cache_hits += 1
-            return value
-        else:
+        try:
+            try:
+                value = self._unified_cache.get(
+                    key, default=self._CACHE_MISS, namespace=self._namespace)
+            except TypeError:
+                value = self._unified_cache.get(key, namespace=self._namespace)
+                if value is None:
+                    value = self._CACHE_MISS
+        except Exception as e:
+            self._cache_misses += 1
+            self.last_cache_error = f'cache_get_failed:{type(e).__name__}'
+            logger.warning(f"缓存读取失败按miss回源: {e}")
+            return None
+        if value is self._CACHE_MISS:
             self._cache_misses += 1
             return None
+        self._cache_hits += 1
+        self.last_cache_error = None
+        return value
 
-    def put_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> None:
+    def put_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> bool:
+        """写缓存返回真回执(iter222B):此前恒 None,统一缓存不可用/
+        set 返回 False 全被吞,调用方误以为已缓存。"""
         if getattr(self,'_disposed',False):
             raise RuntimeError('服务已dispose,拒绝写缓存')
         from datetime import timedelta
@@ -591,13 +616,28 @@ class CacheableService(BaseService):
             else:
                 raise ValueError(f'ttl非法: {ttl!r}')
         if self._unified_cache is None:
-            return
+            self._cache_write_failures += 1
+            self.last_cache_error = 'cache_unavailable'
+            return False
+        try:
+            _ok = self._unified_cache.set(
+                key, value, ttl=ttl_delta, namespace=self._namespace)
+        except Exception as e:
+            self._cache_write_failures += 1
+            self.last_cache_error = f'cache_set_failed:{type(e).__name__}'
+            logger.warning(f"缓存写入失败: {e}")
+            return False
+        from core.bool_parsing import receipt_ok as _rok_cache
+        if not _rok_cache(_ok):
+            self._cache_write_failures += 1
+            self.last_cache_error = 'cache_set_rejected'
+            return False
+        self.last_cache_error = None
+        return True
 
-        self._unified_cache.set(key, value, ttl=ttl_delta, namespace=self._namespace)
-
-    def set_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> None:
+    def set_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> bool:
         """Backward-compatible alias used by bond/fund/index services."""
-        self.put_to_cache(key, value, ttl=ttl)
+        return self.put_to_cache(key, value, ttl=ttl)
 
     def clear_cache(self) -> bool:
         if self._unified_cache is None:
@@ -617,11 +657,15 @@ class CacheableService(BaseService):
             缓存统计信息
         """
         total_requests = self._cache_hits + self._cache_misses
-        hit_rate = self._cache_hits / total_requests if total_requests > 0 else 0
+        # 无请求时 hit_rate 未评估(None),不以 0 冒充实测命中率
+        hit_rate = self._cache_hits / total_requests if total_requests > 0 else None
 
         stats = {
             'cache_hits': self._cache_hits,
             'cache_misses': self._cache_misses,
+            'cache_write_failures': getattr(self, '_cache_write_failures', 0),
+            'cache_available': self._unified_cache is not None,
+            'last_cache_error': getattr(self, 'last_cache_error', None),
             'hit_rate': hit_rate,
             'namespace': self._namespace,
         }

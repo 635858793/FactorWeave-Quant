@@ -110,10 +110,24 @@ _FAIL_STRINGS = ('false', '0', 'failed', 'failure', 'error', 'fail', 'unhealthy'
                  'pending', 'queued', 'processing', 'in_progress', 'submitted',
                  'unknown', 'partial', 'stale', 'reconciliation_required')
 # 负向标记:非空/strict真即失败(error_code=500/failed='boom'/stale=True
-# 不得被 success=True 或 payload_ok 洗白);0/''/'false'/False/None 为无错
+# 不得被 success=True 或 payload_ok 洗白);0/''/'false'/False/None 为无错。
+# iter214:补 timeout/cancelled/unknown/incomplete/truncated/
+# result_unknown——超时/已取消/结果未知/不完整/截断与 success 并存
+# 一律冲突,不得洗白成完整成功(数值 timeout 同样 fail-closed,
+# 配置时长请用 timeout_s 等非标记键名)。
 _NEGATIVE_KEYS = ('error', 'errors', 'error_code', 'error_message',
-                  'failed', 'failure', 'reconciliation_required', 'stale')
-_MARKER_KEYS = ('success', 'ok', 'status', 'degraded', 'partial') + _NEGATIVE_KEYS
+                  'failed', 'failure', 'reconciliation_required', 'stale',
+                  'persist_pending', 'persist_failed', 'identity_conflict',
+                  'is_degraded', '_degraded', '_error',
+                  'timeout', 'cancelled', 'canceled', 'unknown',
+                  'incomplete', 'truncated', 'result_unknown')
+# 正向必备标记:出现即须 strict 真,False/'false'/0/None/歧义一律不算
+# 完整成功。cancel_confirmed 全仓仅撤单 details 出现(已核),False=未确认;
+# assessed=False=未评估;complete=False=未完整;passed=False=验证未通过
+# (iter214:passed 与 success/ok 同级,True 可单独证明、False 必失败)。
+_POSITIVE_KEYS = ('assessed', 'cancel_confirmed', 'complete', 'passed')
+_MARKER_KEYS = ('success', 'ok', 'status', 'degraded', 'partial') \
+    + _NEGATIVE_KEYS + _POSITIVE_KEYS
 
 
 def _negative_marker_bad(value) -> bool:
@@ -137,6 +151,36 @@ def _negative_marker_bad(value) -> bool:
     return True  # 未知非空形态 fail-closed
 
 
+def markers_bad(get, present) -> bool:
+    """负向/降级/正向必备标记统一判定(不含 success/ok/status 本身)。
+
+    局部入口(attrs/metadata/回执 details)统一走此口径,禁止各处
+    truthiness/`is False`/`is True` 自创判定漏检 degraded=1、
+    assessed='false'、error=dict 等形态。"""
+    for _k in _NEGATIVE_KEYS:
+        if present(_k) and _negative_marker_bad(get(_k)):
+            return True
+    for _k in ('degraded', 'partial'):
+        if present(_k):
+            _v = get(_k)
+            if _v is None:
+                continue
+            if not is_valid_bool_value(_v) or strict_bool(_v):
+                return True
+    for _k in _POSITIVE_KEYS:
+        if present(_k):
+            _v = get(_k)
+            if not is_valid_bool_value(_v) or not strict_bool(_v):
+                return True
+    return False
+
+
+def mapping_markers_bad(mapping) -> bool:
+    if not isinstance(mapping, dict):
+        return True
+    return markers_bad(mapping.get, lambda _k: _k in mapping)
+
+
 def _markers_verdict(get, present):
     """success/ok/status/error/errors/degraded/partial 全部出现标记互核。
 
@@ -145,18 +189,10 @@ def _markers_verdict(get, present):
     """
     if not any(present(_k) for _k in _MARKER_KEYS):
         return None
-    for _k in _NEGATIVE_KEYS:
-        if present(_k) and _negative_marker_bad(get(_k)):
-            return False
-    for _k in ('degraded', 'partial'):
-        if present(_k):
-            _v = get(_k)
-            if _v is None:
-                continue  # 与 error=None 同口径:未声明降级
-            if not is_valid_bool_value(_v) or strict_bool(_v):
-                return False  # 降级/部分完成/歧义值不得冒充完整成功
+    if markers_bad(get, present):
+        return False  # 负向/降级/未评估/未确认/身份冲突不得冒充完整成功
     _bool_seen = False
-    for _k in ('success', 'ok'):
+    for _k in ('success', 'ok', 'passed'):
         if present(_k):
             _bool_seen = True
             _v = get(_k)

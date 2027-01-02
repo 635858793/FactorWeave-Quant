@@ -73,16 +73,53 @@ class AlertRuleHotLoader(BaseService):
             logger.error(f"加载初始规则失败: {e}")
             raise
 
+    @staticmethod
+    def _validate_rules(rules):
+        """整批校验:须list、id须真int、重复id整批拒绝(不后值覆盖)。"""
+        if isinstance(rules, (str, bytes)) or not isinstance(rules, (list, tuple)):
+            raise ValueError(f'rules须列表: {type(rules).__name__}')
+        if len(rules) > 10000:
+            raise ValueError(f'rules超上限10000: {len(rules)}')
+        _seen = set()
+        for rule in rules:
+            _rid = getattr(rule, 'id', None)
+            if isinstance(_rid, bool) or not isinstance(_rid, (int, str)) \
+                    or (isinstance(_rid, str) and not _rid.strip()):
+                raise ValueError(f'规则id须真int/非空str: {_rid!r}')
+            _key = str(_rid).strip()
+            if _key in _seen:
+                raise ValueError(f'重复规则id整批拒绝: {_rid}')
+            _seen.add(_key)
+        return list(rules)
+
+    def _run_callbacks(self, rules) -> int:
+        """逐回调 deepcopy 传参;回执 strict 成功(receipt_ok,None/False/
+        'false'/失败dict不算)才计成功。返回失败回调数。"""
+        import copy as _copy
+        from core.bool_parsing import receipt_ok as _receipt_ok
+        _fail = 0
+        for callback in list(self._update_callbacks):
+            try:
+                _receipt = callback(_copy.deepcopy(rules))
+                if not _receipt_ok(_receipt):
+                    _fail += 1
+                    logger.error(f"规则更新回调回执非strict成功,保留旧缓存: {_receipt!r}")
+            except Exception as e:
+                _fail += 1
+                logger.error(f"执行规则更新回调失败,保留旧缓存待重试: {e}")
+        return _fail
+
     def _update_rules_cache(self, rules: List[AlertRule]):
-        """更新规则缓存"""
+        """更新规则缓存(重复id整批拒绝,不提交)。"""
+        rules = self._validate_rules(rules)
+        import copy as _copy
+        rules = _copy.deepcopy(rules)  # iter224B 活引用不得毒化缓存
         new_cache = {}
         new_hash = {}
-
         for rule in rules:
             rule_hash = self._calculate_rule_hash(rule)
             new_cache[rule.id] = rule
             new_hash[rule.id] = rule_hash
-
         self._rules_cache = new_cache
         self._rules_hash = new_hash
 
@@ -134,8 +171,8 @@ class AlertRuleHotLoader(BaseService):
             return
 
         try:
-            # 从数据库加载最新规则
-            current_rules = self.db.load_alert_rules()
+            # 从数据库加载最新规则(重复id整批拒绝,不回调不提交)
+            current_rules = self._validate_rules(self.db.load_alert_rules())
 
             # 检测变化
             changes = self._detect_changes(current_rules)
@@ -156,15 +193,11 @@ class AlertRuleHotLoader(BaseService):
                     for rule_id in changes['deleted']:
                         logger.info(f"检测到删除规则: ID {rule_id}")
 
-                # 回调全部成功后才提交缓存,失败保留旧哈希下轮重试
-                _cb_ok = True
-                for callback in self._update_callbacks:
-                    try:
-                        callback(current_rules)
-                    except Exception as e:
-                        _cb_ok = False
-                        logger.error(f"执行规则更新回调失败,保留旧缓存待重试: {e}")
-                if _cb_ok:
+                # 回调(deepcopy传参)回执全部strict成功后才提交缓存,
+                # 失败/None/'false'保留旧哈希下轮重试
+                _cb_fail = self._run_callbacks(current_rules)
+                self.last_reload_callback_failures = _cb_fail
+                if not _cb_fail:
                     self._update_rules_cache(current_rules)
                 self._last_check_time = time.time()
 
@@ -175,7 +208,8 @@ class AlertRuleHotLoader(BaseService):
             self._schedule_next_check()
 
     def _detect_changes(self, current_rules: List[AlertRule]) -> Dict[str, Any]:
-        """检测规则变化"""
+        """检测规则变化(重复id整批拒绝,不后值覆盖)。"""
+        current_rules = self._validate_rules(current_rules)
         changes = {
             'has_changes': False,
             'added': [],
@@ -237,16 +271,18 @@ class AlertRuleHotLoader(BaseService):
         }
 
     def add_update_callback(self, callback: Callable[[List[AlertRule]], None]):
-        """添加规则更新回调函数"""
+        """添加规则更新回调函数(iter224B:先callable校验后注册)"""
+        if not callable(callback):
+            raise TypeError(f'callback须callable: {type(callback).__name__}')
         if callback not in self._update_callbacks:
             self._update_callbacks.append(callback)
-            logger.debug(f"添加规则更新回调: {callback.__name__}")
+            logger.debug(f"添加规则更新回调: {getattr(callback, '__name__', repr(callback))}")
 
     def remove_update_callback(self, callback: Callable[[List[AlertRule]], None]):
         """移除规则更新回调函数"""
         if callback in self._update_callbacks:
             self._update_callbacks.remove(callback)
-            logger.debug(f"移除规则更新回调: {callback.__name__}")
+            logger.debug(f"移除规则更新回调: {getattr(callback, '__name__', repr(callback))}")
 
     def get_cached_rules(self) -> List[AlertRule]:
         """获取缓存的规则(副本)"""
@@ -263,16 +299,11 @@ class AlertRuleHotLoader(BaseService):
             return False
         try:
             logger.info("强制重新加载告警规则")
-            rules = self.db.load_alert_rules()
-            # 回调全部成功后才提交缓存,失败保留旧哈希下轮重试同步
-            _cb_fail=0
-            for callback in self._update_callbacks:
-                try:
-                    callback(__import__('copy').deepcopy(rules))
-                except Exception as e:
-                    _cb_fail+=1
-                    logger.error(f"执行强制重载回调失败: {e}")
-            self.last_reload_callback_failures=_cb_fail
+            # 重复id整批拒绝:不回调、不提交,保留旧缓存
+            rules = self._validate_rules(self.db.load_alert_rules())
+            # 回调(deepcopy)回执全部strict成功后才提交缓存
+            _cb_fail = self._run_callbacks(rules)
+            self.last_reload_callback_failures = _cb_fail
             if _cb_fail:
                 logger.error(f"强制重载下游未同步 {_cb_fail} 个回调,保留旧缓存待重试")
                 return False

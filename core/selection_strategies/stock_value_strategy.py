@@ -80,6 +80,8 @@ class StockValueStrategy(SelectionStrategyBase):
         Returns:
             SelectionResult: 选股结果
         """
+        if fundamental_data_list is None:
+            raise ValueError("fundamental_data_list不得为None")
         logger.info(f"开始股票价值选股: {len(fundamental_data_list)}只股票")
 
         try:
@@ -105,7 +107,15 @@ class StockValueStrategy(SelectionStrategyBase):
                     "selected_assets": len(selected_assets),
                     "failed_assets": len(getattr(self,'last_failed_scores',[])),
                     "failed_symbols": list(getattr(self,'last_failed_scores',[])),
-                    "degraded": bool(getattr(self,'last_failed_scores',[])),
+                    # iter224a:空池 degraded——旧版空池报
+                    # degraded=False 冒充正常选股无结果。
+                    "degraded": bool(getattr(self,'last_failed_scores',[]))
+                        or len(fundamental_data_list) == 0,
+                    "degraded_reason": (
+                        "empty_pool" if len(fundamental_data_list) == 0
+                        else ("failed_scores"
+                              if getattr(self, 'last_failed_scores', [])
+                              else None)),
                     "valuation_weight": self._valuation_weight,
                     "profitability_weight": self._profitability_weight,
                     "growth_weight": self._growth_weight
@@ -140,8 +150,8 @@ class StockValueStrategy(SelectionStrategyBase):
             logger.error(f"策略类型不匹配: 期望{StrategyType.VALUE.value}, 实际{criteria.strategy_type.value}")
             return False
 
-        if isinstance(criteria.max_assets, bool) or not isinstance(criteria.max_assets, int) or criteria.max_assets <= 0:
-            logger.error(f"最大资产数量必须大于0: {criteria.max_assets}")
+        if isinstance(criteria.max_assets, bool) or not isinstance(criteria.max_assets, int) or not (1 <= criteria.max_assets <= 10000):
+            logger.error(f"最大资产数量须∈[1,10000]: {criteria.max_assets}")
             return False
 
         if isinstance(criteria.min_score, bool) or not isinstance(criteria.min_score, (int, float)) or criteria.min_score != criteria.min_score or criteria.min_score in (float('inf'), float('-inf')) or criteria.min_score < 0 or criteria.min_score > 100:

@@ -262,6 +262,7 @@ class SystemOptimizerDialog(BaseDialog):
         progress_layout.addWidget(self.status_label)
 
         self.progress_text = QTextEdit()
+        self.progress_text.document().setMaximumBlockCount(2000)
         self.progress_text.setMaximumHeight(100)
         self.progress_text.setReadOnly(True)
         progress_layout.addWidget(self.progress_text)
@@ -282,6 +283,7 @@ class SystemOptimizerDialog(BaseDialog):
 
         # 分析结果显示
         self.analysis_text = QTextEdit()
+        self.analysis_text.document().setMaximumBlockCount(5000)
         self.analysis_text.setReadOnly(True)
         layout.addWidget(self.analysis_text)
 

@@ -45,11 +45,16 @@ class PositionManager:
     ```
     """
 
+    # 信号新鲜窗(秒):日线信号隔夜/周末合法,超窗陈旧信号不买。
+    # 可由调用方按周期调 signal_max_age_seconds;非法值 fail-closed。
+    signal_max_age_seconds = 5 * 86400
+
     def __init__(self, account=None):
         self.account = account
         self.lot_size = 100
         self.commission_rate = 0.001
         self.position_limit = 0
+        self.last_buy_num_caps = None
         logger.info("仓位管理器初始化完成")
 
     def set_account(self, account):
@@ -60,6 +65,17 @@ class PositionManager:
         """
         根据信号计算买入数量
 
+        迭代212口径:timestamp 必填且须在新鲜窗内(默认 5 天,
+        signal_max_age_seconds 可调;未来 >5 分钟拒绝),strength
+        必填且须 ∈(0,1](零强度不买);缺失/非法一律 0 fail-closed。
+        迭代215:信号身份列(symbol/stock_code/code/ts_code)必填且
+        全列互核,status/success/degraded/error 失败标记不买,信号
+        带账户身份时须与 self.account 账户身份互核一致。
+        volume/quantity/qty/shares 均为股数上限(多写取 min 并逐项
+        披露 caps)、position_size ∈(0,1] 为可用现金比例
+        上限、>1 须整数股数上限——上限执行(向下整手)不静默忽略,
+        实际生效上限披露于 self.last_buy_num_caps。
+
         Args:
             signal (Signal): 交易信号
 
@@ -67,6 +83,7 @@ class PositionManager:
             int: 买入数量
         """
         import math as _m
+        self.last_buy_num_caps = None  # 拒绝时不留上一信号的 caps 披露
         # 对齐真实 Signal 模型(price/signal_type)与账户模型
         # (available_balance);旧别名 buy_price/available_cash 仅作
         # 兼容,双写冲突拒绝取一。方向非买入/未知一律 0,不误买。
@@ -82,6 +99,70 @@ class PositionManager:
         _BUY = {'buy', 'strong_buy', 'close_short', 'open_long', 'cover'}
         if not _dirs or any(_d not in _BUY for _d in _dirs):
             return 0
+        # 身份必填全列互核:无身份信号不得按现金买入未知标的,
+        # 身份列冲突不得取首列串号买入
+        _id_vals = []
+        for _in in ('symbol', 'stock_code', 'code', 'ts_code'):
+            _iv, _ip = _field(signal, _in)
+            if _ip and _iv is not None:
+                _id_vals.append(_iv)
+        if not _id_vals:
+            return 0
+        from core.symbol_identity import (
+            identity_conflict as _ic_pm_sig,
+            is_valid_identity_value as _iiv_pm_sig)
+        if any(not _iiv_pm_sig(_v) for _v in _id_vals) \
+                or _ic_pm_sig(_id_vals):
+            return 0
+        # status/success/degraded/error 标记门:失败/终态/未知状态
+        # 信号不买;无 status 旧契约照常
+        from core.bool_parsing import (
+            markers_bad as _mb_pm, is_valid_bool_value as _ivb_pm,
+            strict_bool as _sb_pm)
+        if _mb_pm(lambda _k: _field(signal, _k)[0],
+                  lambda _k: _field(signal, _k)[1]
+                  and _field(signal, _k)[0] is not None):
+            return 0
+        for _k in ('success', 'ok'):
+            _v, _p = _field(signal, _k)
+            if _p and _v is not None and (
+                    not _ivb_pm(_v) or not _sb_pm(_v)):
+                return 0
+        _status, _status_present = _field(signal, 'status')
+        if _status_present and _status is not None \
+                and str(getattr(_status, 'value', _status)).strip() != '':
+            _st = str(getattr(_status, 'value', _status)).strip().lower()
+            if _st not in ('ok', 'success', 'succeeded', 'generated',
+                           'created', 'completed', 'done', 'active',
+                           'pending'):
+                return 0
+        # account 互核:信号带账户身份时,self.account 须带一致身份,
+        # 不得用他户现金给本信号定量;信号无账户旧契约照常
+        def _acct_vals(_obj):
+            # 逐字段保类型(iter218):account_id/owner_id/user_id
+            # 是不同命名空间不得跨字段混同,str化会把 int 1 与
+            # str '1' 混同串号;同字段同类型同值才一致
+            _out = {}
+            for _an in ('account_id', 'owner_id', 'user_id'):
+                _av, _ap = _field(_obj, _an)
+                if _ap and _av is not None and str(_av).strip() != '':
+                    if isinstance(_av, bool) \
+                            or not isinstance(_av, (str, int, float)):
+                        return None
+                    _v = _av.strip() if isinstance(_av, str) else _av
+                    _out[_an] = (type(_av).__name__, _v)
+            return _out
+        _sig_accts = _acct_vals(signal)
+        if _sig_accts is None:
+            return 0
+        if _sig_accts:
+            if not self.account:
+                return 0
+            _acct_accts = _acct_vals(self.account)
+            if not _acct_accts or any(
+                    _acct_accts.get(_k) != _v
+                    for _k, _v in _sig_accts.items()):
+                return 0
         _prices = []
         for _pn in ('price', 'buy_price'):
             _pv, _present = _field(signal, _pn)
@@ -95,6 +176,71 @@ class PositionManager:
                > 1e-9 * max(1.0, abs(float(_prices[0]))) for _p in _prices[1:]):
             return 0
         _price = float(_prices[0])
+
+        # 时效/强度门:陈旧或零强度信号不得按满仓现金买入
+        _ts, _ts_present = _field(signal, 'timestamp')
+        if not _ts_present or _ts is None:
+            return 0
+        try:
+            from datetime import datetime as _dt, date as _date
+            if isinstance(_ts, _dt):
+                _moment = _ts
+            elif isinstance(_ts, _date):
+                _moment = _dt(_ts.year, _ts.month, _ts.day)
+            elif isinstance(_ts, (int, float)) \
+                    and not isinstance(_ts, bool) and _m.isfinite(_ts):
+                _moment = _dt.fromtimestamp(float(_ts))
+            elif isinstance(_ts, str) and _ts.strip():
+                _moment = _dt.fromisoformat(
+                    _ts.strip().replace('Z', '+00:00'))
+            else:
+                return 0
+            _now = _dt.now(_moment.tzinfo) if _moment.tzinfo else _dt.now()
+            _age = (_now - _moment).total_seconds()
+        except Exception:
+            return 0
+        _max_age = getattr(self, 'signal_max_age_seconds', 5 * 86400)
+        if isinstance(_max_age, bool) \
+                or not isinstance(_max_age, (int, float)) \
+                or not _m.isfinite(_max_age) or _max_age <= 0:
+            return 0
+        if _age < -300 or _age > float(_max_age):
+            return 0
+        _strength, _st_present = _field(signal, 'strength')
+        if not _st_present or isinstance(_strength, bool) \
+                or not isinstance(_strength, (int, float)) \
+                or not _m.isfinite(_strength) \
+                or not (0.0 < float(_strength) <= 1.0):
+            return 0
+        # 量上限解析:volume/quantity/qty/shares 股数上限多写取 min
+        # 并逐项披露;position_size 比例/股数上限
+        _cap_shares = None
+        _share_caps = {}
+        for _cn in ('volume', 'quantity', 'qty', 'shares'):
+            _cv, _cp = _field(signal, _cn)
+            if _cp and _cv is not None:
+                if isinstance(_cv, bool) \
+                        or not isinstance(_cv, (int, float)) \
+                        or not _m.isfinite(_cv) or _cv <= 0 \
+                        or int(_cv) != _cv:
+                    return 0
+                _share_caps[_cn] = int(_cv)
+        if _share_caps:
+            _cap_shares = min(_share_caps.values())
+        _ps, _ps_present = _field(signal, 'position_size')
+        _ps_ratio = None
+        if _ps_present and _ps is not None:
+            if isinstance(_ps, bool) \
+                    or not isinstance(_ps, (int, float)) \
+                    or not _m.isfinite(_ps) or _ps <= 0:
+                return 0
+            if float(_ps) <= 1.0:
+                _ps_ratio = float(_ps)
+            else:
+                if int(_ps) != _ps:
+                    return 0
+                _cap_shares = int(_ps) if _cap_shares is None \
+                    else min(_cap_shares, int(_ps))
 
         if not self.account:
             return 0
@@ -137,6 +283,21 @@ class PositionManager:
         # 如果有仓位限制，取较小值
         if self.position_limit > 0:
             max_lots = min(max_lots, self.position_limit)
+
+        # 信号量上限执行:volume/position_size 不得静默忽略
+        _caps = {}
+        if _cap_shares is not None:
+            for _cn, _cv in _share_caps.items():
+                _caps[_cn + '_cap'] = _cv
+            _caps['share_cap'] = _cap_shares
+            max_lots = min(max_lots, _cap_shares // self.lot_size)
+        if _ps_ratio is not None:
+            # 比例上限按持仓市值口径(不含佣金):市值<=现金*比例
+            _ratio_shares = int(available_cash * _ps_ratio / _price)
+            _caps['position_size_ratio'] = _ps_ratio
+            _caps['ratio_share_cap'] = _ratio_shares
+            max_lots = min(max_lots, _ratio_shares // self.lot_size)
+        self.last_buy_num_caps = _caps or None
 
         return max(0, max_lots * self.lot_size)
 
@@ -186,6 +347,8 @@ class PositionManager:
                         ('symbol', 'stock_code', 'code', 'ts_code')
                         if hasattr(_p, _an) and getattr(_p, _an) is not None]
             _acct = getattr(_p, 'account_id', None)
+            # 账户身份 strip 归一后判重(iter221):' A' 与 'A' 同户,
+            # 空白变体不得绕去重双计敞口
             if _acct is not None and (not isinstance(_acct, str)
                                       or not _acct.strip()):
                 return dict(_unassessed)
@@ -200,10 +363,10 @@ class PositionManager:
                 _canon = _ck_pm(max(_aliases, key=lambda v: len(v.strip())))
                 if _canon is None:
                     return dict(_unassessed)
-                _key = ('sym', str(_acct) if _acct is not None else None,
+                _key = ('sym', _acct.strip() if _acct is not None else None,
                         _canon, str(getattr(_p.position_type, 'value', _p.position_type)))
             else:
-                _key = ('anon', str(_acct) if _acct is not None else None,
+                _key = ('anon', _acct.strip() if _acct is not None else None,
                         str(getattr(_p.position_type, 'value', _p.position_type)),
                         float(_p.quantity), float(_p.current_price),
                         getattr(_p, 'avg_price', None))

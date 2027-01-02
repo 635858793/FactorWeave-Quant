@@ -161,7 +161,14 @@ def _result_marker_error(result, *, completed, _depth=0):
     _ist = str(result.get('status', '')).strip().lower() if result.get('status') is not None else ''
     if completed and _ist in ('failed','failure','error','degraded','partial','stale',
                               'unhealthy','cancelled','canceled','timeout','pending','running'):
-        return f'completed内层status非完成矛盾: {_ist}'
+        # 取消操作成功:status=cancelled 且 cancelled/confirmed 均 strict 真
+        # 是操作完成而非任务完成矛盾;任一假/歧义仍拒绝
+        if _ist in ('cancelled', 'canceled') \
+                and _strict_bool_value(result.get('cancelled')) is True \
+                and _strict_bool_value(result.get('confirmed')) is True:
+            pass
+        else:
+            return f'completed内层status非完成矛盾: {_ist}'
     if completed and (result.get('error') or result.get('errors')):
         return 'completed内层error矛盾'
     if not completed and _ist in ('completed','success','ok','done','complete','healthy'):
@@ -232,6 +239,7 @@ class TaskStatus(str, Enum):
     CANCELLED = "cancelled"
     TIMEOUT_UNKNOWN = "timeout_unknown"  # 超时但底层线程未结束, 非终态
     CANCELLING = "cancelling"  # 取消已请求未确认, 非终态(迭代121)
+    DEGRADED = "degraded"  # 完成但降级(如本地fallback),非 completed 终态披露
 
 
 class TaskType(str, Enum):
@@ -274,12 +282,46 @@ class TaskRequest(BaseModel):
 
 
 class TaskResponse(BaseModel):
-    """任务响应"""
-    task_id: str
+    """任务响应(入队ack):extra拒绝、task_id无首尾空格、状态-时间一致。"""
+    model_config = ConfigDict(extra='forbid')
+    task_id: str = Field(..., min_length=1, max_length=MAX_TASK_ID_LEN)
     status: TaskStatus
-    message: str = ""
+    message: str = Field(default="", max_length=2000)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+
+    @field_validator("task_id", "message", mode="before")
+    @classmethod
+    def _strict_str(cls, v):
+        if not isinstance(v, str):
+            raise ValueError('task_id/message须字符串')
+        return v
+
+    @model_validator(mode='after')
+    def _check_consistency(self):
+        if not self.task_id.strip() or self.task_id != self.task_id.strip():
+            raise ValueError('task_id须非空白无首尾空格')
+        from datetime import timezone as _tz
+        _now = datetime.now(_tz.utc)
+        for _t in (self.started_at, self.completed_at):
+            if _t is not None and (_t.astimezone(_tz.utc) - _now).total_seconds() > 300:
+                raise ValueError('TaskResponse时间未来')
+        if self.started_at is not None and self.completed_at is not None \
+                and self.completed_at.astimezone(_tz.utc) < self.started_at.astimezone(_tz.utc):
+            raise ValueError('completed_at早于started_at')
+        _st = str(getattr(self.status, 'value', self.status))
+        if _st == 'pending':
+            if self.started_at is not None or self.completed_at is not None:
+                raise ValueError('pending不得带started_at/completed_at')
+        elif _st in ('running', 'cancelling', 'timeout_unknown'):
+            if self.completed_at is not None:
+                raise ValueError(f'{_st}不得带completed_at')
+            if _st == 'running' and self.started_at is None:
+                raise ValueError('running须started_at')
+        elif _st in ('completed', 'degraded', 'failed', 'cancelled'):
+            if self.completed_at is None:
+                raise ValueError(f'{_st}须completed_at')
+        return self
 
 
 
@@ -316,8 +358,116 @@ class TaskResult(BaseModel):
                 raise ValueError(f'TaskResult result{_nfe}')
         if self.started_at is None and float(self.execution_time) > 0:
             raise ValueError('无started_at不得带execution_time(时长无从互核)')
-        if _st in ('pending','running','cancelling','timeout_unknown') and self.completed_at is not None:
-            raise ValueError(f'{_st}不得带completed_at')
+        if _st == 'degraded':
+            if self.completed_at is None or not isinstance(self.result, dict) or not (
+                    self.result.get('degraded') is True
+                    or str(self.result.get('status', '')).strip().lower() == 'degraded'):
+                raise ValueError('degraded须completed_at+内层degraded披露')
+            # degraded 内层 success/ok 须 strict bool;success=True 与
+            # error/errors/failed_count>0 等失败证据并存即矛盾,不得洗白
+            for _k in ('success', 'ok'):
+                if _k in self.result and self.result[_k] is not None:
+                    _v = _strict_bool_value(self.result[_k])
+                    if _v is None:
+                        raise ValueError(f'degraded内层{_k}歧义: {self.result[_k]!r}')
+                    if _v is True and (self.error or self.result.get('error')
+                                       or self.result.get('errors')):
+                        raise ValueError(f'degraded内层{_k}=True带error矛盾')
+                    if _v is True:
+                        for _ck in ('failed_count', 'failed_nodes', 'error_count',
+                                    'errors_count', 'failure_count',
+                                    'partial_count', 'cancelled_count'):
+                            _cv = self.result.get(_ck)
+                            if isinstance(_cv, bool) or (
+                                    _cv is not None
+                                    and (not isinstance(_cv, int) or _cv < 0)):
+                                raise ValueError(f'degraded内层计数{_ck}须真int非负: {_cv!r}')
+                            if isinstance(_cv, int) and _cv > 0:
+                                raise ValueError(f'degraded内层{_k}=True带{_ck}>0矛盾')
+            # 计数本身合法性(与 success 无关也须真int非负)
+            for _ck in _COUNT_KEYS:
+                _cv = self.result.get(_ck)
+                if _cv is not None and (isinstance(_cv, bool)
+                                        or not isinstance(_cv, int) or _cv < 0):
+                    raise ValueError(f'degraded内层计数{_ck}须真int非负: {_cv!r}')
+            # 嵌套层 success=True+error/failed_count 同样矛盾
+            _stack_deg = [self.result]
+            _seen_deg = set()
+            while _stack_deg:
+                _o = _stack_deg.pop()
+                if id(_o) in _seen_deg:
+                    continue
+                _seen_deg.add(id(_o))
+                if isinstance(_o, dict):
+                    for _k in ('success', 'ok'):
+                        if _k in _o and _o[_k] is not None:
+                            _v = _strict_bool_value(_o[_k])
+                            if _v is None:
+                                raise ValueError(f'degraded嵌套{_k}歧义: {_o[_k]!r}')
+                            if _v is True and (_o.get('error') or _o.get('errors')
+                                               or any(isinstance(_o.get(_ck), int)
+                                                      and not isinstance(_o.get(_ck), bool)
+                                                      and _o[_ck] > 0
+                                                      for _ck in ('failed_count',
+                                                                  'failed_nodes',
+                                                                  'error_count',
+                                                                  'failure_count'))):
+                                raise ValueError(f'degraded嵌套{_k}=True带error/failed_count矛盾')
+                    _stack_deg.extend(_o.values())
+                elif isinstance(_o, (list, tuple)):
+                    _stack_deg.extend(_o)
+            _ist_deg = str(self.result.get('status', '')).strip().lower()
+            if _ist_deg in ('completed', 'success', 'ok', 'done', 'complete',
+                            'healthy') and (
+                    self.error or self.result.get('error')
+                    or self.result.get('errors')
+                    or any(isinstance(self.result.get(_ck), int)
+                           and self.result[_ck] > 0
+                           for _ck in ('failed_count', 'failed_nodes',
+                                       'error_count', 'failure_count'))):
+                raise ValueError('degraded内层status成功带error/failed_count矛盾')
+        if _st in ('pending', 'running', 'cancelling', 'timeout_unknown'):
+            if self.completed_at is not None:
+                raise ValueError(f'{_st}不得带completed_at')
+            # 非终态禁带终态内层结果:success/ok/status终态/error终态证据
+            if isinstance(self.result, dict) and self.result:
+                for _k in ('success', 'ok'):
+                    if _k in self.result and self.result[_k] is not None:
+                        raise ValueError(f'{_st}不得带终态内层{_k}')
+                _ist_nr = str(self.result.get('status', '')).strip().lower()
+                if _ist_nr in ('completed', 'success', 'ok', 'done', 'complete',
+                               'failed', 'failure', 'error', 'degraded',
+                               'partial', 'cancelled', 'canceled', 'timeout'):
+                    raise ValueError(f'{_st}不得带终态内层status: {_ist_nr}')
+                if self.result.get('error') or self.result.get('errors'):
+                    raise ValueError(f'{_st}不得带终态内层error')
+                for _ck in ('failed_count', 'error_count', 'failure_count',
+                            'completed_count', 'cancelled_count'):
+                    _cv = self.result.get(_ck)
+                    if isinstance(_cv, int) and not isinstance(_cv, bool) and _cv > 0:
+                        raise ValueError(f'{_st}不得带终态内层{_ck}>0')
+                # 嵌套终态同样拒绝(终态结果藏进 detail 不得绕过)
+                _stack_nr = [self.result]
+                _seen_nr = set()
+                while _stack_nr:
+                    _o = _stack_nr.pop()
+                    if id(_o) in _seen_nr:
+                        continue
+                    _seen_nr.add(id(_o))
+                    if isinstance(_o, dict):
+                        if _o is not self.result:
+                            if any(_o.get(_k) is not None
+                                   for _k in ('success', 'ok')):
+                                raise ValueError(f'{_st}不得带嵌套终态success/ok')
+                            _ns = str(_o.get('status', '')).strip().lower()
+                            if _ns in ('completed', 'success', 'ok', 'done',
+                                       'complete', 'failed', 'failure',
+                                       'error', 'degraded', 'partial',
+                                       'cancelled', 'canceled', 'timeout'):
+                                raise ValueError(f'{_st}不得带嵌套终态status: {_ns}')
+                        _stack_nr.extend(_o.values())
+                    elif isinstance(_o, (list, tuple)):
+                        _stack_nr.extend(_o)
         if _st in ('failed','cancelled'):
             _me = _result_marker_error(self.result, completed=False)
             if _me:
@@ -392,6 +542,8 @@ class NodeHealth(BaseModel):
     uptime_seconds: Optional[float] = Field(default=None, ge=0)
     last_heartbeat: Optional[datetime] = None  # 缺失不补刚刚心跳
     capabilities: List[str] = Field(default_factory=list, max_length=64)
+    cpu_count: Optional[int] = Field(default=None, ge=1, le=4096)
+    memory_total: Optional[float] = Field(default=None, gt=0)
 
     @field_validator("cpu_percent","memory_percent","uptime_seconds", mode="before")
     @classmethod
@@ -402,7 +554,7 @@ class NodeHealth(BaseModel):
             raise ValueError("数值须有限非bool")
         return float(v)
 
-    @field_validator("active_tasks","completed_tasks","failed_tasks", mode="before")
+    @field_validator("active_tasks","completed_tasks","failed_tasks","cpu_count", mode="before")
     @classmethod
     def _strict_int(cls, v):
         if v is None: return v
@@ -441,6 +593,19 @@ class NodeHealth(BaseModel):
                 raise ValueError(f'healthy指标不齐全应报degraded: {_missing}')
             if _hb_age is not None and _hb_age > MAX_HEARTBEAT_AGE_SECONDS:
                 raise ValueError(f'healthy心跳陈旧拒绝: age={_hb_age:.0f}s>{MAX_HEARTBEAT_AGE_SECONDS}s')
+            # 与routes阈值对齐(cpu>80默认max_cpu_percent/mem>90/
+            # 内存占用>4096MB默认max_memory_mb):满载不得报healthy/active,
+            # 降overloaded供bridge硬门排除,不抛错丢节点信息
+            _mem_used_mb = None
+            if self.memory_total and self.memory_percent is not None:
+                _mem_used_mb = self.memory_total * self.memory_percent / 100.0 / (1024 * 1024)
+            if (self.cpu_percent is not None and self.cpu_percent > 80.0) \
+                    or (self.memory_percent is not None and self.memory_percent > 90.0) \
+                    or (_mem_used_mb is not None and _mem_used_mb > 4096.0):
+                self.status = 'overloaded'
+            elif self.active_tasks is not None and self.active_tasks >= 4:
+                # routes: active>=max_workers(默认4)报busy
+                self.status = 'busy'
         return self
 
 
@@ -509,7 +674,10 @@ class APIResponse(BaseModel):
             if _me:
                 raise ValueError(f'APIResponse data标记矛盾: {_me}')
             _ist = str(self.data.get('status', '')).strip().lower()
-            if self.success and (_ist in ('failed','failure','error','degraded','partial','stale','unhealthy','cancelled','timeout')
+            _cancel_ok = (_ist in ('cancelled', 'canceled')
+                          and _strict_bool_value(self.data.get('cancelled')) is True
+                          and _strict_bool_value(self.data.get('confirmed')) is True)
+            if self.success and not _cancel_ok and (_ist in ('failed','failure','error','degraded','partial','stale','unhealthy','cancelled','canceled','timeout')
                                  or self.data.get('error') or self.data.get('errors')):
                 raise ValueError('APIResponse success=True但data状态/错误矛盾')
             if not self.success and _ist in ('completed','success','ok','done','complete','healthy'):

@@ -40,11 +40,10 @@ class MarketEnvironment:
                 self._validate_param(_k, _v)
             self.params.update(params)
 
-        # 初始化市场状态
-        self.market_state = {
-            'trend': 'unknown', 'volatility': 'unknown', 'volume': 'unknown',
-            'strength': None, 'regime': 'unknown'
-        }
+        # 初始化市场状态(degraded/last_error显式披露未评估原因)
+        self.degraded = False
+        self.last_error = None
+        self.market_state = self._unknown_state()
         
     _INT_PARAMS = {"ma_short","ma_mid","ma_long","volatility_window","trend_window",
                    "volume_ma","rsi_period","macd_fast","macd_slow","macd_signal",
@@ -71,6 +70,44 @@ class MarketEnvironment:
         """获取参数"""
         return self.params.get(name, default)
 
+    def _unknown_state(self, error=None):
+        return {'trend': 'unknown', 'volatility': 'unknown',
+                'volume': 'unknown', 'strength': None, 'regime': 'unknown',
+                'degraded': error is not None,
+                'last_error': str(error) if error is not None else None}
+
+    def _mark_degraded(self, error):
+        self.degraded = True
+        self.last_error = str(error)
+        self.market_state['degraded'] = True
+        self.market_state['last_error'] = str(error)
+
+    @staticmethod
+    def _indicator_series(result, column):
+        """指标服务返含OHLCV的DataFrame,按真实列名取Series。
+
+        列缺失显式抛错(调用方标degraded),不得拿open列冒充指标
+        或静默恒unknown无披露(iter209)。
+        """
+        if isinstance(result, pd.Series):
+            return result
+        if isinstance(result, pd.DataFrame):
+            if column not in result.columns:
+                raise ValueError(
+                    f'指标列缺失: {column}, 实际列={list(result.columns)}')
+            return result[column]
+        raise ValueError(f'指标结果类型非法: {type(result).__name__}')
+
+    @staticmethod
+    def _indicator_frame(result, columns):
+        if isinstance(result, pd.DataFrame):
+            _missing = [c for c in columns if c not in result.columns]
+            if _missing:
+                raise ValueError(
+                    f'指标列缺失: {_missing}, 实际列={list(result.columns)}')
+            return result[list(columns)]
+        raise ValueError(f'指标结果类型非法: {type(result).__name__}')
+
     def analyze(self, data):
         """分析市场环境
         
@@ -80,14 +117,18 @@ class MarketEnvironment:
         Returns:
             bool: 是否适合交易
         """
+        self.degraded = False
+        self.last_error = None
         try:
             # 1. 计算技术指标
             indicators = self._calculate_indicators(data)
 
             if not indicators:
                 logger.warning("指标计算失败，市场环境未知，不适合交易")
-                self.market_state = {'trend': 'unknown', 'volatility': 'unknown',
-                                     'volume': 'unknown', 'strength': None, 'regime': 'unknown'}
+                self.market_state = self._unknown_state(
+                    self.last_error or 'indicator_calculation_failed')
+                self.degraded = True
+                self.last_error = self.market_state['last_error']
                 return False
 
             # 2. 分析市场状态
@@ -101,8 +142,9 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"市场环境分析错误: {str(e)}")
-            self.market_state = {'trend': 'unknown', 'volatility': 'unknown',
-                                 'volume': 'unknown', 'strength': None, 'regime': 'unknown'}
+            self.market_state = self._unknown_state(e)
+            self.degraded = True
+            self.last_error = str(e)
             return False  # 未知不放行,陈旧状态清除
 
     def _calculate_indicators(self, data):
@@ -114,36 +156,45 @@ class MarketEnvironment:
         try:
             if not isinstance(data, pd.DataFrame) or 'close' not in data.columns:
                 logger.error("数据格式不正确，需要包含 OHLCV 字段的 DataFrame")
+                self._mark_degraded('invalid_ohlcv_dataframe')
                 return {}
                 
             # 计算移动平均线
-            ma_short = calculate_indicator('MA', data, timeperiod=self.get_param("ma_short"))
-            ma_mid = calculate_indicator('MA', data, timeperiod=self.get_param("ma_mid"))
-            ma_long = calculate_indicator('MA', data, timeperiod=self.get_param("ma_long"))
+            ma_short = self._indicator_series(calculate_indicator(
+                'MA', data, timeperiod=self.get_param("ma_short")), 'MA')
+            ma_mid = self._indicator_series(calculate_indicator(
+                'MA', data, timeperiod=self.get_param("ma_mid")), 'MA')
+            ma_long = self._indicator_series(calculate_indicator(
+                'MA', data, timeperiod=self.get_param("ma_long")), 'MA')
             
             # 计算 MACD
-            macd = calculate_indicator('MACD', data,
+            macd = self._indicator_frame(calculate_indicator('MACD', data,
                 fastperiod=self.get_param("macd_fast"),
                 slowperiod=self.get_param("macd_slow"),
-                signalperiod=self.get_param("macd_signal"))
+                signalperiod=self.get_param("macd_signal")),
+                ('MACD', 'MACDSignal', 'MACDHist'))
             
             # 计算 RSI
-            rsi = calculate_indicator('RSI', data, timeperiod=self.get_param("rsi_period"))
+            rsi = self._indicator_series(calculate_indicator(
+                'RSI', data, timeperiod=self.get_param("rsi_period")), 'RSI')
             
             # 计算布林带
-            boll = calculate_indicator('BOLL', data,
+            boll = self._indicator_frame(calculate_indicator('BOLL', data,
                 timeperiod=self.get_param("boll_period"),
                 nbdevup=float(self.get_param("boll_width")),
-                nbdevdn=float(self.get_param("boll_width")))
+                nbdevdn=float(self.get_param("boll_width"))),
+                ('BBUpper', 'BBMiddle', 'BBLower'))
             
             # 计算 ATR
-            atr = calculate_indicator('ATR', data, timeperiod=self.get_param("atr_period", 14))
+            atr = self._indicator_series(calculate_indicator(
+                'ATR', data, timeperiod=self.get_param("atr_period", 14)), 'ATR')
             
             # 计算 OBV
-            obv = calculate_indicator('OBV', data)
+            obv = self._indicator_series(calculate_indicator('OBV', data), 'OBV')
             
             # 计算 CCI
-            cci = calculate_indicator('CCI', data, timeperiod=self.get_param("cci_period", 14))
+            cci = self._indicator_series(calculate_indicator(
+                'CCI', data, timeperiod=self.get_param("cci_period", 14)), 'CCI')
             
             # 计算成交量移动平均线（volume 无 close 列，直接用 rolling）
             volume_ma = data['volume'].rolling(window=self.get_param("volume_ma")).mean()
@@ -169,6 +220,7 @@ class MarketEnvironment:
             }
         except Exception as e:
             logger.error(f"技术指标计算错误: {str(e)}")
+            self._mark_degraded(e)
             return {}
 
     def _analyze_trend(self, indicators):
@@ -224,6 +276,7 @@ class MarketEnvironment:
         except Exception as e:
             logger.error(f"趋势分析错误: {str(e)}")
             self.market_state['trend'] = 'unknown'
+            self._mark_degraded(e)
             self.market_state['strength'] = None
 
     def _analyze_volatility(self, indicators):
@@ -254,6 +307,7 @@ class MarketEnvironment:
         except Exception as e:
             logger.error(f"波动率分析错误: {str(e)}")
             self.market_state['volatility'] = 'unknown'
+            self._mark_degraded(e)
 
     def _analyze_volume(self, indicators):
         """分析成交量"""
@@ -293,12 +347,13 @@ class MarketEnvironment:
         except Exception as e:
             logger.error(f"成交量分析错误: {str(e)}")
             self.market_state['volume'] = 'unknown'
+            self._mark_degraded(e)
 
     def _analyze_market_regime(self, indicators):
         """分析市场状态"""
         try:
             # 1. 获取各项指标
-            rsi_series = indicators['rsi']
+            rsi_series = self._indicator_series(indicators['rsi'], 'RSI')
             macd_series = indicators['macd']
             boll_series = indicators['boll']
             close_series = indicators['close']
@@ -309,9 +364,10 @@ class MarketEnvironment:
             boll_clean = boll_series.dropna() if hasattr(boll_series, 'dropna') else boll_series
             close_clean = close_series.dropna()
 
-            if (len(rsi_clean) == 0 or len(macd_clean) == 0 or 
+            if (len(rsi_clean) == 0 or len(macd_clean) == 0 or
                 len(boll_clean) == 0 or len(close_clean) == 0):
                 self.market_state['regime'] = 'unknown'
+                self._mark_degraded('regime_indicator_empty')
                 return
 
             import math as _m
@@ -320,6 +376,7 @@ class MarketEnvironment:
                     or pd.isna(rsi_series.iloc[-1]) or pd.isna(close_series.iloc[-1]) \
                     or not _m.isfinite(rsi_series.iloc[-1]) or not _m.isfinite(close_series.iloc[-1]):
                 self.market_state['regime'] = 'unknown'
+                self._mark_degraded('regime_last_bar_invalid')
                 return
             current_rsi = rsi_series.iloc[-1]
             current_close = close_series.iloc[-1]
@@ -337,11 +394,20 @@ class MarketEnvironment:
                 rsi_z = 0.0
             score += rsi_z * 1.0
 
-            # MACD得分: diff值相较于历史波动标准化
-            if hasattr(macd_clean, 'diff'):
-                macd_diff = macd_clean['diff'].iloc[-1]
-                macd_hist_std = macd_clean['diff'].std() if len(macd_clean) > 0 else 0.01
-                if macd_hist_std > 0:
+            # MACD得分: DIF(MACD列,旧名diff)相较于历史波动标准化。
+            # 真实列名 MACD/MACDSignal/MACDHist;列缺失抛错标degraded,
+            # 不得 hasattr('diff') 恒真(DataFrame.diff方法)后 KeyError
+            # 静默恒unknown(iter209)。
+            _macd_col = next((c for c in ('MACD', 'diff')
+                              if isinstance(macd_clean, pd.DataFrame)
+                              and c in macd_clean.columns), None)
+            if _macd_col is not None:
+                _macd_s = macd_clean[_macd_col].dropna()
+                if len(_macd_s) == 0 or not _m.isfinite(_macd_s.iloc[-1]):
+                    raise ValueError('MACD末值缺失/非有限')
+                macd_diff = _macd_s.iloc[-1]
+                macd_hist_std = _macd_s.std() if len(_macd_s) > 1 else 0.0
+                if macd_hist_std and _m.isfinite(macd_hist_std) and macd_hist_std > 0:
                     macd_z = macd_diff / macd_hist_std
                 else:
                     macd_z = 0.0
@@ -354,12 +420,35 @@ class MarketEnvironment:
                 else:
                     macd_z = 0.0
                 score += macd_z * 1.2
+            else:
+                raise ValueError(
+                    f'MACD列缺失: 实际={list(getattr(macd_clean, "columns", []))}')
 
             # 布林带得分: 价格在带宽中的位置
-            if hasattr(boll_clean, 'upper') and hasattr(boll_clean, 'lower'):
-                upper = boll_clean['upper'].iloc[-1]
-                lower = boll_clean['lower'].iloc[-1]
-                mid = (upper + lower) / 2
+            _up_col = next((c for c in ('BBUpper', 'upper')
+                            if isinstance(boll_clean, pd.DataFrame)
+                            and c in boll_clean.columns), None)
+            _lo_col = next((c for c in ('BBLower', 'lower')
+                            if isinstance(boll_clean, pd.DataFrame)
+                            and c in boll_clean.columns), None)
+            _mid_col = next((c for c in ('BBMiddle', 'middle', 'mid')
+                             if isinstance(boll_clean, pd.DataFrame)
+                             and c in boll_clean.columns), None)
+            if _up_col is not None and _lo_col is not None:
+                _up_s = boll_clean[_up_col].dropna()
+                _lo_s = boll_clean[_lo_col].dropna()
+                if len(_up_s) == 0 or len(_lo_s) == 0:
+                    raise ValueError('布林带末值缺失')
+                upper = _up_s.iloc[-1]
+                lower = _lo_s.iloc[-1]
+                if not (_m.isfinite(upper) and _m.isfinite(lower)) or upper < lower:
+                    raise ValueError('布林带末值非法')
+                if _mid_col is not None and len(boll_clean[_mid_col].dropna()):
+                    mid = boll_clean[_mid_col].dropna().iloc[-1]
+                    if not _m.isfinite(mid):
+                        raise ValueError('布林带中轨非有限')
+                else:
+                    mid = (upper + lower) / 2
                 if upper != lower:
                     bb_position = (current_close - mid) / (upper - lower) * 2
                     score += -bb_position * 0.8
@@ -368,10 +457,14 @@ class MarketEnvironment:
                 if bb_std > 0:
                     bb_z = (current_close - boll_clean.mean()) / bb_std
                     score += -bb_z * 0.8
+            else:
+                raise ValueError(
+                    f'布林带列缺失: 实际={list(getattr(boll_clean, "columns", []))}')
 
             # 3. 判断市场状态
             if not _m.isfinite(score):
                 self.market_state['regime'] = 'unknown'
+                self._mark_degraded('regime_score_nonfinite')
                 return
             if score >= 1.5:
                 self.market_state['regime'] = 'bull'
@@ -383,6 +476,7 @@ class MarketEnvironment:
         except Exception as e:
             logger.error(f"市场状态分析错误: {str(e)}")
             self.market_state['regime'] = 'unknown'
+            self._mark_degraded(e)
 
     def _judge_market_environment(self):
         """综合判断市场环境"""
@@ -405,6 +499,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.info(f"市场环境判断错误: {str(e)}")
+            self._mark_degraded(e)
             return False  # 未知不放行
 
     def get_market_state(self):

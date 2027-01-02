@@ -62,17 +62,74 @@ def _clean_repeat_strings_series(series: pd.Series, context: str = "") -> pd.Ser
         logger.error(f"{context}Series字符串清理失败: {e}")
         return series
 
+# 列名规范化统一入口:大小写/别名身份·日期·价格列同等识别,
+# 大写 Symbol/Date/Close 面板不得绕过跨标的串填/价格禁填/未来日期门。
+import re as _re
+_COL_ALIASES = {
+    'symbol': 'symbol', 'code': 'code', 'stockcode': 'stock_code',
+    'tscode': 'ts_code', 'ticker': 'ticker', 'securitycode': 'stock_code',
+    'instrument': 'symbol', 'instrumentid': 'symbol',
+    'date': 'date', 'datetime': 'datetime', 'tradedate': 'trade_date',
+    'tradingdate': 'trade_date', 'timestamp': 'timestamp', 'time': 'time',
+    'reportdate': 'report_date', 'announcedate': 'announce_date',
+    'announcementdate': 'announcement_date', 'disclosuredate': 'disclosure_date',
+    'open': 'open', 'openingprice': 'open', 'high': 'high', 'highprice': 'high',
+    'highestprice': 'high', 'low': 'low', 'lowprice': 'low',
+    'lowestprice': 'low', 'close': 'close', 'closingprice': 'close',
+    'volume': 'volume', 'vol': 'volume', 'adjclose': 'adj_close',
+    'adjustedclose': 'adj_close', 'adjopen': 'adj_open', 'adjhigh': 'adj_high',
+    'adjlow': 'adj_low', 'adjfactor': 'adj_factor',
+    '日期': 'date', '报告期': 'report_date', '股票代码': 'stock_code',
+    '代码': 'code', '开盘': 'open', '开盘价': 'open', '最高': 'high',
+    '最高价': 'high', '最低': 'low', '最低价': 'low', '收盘': 'close',
+    '收盘价': 'close', '成交量': 'volume',
+}
+
+def _canonical_col_name(col):
+    if not isinstance(col, str):
+        return col
+    _key = _re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', col.strip().lower())
+    return _COL_ALIASES.get(_key, col)
+
+def _normalize_columns(df):
+    """已知身份/日期/价格别名列改规范名;同规范名重复且值冲突整批拒绝,
+    值完全一致的重复列去重(不误杀)。未知列原名保留。"""
+    _rename = {}
+    _seen = {}
+    for _c in df.columns:
+        _canon = _canonical_col_name(_c)
+        if _canon in _seen:
+            _prev = _seen[_canon]
+            _a, _b = df[_prev], df[_c]
+            _eq = len(_a) == len(_b) and bool(
+                ((_a == _b) | (_a.isna() & _b.isna())).all())
+            if not _eq:
+                raise ValueError(
+                    f'列名规范化后重复且值冲突拒绝: {_prev!r}/{_c!r} -> {_canon!r}')
+            _rename[_c] = None  # 一致重复列丢弃
+        else:
+            _seen[_canon] = _c
+            if _canon != _c:
+                _rename[_c] = _canon
+    _drop = [_c for _c, _v in _rename.items() if _v is None]
+    _out = df.drop(columns=_drop) if _drop else df.copy()
+    _map = {_c: _v for _c, _v in _rename.items() if _v is not None}
+    if _map:
+        _out = _out.rename(columns=_map)
+    _out.attrs = dict(getattr(df, 'attrs', {}) or {})
+    return _out
+
 def _sym_col_of(df):
     # 只要有身份列就按面板处理:单标的/含未知身份行不得当同一序列跨填
-    return next((c for c in ('symbol','code','stock_code','ts_code','ticker')
-                 if c in df.columns), None)
+    return next((c for c in df.columns
+                 if _canonical_col_name(c) in _IDENTITY_COLS), None)
 
 _IDENTITY_COLS = ('symbol','code','stock_code','ts_code','ticker')
 _MISSING_ID = ('', 'nan', 'none', 'null', '<na>', 'nat')
 
 def _row_identity_keys(df):
     """每行全身份列互核规范键;任一列空/冲突/无效 -> None(未知行)。无身份列返 None。"""
-    _cols = [c for c in _IDENTITY_COLS if c in df.columns]
+    _cols = [c for c in df.columns if _canonical_col_name(c) in _IDENTITY_COLS]
     if not _cols:
         return None
     from core.symbol_identity import identity_conflict, parse_symbol, a_share_market_code
@@ -102,17 +159,20 @@ def _return_price_series(df):
     返回 (series, basis)。adj_close 存在但部分行无效时该行收益为 NaN,
     不与未复权 close 混算;无 adj_close 时退回 close 并由调用方标 degraded。
     """
-    if 'adj_close' in df.columns:
-        _adj = pd.to_numeric(df['adj_close'], errors='coerce')
+    _by_canon = {_canonical_col_name(c): c for c in df.columns}
+    if 'adj_close' in _by_canon:
+        _adj = pd.to_numeric(df[_by_canon['adj_close']], errors='coerce')
         _adj = _adj.where(np.isfinite(_adj) & (_adj > 0))
         if _adj.notna().any():
             return _adj, 'adj_close'
-    return df['close'], 'close_unadjusted'
+    return df[_by_canon['close']], 'close_unadjusted'
 
 def _reject_bool_price(df, cols=('open','high','low','close','volume','adj_close')):
     """bool 价格拒:bool dtype 或 object 列内 bool 值不得 to_numeric 成 1.0/0.0。"""
-    for _c in cols:
-        if _c not in df.columns:
+    _by_canon = {_canonical_col_name(c): c for c in df.columns}
+    for _canon in cols:
+        _c = _by_canon.get(_canon)
+        if _c is None:
             continue
         if str(df[_c].dtype) in ('bool', 'boolean'):
             raise ValueError(f'{_c} bool列拒绝冒充价格')
@@ -158,13 +218,14 @@ def _sort_canonical(df, dates):
 
 _DATE_ALIASES=('date','datetime','trade_date','timestamp','time','report_date','announce_date','announcement_date','disclosure_date','日期','报告期')
 def _validate_date_aliases(df):
-    _cols=[c for c in _DATE_ALIASES if c in df.columns]
+    _cols=[c for c in df.columns if _canonical_col_name(c) in _DATE_ALIASES]
     _parsed={}
     for _c in _cols:
         _d=pd.to_datetime(df[_c],errors='coerce')
         if _d.isna().any(): raise ValueError(f'日期别名{_c}含无效日期,拒绝')
         _dn=pd.DatetimeIndex(_d).tz_localize(None) if getattr(_d.dtype,'tz',None) is not None else pd.DatetimeIndex(_d)
-        if len(_dn) and _dn.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
+        from core.future_gate import axis_has_future as _ahf221
+        if _ahf221(_d, date_only=_canonical_col_name(_c) in ('date','trade_date','report_date','announce_date','announcement_date','disclosure_date','日期','报告期')):
             raise ValueError(f'日期别名{_c}含未来日期,拒绝')
         _parsed[_c]=_dn.normalize()
     if _cols:
@@ -179,13 +240,14 @@ def _validate_date_aliases(df):
     elif isinstance(df.index,pd.DatetimeIndex) and len(df):
         _idx=df.index.tz_localize(None) if df.index.tz is not None else df.index
         if _idx.isna().any(): raise ValueError('DatetimeIndex含NaT拒绝')
-        if _idx.max()>pd.Timestamp.now()+pd.Timedelta(days=1):
+        from core.future_gate import axis_has_future as _ahf221
+        if _ahf221(df.index):
             raise ValueError('未来DatetimeIndex拒绝')
     return _cols
 
 def _sort_panel(df):
     _validate_date_aliases(df)
-    _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
+    _dc=next((c for c in df.columns if _canonical_col_name(c) in ('date','datetime','trade_date','timestamp')),None)
     if not _dc:
         if isinstance(df.index,pd.DatetimeIndex):
             if df.index.isna().any(): raise ValueError('DatetimeIndex含NaT,拒绝填充/滤波')
@@ -214,8 +276,8 @@ def optimize_data_quality(df):
         DataFrame: 处理后的DataFrame
     """
     _reject_bool_price(df)
-    # 复制DataFrame以避免修改原始数据
-    df_clean = _sort_panel(df.copy())
+    # 列名规范化统一入口后复制,大写身份/日期/价格列同等受门
+    df_clean = _sort_panel(_normalize_columns(df))
 
     # Causal fill only: forward-fill. Full-sample mean fill leaks the
     # future into every bar; 0-fill fabricates prices. Leading NaNs stay
@@ -319,8 +381,9 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
     返回:
         DataFrame: 处理后的DataFrame
     """
-    # 复制DataFrame以避免修改原始数据
-    df_filtered = df.copy()
+    _reject_bool_price(df)
+    df_filtered = _normalize_columns(df)
+    df = df_filtered
 
     # 如果未指定列，则选择所有数值列但排除OHLCV数据
     if columns is None:
@@ -329,6 +392,7 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
                                   'future_return','label','y','next_return','signal',
                                   'is_latest','symbol','code','stock_code','ts_code','ticker','date','datetime','trade_date','timestamp','time']]
 
+    columns = [_canonical_col_name(c) if _canonical_col_name(c) in df_filtered.columns else c for c in columns]
     if method not in ('sma', 'ewm', 'kalman', 'savgol'):
         raise ValueError(f"未知滤波方法拒绝静默无操作: {method!r}")
     if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
@@ -447,7 +511,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     """
     _validate_label_params(future_period, threshold)
     _reject_bool_price(df)
-    df = df.copy()
+    df = _normalize_columns(df)
     _validate_date_aliases(df)
     _dc=next((c for c in ('date','datetime','trade_date','timestamp') if c in df.columns),None)
     _sc0=_sym_col_of(df)
@@ -506,7 +570,11 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
                     if c not in ('target', 'future_return', 'open', 'high',
                                  'low', 'close', 'volume', 'date', 'datetime',
                                  'trade_date', 'timestamp', 'label', 'y', 'next_return', 'signal',
-                                 'symbol', 'code', 'stock_code', 'ts_code','ticker')
+                                 'symbol', 'code', 'stock_code', 'ts_code','ticker',
+                                 'adj_close', 'adj_open', 'adj_high', 'adj_low',
+                                 'adj_factor', 'range', 'volume_price', 'name',
+                                 'industry', 'sector', 'report_date', 'announce_date',
+                                 'announcement_date', 'disclosure_date', 'time')
                     and not _is_future_col(c)]
     _filled_before = int(df[feature_fill].isna().sum().sum()) if feature_fill else 0
     if feature_fill:
@@ -527,6 +595,8 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
         'target', 'future_return', 'label', 'y', 'next_return', 'signal', 'is_latest',
         'date', 'datetime', 'trade_date', 'timestamp', 'symbol', 'code', 'stock_code', 'ts_code','ticker', 'name',
         'industry', 'sector', 'adj_close', 'adj_factor', 'volume_price',
+        'adj_open', 'adj_high', 'adj_low', 'range', 'report_date',
+        'announce_date', 'announcement_date', 'disclosure_date', 'time',
         'open', 'high', 'low', 'close', 'volume']
         and not _is_future_col(col)]
 
@@ -566,8 +636,8 @@ def preprocess_data(df):
     if df.empty:
         return df
 
-    # 创建副本
-    result = df.copy()
+    # 创建副本:先别名规范化(Close->close/日期->date),再统一小写
+    result = _normalize_columns(df)
 
     # 确保列名小写
     result.columns = [str(col).lower() for col in result.columns]
@@ -676,9 +746,9 @@ def preprocess_data(df):
             result = result[~result.index.duplicated(keep='last')]
 
     if isinstance(result.index, pd.DatetimeIndex) and len(result):
-        _now = pd.Timestamp.now(tz=result.index.tz) if result.index.tz is not None else pd.Timestamp.now()
-        if result.index.max() > _now + pd.Timedelta(days=1):
-            raise ValueError('preprocess_data未来日期拒绝(容差1天)')
+        from core.future_gate import axis_has_future as _ahf221
+        if _ahf221(result.index):
+            raise ValueError('preprocess_data未来日期拒绝(now+5分钟/纯日期>今天)')
     # bool价格列先拒:to_numeric(True)=1.0冒充价格且坏价loc赋值崩溃
     _reject_bool_price(result)
     # 确保数据类型 - 先清理重复字符串
@@ -802,7 +872,7 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     """
     _validate_label_params(lookahead_periods, threshold)
     _reject_bool_price(df)
-    df=df.copy()
+    df=_normalize_columns(df)
     _validate_date_aliases(df)
     _bad_close=0
     if 'close' in df.columns:
@@ -837,7 +907,8 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
                        'future_return', 'is_latest', 'adj_close', 'adj_factor',
                        'adj_open', 'adj_high', 'adj_low', 'range', 'volume_price',
                        'name', 'industry', 'sector']
-    cols_to_exclude += ['trade_date','timestamp']
+    cols_to_exclude += ['trade_date','timestamp','time','report_date',
+                        'announce_date','announcement_date','disclosure_date']
     feature_cols = [
         col for col in features.columns if col not in cols_to_exclude
         and not _is_future_col(col)]

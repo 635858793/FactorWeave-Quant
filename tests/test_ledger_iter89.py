@@ -117,9 +117,13 @@ def _signal(sig_type, price=10.0, volume=100):
 
 
 def _context():
-    return SimpleNamespace(commission_rate=0.0003, slippage=0.0,
+    # iter207: execute_trade 须已初始化且三方同票,上下文须完整合法
+    from core.strategy_extensions import StrategyContext, TimeFrame
+    return StrategyContext(symbol='600519', timeframe=TimeFrame.DAILY,
                            start_date=datetime(2026, 1, 1),
-                           end_date=datetime(2026, 2, 1))
+                           end_date=datetime(2027, 2, 1),
+                           initial_capital=100000.0,
+                           commission_rate=0.0003, slippage=0.0)
 
 
 def test_adj_vwap_buy_hold_oversell_duplicate():
@@ -127,6 +131,7 @@ def test_adj_vwap_buy_hold_oversell_duplicate():
     from core.strategy_extensions import SignalType, TradeAction, TradeStatus
     plugin = AdjMomentumPlugin()
     ctx = _context()
+    assert plugin.initialize_strategy(ctx, {})
     buy = plugin.execute_trade(_signal(SignalType.BUY), ctx)
     assert buy.action == TradeAction.OPEN_LONG
     assert buy.status == TradeStatus.SIMULATED

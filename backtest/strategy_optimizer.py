@@ -74,6 +74,7 @@ class OptimizationRun:
     best_result: Optional[OptimizationResult] = None
     results: List[OptimizationResult] = field(default_factory=list)
     error_message: Optional[str] = None
+    end_time: Optional[datetime] = None  # 终态落点,duration不再永增
     overfitting_result: Optional[dict] = None
 
 
@@ -199,21 +200,72 @@ class ParameterGrid:
         if total>max_combinations:
             raise ValueError(f'参数组合{total}超上限{max_combinations},拒绝全物化')
         import math as _m
+        # 嵌套候选递归校验(iter223):[[nan]]/[[True]]/
+        # [{'x':inf}] 不得绕顶层校验;[[1],[1]] 深等值重复
+        # 同样拒绝,合法嵌套 [[1,2],[3]] 放行
+        def _deep_check(_x, _depth=0):
+            if _depth > 32:
+                raise ValueError('参数候选嵌套过深拒绝')
+            if isinstance(_x, bool) or type(_x).__name__ == 'bool_':
+                raise ValueError('参数含bool拒绝(三搜索同门)')
+            if isinstance(_x, float) and not _m.isfinite(_x):
+                raise ValueError('参数含NaN/Inf拒绝')
+            from decimal import Decimal as _Dec_pg
+            if isinstance(_x, _Dec_pg) and not _x.is_finite():
+                raise ValueError('参数含NaN/Inf拒绝')
+            import inspect as _ins_pg
+            if isinstance(_x, (set, frozenset)) \
+                    or _ins_pg.iscoroutine(_x) or _ins_pg.isgenerator(_x) \
+                    or _ins_pg.isasyncgen(_x):
+                _close = getattr(_x, 'close', None)
+                if callable(_close):
+                    try:
+                        _close()
+                    except Exception:
+                        pass
+                raise ValueError(f'参数候选值类型非法: {type(_x).__name__}')
+            if isinstance(_x, (list, tuple)):
+                for _e in _x:
+                    _deep_check(_e, _depth + 1)
+            elif isinstance(_x, dict):
+                for _dk, _dv in _x.items():
+                    _deep_check(_dk, _depth + 1)
+                    _deep_check(_dv, _depth + 1)
+            elif hasattr(_x, 'dtype') and hasattr(_x, 'tolist'):
+                # numpy 数组候选:逐元素同口径(标量数组tolist为标量)
+                _deep_check(_x.tolist(), _depth + 1)
+        def _deep_key(_x):
+            if isinstance(_x, (list, tuple)):
+                return ('seq', tuple(_deep_key(_e) for _e in _x))
+            if isinstance(_x, dict):
+                return ('dict', tuple(sorted(
+                    ((_deep_key(_dk), _deep_key(_dv))
+                     for _dk, _dv in _x.items()), key=repr)))
+            if hasattr(_x, 'dtype') and hasattr(_x, 'tolist'):
+                return ('arr', _deep_key(_x.tolist()))
+            try:
+                hash(_x)
+            except Exception:
+                return ('repr', repr(_x))
+            # 1 与 1.0/Decimal(1) 等值碰撞同旧口径;类型名防 '1' 与 1 混同
+            from decimal import Decimal as _Dec_key_pg
+            return ('val', type(_x).__name__, _x) \
+                if isinstance(_x, str) else ('num', _x) \
+                if isinstance(_x, (int, float, _Dec_key_pg)) \
+                else ('val', type(_x).__name__, _x)
         for _v in self.param_grid.values():
             _vals=_v.get('values') if isinstance(_v,dict) and 'values' in _v else (_v if isinstance(_v,(list,tuple)) else [_v])
-            if isinstance(_vals,(list,tuple)) and any(isinstance(x,float) and not _m.isfinite(x) for x in _vals):
-                raise ValueError('参数含NaN/Inf拒绝')
-            if isinstance(_vals,(list,tuple)) and any(isinstance(x,bool) for x in _vals):
-                raise ValueError('参数含bool拒绝(三搜索同门)')
+            if isinstance(_vals, range):
+                _vals = list(_vals)
             if isinstance(_vals,(list,tuple)):
+                for _x in _vals:
+                    _deep_check(_x)
                 _seen=set()
                 for x in _vals:
-                    try:
-                        if x in _seen:
-                            raise ValueError(f'参数值重复/等值碰撞拒绝: {x!r}')
-                        _seen.add(x)
-                    except TypeError:
-                        pass
+                    _k = _deep_key(x)
+                    if _k in _seen:
+                        raise ValueError(f'参数值重复/等值碰撞拒绝: {x!r}')
+                    _seen.add(_k)
         keys = list(self.param_grid.keys())
         values = [self._expand(v) for v in self.param_grid.values()]
         combinations = list(product(*values))
@@ -386,7 +438,15 @@ class StrategyParameterOptimizer:
             run.status = "failed"
             run.error_message = str(e)
             self.logger.error(f"优化失败: {e}")
-        
+
+        # 终态统一落 end_time;failed 不交付 best(与
+        # get_best_parameters 返空口径一致,iter209)
+        if run.status in ('failed', 'partial', 'completed'):
+            if run.end_time is None:
+                run.end_time = datetime.now()
+            if run.status == 'failed':
+                run.best_result = None
+
         import copy as _copy
         return _copy.deepcopy(run)  # 活引用返回可毒化_current_run/历史
     
@@ -413,7 +473,7 @@ class StrategyParameterOptimizer:
                 
                 result = OptimizationResult(
                     parameters=_cp_params.deepcopy(params),
-                    metrics=metrics,
+                    metrics=_cp_params.deepcopy(metrics),
                     score=score,
                     rank=i + 1
                 )
@@ -450,7 +510,7 @@ class StrategyParameterOptimizer:
                 
                 result = OptimizationResult(
                     parameters=_cp_params.deepcopy(params),
-                    metrics=metrics,
+                    metrics=_cp_params.deepcopy(metrics),
                     score=score,
                     rank=i + 1
                 )
@@ -627,7 +687,7 @@ class StrategyParameterOptimizer:
             params_dict = kwargs
             metrics, score = objective_function(params_dict)
             key = tuple(sorted((k,type(v).__name__,v) for k,v in params_dict.items()))
-            metrics_map[key] = metrics
+            metrics_map[key] = __import__('copy').deepcopy(metrics)
             return score
 
         optimizer = BayesianOptimizer(
@@ -649,7 +709,7 @@ class StrategyParameterOptimizer:
             metrics = metrics_map.get(key)
             results.append(OptimizationResult(
                 parameters=__import__('copy').deepcopy(trial.params),
-                metrics=metrics,
+                metrics=__import__('copy').deepcopy(metrics),
                 score=trial.score,
                 rank=i + 1,
             ))
@@ -686,6 +746,15 @@ class StrategyParameterOptimizer:
         
         run = self._current_run
         
+        _terminal = run.status in ('failed', 'partial', 'completed')
+        _end = getattr(run, 'end_time', None)
+        if _terminal and _end is not None:
+            _duration = (_end - run.start_time).total_seconds()
+        elif _terminal:
+            _duration = None  # 终态无end_time:时长未评估,不以now永增冒充
+        else:
+            _duration = (datetime.now() - run.start_time).total_seconds()
+        _failed = run.status == 'failed'
         report = {
             'run_id': run.run_id,
             'method': run.config.method.value,
@@ -694,10 +763,16 @@ class StrategyParameterOptimizer:
             'total_iterations': run.total_iterations,
             'completed_iterations': run.current_iteration,
             'progress': run.progress,
-            'duration_seconds': (datetime.now() - run.start_time).total_seconds(),
+            'duration_seconds': _duration,
+            'end_time': _end.isoformat() if _end is not None else None,
+            'assessed': bool(not _failed and run.best_result
+                             and run.best_result.metrics is not None),
+            'best_score': None,
+            'best_parameters': None,
+            'best_metrics': None,
         }
-        
-        if run.best_result and run.best_result.metrics is not None:
+
+        if not _failed and run.best_result and run.best_result.metrics is not None:
             report['best_score'] = run.best_result.score
             import copy as _copy
             report['best_parameters'] = _copy.deepcopy(run.best_result.parameters)
@@ -862,8 +937,8 @@ class StrategyParameterOptimizer:
                     _wf_axes[_dc] = _d
                     if _d.isna().any() or not _d.is_monotonic_increasing or _d.duplicated().any():
                         raise ValueError('walk_forward 日期列须严格递增且唯一')
-                    _mx=_d.max(); _now=_pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd.Timestamp.now()
-                    if _mx > _now + _pd.Timedelta(hours=1):
+                    from core.future_gate import axis_has_future as _ahf221
+                    if _ahf221(_d, date_only=_dc in ('date','trade_date')):
                         raise ValueError('walk_forward 含未来日期,拒绝冒充样本外')
             # DatetimeIndex与日期列/日期列之间逐行互核,陈旧或冲突列不被掩盖
             _wf_refs = []
@@ -886,9 +961,8 @@ class StrategyParameterOptimizer:
                 raise ValueError('walk_forward 数据索引须严格递增且唯一')
             try:
                 import pandas as _pd2
-                if isinstance(_idx, _pd2.DatetimeIndex) and len(_idx):
-                    _mx=_idx.max(); _now=_pd2.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else _pd2.Timestamp.now()
-                    if _mx > _now + _pd2.Timedelta(hours=1):
+                from core.future_gate import axis_has_future as _ahf221
+                if isinstance(_idx, _pd2.DatetimeIndex) and _ahf221(_idx):
                         raise ValueError('walk_forward 含未来日期,拒绝冒充样本外')
             except ValueError:
                 raise
@@ -1029,9 +1103,9 @@ class StrategyParameterOptimizer:
             results["aggregate_metrics"]["oos_window_bars"] = \
                 test_size * len(results["windows"])
             import math as _m
-            _valid=[w for w in results["oos_performance"] if all(isinstance(w.get(k),(int,float)) and not isinstance(w.get(k),bool) and _m.isfinite(w.get(k)) for k in ('sharpe','total_return','max_drawdown','win_rate','score'))]
+            _valid=[w for w in results["oos_performance"] if all(self._metric_in_domain(k, w.get(k)) for k in ('sharpe','total_return','max_drawdown','win_rate','score'))]
             if len(_valid)<len(results["oos_performance"]):
-                results["warnings"].append(f"{len(results['oos_performance'])-len(_valid)} OOS windows have non-finite metrics (unevaluated)")
+                results["warnings"].append(f"{len(results['oos_performance'])-len(_valid)} OOS windows have non-finite/out-of-domain metrics (unevaluated)")
                 results["degraded"]=True
             if not _valid:
                 results["status"]="unevaluated"; results["degraded"]=True
@@ -1058,9 +1132,8 @@ class StrategyParameterOptimizer:
         }
         _out, _bad = {}, []
         for _k, _v in _raw.items():
-            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
-                    or not _m_eval.isfinite(float(_v)):
-                _out[_k] = None  # NaN/Inf/bool未评估,不原样交付假指标
+            if not self._metric_in_domain(_k, _v):
+                _out[_k] = None  # NaN/Inf/bool/域外未评估,不原样交付假指标
                 _bad.append(_k)
             else:
                 _out[_k] = float(_v)
@@ -1071,6 +1144,24 @@ class StrategyParameterOptimizer:
             _out['unevaluated_fields'] = _bad
         return _out
 
+    @staticmethod
+    def _metric_in_domain(key, value) -> bool:
+        """指标域(iter218):win_rate∈[0,1]、max_drawdown 幅度
+        ∈[0,1](负号约定归一)、total_return>=-1(跌超100%
+        不可能)、sharpe/score 有限。域外=不可能指标。"""
+        import math as _m_dom
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not _m_dom.isfinite(float(value)):
+            return False
+        _v = float(value)
+        if key == 'win_rate':
+            return 0.0 <= _v <= 1.0
+        if key == 'max_drawdown':
+            return abs(_v) <= 1.0
+        if key == 'total_return':
+            return _v >= -1.0
+        return True
+
     def _calculate_aggregate_metrics(self, results: Dict[str, Any]) -> Dict[str, Any]:
         windows = results.get("windows", [])
         if not windows:
@@ -1078,11 +1169,18 @@ class StrategyParameterOptimizer:
 
         total_windows = len(windows)
         import math as _m
+        # 域外窗口整窗 unevaluated 不进聚合(iter218):win_rate=2/
+        # max_drawdown=5/total_return=-2 之类不可能指标的窗口,
+        # 其余指标也不得混入平均/复利冒充 OOS 表现
+        _good_windows = [
+            w for w in windows
+            if isinstance(getattr(w, 'test_metrics', None), dict)
+            and all(self._metric_in_domain(_k, w.test_metrics.get(_k))
+                    for _k in ('sharpe', 'total_return',
+                               'max_drawdown', 'win_rate'))]
+        _unevaluated_windows = total_windows - len(_good_windows)
         def _valid(key):
-            return [float(w.test_metrics[key]) for w in windows
-                    if isinstance(w.test_metrics.get(key), (int, float))
-                    and not isinstance(w.test_metrics.get(key), bool)
-                    and _m.isfinite(float(w.test_metrics[key]))]
+            return [float(w.test_metrics[key]) for w in _good_windows]
         sharpe_values = _valid("sharpe")
         return_values = _valid("total_return")
         # 回撤生产口径为正幅度;负号约定归一为幅度,混合符号不抵消
@@ -1121,10 +1219,18 @@ class StrategyParameterOptimizer:
                 except TypeError:  # mixed-type index labels
                     spliced_daily = sorted(seen.items(),
                                            key=lambda kv: str(kv[0]))
-                compounded = 1.0
-                for _, ret in spliced_daily:
-                    compounded *= (1.0 + ret)
-                compounded_oos = compounded - 1.0
+                if any(isinstance(ret, bool)
+                       or not isinstance(ret, (int, float))
+                       or not _m.isfinite(float(ret))
+                       or float(ret) < -1.0
+                       for _, ret in spliced_daily) \
+                        or _unevaluated_windows:
+                    compounded_oos = None  # 不可能日收益/域外窗不复利
+                else:
+                    compounded = 1.0
+                    for _, ret in spliced_daily:
+                        compounded *= (1.0 + ret)
+                    compounded_oos = compounded - 1.0
             else:
                 compounded_oos = None
         elif len(return_values) == total_windows:
@@ -1134,8 +1240,12 @@ class StrategyParameterOptimizer:
             compounded_oos = compounded - 1.0
         else:
             compounded_oos = None  # 有窗口缺失收益不复利冒充全程
+        if _unevaluated_windows:
+            spliced_daily = None  # 域外窗在内拼接日收益不交付冒充OOS
         return {
             "total_windows": total_windows,
+            "unevaluated_windows": _unevaluated_windows,
+            "degraded": bool(_unevaluated_windows),
             "profitable_windows": profitable_windows,
             "profitable_ratio": profitable_windows / len(return_values) if return_values else None,
             "valid_counts": {"sharpe": len(sharpe_values), "total_return": len(return_values), "max_drawdown": len(max_dd_values), "win_rate": len(win_rate_values)},
@@ -1201,12 +1311,46 @@ class StrategyParameterOptimizer:
                 warnings.append(f'数据点/参数比={train_bars/n_params:.1f}<30，过拟合风险高')
                 is_overfit = True
         _oos_evaluated = False
+        _wf_degraded = False
         if walk_forward_result:
             _agg = walk_forward_result.get('aggregate_metrics', {})
             if _agg is None:
                 _agg = {}
             if not isinstance(_agg, dict):
                 return _uneval('aggregate_metrics须dict,过拟合未评估')
+            # WF 降级/未评估/跳过窗口不得报 evaluated(iter223):
+            # degraded/status/skipped/unevaluated 任一出现至多
+            # partial 并 warning 披露,不被 avg_sharpe 洗白
+            from core.bool_parsing import markers_bad as _mb_wf
+            _wf_reasons = []
+            if _mb_wf(walk_forward_result.get,
+                      lambda _k: _k in walk_forward_result) \
+                    or _mb_wf(_agg.get, lambda _k: _k in _agg):
+                _wf_reasons.append('degraded标记')
+            for _src in (walk_forward_result, _agg):
+                _st_wf = _src.get('status')
+                if isinstance(_st_wf, str) and _st_wf.strip().lower() \
+                        in ('unevaluated', 'partial', 'skipped',
+                            'degraded', 'failed', 'incomplete'):
+                    _wf_reasons.append(f'status={_st_wf.strip().lower()}')
+                for _ck_wf in ('skipped_windows', 'unevaluated_windows',
+                               'skipped', 'unevaluated'):
+                    _cv_wf = _src.get(_ck_wf)
+                    if isinstance(_cv_wf, bool):
+                        if _cv_wf:
+                            _wf_reasons.append(_ck_wf)
+                    elif isinstance(_cv_wf, (int, float)) \
+                            and _m.isfinite(_cv_wf) and _cv_wf > 0:
+                        _wf_reasons.append(f'{_ck_wf}={_cv_wf:g}')
+                    elif _cv_wf is not None and _ck_wf in _src \
+                            and not isinstance(_cv_wf, (int, float)):
+                        _wf_reasons.append(f'{_ck_wf}非法')
+            if _wf_reasons:
+                _wf_degraded = True
+                warnings.append(
+                    'walk_forward降级/跳过('
+                    + ','.join(dict.fromkeys(_wf_reasons))
+                    + '),过拟合至多partial评估')
             basis.append('walk_forward_oos')
             oos_sharpe = _agg.get('avg_sharpe')
             if oos_sharpe is not None and (not isinstance(oos_sharpe, (int, float)) or isinstance(oos_sharpe, bool) or not _m.isfinite(oos_sharpe)):
@@ -1234,7 +1378,7 @@ class StrategyParameterOptimizer:
                 warnings.append(
                     f'样本外复合收益={oos_return:.2%}<0，策略样本外亏损')
                 is_overfit = True
-        if _oos_evaluated:
+        if _oos_evaluated and not _wf_degraded:
             return {'is_overfit': is_overfit, 'status': 'evaluated',
                     'basis': basis, 'warnings': warnings}
         if walk_forward_result:

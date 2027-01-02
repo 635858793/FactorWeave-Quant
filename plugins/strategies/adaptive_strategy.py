@@ -240,32 +240,27 @@ class AdaptivePandasStrategy(BaseStrategy):
             logger.error(f"自适应止损计算失败: {e}")
             return self.get_parameter("fixed_stop_loss", 0.05)
 
-    def _calculate_adaptive_take_profit(self, rsi: float, macd: float) -> float:
-        """计算自适应止盈百分比"""
-        try:
-            base_take_profit = self.get_parameter("min_take_profit", 0.05)
-            max_take_profit = self.get_parameter("max_take_profit", 0.2)
-            
-            # 基于RSI调整
-            rsi_factor = 1.0
-            if rsi < 30:  # 超卖情况，预期反弹更大
-                rsi_factor = 1.5
-            elif rsi > 70:  # 超买情况，预期上涨空间较小
-                rsi_factor = 0.8
-                
-            # 基于MACD调整
-            macd_factor = 1.0
-            if macd > 0:  # MACD为正，上涨趋势
-                macd_factor = 1.2
-            else:  # MACD为负，下跌趋势
-                macd_factor = 0.9
-                
-            adaptive_take_profit = base_take_profit * rsi_factor * macd_factor
-            return min(adaptive_take_profit, max_take_profit)
-            
-        except Exception as e:
-            logger.error(f"自适应止盈计算失败: {e}")
-            return self.get_parameter("min_take_profit", 0.05)
+    def _calculate_adaptive_take_profit(self, rsi: float, macd: float):
+        """计算自适应止盈百分比;rsi/macd/参数非有限或非数值返回 None
+        (未评估),调用方须跳过信号,不得以 base*0.9 冒充已评估。"""
+        import math as _m
+        def _fin(v):
+            if isinstance(v, bool):
+                return None
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return None
+            return fv if _m.isfinite(fv) else None
+        rsi_f, macd_f = _fin(rsi), _fin(macd)
+        base_take_profit = _fin(self.get_parameter("min_take_profit", 0.05))
+        max_take_profit = _fin(self.get_parameter("max_take_profit", 0.2))
+        if None in (rsi_f, macd_f, base_take_profit, max_take_profit):
+            return None
+        rsi_factor = 1.5 if rsi_f < 30 else 0.8 if rsi_f > 70 else 1.0
+        macd_factor = 1.2 if macd_f > 0 else 0.9
+        adaptive_take_profit = base_take_profit * rsi_factor * macd_factor
+        return min(adaptive_take_profit, max_take_profit)
 
     def _evaluate_signal_conditions(self, data: pd.DataFrame, indicators: pd.DataFrame, index: int, threshold: float = None) -> Dict[str, Any]:
         """评估信号条件"""
@@ -522,6 +517,8 @@ class AdaptivePandasStrategy(BaseStrategy):
                 
                 stop_loss_pct = self._calculate_adaptive_stop_loss(current_atr, current_price)
                 take_profit_pct = self._calculate_adaptive_take_profit(current_rsi, current_macd)
+                if take_profit_pct is None:
+                    continue  # 指标未评估,不生成信号
                 
                 # 生成买入原因
                 reasons = []
@@ -556,6 +553,8 @@ class AdaptivePandasStrategy(BaseStrategy):
                 
                 stop_loss_pct = self._calculate_adaptive_stop_loss(current_atr, current_price)
                 take_profit_pct = self._calculate_adaptive_take_profit(current_rsi, current_macd)
+                if take_profit_pct is None:
+                    continue  # 指标未评估,不生成信号
                 
                 # 生成卖出原因
                 reasons = []
@@ -645,7 +644,7 @@ class AdaptivePandasStrategy(BaseStrategy):
                 current_rsi = indicators['rsi_14'].iloc[i]
                 current_macd = indicators['macd'].iloc[i]
                 
-                if pd.isna([current_ma, current_atr, current_rsi]).any():
+                if pd.isna([current_ma, current_atr, current_rsi, current_macd]).any():
                     logger.debug(f"跳过 index={i} - 指标值为 NaN")
                     continue
                 
@@ -654,6 +653,8 @@ class AdaptivePandasStrategy(BaseStrategy):
                     current_atr, current_price)
                 take_profit_pct = self._calculate_adaptive_take_profit(
                     current_rsi, current_macd)
+                if take_profit_pct is None:
+                    continue  # 指标未评估,不生成信号
                 
                 # 信号条件判断
                 signal_conditions = self._evaluate_signal_conditions(

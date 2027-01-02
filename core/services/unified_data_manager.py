@@ -805,7 +805,8 @@ class UnifiedDataManager:
             return
         if check_date:
             try:
-                if pd.to_datetime(check_date) > pd.Timestamp.now() + pd.Timedelta(days=1):
+                from core.future_gate import moment_is_future as _mif221
+                if _mif221(pd.to_datetime(check_date), date_only=True):
                     return
             except Exception:
                 return
@@ -2319,9 +2320,11 @@ class UnifiedDataManager:
             _tcol=next((x for x in ('timestamp','datetime','date','trade_date','time') if x in df.columns),None)
             if _tcol is not None:
                 _ts=pd.to_datetime(df[_tcol],errors='coerce')
-                if _ts.isna().any() or _ts.duplicated().any() or (_ts>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): return False
+                from core.future_gate import axis_has_future as _ahf221
+                if _ts.isna().any() or _ts.duplicated().any() or _ahf221(_ts, date_only=_tcol in ('date','trade_date')): return False
             elif isinstance(df.index,pd.DatetimeIndex):
-                if df.index.has_duplicates or (df.index>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): return False
+                from core.future_gate import axis_has_future as _ahf221
+                if df.index.has_duplicates or _ahf221(df.index): return False
             if symbol:
                 from core.symbol_identity import symbols_match as _sm
                 for _idc in ('symbol','code','stock_code','ts_code'):
@@ -4788,7 +4791,8 @@ class UnifiedDataManager:
                         _bad=True
                 if 'release_date' in cached_data.columns:
                     _rd=pd.to_datetime(cached_data['release_date'],errors='coerce')
-                    if _rd.isna().any() or (_rd>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+                    from core.future_gate import axis_has_future as _ahf221
+                    if _rd.isna().any() or _ahf221(_rd, date_only=True):
                         _bad=True
                 if not _bad:
                     return cached_data.copy()  # 活引用不外泄
@@ -6754,35 +6758,54 @@ class UnifiedDataManager:
                 'active', 'listed', 'normal', 'trading', '上市', '正常')
             _delisted_vals = ('delisted', 'delist', 'inactive', '退市', '已退市')
 
-            def _existing_status():
-                # SQLite 为真实落库路径;查不到/表不存在返 None 不误杀新股
+            def _existing_record():
+                # SQLite 为真实落库路径;查不到/表不存在返 (None,None) 不误杀新股。
+                # 返回 (status, delist_date):delist_date 是曾退市的历史证据,
+                # 中间态 unknown 不得洗白。
                 try:
                     if getattr(self, 'db_access', None) and getattr(self, '_db_lock', None):
                         with self._db_lock:
                             with self.db_access.get_connection() as _conn:
                                 _row = _conn.execute(
-                                    "SELECT status FROM stocks WHERE code = ?",
+                                    "SELECT status, delist_date FROM stocks WHERE code = ?",
                                     (stock_code,)).fetchone()
                         if _row is not None:
-                            return str(_row[0] or '').strip().lower()
+                            return (str(_row[0] or '').strip().lower(),
+                                    str(_row[1]).strip() if _row[1] else None)
                 except Exception:
                     pass
                 try:
                     _cached = self._get_cached_data(f"stock_{stock_code}")
-                    if isinstance(_cached, dict) and _cached.get('status'):
-                        return str(_cached['status']).strip().lower()
+                    if isinstance(_cached, dict) and (_cached.get('status')
+                                                      or _cached.get('delist_date')):
+                        return (str(_cached.get('status') or '').strip().lower(),
+                                str(_cached['delist_date']).strip()
+                                if _cached.get('delist_date') else None)
                 except Exception:
                     pass
-                return None
+                return None, None
 
-            if _want_active and not _revive:
-                _existing = _existing_status()
-                if _existing in _delisted_vals:
-                    logger.error(
-                        f"add_stock拒绝退市股无标记复活: {stock_code} "
-                        f"({_existing} -> {_status_norm}),须 revive_delisted=True")
-                    self.last_add_stock_error = 'delisted_revive_requires_marker'
-                    return False
+            _existing, _existing_delist = _existing_record()
+            _was_delisted = _existing in _delisted_vals
+            # 曾退市证据:当前退市,或非 active 状态下留有 delist_date
+            # (delisted->unknown 两步洗白后仍命中)。active+delist_date
+            # 为已复活保留的历史记录,不反复索要标记。
+            _delisted_history = _was_delisted or (
+                bool(_existing_delist) and _existing not in (
+                    'active', 'listed', 'normal', 'trading', '上市', '正常'))
+            _status_provided = stock_data.get('status') is not None and _status_norm != ''
+            _leaving_delisted = _was_delisted and _status_provided \
+                and _status_norm not in _delisted_vals
+            _clearing_delist = _delisted_history and bool(_existing_delist) and 'delist_date' in stock_data \
+                and not str(stock_data.get('delist_date') or '').strip()
+            if not _revive and ((_want_active and _delisted_history)
+                                or _leaving_delisted or _clearing_delist):
+                logger.error(
+                    f"add_stock拒绝退市股无标记复活/洗白: {stock_code} "
+                    f"({_existing}/{_existing_delist} -> {_status_norm or 'unchanged'}),"
+                    "须 revive_delisted=True")
+                self.last_add_stock_error = 'delisted_revive_requires_marker'
+                return False
             self.last_add_stock_error = None
             # 复活标记/身份别名不落库:有则剥离副本,无则原样(兼容既有调用)
             _store_data = stock_data
@@ -6790,6 +6813,10 @@ class UnifiedDataManager:
                    ('revive_delisted', 'symbol', 'stock_code', 'ts_code')):
                 _store_data = {k: v for k, v in stock_data.items() if k not in
                                ('revive_delisted', 'symbol', 'stock_code', 'ts_code')}
+            if _revive and _want_active and not str(
+                    _store_data.get('delist_date') or '').strip():
+                # 复活成功清退市日期,后续正常 active 更新不反复索要标记
+                _store_data = dict(_store_data); _store_data['delist_date'] = None
             cache_key = f"stock_{stock_code}"
 
             if self.duckdb_available and self.duckdb_operations:
@@ -6802,7 +6829,18 @@ class UnifiedDataManager:
                 from core.bool_parsing import receipt_ok as _rok_add
                 if _rok_add(success):
                     logger.info(f"股票信息已添加到DuckDB: {stock_code}")
-                    self._cache_data(cache_key, dict(_store_data))
+                    _merged = {}
+                    try:
+                        _prev = self._get_cached_data(cache_key)
+                        if isinstance(_prev, dict):
+                            _merged.update(_prev)
+                    except Exception:
+                        pass
+                    _merged.update({k: v for k, v in _store_data.items()
+                                    if v is not None})
+                    if _revive and _want_active:
+                        _merged['delist_date'] = _store_data.get('delist_date')
+                    self._cache_data(cache_key, _merged)
                     self.invalidate_stock_info_cache()  # 读路径全表缓存同步失效,新股可查
                     return True
                 else:
@@ -6812,22 +6850,37 @@ class UnifiedDataManager:
                 with self._db_lock:
                     with self.db_access.get_connection() as conn:
                         cursor = conn.cursor()
-                        # 锁内复核退市状态,防预检与落库间被改成退市后复活
-                        if _want_active and not _revive:
+                        # 锁内复核退市状态/历史,防预检与落库间被改后复活洗白
+                        if not _revive:
                             _row = cursor.execute(
-                                "SELECT status FROM stocks WHERE code = ?",
+                                "SELECT status, delist_date FROM stocks WHERE code = ?",
                                 (stock_code,)).fetchone()
-                            if _row is not None and str(_row[0] or '').strip().lower() \
-                                    in _delisted_vals:
-                                logger.error(
-                                    f"add_stock拒绝退市股无标记复活(锁内复核): {stock_code}")
-                                self.last_add_stock_error = \
-                                    'delisted_revive_requires_marker'
-                                return False
+                            if _row is not None:
+                                _ls = str(_row[0] or '').strip().lower()
+                                _ld = str(_row[1]).strip() if _row[1] else None
+                                _lhist = _ls in _delisted_vals or (
+                                    bool(_ld) and _ls not in (
+                                        'active', 'listed', 'normal',
+                                        'trading', '上市', '正常'))
+                                if ((_want_active and _lhist)
+                                        or (_ls in _delisted_vals and _status_provided
+                                            and _status_norm not in _delisted_vals)
+                                        or (_lhist and bool(_ld) and 'delist_date' in stock_data
+                                            and not str(stock_data.get(
+                                                'delist_date') or '').strip())):
+                                    logger.error(
+                                        f"add_stock拒绝退市股无标记复活(锁内复核): {stock_code}")
+                                    self.last_add_stock_error = \
+                                        'delisted_revive_requires_marker'
+                                    return False
                         # 缺失字段不编造:新行 status 缺失存 unknown;
                         # 冲突时仅显式提供列覆盖,保留旧状态/旧字段防复活退市股
                         _cols = ['name','market','industry','list_date','delist_date','status']
                         _provided = [c for c in _cols if _store_data.get(c) is not None]
+                        if (_revive and _want_active
+                                and _store_data.get('delist_date') is None
+                                and 'delist_date' not in _provided):
+                            _provided.append('delist_date')  # 复活清退市日期落库
                         _set = ', '.join(f"{c} = excluded.{c}" for c in _provided) or 'code = excluded.code'
                         cursor.execute(f'''
                             INSERT INTO stocks (code, name, market, industry, list_date, delist_date, status)
@@ -6844,7 +6897,22 @@ class UnifiedDataManager:
                         ))
 
                 logger.info(f"股票信息已添加到SQLite: {stock_code}")
-                self._cache_data(cache_key, dict(_store_data))
+                _merged = {}
+                try:
+                    _prev = self._get_cached_data(cache_key)
+                    if isinstance(_prev, dict):
+                        _merged.update(_prev)
+                except Exception:
+                    pass
+                if _existing:
+                    _merged.setdefault('status', _existing)
+                if _existing_delist:
+                    _merged.setdefault('delist_date', _existing_delist)
+                _merged.update({k: v for k, v in _store_data.items()
+                                if v is not None})
+                if _revive and _want_active:
+                    _merged['delist_date'] = _store_data.get('delist_date')
+                self._cache_data(cache_key, _merged)
                 self.invalidate_stock_info_cache()
                 return True
 

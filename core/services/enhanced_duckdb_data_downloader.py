@@ -1393,7 +1393,8 @@ class EnhancedDuckDBDataDownloader:
             if set(prepared['frequency'].astype(str))!={str(_want_freq)}:
                 logger.warning(f"落库frequency与请求{period}冲突整批拒绝"); return pd.DataFrame()
             _ts=pd.to_datetime(prepared['timestamp'],errors='coerce')
-            if _ts.isna().any() or _ts.duplicated().any() or (_ts>pd.Timestamp.now()+pd.Timedelta(days=1)).any():
+            from core.future_gate import axis_has_future as _ahf221
+            if _ts.isna().any() or _ts.duplicated().any() or _ahf221(_ts):
                 logger.warning("落库时间坏/重复/未来整批拒绝"); return pd.DataFrame()
             prepared['timestamp']=_ts
             for _fc in ('open','high','low','close','volume'):

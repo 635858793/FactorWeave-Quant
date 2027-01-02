@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import base64
 from core.bool_parsing import receipt_ok as _receipt_ok
+from core.strict_json import strict_json_loads as _strict_json_loads, reject_nonfinite_values as _reject_nonfinite
 
 
 
@@ -157,6 +158,11 @@ class CloudAPIClient:
             raise ValueError(f'endpoint非法拒绝: {endpoint!r}')
         url = _base + '/' + endpoint.lstrip('/')
 
+        # iter223B: 出站 NaN/Infinity 不得洗进云端数据(服务端回成功也不算)
+        if data is not None:
+            _reject_nonfinite(data)
+        if params is not None:
+            _reject_nonfinite(params)
         _rc=self.config.retry_count
         if isinstance(_rc,bool) or not isinstance(_rc,int) or not (1<=_rc<=10):
             raise ValueError('retry_count须1..10整数')
@@ -211,8 +217,9 @@ class CloudAPIClient:
                     if _total > 10 * 1024 * 1024:
                         response.close(); raise ValueError('云端响应体超10MiB上限')
                     _chunks.append(_chunk)
-                import json as _json181
-                _body = _json181.loads(b''.join(_chunks).decode('utf-8'))
+                # iter223B: 重复键(success false->true)/NaN 严格拒绝,
+                # 上传走 except 返 False、下载返 None,不洗失败为成功
+                _body = _strict_json_loads(b''.join(_chunks).decode('utf-8'))
                 if not isinstance(_body, dict):
                     raise ValueError(f"云端响应非dict协议错误: {type(_body).__name__}")
                 return _body

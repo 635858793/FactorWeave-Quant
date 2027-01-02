@@ -51,6 +51,22 @@ def _classify_heat(heat: float) -> str:
     return "关注"
 
 
+def _record_hotspot_filter_stats(tab, key, candidates, kept, filtered, **extra):
+    """阈值过滤计数披露;模块函数兼容未绑定调用(SimpleNamespace替身)。"""
+    try:
+        _stats = getattr(tab, 'hotspot_filter_stats', None)
+    except Exception:
+        _stats = None
+    if not isinstance(_stats, dict):
+        _stats = {}
+        try:
+            tab.hotspot_filter_stats = _stats
+        except Exception:
+            pass
+    _stats[key] = {'candidates': int(candidates), 'kept': int(kept),
+                   'filtered': int(filtered), **extra}
+
+
 class FundFlowWorker(QThread):
     """资金流数据异步查询Worker"""
     # 定义信号
@@ -90,6 +106,9 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         self.sector_rankings = []
         self.leading_stocks = []
         self.theme_opportunities = []
+        self.hotspot_filter_stats = {}  # 阈值过滤计数披露(候选/入选/过滤)
+        self.sector_rotation = None  # 未接入,不冒充已分析
+        self.hotspot_persistence = None
         
         # 异步Worker相关
         self.fund_flow_worker = None
@@ -150,15 +169,17 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         layout.addWidget(self.flow_cb, 1, 0)
 
         # 板块轮动
-        self.rotation_cb = QCheckBox("板块轮动分析")
+        self.rotation_cb = QCheckBox("板块轮动分析（未接入）")
         self.rotation_cb.setChecked(False)
-        self.rotation_cb.setToolTip("分析板块轮动规律")
+        self.rotation_cb.setEnabled(False)
+        self.rotation_cb.setToolTip("未接入:无历史板块序列数据源,暂不可选")
         layout.addWidget(self.rotation_cb, 1, 1)
 
         # 热点持续性
-        self.persistence_cb = QCheckBox("热点持续性分析")
+        self.persistence_cb = QCheckBox("热点持续性分析（未接入）")
         self.persistence_cb.setChecked(False)
-        self.persistence_cb.setToolTip("预测热点持续时间")
+        self.persistence_cb.setEnabled(False)
+        self.persistence_cb.setToolTip("未接入:无历史热点序列数据源,暂不可选")
         layout.addWidget(self.persistence_cb, 1, 2)
 
         return types_group
@@ -168,12 +189,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         params_group = QGroupBox("热点分析参数")
         layout = QGridLayout(params_group)
 
-        # 分析周期
-        layout.addWidget(QLabel("分析周期:"), 0, 0)
+        # 显示条数(数据源为当日快照,非天数时间窗;参数名 period 保留兼容)
+        layout.addWidget(QLabel("显示条数:"), 0, 0)
         self.period_spin = QSpinBox()
         self.period_spin.setRange(1, 60)
         self.period_spin.setValue(5)
-        self.period_spin.setSuffix("天")
+        self.period_spin.setSuffix("条")
+        self.period_spin.setToolTip("每类结果最多显示条数;数据源为当日快照,不是天数窗口")
         layout.addWidget(self.period_spin, 0, 1)
 
         # 热度阈值
@@ -182,6 +204,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         self.heat_threshold_spin.setRange(0.1, 5.0)
         self.heat_threshold_spin.setValue(1.5)
         self.heat_threshold_spin.setDecimals(1)
+        self.heat_threshold_spin.setToolTip("板块热度指数/龙头量比/主题热度评分的最低门槛")
         layout.addWidget(self.heat_threshold_spin, 0, 3)
 
         # 涨幅阈值
@@ -198,6 +221,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         self.volume_multiplier_spin.setRange(1.0, 10.0)
         self.volume_multiplier_spin.setValue(2.0)
         self.volume_multiplier_spin.setDecimals(1)
+        self.volume_multiplier_spin.setToolTip("板块成交额相对全市场板块成交额中位数的最低倍数")
         layout.addWidget(self.volume_multiplier_spin, 1, 3)
 
         return params_group
@@ -423,7 +447,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             # 获取参数
             period = self.period_spin.value()
             heat_threshold = self.heat_threshold_spin.value()
-            gain_threshold = self.gain_threshold_spin.value() / 100.0
+            gain_threshold = self.gain_threshold_spin.value()  # 百分点,与涨跌幅同单位
             volume_multiplier = self.volume_multiplier_spin.value()
 
             # 执行分析
@@ -444,9 +468,9 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             if self.flow_cb.isChecked():
                 self.analyze_capital_flow(period)
 
+            # 轮动/持续性未接入:勾选框已禁用,即使被程序置选也不报完成
             if self.rotation_cb.isChecked():
                 self.analyze_sector_rotation(period)
-
             if self.persistence_cb.isChecked():
                 self.analyze_hotspot_persistence(period)
 
@@ -463,7 +487,11 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                 'statistics': self.hotspot_statistics,
                 'sector_rankings': self.sector_rankings,
                 'leading_stocks': self.leading_stocks,
-                'theme_opportunities': self.theme_opportunities
+                'theme_opportunities': self.theme_opportunities,
+                'filter_stats': getattr(self, 'hotspot_filter_stats', {}),
+                'sector_rotation': None,
+                'hotspot_persistence': None,
+                'not_implemented': ['sector_rotation', 'hotspot_persistence'],
             })
 
         except Exception as e:
@@ -528,8 +556,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             rows.append(row)
         return pd.DataFrame(rows)
 
+    def _record_filter_stats(self, key, candidates, kept, filtered, **extra):
+        _record_hotspot_filter_stats(self, key, candidates, kept, filtered, **extra)
+
     def analyze_sector_hotspots(self, period: int, heat_threshold: float, gain_threshold: float, volume_multiplier: float):
-        """分析板块热点 - 使用 AkShare 行业板块行情真实数据"""
+        """分析板块热点(AkShare当日快照)。period=显示条数;入选须同时满足:
+        热度指数>=heat_threshold、涨跌幅(百分点)>=gain_threshold、
+        成交额/全板块成交额中位数>=volume_multiplier。过滤计数见 hotspot_filter_stats。"""
         try:
             self.sector_rankings = []
             try:
@@ -551,8 +584,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             else:
                 amount_col = None
             max_amount = max(df[amount_col].apply(_safe_num).max(), 1.0) if amount_col else 1.0
+            _amounts = sorted(_safe_num(v) for v in df[amount_col]) if amount_col else []
+            _pos = [a for a in _amounts if a > 0]
+            median_amount = _pos[len(_pos) // 2] if _pos else 0.0
 
             rankings = []
+            _candidates = 0
+            _filtered = 0
             for _, row in df.iterrows():
                 name = str(row.get('板块名称', row.get('名称', '')))
                 if not name or name == 'nan':
@@ -563,6 +601,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
                 # 热度 = 涨跌幅*0.5 + 换手率*0.3 + 成交额(归一化)*0.2
                 heat = change_pct * 0.5 + turnover * 0.3 + (amount / max_amount) * 100.0 * 0.2
+                _candidates += 1
+                _vol_mult = (amount / median_amount) if median_amount > 0 else None
+                if (heat < heat_threshold or change_pct < gain_threshold
+                        or (_vol_mult is None and volume_multiplier > 0)
+                        or (_vol_mult is not None and _vol_mult < volume_multiplier)):
+                    _filtered += 1
+                    continue
                 rankings.append({
                     '板块名称': name,
                     '板块代码': str(row.get('板块代码', '')),
@@ -576,13 +621,17 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
             rankings.sort(key=lambda x: float(x['热度指数']), reverse=True)
             self.sector_rankings = rankings[:max(1, int(period))]
-            logger.info(f"板块热点分析完成，共 {len(self.sector_rankings)} 个板块")
+            _record_hotspot_filter_stats(self, 'sector', _candidates, len(rankings), _filtered,
+                                      shown=len(self.sector_rankings))
+            logger.info(f"板块热点分析完成，候选 {_candidates}、阈值过滤 {_filtered}、"
+                        f"入选 {len(rankings)}、显示 {len(self.sector_rankings)} 个板块")
         except Exception as e:
             logger.error(f"板块热点分析失败: {str(e)}")
             self.sector_rankings = []
 
     def analyze_leading_stocks(self, period: int, heat_threshold: float, gain_threshold: float):
-        """分析龙头股 - 取热点板块成分股中涨幅/成交额最大股 (AkShare 真实数据)"""
+        """分析龙头股(AkShare)。period=显示条数;候选须涨跌幅(百分点)>=gain_threshold
+        且量比>=heat_threshold,先过滤再取每板块涨幅最大者。过滤计数见 hotspot_filter_stats。"""
         try:
             self.leading_stocks = []
             try:
@@ -608,6 +657,8 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                     return
 
             results = []
+            _candidates = 0
+            _filtered = 0
             for sector in top_sectors[:3]:
                 sector_name = str(sector.get('板块名称', ''))
                 sector_code = str(sector.get('板块代码', ''))
@@ -627,7 +678,14 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                     code = str(row.get('代码', ''))
                     if not code or code == 'nan':
                         continue
-                    valid.append((_safe_num(row.get('涨跌幅')), _safe_num(row.get('成交额')), row))
+                    _candidates += 1
+                    _chg = _safe_num(row.get('涨跌幅'))
+                    _vr = row.get('量比')
+                    _vr = _safe_num(_vr, default=float('nan'))
+                    if _chg < gain_threshold or _vr != _vr or _vr < heat_threshold:
+                        _filtered += 1
+                        continue
+                    valid.append((_chg, _safe_num(row.get('成交额')), row))
                 if not valid:
                     continue
                 valid.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -646,13 +704,17 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                 })
 
             self.leading_stocks = results[:max(1, int(period))]
-            logger.info(f"龙头股分析完成，共 {len(self.leading_stocks)} 只龙头股")
+            _record_hotspot_filter_stats(self, 'leading', _candidates, len(results), _filtered,
+                                      shown=len(self.leading_stocks))
+            logger.info(f"龙头股分析完成，候选 {_candidates}、阈值过滤 {_filtered}、"
+                        f"入选 {len(results)}、显示 {len(self.leading_stocks)} 只龙头股")
         except Exception as e:
             logger.error(f"龙头股分析失败: {str(e)}")
             self.leading_stocks = []
 
     def analyze_theme_opportunities(self, period: int, heat_threshold: float):
-        """分析主题机会 - 使用 AkShare 概念板块行情真实数据"""
+        """分析主题机会(AkShare当日快照)。period=显示条数;
+        热度评分=max(涨跌幅,0)*10 须>=heat_threshold。过滤计数见 hotspot_filter_stats。"""
         try:
             self.theme_opportunities = []
             try:
@@ -677,11 +739,17 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
             sorted_df = df.sort_values(by='涨跌幅', ascending=False) if '涨跌幅' in df.columns else df
             opportunities = []
-            for _, row in sorted_df.head(max(1, int(period))).iterrows():
+            _candidates = 0
+            _filtered = 0
+            for _, row in sorted_df.iterrows():
                 name = str(row.get('概念名称', row.get('板块名称', '')))
                 if not name or name == 'nan':
                     continue
                 change = _safe_num(row.get('涨跌幅'))
+                _candidates += 1
+                if max(change * 10, 0) < heat_threshold:
+                    _filtered += 1
+                    continue
                 up_count = _safe_num(row.get('上涨家数'))
                 down_count = _safe_num(row.get('下跌家数'))
                 total_count = int(up_count + down_count) if (up_count or down_count) else 0
@@ -695,8 +763,11 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                     '投资机会': _rank_opportunity(change),
                 })
 
-            self.theme_opportunities = opportunities
-            logger.info(f"主题机会分析完成，共 {len(self.theme_opportunities)} 个主题")
+            self.theme_opportunities = opportunities[:max(1, int(period))]
+            _record_hotspot_filter_stats(self, 'theme', _candidates, len(opportunities), _filtered,
+                                      shown=len(self.theme_opportunities))
+            logger.info(f"主题机会分析完成，候选 {_candidates}、阈值过滤 {_filtered}、"
+                        f"入选 {len(opportunities)}、显示 {len(self.theme_opportunities)} 个主题")
         except Exception as e:
             logger.error(f"主题机会分析失败: {str(e)}")
             self.theme_opportunities = []
@@ -870,22 +941,16 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             logger.error(f"从排行数据分析资金流向失败: {str(e)}")
 
     def analyze_sector_rotation(self, period: int):
-        """分析板块轮动"""
-        try:
-            # 模拟板块轮动分析
-            logger.info("板块轮动分析完成")
-
-        except Exception as e:
-            logger.error(f"板块轮动分析失败: {str(e)}")
+        """板块轮动未接入(无历史板块序列):明示未实现,不报完成。"""
+        self.sector_rotation = None
+        logger.warning("板块轮动分析未接入:无历史板块序列数据源,未执行")
+        return None
 
     def analyze_hotspot_persistence(self, period: int):
-        """分析热点持续性"""
-        try:
-            # 模拟热点持续性分析
-            logger.info("热点持续性分析完成")
-
-        except Exception as e:
-            logger.error(f"热点持续性分析失败: {str(e)}")
+        """热点持续性未接入(无历史热点序列):明示未实现,不报完成。"""
+        self.hotspot_persistence = None
+        logger.warning("热点持续性分析未接入:无历史热点序列数据源,未执行")
+        return None
 
     def start_monitor(self):
         """开始实时监控"""
@@ -1087,7 +1152,9 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                 'hotspot_sectors': hotspot_count,
                 'leading_stocks': leading_count,
                 'theme_opportunities': theme_count,
-                'market_heat': market_heat
+                'market_heat': market_heat,
+                'filter_stats': getattr(self, 'hotspot_filter_stats', {}),
+                'not_implemented': ['sector_rotation', 'hotspot_persistence'],
             }
 
         except Exception as e:

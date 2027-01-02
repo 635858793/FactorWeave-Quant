@@ -138,6 +138,9 @@ class UnifiedDataQualityMonitor:
         self.enable_persistence = strict_bool(enable_persistence)
         self._persistence_requested = self.enable_persistence
         self._persistence_init_failed = False
+        self.last_history_error = None
+        self.last_history_degraded = False
+        self.last_error = None
         self._disposed = False
         self._db_lock = threading.Lock()
 
@@ -182,7 +185,9 @@ class UnifiedDataQualityMonitor:
             'passed_checks': 0,
             'failed_checks': 0,
             'critical_issues_found': 0,
-            'average_score': 0.0
+            'average_score': None,
+            'assessed_checks': 0,
+            'unassessed_checks': 0
         }
 
         # 初始化数据库
@@ -362,8 +367,10 @@ class UnifiedDataQualityMonitor:
                     status=QualityCheckStatus.SKIPPED if _unknown else QualityCheckStatus.COMPLETED
                 )
             report.coverage = _known_w / _total_w if _total_w else 0.0
-            if report.coverage < 0.6:
-                report.overall_score = Decimal('0.0')
+            # 阈值统一:与模型层MIN_COVERAGE=0.5对齐,覆盖<0.5整体未评估(None)
+            if report.coverage < UnifiedDataQualityMetrics.MIN_COVERAGE \
+                    or report.overall_score is None:
+                report.overall_score = None
                 report.quality_level = DataQuality.UNKNOWN
                 report.degraded = True
             else:
@@ -414,8 +421,9 @@ class UnifiedDataQualityMonitor:
             self._notify_quality_listeners(_c.deepcopy(report))
 
             execution_time = time.time() - start_time
+            _score_txt = f"{report.overall_score:.3f}" if report.overall_score is not None else "未评估"
             logger.info(f"数据质量检查完成: {data_source}.{table_name}, "
-                        f"评分: {report.overall_score:.3f}, "
+                        f"评分: {_score_txt}, "
                         f"等级: {report.quality_level.value}, "
                         f"耗时: {execution_time:.2f}s")
 
@@ -1039,7 +1047,9 @@ class UnifiedDataQualityMonitor:
         if report.high_issues > 0:
             recommendations.append("优先处理高级质量问题，以提升数据准确性和可靠性")
 
-        if report.overall_score < 0.7:
+        if report.overall_score is None:
+            recommendations.append("覆盖不足,整体质量未评估,补齐维度后重检")
+        elif report.overall_score < 0.7:
             recommendations.append("数据质量较差，建议全面检查数据采集和处理流程")
 
         # 基于具体检查结果生成建议
@@ -1058,25 +1068,37 @@ class UnifiedDataQualityMonitor:
         return recommendations[:10]  # 限制建议数量
 
     def _update_stats(self, report: UnifiedQualityReport):
-        """更新统计信息"""
+        """更新统计:未评估(overall=None)不进通过/失败/平均分分母。"""
         self._stats['total_checks'] += 1
-
-        if float(report.overall_score) >= 0.8:
+        self._stats['critical_issues_found'] += report.critical_issues
+        _score = report.overall_score
+        if _score is None or isinstance(_score, bool):
+            self._stats['unassessed_checks'] = self._stats.get('unassessed_checks', 0) + 1
+            return
+        try:
+            _score = float(_score)
+        except (TypeError, ValueError):
+            self._stats['unassessed_checks'] = self._stats.get('unassessed_checks', 0) + 1
+            return
+        if _score != _score or abs(_score) == float('inf') or not (0.0 <= _score <= 1.0):
+            self._stats['unassessed_checks'] = self._stats.get('unassessed_checks', 0) + 1
+            return
+        if _score >= 0.8:
             self._stats['passed_checks'] += 1
         else:
             self._stats['failed_checks'] += 1
-
-        self._stats['critical_issues_found'] += report.critical_issues
-
-        # 更新平均分
-        total_checks = self._stats['total_checks']
-        current_avg = self._stats['average_score']
-        self._stats['average_score'] = (current_avg * (total_checks - 1) + float(report.overall_score)) / total_checks
+        _n = self._stats.get('assessed_checks', 0) + 1
+        self._stats['assessed_checks'] = _n
+        _avg = self._stats.get('average_score')
+        self._stats['average_score'] = _score if _avg is None else (_avg * (_n - 1) + _score) / _n
 
     def _save_quality_report(self, report: UnifiedQualityReport) -> bool:
         """保存质量报告;字段dimension/title,序列化default,失败返False标degraded。"""
         if not self.enable_persistence:
             return True
+        if getattr(report, 'overall_score', None) is None:
+            logger.warning("质量报告未评估(overall=None),不落库冒充0分")
+            return False
         try:
             def _ser(v):
                 if hasattr(v, 'value'):
@@ -1171,25 +1193,40 @@ class UnifiedDataQualityMonitor:
 
     def get_quality_history(self, data_source: str, table_name: str,
                             days: int = 30) -> List[Dict[str, Any]]:
-        """获取质量历史记录"""
+        """获取质量历史记录:DB异常返[]但标 degraded/last_error,与真无历史可区分。"""
         if isinstance(days,bool) or not isinstance(days,int) or not (1<=days<=3650):
             raise ValueError(f'days须整数[1,3650]: {days!r}')
         if not self.enable_persistence:
+            if getattr(self, '_persistence_init_failed', False):
+                self.last_history_error = 'persistence_init_failed'
+                self.last_history_degraded = True
+                self.last_error = self.last_history_error
+            else:  # 主动禁用持久化=真无历史,不误标 degraded
+                self.last_history_error = None
+                self.last_history_degraded = False
+                self.last_error = None
             return []
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
                 cursor = conn.execute("""
-                    SELECT * FROM quality_reports 
+                    SELECT * FROM quality_reports
                     WHERE data_source = ? AND table_name = ?
                     AND check_timestamp >= datetime('now', ?)
                     ORDER BY check_timestamp DESC LIMIT 10000
                 """, [data_source, table_name, f'-{days} days'])
 
-                return [dict(row) for row in cursor.fetchall()]
+                rows = [dict(row) for row in cursor.fetchall()]
+            self.last_history_error = None
+            self.last_history_degraded = False
+            self.last_error = None
+            return rows
 
         except Exception as e:
             logger.error(f"获取质量历史失败: {e}")
+            self.last_history_error = str(e)
+            self.last_history_degraded = True
+            self.last_error = str(e)
             return []
 
     def get_quality_trends(self, data_source: str, table_name: str,
@@ -1202,7 +1239,9 @@ class UnifiedDataQualityMonitor:
                     'period_days': days, 'check_count': 0, 'raw_count': 0,
                     'invalid_count': 0, 'average_score': None, 'min_score': None,
                     'max_score': None, 'score_trend': 'unknown',
-                    'latest_score': None, 'timestamps': [], 'scores': []}
+                    'latest_score': None, 'timestamps': [], 'scores': [],
+                    'error': getattr(self, 'last_history_error', None),
+                    'degraded': bool(getattr(self, 'last_history_degraded', False))}
 
         def _valid_score(v):
             if isinstance(v, bool) or v is None:
@@ -1238,7 +1277,9 @@ class UnifiedDataQualityMonitor:
             'score_trend': _trend,
             'latest_score': scores[0] if scores else None,
             'timestamps': timestamps,
-            'scores': scores
+            'scores': scores,
+            'error': getattr(self, 'last_history_error', None),
+            'degraded': bool(getattr(self, 'last_history_degraded', False))
         }
 
     def get_statistics(self) -> Dict[str, Any]:
@@ -1246,39 +1287,49 @@ class UnifiedDataQualityMonitor:
         return self._stats.copy()
 
     def get_quality_summary(self) -> Dict[str, Any]:
-        """五维质量汇总(UI adapter接线):聚合缓存报告,零样本未评估不压0"""
+        """五维质量汇总:排除未评估报告;assessed须有已评估报告且其非stale。"""
         with self._cache_lock:
             reports = list(self._quality_cache.values())
         dims = ('completeness', 'accuracy', 'consistency', 'timeliness', 'validity')
         if not reports:
             return {'overall_score': None, **{d: None for d in dims},
-                    'assessed': False, 'report_count': 0}
-        # 陈旧报告不冒充当前评估:>1天或未来戳标stale
-        _now = datetime.now()
-        _ages = []
-        for r in reports:
-            _ts = getattr(r, 'check_timestamp', None)
-            _ages.append((_now - _ts).total_seconds() if isinstance(_ts, datetime) else None)
-        _stale = any(a is None or a < -60 or a > 86400 for a in _ages)
+                    'assessed': False, 'report_count': 0, 'total_report_count': 0,
+                    'unassessed_count': 0, 'stale': False}
         def _score_or_none(v):
             if isinstance(v, bool) or v is None:
                 return None
             try:
-                fv = float(v)  # Decimal实测分合法,不得排除
+                fv = float(v)
             except (TypeError, ValueError, OverflowError):
                 return None
             return fv if fv == fv and abs(fv) != float('inf') and 0.0 <= fv <= 1.0 else None
-        _finite = [r for r in reports if _score_or_none(getattr(r, 'overall_score', None)) is not None]
-        if not _finite:
+        assessed_reports = [r for r in reports
+                            if _score_or_none(getattr(r, 'overall_score', None)) is not None]
+        _now = datetime.now()
+        _ages = []
+        for r in assessed_reports:
+            _ts = getattr(r, 'check_timestamp', None)
+            try:
+                _ages.append((_now - _ts).total_seconds()
+                             if isinstance(_ts, datetime) and _ts.tzinfo is None else None)
+            except Exception:
+                _ages.append(None)
+        _stale = any(a is None or a < -60 or a > 86400 for a in _ages)
+        if not assessed_reports:
             return {'overall_score': None, **{d: None for d in dims},
-                    'assessed': False, 'report_count': len(reports), 'stale': _stale}
-        reports = _finite
-        out = {'assessed': not _stale, 'stale': _stale, 'report_count': len(reports),
+                    'assessed': False, 'report_count': 0,
+                    'total_report_count': len(reports),
+                    'unassessed_count': len(reports), 'stale': False}
+        out = {'assessed': not _stale, 'stale': _stale,
+               'report_count': len(assessed_reports),
+               'total_report_count': len(reports),
+               'unassessed_count': len(reports) - len(assessed_reports),
                'oldest_age_seconds': max([a for a in _ages if a is not None], default=None)}
-        out['overall_score'] = sum(float(r.overall_score) for r in reports) / len(reports)
+        out['overall_score'] = (sum(float(r.overall_score) for r in assessed_reports)
+                                / len(assessed_reports))
         for d in dims:
             vals = []
-            for r in reports:
+            for r in assessed_reports:
                 for dim, score in (getattr(r, 'dimension_scores', {}) or {}).items():
                     if getattr(dim, 'value', str(dim)) != d:
                         continue
@@ -1286,7 +1337,7 @@ class UnifiedDataQualityMonitor:
                                       getattr(score, 'status', '')) or '').lower()
                     _det = getattr(score, 'details', None) or {}
                     if _st in ('skipped', 'unknown') or (isinstance(_det, dict) and _det.get('unknown')):
-                        continue  # 未评估占位0不进均值
+                        continue
                     _v = _score_or_none(getattr(score, 'score', score))
                     if _v is not None:
                         vals.append(_v)

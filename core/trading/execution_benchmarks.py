@@ -23,7 +23,9 @@ class ExecutionBenchmarks:
 
     @staticmethod
     def _identity_bad(kdata, symbol=None):
-        from core.symbol_identity import symbols_match, a_share_market_code
+        from core.symbol_identity import (
+            symbols_match, a_share_market_code,
+            is_valid_identity_value, identity_conflict)
         # 重复列名:df['close'] 变 DataFrame,身份/时间/价/量列重复
         # 无法分辨哪列为准,入口整批拒绝不取首列。
         try:
@@ -39,11 +41,11 @@ class ExecutionBenchmarks:
             if c in kdata.columns:
                 _has=True
                 _raw=list(kdata[c])
-                # 身份先拒bool/None/NaN/数值/空再规范化:str(True)='TRUE'
-                # 不得当合法标的,数值代码不得强转串号
-                if any(not isinstance(v, str) or not v.strip()
-                       or v.strip().lower() in ('nan','none','<na>','nat','true','false')
-                       for v in _raw):
+                # 身份逐值严格校验(iter223):错市场段(000001.SH/
+                # 600000.SZ)/垃圾后缀(600000.XX)/占位词(UNKNOWN/
+                # PENDING)与bool/数值/空同等整批拒绝,不得只靠
+                # symbols_match 自比自放行报满覆盖
+                if any(not is_valid_identity_value(v) for v in _raw):
                     return True
                 vals=[v.strip().upper() for v in _raw]
                 if len(vals)!=len(_raw): return True  # NaN身份行不得参与计算报满覆盖
@@ -51,12 +53,13 @@ class ExecutionBenchmarks:
                 if vals: _seen.add(vals[0])
         if not _has: return True  # 无身份列不可核,拒绝
         _vals=list(_seen)
+        if identity_conflict(_vals):
+            return True  # 跨身份列互核(裸码桥接错市场亦冲突)
         for _a in _vals:
             for _b in _vals:
                 if not symbols_match(_a,_b): return True
         if symbol is not None:
-            if not isinstance(symbol, str) or not symbol.strip() \
-                    or symbol.strip().lower() in ('nan','none','<na>','nat','true','false'):
+            if not is_valid_identity_value(symbol):
                 return True
             # 裸码须推断市场后全等:000001(深)不得匹配000001.SH
             _m,_code=a_share_market_code(symbol)
@@ -202,6 +205,50 @@ class ExecutionBenchmarks:
                     return None, f'time_axis_conflict:{_axes[_i][0]}!={_axes[_j][0]}'
         return _axes[0][1], None
 
+    # iter217 统一未来门:bar 时间戳超过当前+5分钟时钟偏差即未来;
+    # 日线日期语义下日期(午夜戳)>今日亦未来。未来 bar 剔除计算
+    # 并计入覆盖率分母降覆盖+degraded 披露,不再容忍未来1小时
+    # 报覆盖率1.0;历史窗口时间戳都在过去,不误杀。
+    _FUTURE_TOLERANCE = pd.Timedelta(minutes=5)
+
+    @classmethod
+    def _future_gate(cls, times, start_time, end_time):
+        """返回 (future_mask ndarray, end_in_future bool,
+        observable_fraction float)。窗口终点在未来时可观测比例
+        封顶覆盖率;终点只是窗口界,按超当前+5分钟判定。"""
+        _idx = pd.DatetimeIndex(times)
+        _now = pd.Timestamp.now(tz=_idx.tz) if _idx.tz is not None \
+            else pd.Timestamp.now()
+        _future = np.asarray(
+            (_idx > _now + cls._FUTURE_TOLERANCE)
+            | ((_idx == _idx.normalize())
+               & (_idx.normalize() > _now.normalize())))
+        _s, _e = pd.Timestamp(start_time), pd.Timestamp(end_time)
+        if _e.tzinfo is None and _now.tzinfo is not None:
+            _now_cmp = _now.tz_localize(None)
+        elif _e.tzinfo is not None and _now.tzinfo is None:
+            _now_cmp = _now.tz_localize(_e.tzinfo)
+        else:
+            _now_cmp = _now
+        _end_future = bool(_e > _now_cmp + cls._FUTURE_TOLERANCE)
+        if not _end_future:
+            return _future, False, 1.0
+        _win = (_e - _s).total_seconds()
+        if _win <= 0:
+            return _future, True, 0.0
+        _obs = ((_now_cmp + cls._FUTURE_TOLERANCE - _s).total_seconds()
+                / _win)
+        return _future, True, min(1.0, max(0.0, _obs))
+
+    @staticmethod
+    def _append_degraded(current, reason):
+        if not reason:
+            return current
+        if not current:
+            return reason
+        return current if reason in current.split(';') \
+            else current + ';' + reason
+
     @staticmethod
     def _expected_bars_for_window(start_time, end_time, expected_bars=None):
         """expected_bars 缺省按窗口工作日历推导(日线口径下限),
@@ -295,17 +342,32 @@ class ExecutionBenchmarks:
                 self.last_twap_degraded=_terr; self.last_twap_coverage=0.0; return None
             _ord = np.argsort(_times.to_numpy(), kind='stable')
             kdata = kdata.iloc[_ord]; _times = _times.iloc[_ord]
-            if pd.Timestamp(end_time) > pd.Timestamp.now()+pd.Timedelta(hours=1) or (_times > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
-                self.last_twap_degraded='future_window'; self.last_twap_coverage=0.0; return None
-            _raw_total=len(kdata)
+            # iter217:未来 bar 剔除+计入覆盖分母+披露,窗口终点
+            # 在未来以可观测比例封顶覆盖,不再容忍未来1小时满覆盖
+            _future_mask, _end_future, _obs_frac = self._future_gate(
+                _times, start_time, end_time)
             mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
+            _future_in_window = int(
+                (_future_mask & mask.to_numpy()).sum())
+            if _future_in_window:
+                self.last_twap_degraded = self._append_degraded(
+                    self.last_twap_degraded,
+                    f'future_bars_excluded:{_future_in_window}')
+            if _end_future:
+                self.last_twap_degraded = self._append_degraded(
+                    self.last_twap_degraded, 'future_window')
+            mask = mask & pd.Series(~_future_mask, index=_times.index)
             filtered_data = kdata[mask].copy(); filtered_data['_t']=_times[mask]
             filtered_data, _conflict = self._dedup_times(filtered_data)
             filtered_data = filtered_data.reset_index(drop=True)  # 重复index标签下游按标签对齐会膨胀错位
             if _conflict:
-                self.last_twap_degraded='duplicate_timestamp_conflict'
+                self.last_twap_degraded = self._append_degraded(
+                    self.last_twap_degraded,
+                    'duplicate_timestamp_conflict')
             if filtered_data.empty:
-                self.last_twap_degraded='duplicate_timestamp_conflict' if _conflict else 'empty_window'
+                if not _conflict:
+                    self.last_twap_degraded = self._append_degraded(
+                        self.last_twap_degraded, 'empty_window')
                 self.last_twap_coverage=0.0; return None
             # 计算每个时间段的典型价格 (High + Low + Close) / 3
             if all(col in filtered_data.columns for col in ['high', 'low', 'close']):
@@ -314,9 +376,12 @@ class ExecutionBenchmarks:
                 typical_prices = filtered_data['close']
             else:
                 self.logger.warning("K线数据缺少价格字段")
-                self.last_twap_degraded='missing_price'; self.last_twap_coverage=0.0; return None
+                self.last_twap_degraded=self._append_degraded(
+                    self.last_twap_degraded, 'missing_price')
+                self.last_twap_coverage=0.0; return None
 
-            _total_bars = len(filtered_data)+_conflict+int(_times.isna().sum())
+            _total_bars = (len(filtered_data)+_conflict
+                           +int(_times.isna().sum())+_future_in_window)
             typical_prices = pd.to_numeric(typical_prices,errors='coerce')
             _good = np.isfinite(typical_prices) & (typical_prices > 0) & ~self._ohlc_bad_mask(filtered_data)
             typical_prices = typical_prices[_good]
@@ -328,11 +393,14 @@ class ExecutionBenchmarks:
             _sparse_cap, _sparse_reason = self._sparse_intraday_cap(
                 filtered_data['_t'], start_time, end_time, expected_bars,
                 len(typical_prices))
-            self.last_twap_coverage = min(len(typical_prices)/max(_total_bars,int(expected_bars) if expected_bars else 0) if _total_bars else 0.0,_span_cov if _win>86400*0.2 else 1.0,_density,_sparse_cap)
+            self.last_twap_coverage = min(len(typical_prices)/max(_total_bars,int(expected_bars) if expected_bars else 0) if _total_bars else 0.0,_span_cov if _win>86400*0.2 else 1.0,_density,_sparse_cap,_obs_frac)
             if _sparse_reason:
-                self.last_twap_degraded = ((self.last_twap_degraded + ';') if self.last_twap_degraded else '') + _sparse_reason
+                self.last_twap_degraded = self._append_degraded(
+                    self.last_twap_degraded, _sparse_reason)
             if len(typical_prices)==1 and not expected_bars:
-                self.last_twap_coverage=min(self.last_twap_coverage,0.5); self.last_twap_degraded='single_bar_partial'
+                self.last_twap_coverage=min(self.last_twap_coverage,0.5)
+                self.last_twap_degraded=self._append_degraded(
+                    self.last_twap_degraded, 'single_bar_partial')
             if typical_prices.empty or self.last_twap_coverage <= 0.5:
                 _reasons = [r for r in (self.last_twap_degraded,
                                         'insufficient_coverage') if r]
@@ -416,22 +484,49 @@ class ExecutionBenchmarks:
                 self.last_vwap_bar_coverage=0.0; return None
             _ord = np.argsort(_times.to_numpy(), kind='stable')
             kdata = kdata.iloc[_ord]; _times = _times.iloc[_ord]
-            if pd.Timestamp(end_time) > pd.Timestamp.now()+pd.Timedelta(hours=1) or (_times > pd.Timestamp.now()+pd.Timedelta(hours=1)).any():
-                self.last_vwap_degraded='future_window'; self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0; return None
+            # iter217:同 TWAP,未来 bar 剔除+计入 bar 覆盖分母+
+            # 披露,窗口终点在未来以可观测比例封顶 bar 覆盖
+            _future_mask, _end_future, _obs_frac = self._future_gate(
+                _times, start_time, end_time)
             mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
+            _future_in_window = int(
+                (_future_mask & mask.to_numpy()).sum())
+            # 未来 bar 的正成交量计入量覆盖分母,剔除后不报满覆盖
+            _future_pos_vol = 0.0
+            if _future_in_window and 'volume' in kdata.columns:
+                _fmask = mask & pd.Series(_future_mask, index=_times.index)
+                _fv = pd.to_numeric(
+                    kdata.loc[_fmask, 'volume'], errors='coerce').mask(
+                    kdata.loc[_fmask, 'volume'].map(
+                        lambda x: isinstance(x, bool)))
+                _fv = _fv[(_fv > 0) & np.isfinite(_fv)]
+                _future_pos_vol = float(_fv.sum()) if len(_fv) else 0.0
+            if _future_in_window:
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded,
+                    f'future_bars_excluded:{_future_in_window}')
+            if _end_future:
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded, 'future_window')
+            mask = mask & pd.Series(~_future_mask, index=_times.index)
             filtered_data = kdata[mask].copy(); filtered_data['_t']=_times[mask]
             _nat=int(_times.isna().sum())
             filtered_data, _conflict = self._dedup_times(filtered_data)
             filtered_data = filtered_data.reset_index(drop=True)  # 重复index标签下游按标签对齐会膨胀错位
             if _conflict:
-                self.last_vwap_degraded='duplicate_timestamp_conflict'
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded,
+                    'duplicate_timestamp_conflict')
             if filtered_data.empty:
-                self.last_vwap_degraded='duplicate_timestamp_conflict' if _conflict else 'empty_window'
+                if not _conflict:
+                    self.last_vwap_degraded = self._append_degraded(
+                        self.last_vwap_degraded, 'empty_window')
                 self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0; return None
             # 检查必要字段
             if 'volume' not in filtered_data.columns:
                 self.logger.warning("K线数据缺少成交量字段,VWAP未评估不以TWAP冒充")
-                self.last_vwap_degraded = 'missing_volume'
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded, 'missing_volume')
                 self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0
                 return None
 
@@ -441,7 +536,7 @@ class ExecutionBenchmarks:
             elif 'close' in filtered_data.columns:
                 typical_prices = pd.to_numeric(filtered_data['close'],errors='coerce')
             else:
-                self.logger.warning("K线数据缺少价格字段"); self.last_vwap_degraded='missing_price'; self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0; return None
+                self.logger.warning("K线数据缺少价格字段"); self.last_vwap_degraded=self._append_degraded(self.last_vwap_degraded,'missing_price'); self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0; return None
 
             # 计算VWAP = Σ(典型价格 × 成交量) / Σ(成交量)
             volumes = pd.to_numeric(filtered_data['volume'],errors='coerce').mask(filtered_data['volume'].map(lambda x: isinstance(x,bool)))
@@ -450,13 +545,14 @@ class ExecutionBenchmarks:
             valid_mask = (volumes > 0) & np.isfinite(volumes) & np.isfinite(typical_prices) & (typical_prices > 0) & ~self._ohlc_bad_mask(filtered_data)
             if not valid_mask.any():
                 self.logger.warning("所有数据成交量为零,VWAP未评估不以TWAP冒充")
-                self.last_vwap_degraded = 'zero_volume'
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded, 'zero_volume')
                 self.last_vwap_coverage=0.0; self.last_vwap_bar_coverage=0.0
                 return None
 
             _pos_vol=volumes[(volumes>0)&np.isfinite(volumes)]
-            self.last_vwap_coverage = float(volumes[valid_mask].sum()/_pos_vol.sum()) if len(_pos_vol) and _pos_vol.sum()>0 else 0.0
-            self.last_vwap_bar_coverage = float(valid_mask.sum())/max(len(filtered_data)+_conflict+_nat,int(expected_bars) if expected_bars else 0) if len(filtered_data) else 0.0
+            self.last_vwap_coverage = float(volumes[valid_mask].sum()/(_pos_vol.sum()+_future_pos_vol)) if len(_pos_vol) and (_pos_vol.sum()+_future_pos_vol)>0 else 0.0
+            self.last_vwap_bar_coverage = float(valid_mask.sum())/max(len(filtered_data)+_conflict+_nat+_future_in_window,int(expected_bars) if expected_bars else 0) if len(filtered_data) else 0.0
             _span=(filtered_data['_t'].max()-filtered_data['_t'].min()).total_seconds()
             _win=max((pd.Timestamp(end_time)-pd.Timestamp(start_time)).total_seconds(),1)
             if _win>86400*0.2:
@@ -468,11 +564,14 @@ class ExecutionBenchmarks:
                 filtered_data['_t'], start_time, end_time, expected_bars,
                 int(valid_mask.sum()))
             self.last_vwap_bar_coverage = min(self.last_vwap_bar_coverage,
-                                              _sparse_cap)
+                                              _sparse_cap, _obs_frac)
             if _sparse_reason:
-                self.last_vwap_degraded = ((self.last_vwap_degraded + ';') if self.last_vwap_degraded else '') + _sparse_reason
+                self.last_vwap_degraded = self._append_degraded(
+                    self.last_vwap_degraded, _sparse_reason)
             if int(valid_mask.sum())==1 and not expected_bars:
-                self.last_vwap_bar_coverage=min(self.last_vwap_bar_coverage,0.5); self.last_vwap_degraded='single_bar_partial'
+                self.last_vwap_bar_coverage=min(self.last_vwap_bar_coverage,0.5)
+                self.last_vwap_degraded=self._append_degraded(
+                    self.last_vwap_degraded, 'single_bar_partial')
             if self.last_vwap_coverage <= 0.5 or self.last_vwap_bar_coverage <= 0.5:
                 _reasons = [r for r in (self.last_vwap_degraded,
                                         'insufficient_coverage') if r]
@@ -720,6 +819,10 @@ class ExecutionBenchmarks:
                     self.last_vwap_degraded = _terr
             else:
                 _mask = (_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))
+                # iter217:窗口 OHLC 同样剔除未来 bar,不拿未来价冒充基准
+                _fmask, _ef, _of = self._future_gate(
+                    _times, start_time, end_time)
+                _mask = _mask & pd.Series(~_fmask, index=_times.index)
                 _win = kdata[_mask].copy()
                 _win = _win.assign(_t=_times[_mask]).sort_values('_t')
                 _win, _win_conflict = self._dedup_times(_win)

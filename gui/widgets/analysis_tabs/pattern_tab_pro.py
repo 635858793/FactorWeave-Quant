@@ -44,6 +44,36 @@ def _pattern_score(d):
 
 
 
+def _kdata_real_data(kdata):
+    """real_data 按 K线 attrs 来源标记(iter221B):显式真实且无
+    simulated/degraded/error 才 True,无标记=未知 False,不硬编码。"""
+    _attrs = getattr(kdata, 'attrs', None) or {}
+    if not isinstance(_attrs, dict):
+        return False, 'unknown'
+    if _attrs.get('error') or _attrs.get('errors'):
+        return False, 'kdata_error'
+    from core.bool_parsing import strict_bool as _sb221
+    if _sb221(_attrs.get('is_simulated')) or _sb221(_attrs.get('simulated')) \
+            or _sb221(_attrs.get('degraded')) or _sb221(_attrs.get('partial')):
+        return False, 'kdata_degraded_or_simulated'
+    if _attrs.get('is_real') is True or _attrs.get('real_data') is True:
+        return True, 'kdata_attrs'
+    if str(_attrs.get('data_quality', '')).strip().lower() in ('real', 'real_data'):
+        return True, 'kdata_attrs'
+    return False, 'unknown'
+
+
+def _pattern_error_result(msg):
+    """异常哨兵:与真无形态 [] 不同形,调用方须披露 error。"""
+    return [{'error': str(msg), 'degraded': True, 'real_data': False}]
+
+
+def _is_pattern_error(patterns):
+    return (isinstance(patterns, list) and len(patterns) == 1
+            and isinstance(patterns[0], dict)
+            and bool(patterns[0].get('error')))
+
+
 class AnalysisThread(QThread):
     """高性能分析线程 - 异步执行形态识别"""
 
@@ -964,7 +994,8 @@ class ProfessionalScanThread(QThread):
                     'price_change': self.pattern_tab._calculate_price_change() if hasattr(self, 'pattern_tab') and self.pattern_tab else "+0.00%",
                     'target_price': self.pattern_tab._calculate_target_price(pattern_dict.get('pattern_name', ''), pattern_dict.get('signal')) if hasattr(self, 'pattern_tab') and self.pattern_tab else "N/A",
                     'recommendation': self.pattern_tab._get_recommendation(pattern_dict.get('pattern_name', ''), _pattern_score(pattern_dict)) if hasattr(self, 'pattern_tab') and self.pattern_tab else "继续观察",
-                    'real_data': True,
+                    'real_data': _kdata_real_data(getattr(self, 'kdata', None))[0],
+                    'real_data_source': _kdata_real_data(getattr(self, 'kdata', None))[1],
                     # 主图显示需要的字段
                     'index': pattern_dict.get('index', pattern_dict.get('start_index')),
                     'start_index': pattern_dict.get('start_index'),
@@ -2665,6 +2696,10 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
             # 1. 形态识别
             patterns = self._detect_all_patterns()
+            if _is_pattern_error(patterns):
+                results['error'] = patterns[0]['error']
+                results['degraded'] = True
+                patterns = []
             results['patterns'] = patterns
 
             # 2. AI预测
@@ -2694,6 +2729,10 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
             if hasattr(self, 'current_kdata') and self.current_kdata is not None and not self.current_kdata.empty:
                 real_patterns = self._detect_patterns_with_real_algorithm()
+                if _is_pattern_error(real_patterns):
+                    self.last_pattern_error = real_patterns[0]['error']
+                    return real_patterns
+                self.last_pattern_error = None
                 if real_patterns:
                     logger.info(f"真实算法检测到 {len(real_patterns)} 个形态")
                     return real_patterns
@@ -2702,12 +2741,14 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     return []
             else:
                 logger.error("无有效K线数据，无法进行形态识别")
-                return []
+                self.last_pattern_error = 'no_kdata'
+                return _pattern_error_result('no_kdata')
 
         except Exception as e:
             logger.error(f"形态检测失败: {e}")
             logger.error(traceback.format_exc())
-            return []
+            self.last_pattern_error = str(e)
+            return _pattern_error_result(e)
 
     def _detect_patterns_with_real_algorithm(self):
         """使用真实的形态识别算法 - 专业扫描版本（深度扫描）"""
@@ -2776,7 +2817,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     'price_change': self._calculate_price_change(),
                     'target_price': self._calculate_target_price(pattern_dict.get('pattern_name', ''), pattern_dict.get('signal')),
                     'recommendation': self._get_recommendation(pattern_dict.get('pattern_name', ''), _pattern_score(pattern_dict)),
-                    'real_data': True,  # 标记为真实数据
+                    'real_data': _kdata_real_data(kdata_full)[0],
+                    'real_data_source': _kdata_real_data(kdata_full)[1],
                     'analysis_type': 'professional',  # 专业扫描标识
                     'scan_mode': 'deep',  # 深度扫描模式
                     'start_index': pattern_dict.get('start_index'),
@@ -2786,8 +2828,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 }
                 processed_patterns.append(processed_pattern)
 
-            # 按置信度排序
-            processed_patterns.sort(key=lambda x: x['confidence'], reverse=True)
+            # confidence 恒 None(未校准),按 score 排序;坏 score 按0
+            processed_patterns.sort(key=lambda x: _pattern_score(x), reverse=True)
 
             # 返回所有处理后的形态，保持数据完整性
             logger.info(f" 专业扫描算法处理完成，返回 {len(processed_patterns)} 个形态（深度扫描结果）")
@@ -2795,11 +2837,13 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
         except ImportError as e:
             logger.error(f" 无法导入形态识别器: {e}")
-            return []
+            self.last_pattern_error = str(e)
+            return _pattern_error_result(e)
         except Exception as e:
             logger.error(f" 真实形态识别失败: {e}")
             logger.error(traceback.format_exc())
-            return []
+            self.last_pattern_error = str(e)
+            return _pattern_error_result(e)
 
     def _generate_simulated_patterns_as_fallback(self):
         logger.warning("形态识别依赖真实数据源，当前无法生成真实形态。返回空结果。")
@@ -3722,6 +3766,10 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             self.status_label.setText("正在执行真实形态识别...") if hasattr(self, 'status_label') else None
 
             patterns = self._detect_all_patterns()
+            if _is_pattern_error(patterns):
+                return {'patterns': [], 'error': patterns[0]['error'],
+                        'degraded': True, 'scan_type': 'professional',
+                        'message': f"形态识别失败: {patterns[0]['error']}"}
             logger.info(f" 检测到 {len(patterns)} 个形态")
 
             # 更新进度
@@ -3936,8 +3984,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
         
         trigger_date = pattern.get('trigger_date', '')
         if not trigger_date and kdata is not None:
-            index = pattern.get('index') or pattern.get('start_index')
-            if index is not None and 0 <= index < len(kdata):
+            # index=0 是首根K线合法位置,不得用 or 回退 start_index 串日期;
+            # 仅 index 缺失(None)才回退,非法类型/越界不回退、不编日期
+            index = pattern.get('index')
+            if index is None:
+                index = pattern.get('start_index')
+            import numbers as _numbers
+            _is_int = isinstance(index, _numbers.Integral) and not isinstance(index, bool)
+            if _is_int and 0 <= int(index) < len(kdata):
+                index = int(index)
                 try:
                     if hasattr(kdata.index, 'strftime'):
                         trigger_date = kdata.index[index].strftime('%Y-%m-%d')
@@ -4733,14 +4788,18 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             pattern_pred = predictions.get('pattern_prediction', {})
             trend_pred = predictions.get('trend_prediction', {})
             price_pred = predictions.get('price_prediction', {})
+            pattern_pred = pattern_pred if isinstance(pattern_pred, dict) else {}
+            trend_pred = trend_pred if isinstance(trend_pred, dict) else {}
+            price_pred = price_pred if isinstance(price_pred, dict) else {}
 
             # 目标价只用预测真实输出;缺失/降级显示未知,禁止按方向合成
             current_price = price_pred.get('current_price')
             target_low = price_pred.get('target_low')
             target_high = price_pred.get('target_high')
-            _degraded = bool(predictions.get('degraded') or predictions.get('insufficient_data')
-                             or any(isinstance(x, dict) and (x.get('degraded') or x.get('insufficient_data'))
-                                    for x in (pattern_pred, trend_pred, price_pred)))
+            from core.bool_parsing import strict_bool as _sb_deg
+            _degraded = any(_sb_deg(x.get(k)) for x in
+                            (predictions, pattern_pred, trend_pred, price_pred)
+                            for k in ('degraded', 'insufficient_data'))
             if _degraded:
                 target_low = target_high = None
             if not current_price and hasattr(self, 'current_kdata') and self.current_kdata is not None:
@@ -4749,11 +4808,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 except Exception:
                     current_price = None
             def _fmt_price(v):
-                return f"{v:.2f}" if isinstance(v, (int, float)) and v else "未知/数据不足"
+                import math as _m_fp
+                return (f"{v:.2f}" if isinstance(v, (int, float))
+                        and not isinstance(v, bool) and _m_fp.isfinite(v) and v > 0
+                        else "未知/数据不足")
             direction = direction or '未知/数据不足'
 
-            # 获取风险等级
-            ai_model_used = predictions.get('ai_model_used', False)
+            # 获取风险等级:'false' 字符串不得真值冒充 AI 正常运行
+            from core.bool_parsing import strict_bool as _sb_ai
+            ai_model_used = _sb_ai(predictions.get('ai_model_used', False))
             fallback_reason = predictions.get('fallback_reason', '')
 
             # 计算风险等级(降级/未评估不判风险等级)
@@ -4794,17 +4857,22 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             max_drawdown = walk_forward.get('max_drawdown')
             win_rate = walk_forward.get('win_rate')
             
-            has_valid_metrics = all(isinstance(v, (int, float)) for v in [net_return, sharpe, max_drawdown, win_rate, avg_trades] if v is not None)
+            import math as _m_met
+            def _fin_met(v):
+                return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and _m_met.isfinite(v))
+            # 指标全缺/全NaN/bool 不得判有效:有限非bool至少一项真值
+            has_valid_metrics = any(_fin_met(v) for v in
+                                    [net_return, sharpe, max_drawdown, win_rate, avg_trades])
             if not has_valid_metrics:
-                model_missing_hint = "\n⚠️ 模型绩效数据缺失，请前往【AI模型训练】模块训练模型后重新预测"
+                model_missing_hint = "\n⚠️ 模型绩效未评估（指标缺失/非有限），请前往【AI模型训练】模块训练模型后重新预测"
             else:
                 model_missing_hint = ""
-            
-            net_return_text = f"{net_return*100:.2f}%" if isinstance(net_return, (int, float)) else "N/A"
-            sharpe_text = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else "N/A"
-            drawdown_text = f"{max_drawdown:.4f}" if isinstance(max_drawdown, (int, float)) else "N/A"
-            win_rate_text = f"{win_rate*100:.1f}%" if isinstance(win_rate, (int, float)) else "N/A"
-            avg_trade_text = f"{avg_trades:.2f}" if isinstance(avg_trades, (int, float)) else "N/A"
+            net_return_text = f"{net_return*100:.2f}%" if _fin_met(net_return) else "未评估"
+            sharpe_text = f"{sharpe:.2f}" if _fin_met(sharpe) else "未评估"
+            drawdown_text = f"{max_drawdown:.4f}" if _fin_met(max_drawdown) else "未评估"
+            win_rate_text = f"{win_rate*100:.1f}%" if _fin_met(win_rate) else "未评估"
+            avg_trade_text = f"{avg_trades:.2f}" if _fin_met(avg_trades) else "未评估"
 
             text = f"""
 {direction_emoji} AI智能预测报告
@@ -4979,42 +5047,72 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 self.status_label.setText(f" 配置更新失败: {e}")
 
     def _extract_patterns_from_table(self):
-        """从表格中提取形态数据"""
+        """从表格中提取形态数据(iter221B):空名行剔除;confidence
+        域外(150%/-20%/NaN)置 None 未评估不保留假值;real_data 按
+        已存分析结果同名匹配的来源标记,无匹配=未知 False。"""
         try:
             if not hasattr(self, 'patterns_table') or self.patterns_table.rowCount() == 0:
                 return []
-
+            _known = {}
+            for _src in (getattr(self, 'analysis_results', None),
+                         getattr(self, 'last_analysis_results', None)):
+                if isinstance(_src, dict):
+                    for _p in _src.get('patterns', []) or []:
+                        if isinstance(_p, dict) and _p.get('name'):
+                            _known.setdefault(str(_p['name']).strip(), _p)
             patterns = []
+            _dropped = 0
             for row in range(self.patterns_table.rowCount()):
                 try:
-                    # 提取表格数据
                     name_item = self.patterns_table.item(row, 0)
                     category_item = self.patterns_table.item(row, 1)
                     confidence_item = self.patterns_table.item(row, 2)
-
-                    if not all([name_item, category_item, confidence_item]):
+                    _name = name_item.text().strip() if name_item else ''
+                    if not _name:
+                        _dropped += 1
                         continue
-
-                    pattern = {
-                        'name': name_item.text() if name_item else '未知形态',
-                        'category': category_item.text() if category_item else '未分类',
-                        'confidence': float(confidence_item.text().rstrip('%')) / 100 if confidence_item else 0.5,
-                        'signal_type': self._infer_signal_type(name_item.text() if name_item else ''),
+                    _conf, _conf_status = None, 'unassessed'
+                    if confidence_item is not None:
+                        _txt = confidence_item.text().strip()
+                        if _txt and _txt.upper() not in ('N/A', '--', 'NONE'):
+                            try:
+                                _v = (float(_txt.rstrip('%')) / 100.0
+                                      if _txt.endswith('%') else float(_txt))
+                            except ValueError:
+                                _v = None
+                            import math as _m221
+                            if _v is not None and _m221.isfinite(_v) \
+                                    and 0.0 <= _v <= 1.0:
+                                _conf, _conf_status = _v, 'table_score'
+                            else:
+                                _conf_status = 'invalid_out_of_range'
+                    _match = _known.get(_name)
+                    _real = bool(_match and _match.get('real_data') is True)
+                    patterns.append({
+                        'name': _name,
+                        'category': (category_item.text().strip()
+                                     if category_item and category_item.text().strip()
+                                     else '未分类'),
+                        'confidence': _conf,  # 表格评分原值,域外=None未评估
+                        'score': _conf,
+                        'confidence_status': _conf_status,
+                        'signal_type': self._infer_signal_type(_name),
                         'success_rate': None,  # 表格无成功率列,不编造
-                        'real_data': True
-                    }
-                    patterns.append(pattern)
-
+                        'real_data': _real,
+                        'real_data_source': ('stored_result' if _match
+                                             else 'table_unknown'),
+                    })
                 except Exception as e:
                     logger.warning(f"提取第{row}行形态数据失败: {e}")
+                    _dropped += 1
                     continue
-
-            logger.info(f"从表格提取到 {len(patterns)} 个形态")
+            self.last_table_extract_dropped = _dropped
+            logger.info(f"从表格提取到 {len(patterns)} 个形态,剔除{_dropped}行")
             return patterns
-
         except Exception as e:
             logger.error(f"从表格提取形态数据失败: {e}")
-            return []
+            self.last_pattern_error = str(e)
+            return _pattern_error_result(e)
 
     def _infer_signal_type(self, pattern_name):
         """根据形态名称推断信号类型"""
@@ -5088,7 +5186,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                             'success_rate': None,  # 未回测，不编造成功率
                             'success_rate_source': 'no_data',
                             'confidence_source': 'rule_prior_unvalidated',
-                            'real_data': True
+                            'real_data': _kdata_real_data(self.current_kdata)[0],
+                            'real_data_source': _kdata_real_data(self.current_kdata)[1]
                         })
                     elif not ma5_above_ma20 and prev_ma5_above_ma20:
                         patterns.append({
@@ -5099,7 +5198,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                             'success_rate': None,  # 未回测，不编造成功率
                             'success_rate_source': 'no_data',
                             'confidence_source': 'rule_prior_unvalidated',
-                            'real_data': True
+                            'real_data': _kdata_real_data(self.current_kdata)[0],
+                            'real_data_source': _kdata_real_data(self.current_kdata)[1]
                         })
 
             # 价格突破分析
@@ -5117,7 +5217,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                         'success_rate': None,  # 未回测，不编造成功率
                         'success_rate_source': 'no_data',
                         'confidence_source': 'rule_prior_unvalidated',
-                        'real_data': True
+                        'real_data': _kdata_real_data(self.current_kdata)[0],
+                        'real_data_source': _kdata_real_data(self.current_kdata)[1]
                     })
                 elif current_close < recent_low * 1.02:
                     patterns.append({
@@ -5128,7 +5229,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                         'success_rate': None,  # 未回测，不编造成功率
                         'success_rate_source': 'no_data',
                         'confidence_source': 'rule_prior_unvalidated',
-                        'real_data': True
+                        'real_data': _kdata_real_data(self.current_kdata)[0],
+                        'real_data_source': _kdata_real_data(self.current_kdata)[1]
                     })
 
             logger.info(f"快速分析完成，检测到 {len(patterns)} 个形态")
@@ -5188,50 +5290,61 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             logger.error(f"延迟形态分析失败: {e}")
 
     def _on_backtest_completed(self, backtest_results: dict):
-        """处理异步回测完成"""
+        """处理异步回测完成:空/失败结果不报完成不置进度100。"""
         try:
+            from core.bool_parsing import strict_bool as _sb_bt, is_valid_bool_value as _ivb_bt
+            _bad = None
+            if not isinstance(backtest_results, dict) or not backtest_results:
+                _bad = "回测无结果（空结果）"
+            else:
+                for _k in ('success', 'ok'):
+                    if _k in backtest_results and (
+                            not _ivb_bt(backtest_results[_k])
+                            or not _sb_bt(backtest_results[_k])):
+                        _bad = f"回测失败: {backtest_results.get('error') or _k + '=False'}"
+                        break
+                if _bad is None and backtest_results.get('error'):
+                    _bad = f"回测失败: {backtest_results['error']}"
+            if _bad:
+                logger.error(_bad)
+                if hasattr(self, 'progress_bar'):
+                    self.progress_bar.setValue(0)
+                    self.progress_bar.setVisible(False)
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("回测失败（无结果）" if "无结果" in _bad else "回测失败")
+                self.hide_loading()
+                if hasattr(self, '_backtest_worker') and self._backtest_worker is not None:
+                    self._backtest_worker.deleteLater()
+                    self._backtest_worker = None
+                return
             logger.info("异步回测完成，正在处理结果...")
-
-            # 显示回测结果
             self._display_backtest_results(backtest_results)
-
-            # 将回测结果添加到回测结果管理器
-            if backtest_results and isinstance(backtest_results, dict):
-                from core.services.backtest_result_manager import BacktestResult
-                import time
-                
-                # 构建回测结果对象
-                backtest_result = BacktestResult(
-                    stock_code=getattr(self, 'stock_code', ''),
-                    stock_name=getattr(self, 'stock_name', ''),
-                    strategy_name="形态识别策略",
-                    backtest_time=time.time(),
-                    backtest_results=backtest_results,
-                    trades=backtest_results.get('trades', []),
-                    duration=backtest_results.get('duration', 0),
-                    is_professional=True
-                )
-                
-                # 添加到回测结果管理器
-                self.backtest_result_manager.add_result(backtest_result)
-
-            # 完成
+            from core.services.backtest_result_manager import BacktestResult
+            import time
+            backtest_result = BacktestResult(
+                stock_code=getattr(self, 'stock_code', ''),
+                stock_name=getattr(self, 'stock_name', ''),
+                strategy_name="形态识别策略",
+                backtest_time=time.time(),
+                backtest_results=backtest_results,
+                trades=backtest_results.get('trades', []),
+                duration=backtest_results.get('duration', 0),
+                is_professional=True
+            )
+            self.backtest_result_manager.add_result(backtest_result)
+            _deg = _sb_bt(backtest_results.get('degraded')) or _sb_bt(
+                backtest_results.get('partial'))
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setValue(100)
                 QTimer.singleShot(1000, lambda: self.progress_bar.setVisible(False))
             if hasattr(self, 'status_label'):
-                self.status_label.setText("回测完成")
-
-            # 恢复界面状态
+                self.status_label.setText(
+                    "回测完成（降级/未评估）" if _deg else "回测完成")
             self.hide_loading()
-
-            # 清理回测线程
             if hasattr(self, '_backtest_worker') and self._backtest_worker is not None:
                 self._backtest_worker.deleteLater()
                 self._backtest_worker = None
-
             logger.info("回测结果处理完成")
-
         except Exception as e:
             logger.error(f"处理回测结果失败: {str(e)}")
             self._on_backtest_error(f"处理回测结果失败: {str(e)}")

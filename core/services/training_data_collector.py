@@ -55,6 +55,75 @@ class TrainingDataset:
     persisted: bool = False  # 落盘回读确认后才True,不冒充已保存
 
 
+def _training_sample_bad_reason(row, feature_columns):
+    """逐样本校验(iter224B):返回坏行原因或None。row为字符串dict(CSV原样)。"""
+    import math as _math
+    from core.symbol_identity import is_valid_identity_value
+    from core.future_gate import moment_is_future
+    code = str(row.get('stock_code') or '').strip()
+    if not is_valid_identity_value(code):
+        return f'stock_code身份非法: {code!r}'
+    if not str(row.get('stock_name') or '').strip():
+        return 'stock_name缺失'
+    def _num(key, allow_nan=False):
+        raw = row.get(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return float('nan') if allow_nan else None
+        if isinstance(raw, bool):
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if _math.isnan(v):
+            return v if allow_nan else None
+        return v if _math.isfinite(v) else None
+    label = _num('label')
+    if label not in (0.0, 1.0):
+        return f'label须0/1: {row.get("label")!r}'
+    try:
+        ts = datetime.fromisoformat(str(row.get('timestamp')).strip().replace('Z', '+00:00'))
+    except Exception:
+        return f'timestamp不可解析: {row.get("timestamp")!r}'
+    if moment_is_future(ts):
+        return f'timestamp未来样本(标签泄漏): {ts}'
+    _le_raw = row.get('label_end_timestamp')
+    if _le_raw is None or not str(_le_raw).strip() or str(_le_raw).strip().lower() == 'nan':
+        return 'label_end_timestamp缺失,标签窗不可核'
+    try:
+        label_end = datetime.fromisoformat(str(_le_raw).strip().replace('Z', '+00:00'))
+    except Exception:
+        return f'label_end_timestamp不可解析: {_le_raw!r}'
+    if (ts.tzinfo is None) != (label_end.tzinfo is None):
+        return 'timestamp/label_end_timestamp时区口径不一致'
+    if label_end <= ts:
+        return 'label_end_timestamp不晚于timestamp'
+    if moment_is_future(label_end):
+        return f'label_end_timestamp未来,标签尚未实现(泄漏): {label_end}'
+    vals = {}
+    for _k in ('return_5d', 'return_20d'):
+        v = _num(_k)
+        if v is None or v < -1.0:
+            return f'{_k}须有限且>=-1: {row.get(_k)!r}'
+        vals[_k] = v
+    if (label == 1.0 and vals['return_20d'] <= 0) or (label == 0.0 and vals['return_20d'] >= 0):
+        return f'label与return_20d符号不一致: label={label} return_20d={vals["return_20d"]}'
+    for _k in ('market_cap', 'pe_ratio', 'pb_ratio', 'roe'):
+        v = _num(_k, allow_nan=True)  # 基本面未知NaN合法,inf不合法
+        if v is None:
+            return f'{_k}非有限: {row.get(_k)!r}'
+        if _k == 'market_cap' and not _math.isnan(v) and v < 0:
+            return f'market_cap负数: {v}'
+        vals[_k] = v
+    features = {}
+    for _col in feature_columns:
+        v = _num(_col)
+        if v is None:
+            return f'特征{_col}须有限数值: {row.get(_col)!r}'
+        features[_col] = v
+    return None, (code, label, ts, label_end, vals, features)
+
+
 class TrainingDataCollector:
     """训练数据收集器
     
@@ -503,7 +572,7 @@ class TrainingDataCollector:
 
             metadata_path = self._data_storage_path / f"{dataset.dataset_id}_metadata.json"
             with open(metadata_path, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, ensure_ascii=False, indent=2)
+                json.dump(metadata, f, ensure_ascii=False, indent=2, allow_nan=False)
 
             # 回读校验:文件与元数据均在才算落盘
             if not (file_path.exists() and metadata_path.exists()):
@@ -518,80 +587,146 @@ class TrainingDataCollector:
             return False
     
     async def load_dataset(self, dataset_id: str) -> Optional[TrainingDataset]:
-        """加载数据集
-        
-        Args:
-            dataset_id: 数据集ID
-            
-        Returns:
-            训练数据集
+        """加载数据集(iter224B:身份互核/strict_json限长/逐样本校验)。
+
+        metadata dataset_id与请求不一致整集拒绝(串号);未来样本/
+        标签窗未实现/label域外/非有限特征等坏行跳过并标degraded,
+        persisted=False不冒充完整回读。
         """
-        # 检查缓存(TTL过期不冒充新鲜,存/返深拷贝)
+        if not isinstance(dataset_id, str) or not dataset_id.strip() \
+                or dataset_id.strip() != dataset_id \
+                or any(c in dataset_id for c in '/\\\x00') or '..' in dataset_id:
+            logger.warning(f"dataset_id非法拒绝: {dataset_id!r}")
+            return None
         _entry = self._dataset_cache.get(dataset_id)
         if _entry is not None:
             _ds, _at = _entry if isinstance(_entry, tuple) else (_entry, None)
-            if _at is not None and __import__('core.cache_freshness',fromlist=['is_fresh_dt']).is_fresh_dt(_at, self._cache_ttl):
+            if getattr(_ds, 'dataset_id', None) != dataset_id:
+                logger.warning(f"缓存dataset_id串号 evict: {getattr(_ds, 'dataset_id', None)!r} != {dataset_id!r}")
+                del self._dataset_cache[dataset_id]
+            elif _at is not None and __import__('core.cache_freshness',fromlist=['is_fresh_dt']).is_fresh_dt(_at, self._cache_ttl):
                 return __import__('copy').deepcopy(_ds)
-            del self._dataset_cache[dataset_id]
-        
+            else:
+                del self._dataset_cache[dataset_id]
         try:
-            # 加载元数据
             metadata_path = self._data_storage_path / f"{dataset_id}_metadata.json"
             if not metadata_path.exists():
                 logger.warning(f"数据集元数据不存在: {dataset_id}")
                 return None
-            
-            with open(metadata_path, 'r', encoding='utf-8') as f:
-                metadata = json.load(f)
-            
-            # 加载数据
+            from core.strict_json import strict_json_load_file, reject_nonfinite_values
+            metadata = strict_json_load_file(metadata_path, 8 * 1024 * 1024)
+            if not isinstance(metadata, dict):
+                logger.warning("数据集元数据须JSON对象")
+                return None
+            if metadata.get('dataset_id') != dataset_id:
+                logger.warning(f"dataset_id身份串号拒绝: metadata={metadata.get('dataset_id')!r} 请求={dataset_id!r}")
+                return None
+            if not isinstance(metadata.get('name'), str) or not metadata['name'].strip():
+                logger.warning("数据集name缺失拒绝")
+                return None
+            if metadata.get('label_column', 'label') != 'label':
+                logger.warning(f"label_column非法: {metadata.get('label_column')!r}")
+                return None
+            feature_columns = metadata.get('feature_columns')
+            _base_cols = ['stock_code', 'stock_name', 'label', 'timestamp',
+                          'label_end_timestamp', 'return_5d', 'return_20d',
+                          'market_cap', 'pe_ratio', 'pb_ratio', 'roe']
+            if not isinstance(feature_columns, list) \
+                    or not all(isinstance(c, str) and c.strip() for c in feature_columns) \
+                    or len(set(feature_columns)) != len(feature_columns) \
+                    or set(feature_columns) & set(_base_cols):
+                logger.warning(f"feature_columns重复/非法/与基础列冲突拒绝: {feature_columns!r}")
+                return None
+            _meta_inner = metadata.get('metadata', {})
+            if not isinstance(_meta_inner, dict):
+                logger.warning("metadata.metadata须dict")
+                return None
+            reject_nonfinite_values(_meta_inner)
+            from core.future_gate import moment_is_future
+            _created = datetime.fromisoformat(str(metadata['created_at']).replace('Z', '+00:00'))
+            _updated = datetime.fromisoformat(str(metadata['updated_at']).replace('Z', '+00:00'))
+            if moment_is_future(_created) or moment_is_future(_updated) or _updated < _created:
+                logger.warning("数据集created_at/updated_at未来或倒序拒绝")
+                return None
             file_path = self._data_storage_path / f"{dataset_id}.csv"
             if not file_path.exists():
                 logger.warning(f"数据集文件不存在: {dataset_id}")
                 return None
-            
-            df = await asyncio.to_thread(pd.read_csv, file_path, encoding='utf-8-sig')  # 迭代129
-            
-            # 转换为样本（使用to_dict('records')替代iterrows()，性能提升2-3倍）
+            if file_path.stat().st_size > 1024 * 1024 * 1024:
+                logger.warning("数据集CSV超1GiB上限拒绝")
+                return None
+            import csv as _csv
+            with open(file_path, 'r', encoding='utf-8-sig', newline='') as _f:
+                _header = next(_csv.reader(_f), [])
+            if len(set(_header)) != len(_header):
+                logger.warning(f"数据集CSV重复列拒绝: {_header!r}")
+                return None
+            _missing = [c for c in _base_cols + feature_columns if c not in _header]
+            if _missing:
+                logger.warning(f"数据集CSV缺列拒绝填假值: {_missing}")
+                return None
+            df = await asyncio.to_thread(
+                pd.read_csv, file_path, encoding='utf-8-sig',
+                dtype=str, keep_default_na=False)
+            if len(df) > 2000000:
+                logger.warning(f"数据集行数超上限2000000: {len(df)}")
+                return None
             samples = []
+            bad_rows = 0
+            _seen_samples = set()
             for row_dict in df.to_dict('records'):
-                features = {col: row_dict[col] for col in metadata['feature_columns'] if col in row_dict}
-                sample = TrainingDataSample(
-                    stock_code=row_dict['stock_code'],
-                    stock_name=row_dict['stock_name'],
-                    features=features,
-                    label=row_dict['label'],
-                    timestamp=datetime.fromisoformat(row_dict['timestamp']),
-                    label_end_timestamp=(datetime.fromisoformat(row_dict['label_end_timestamp']) if row_dict.get('label_end_timestamp') and str(row_dict['label_end_timestamp'])!='nan' else None),
-                    return_5d=row_dict['return_5d'],
-                    return_20d=row_dict['return_20d'],
-                    market_cap=row_dict['market_cap'],
-                    pe_ratio=row_dict['pe_ratio'],
-                    pb_ratio=row_dict['pb_ratio'],
-                    roe=row_dict['roe']
-                )
-                samples.append(sample)
-            
-            # 创建数据集
+                _res = _training_sample_bad_reason(row_dict, feature_columns)
+                if isinstance(_res, str):
+                    bad_rows += 1
+                    logger.warning(f"跳过坏训练样本行: {_res}")
+                    continue
+                _code, _label, _ts, _label_end, _vals, _features = _res[1]
+                _skey = (_code, _ts.isoformat())
+                if _skey in _seen_samples:
+                    bad_rows += 1
+                    logger.warning(f"跳过重复训练样本: {_skey}")
+                    continue
+                _seen_samples.add(_skey)
+                samples.append(TrainingDataSample(
+                    stock_code=_code,
+                    stock_name=str(row_dict['stock_name']),
+                    features=_features,
+                    label=_label,
+                    timestamp=_ts,
+                    label_end_timestamp=_label_end,
+                    return_5d=_vals['return_5d'],
+                    return_20d=_vals['return_20d'],
+                    market_cap=_vals['market_cap'],
+                    pe_ratio=_vals['pe_ratio'],
+                    pb_ratio=_vals['pb_ratio'],
+                    roe=_vals['roe'],
+                ))
+            _declared = metadata.get('num_samples')
+            if _declared is not None and (isinstance(_declared, bool)
+                    or not isinstance(_declared, int) or _declared != len(df)):
+                bad_rows += abs(int(_declared) - len(df)) if isinstance(_declared, int) and not isinstance(_declared, bool) else 1
+                logger.warning(f"num_samples与CSV行数不一致: declared={_declared!r} rows={len(df)}")
+            _out_meta = dict(_meta_inner)
+            if bad_rows:
+                _out_meta['_load_degraded'] = True
+                _out_meta['_bad_rows'] = bad_rows
+                _out_meta['_loaded_rows'] = len(samples)
             dataset = TrainingDataset(
-                dataset_id=metadata['dataset_id'],
+                dataset_id=dataset_id,
                 name=metadata['name'],
                 samples=samples,
-                created_at=datetime.fromisoformat(metadata['created_at']),
-                updated_at=datetime.fromisoformat(metadata['updated_at']),
-                feature_columns=metadata['feature_columns'],
-                label_column=metadata['label_column'],
-                metadata=metadata.get('metadata', {})
+                created_at=_created,
+                updated_at=_updated,
+                feature_columns=list(feature_columns),
+                label_column='label',
+                metadata=_out_meta
             )
-            
-            dataset.persisted = True
+            dataset.persisted = not bad_rows
             import copy as _c
             self._dataset_cache[dataset_id] = (_c.deepcopy(dataset), datetime.now())
             while len(self._dataset_cache) > 8: self._dataset_cache.pop(next(iter(self._dataset_cache)))
-            logger.info(f"数据集已加载: {len(samples)} 个样本")
-            
+            logger.info(f"数据集已加载: {len(samples)} 个样本 bad_rows={bad_rows} persisted={dataset.persisted}")
             return dataset
-            
         except Exception as e:
             logger.error(f"加载数据集失败: {e}")
             return None

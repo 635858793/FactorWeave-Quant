@@ -226,6 +226,7 @@ class ModelTrainingDialog(BaseDialog):
 
         # 日志显示
         self.logs_text = QTextEdit()
+        self.logs_text.document().setMaximumBlockCount(2000)
         self.logs_text.setReadOnly(True)
         self.logs_text.setFont(QFont("Consolas", 9))
         layout.addWidget(self.logs_text)
@@ -1067,43 +1068,224 @@ class CreateTrainingTaskDialog(QDialog):
                 show_user_error(self, "错误", e, context='保存模板失败:', level='critical')
 
     def load_template(self):
-        """加载模板"""
+        """加载模板(iter223B:strict+capped,应用回执不报假全成功)。"""
         from PyQt5.QtWidgets import QFileDialog
         filename, _ = QFileDialog.getOpenFileName(
             self, "加载训练模板", "", "JSON Files (*.json)"
         )
         if filename:
             try:
-                import json
-                with open(filename, 'r', encoding='utf-8') as f:
-                    template_data = json.load(f)
-                self._apply_template(template_data)
-                QMessageBox.information(self, "成功", "模板已加载")
+                from core.strict_json import strict_json_load_file as _sjf223
+                template_data = _sjf223(filename, 1024 * 1024)
+                if not isinstance(template_data, dict):
+                    raise ValueError('模板须为JSON对象')
+                _receipt = self._apply_template(template_data)
+                self._last_template_receipt = _receipt
+                _bad = _receipt['unapplied'] + _receipt['unknown']
+                if _bad:
+                    QMessageBox.warning(
+                        self, "部分应用",
+                        f"模板部分应用:已应用 {len(_receipt['applied'])} 项"
+                        f"({', '.join(_receipt['applied']) or '无'});"
+                        f"未应用/未知 {len(_bad)} 项: {'; '.join(_bad)}。"
+                        "未应用项保留原值,未报全成功。")
+                else:
+                    QMessageBox.information(
+                        self, "成功",
+                        f"模板已加载:已应用 {len(_receipt['applied'])} 项"
+                        f"({', '.join(_receipt['applied'])})")
             except Exception as e:
                 show_user_error(self, "错误", e, context='加载模板失败:', level='critical')
 
-    def _apply_template(self, data: Dict[str, Any]):
-        """应用模板数据"""
+    def _apply_template(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """应用模板并返回执 {applied, unapplied, unknown}(iter223B)。
+
+        未知 model/algorithm/params 键、类型非法、超控件量程一律
+        记 unapplied/unknown 明示,不静默保留旧值报已加载;
+        params 真应用到 param_widgets(禁用控件记未应用)。
+        """
+        import math as _math223
+        _applied, _unapplied, _unknown = [], [], []
+        if not isinstance(data, dict):
+            return {'applied': [], 'unapplied': ['模板非对象'],
+                    'unknown': []}
+        for _k in set(data) - {'task_name', 'model_type', 'description',
+                               'config'}:
+            _unknown.append(f'未知字段:{_k}')
         config = data.get('config', {})
-        
+        if not isinstance(config, dict):
+            _unapplied.append('config(非对象)')
+            config = {}
+        for _k in set(config) - {'data', 'algorithm', 'epochs',
+                                 'batch_size', 'learning_rate', 'seed',
+                                 'params', 'optimization', 'features'}:
+            _unknown.append(f'未知字段:config.{_k}')
+
+        def _set_spin(_label, _widget, _v):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _math223.isfinite(_v):
+                _unapplied.append(f'{_label}(须有限数值:{_v!r})'); return
+            if isinstance(_widget, QSpinBox) and int(_v) != _v:
+                _unapplied.append(f'{_label}(须整数:{_v!r})'); return
+            if not (_widget.minimum() <= _v <= _widget.maximum()):
+                _unapplied.append(
+                    f'{_label}(超量程{_widget.minimum()}~'
+                    f'{_widget.maximum()}:{_v!r},未钳制)')
+                return
+            _widget.setValue(_v)
+            if _widget.value() != _v:
+                _unapplied.append(f'{_label}(精度无法覆盖:{_v!r})'); return
+            _applied.append(_label)
+
         if 'task_name' in data:
-            self.task_name_edit.setText(data['task_name'])
+            if isinstance(data['task_name'], str):
+                self.task_name_edit.setText(data['task_name'])
+                _applied.append('task_name')
+            else:
+                _unapplied.append('task_name(须字符串)')
         if 'model_type' in data:
-            idx = self.model_type_combo.findText(data['model_type'])
-            if idx >= 0:
-                self.model_type_combo.setCurrentIndex(idx)
+            _idx = self.model_type_combo.findText(str(data['model_type'])) \
+                if isinstance(data['model_type'], str) else -1
+            if _idx >= 0:
+                self.model_type_combo.setCurrentIndex(_idx)
+                _applied.append('model_type')
+            else:
+                _unapplied.append(
+                    f"model_type(未知模型:{data['model_type']!r},保留原值)")
         if 'description' in data:
-            self.description_edit.setPlainText(data['description'])
-        
+            if isinstance(data['description'], str):
+                self.description_edit.setPlainText(data['description'])
+                _applied.append('description')
+            else:
+                _unapplied.append('description(须字符串)')
+
         data_config = config.get('data', {})
+        if not isinstance(data_config, dict):
+            _unapplied.append('config.data(非对象)'); data_config = {}
+        for _k in set(data_config) - {'symbol', 'start_date', 'end_date',
+                                      'prediction_horizon'}:
+            _unknown.append(f'未知字段:config.data.{_k}')
         if 'symbol' in data_config:
-            self.symbol_edit.setText(data_config['symbol'])
-        
-        algo = config.get('algorithm', 'sgd')
-        for i in range(self.algorithm_combo.count()):
-            if self.algorithm_combo.itemData(i) == algo:
-                self.algorithm_combo.setCurrentIndex(i)
-                break
+            if isinstance(data_config['symbol'], str):
+                self.symbol_edit.setText(data_config['symbol'])
+                _applied.append('symbol')
+            else:
+                _unapplied.append('symbol(须字符串)')
+        from PyQt5.QtCore import QDate as _QDate223
+        for _k, _w in (('start_date', self.start_date_edit),
+                       ('end_date', self.end_date_edit)):
+            if _k in data_config:
+                _d = _QDate223.fromString(
+                    str(data_config[_k]), 'yyyy-MM-dd')
+                if _d.isValid():
+                    _w.setDate(_d); _applied.append(_k)
+                else:
+                    _unapplied.append(f'{_k}(日期非法:{data_config[_k]!r})')
+        if 'prediction_horizon' in data_config:
+            _set_spin('prediction_horizon', self.horizon_spin,
+                      data_config['prediction_horizon'])
+
+        if 'algorithm' in config:
+            _algo = config['algorithm']
+            _found = False
+            for i in range(self.algorithm_combo.count()):
+                if self.algorithm_combo.itemData(i) == _algo:
+                    self.algorithm_combo.setCurrentIndex(i)
+                    _found = True; break
+            if _found:
+                _applied.append('algorithm')
+            else:
+                _unapplied.append(
+                    f'algorithm(未知算法:{_algo!r},保留原值)')
+        for _k, _w in (('epochs', self.epochs_spin),
+                       ('batch_size', self.batch_size_spin),
+                       ('learning_rate', self.learning_rate_spin),
+                       ('seed', self.seed_spin)):
+            if _k in config:
+                _set_spin(_k, _w, config[_k])
+
+        if 'params' in config:
+            _params = config['params']
+            if not isinstance(_params, dict):
+                _unapplied.append('params(非对象)')
+            else:
+                for _k, _v in _params.items():
+                    _w = self.param_widgets.get(_k)
+                    if _w is None:
+                        _unknown.append(f'未知参数:params.{_k}')
+                    elif self.algorithm_combo.currentData() == 'sgd':
+                        _unapplied.append(
+                            f'params.{_k}(sgd算法不消费超参数)')
+                    elif not _w.isEnabled():
+                        _unapplied.append(
+                            f'params.{_k}(当前算法下控件禁用,未应用)')
+                    else:
+                        _set_spin(f'params.{_k}', _w, _v)
+
+        if 'optimization' in config:
+            _opt = config['optimization']
+            if not isinstance(_opt, dict):
+                _unapplied.append('optimization(非对象)')
+            else:
+                for _k in set(_opt) - {'method', 'n_iter', 'cv'}:
+                    _unknown.append(f'未知字段:optimization.{_k}')
+                if 'method' in _opt:
+                    _m = _opt['method'] or 'none'
+                    _found = False
+                    for i in range(self.optimization_method_combo.count()):
+                        if self.optimization_method_combo.itemData(i) == _m:
+                            self.optimization_method_combo.setCurrentIndex(i)
+                            _found = True; break
+                    if _found:
+                        _applied.append('optimization.method')
+                    else:
+                        _unapplied.append(
+                            f"optimization.method(未知:{_opt['method']!r})")
+                if _opt.get('n_iter') is not None:
+                    _set_spin('optimization.n_iter', self.n_iter_spin,
+                              _opt['n_iter'])
+                if _opt.get('cv') is not None:
+                    _set_spin('optimization.cv', self.cv_spin, _opt['cv'])
+
+        if 'features' in config:
+            _feat = config['features']
+            if not isinstance(_feat, dict):
+                _unapplied.append('features(非对象)')
+            else:
+                for _k in set(_feat) - {'types', 'selection_method',
+                                        'n_features'}:
+                    _unknown.append(f'未知字段:features.{_k}')
+                if 'types' in _feat:
+                    _types = _feat['types']
+                    if not isinstance(_types, list):
+                        _unapplied.append('features.types(须数组)')
+                    else:
+                        _bad_types = [t for t in _types
+                                      if t not in self.feature_checkboxes]
+                        for _t, _cb in self.feature_checkboxes.items():
+                            _cb.setChecked(_t in _types)
+                        if _bad_types:
+                            _unknown.append(
+                                f'未知特征类型:{_bad_types!r}')
+                        _applied.append('features.types')
+                if 'selection_method' in _feat:
+                    _sm = _feat['selection_method']
+                    _found = False
+                    for i in range(self.feature_selection_combo.count()):
+                        if self.feature_selection_combo.itemData(i) == _sm:
+                            self.feature_selection_combo.setCurrentIndex(i)
+                            _found = True; break
+                    if _found:
+                        _applied.append('features.selection_method')
+                    else:
+                        _unapplied.append(
+                            f'features.selection_method(未知:{_sm!r})')
+                if _feat.get('n_features') is not None:
+                    _set_spin('features.n_features',
+                              self.n_features_spin, _feat['n_features'])
+
+        return {'applied': _applied, 'unapplied': _unapplied,
+                'unknown': _unknown}
 
     def get_task_data(self) -> Dict[str, Any]:
         """获取任务数据"""

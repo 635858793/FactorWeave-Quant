@@ -499,10 +499,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 _series.append(pd.Series(df.index,index=df.index))
             if not _series:
                 return 'kline_no_date'
-            _now=pd.Timestamp.now()+pd.Timedelta(days=1)
+            from core.future_gate import axis_has_future as _ahf221
             for _t in _series:
                 _tt=_t.dt.tz_localize(None) if getattr(_t.dtype,'tz',None) is not None else _t
-                if (_tt>_now).any():
+                if _ahf221(_t):
                     return 'kline_future_date'
                 if _tt.duplicated().any():
                     return 'kline_duplicate_date'
@@ -895,40 +895,112 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         """获取插件信息"""
         return __import__('copy').deepcopy(self._plugin_info)
 
-    def initialize(self, config: Dict[str, Any] = None) -> bool:
-        """初始化插件"""
-        try:
-            self.logger.info("初始化miniQMT插件...")
+    _CONFIG_KEYS = frozenset({
+        'enabled', 'ip', 'port', 'session_id', 'enable_cache', 'cache_ttl',
+        'timeout', 'retry_count', 'max_retries', 'priority', 'weight'})
 
-            # 检查 xtquant 库是否可用（延迟加载，避免顶层导入原生崩溃）
+    def initialize(self, config: Dict[str, Any] = None) -> bool:
+        """初始化:未知键拒绝,enabled strict且false返False不复活,
+        端口/ttl等域校验,SDK可用且全部校验通过才应用(失败不半应用)。"""
+        try:
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                self.last_error = f"config_type_invalid:{type(config).__name__}"
+                return False
+            _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
+            if _unknown:
+                self.last_error = f"config_unknown_keys:{_unknown}"
+                self.logger.error(f"miniQMT插件初始化失败: 未知配置键 {_unknown}")
+                return False
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            if 'enabled' in config:
+                if not _ivb(config['enabled']):
+                    self.last_error = "config_enabled_invalid"
+                    return False
+                _enabled = _sb(config['enabled'], default=False)
+            elif getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                self.logger.warning("miniQMT插件已显式禁用,无参重初始化不复活")
+                return False
+            else:
+                _enabled = True
+            if not _enabled:
+                self._enabled = False
+                self.last_error = "config_disabled"
+                self.logger.warning("miniQMT插件配置enabled=false,不初始化")
+                return False
+            import math as _m
+            _staged = {}
+            if 'ip' in config:
+                _v = config['ip']
+                if not isinstance(_v, str) or not _v.strip() or len(_v) > 512 \
+                        or any(c.isspace() for c in _v.strip()):
+                    self.last_error = "config_ip_invalid"; return False
+                _staged['ip'] = _v.strip()
+            if 'port' in config:
+                _v = config['port']
+                if isinstance(_v, bool) or not isinstance(_v, int) or not (1 <= _v <= 65535):
+                    self.last_error = "config_port_invalid"; return False
+                _staged['port'] = _v
+            if 'session_id' in config:
+                _v = config['session_id']
+                if isinstance(_v, bool) or not isinstance(_v, int) or not (0 <= _v <= 2147483647):
+                    self.last_error = "config_session_id_invalid"; return False
+                _staged['session_id'] = _v
+            if 'enable_cache' in config:
+                if not _ivb(config['enable_cache']):
+                    self.last_error = "config_enable_cache_invalid"; return False
+                _staged['enable_cache'] = _sb(config['enable_cache'])
+            if 'cache_ttl' in config:
+                _v = config['cache_ttl']
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) or not (0 <= float(_v) <= 86400):
+                    self.last_error = "config_cache_ttl_invalid"; return False
+                _staged['cache_ttl'] = float(_v)
+            if 'timeout' in config:
+                _v = config['timeout']
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) or not (0 < float(_v) <= 300):
+                    self.last_error = "config_timeout_invalid"; return False
+                _staged['timeout'] = float(_v)
+            for _k in ('retry_count', 'max_retries'):
+                if _k in config:
+                    _v = config[_k]
+                    if isinstance(_v, bool) or not isinstance(_v, int) or not (0 <= _v <= 10):
+                        self.last_error = "config_retry_count_invalid"; return False
+                    _staged['retry_count'] = _v
+            for _k in ('priority', 'weight'):
+                if _k in config:
+                    _v = config[_k]
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not _m.isfinite(float(_v)):
+                        self.last_error = f"config_{_k}_invalid"; return False
+                    _staged[_k] = float(_v)
             if not _ensure_xtdata_loaded():
+                self.last_error = "xtquant_unavailable"
                 self.logger.error("xtquant (miniQMT) 未安装，请先安装: pip install xtquant")
                 return False
-
-            # 合并配置
-            if config:
-                if 'ip' in config:
-                    self.config.ip = config['ip']
-                if 'port' in config:
-                    self.config.port = config['port']
-                if 'session_id' in config:
-                    self.config.session_id = config['session_id']
-                if 'enable_cache' in config:
-                    from core.bool_parsing import strict_bool as _sb; self.config.enable_cache = _sb(config['enable_cache'])
-                if 'cache_ttl' in config:
-                    self.config.cache_ttl = config['cache_ttl']
-
+            for _k, _v in _staged.items():
+                if _k in ('priority', 'weight'):
+                    setattr(self, f'_plugin_{_k}', _v)
+                else:
+                    setattr(self.config, _k, _v)
+            self._enabled = True
+            self.last_error = None
             self.logger.info(f"miniQMT插件配置: {self.config.ip}:{self.config.port}")
             self.logger.info("miniQMT插件初始化完成")
             return True
-
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"miniQMT插件初始化失败: {e}")
             return False
 
     def _internal_connect(self, **kwargs) -> bool:
         """内部连接实现"""
         try:
+            if getattr(self, '_enabled', True) is False:
+                raise PluginConnectionError("miniQMT插件已显式禁用,不连接复活")
             if not XTQUANT_AVAILABLE:
                 raise PluginConnectionError(
                     "xtquant (miniQMT) 未安装，请先安装: pip install xtquant"

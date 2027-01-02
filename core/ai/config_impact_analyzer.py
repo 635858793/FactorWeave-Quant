@@ -116,6 +116,8 @@ class ConfigImpactAnalyzer:
     分析配置变更对系统的潜在影响，提供风险评估和变更建议
     """
 
+    _HISTORY_CAP = 50000  # 与姊妹 config_recommendation_engine 口径对齐
+
     def __init__(self, db_path: str = "data/factorweave_system.sqlite"):
         self.db_path = db_path
         self._db_instance = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -123,6 +125,9 @@ class ConfigImpactAnalyzer:
         # 历史数据缓存
         self.historical_performance: Optional[pd.DataFrame] = None
         self.historical_changes: List[Dict[str, Any]] = []
+        self.historical_performance_truncated: bool = False
+        self.historical_changes_truncated: bool = False
+        self.historical_data_truncated: bool = False
         
         # 影响模型参数
         self.impact_models: Dict[str, Dict[str, float]] = {}
@@ -246,12 +251,12 @@ class ConfigImpactAnalyzer:
             logger.error(f"初始化风险阈值失败: {e}")
 
     def _load_historical_data(self):
-        """加载历史数据"""
+        """加载历史数据:两条30天查询均 LIMIT cap+1 探截断+truncated 标记,不无界物化。"""
+        _cap = int(getattr(self, '_HISTORY_CAP', 50000))
         try:
             with self._db_instance.get_connection() as conn:
-                # 加载历史性能数据
                 performance_query = """
-                    SELECT 
+                    SELECT
                         config_hash,
                         performance_data,
                         execution_time,
@@ -262,14 +267,20 @@ class ConfigImpactAnalyzer:
                     FROM config_performance_history
                     WHERE created_at >= datetime('now', '-30 days')
                     ORDER BY created_at DESC
+                    LIMIT ?
                 """
-                
-                self.historical_performance = pd.read_sql_query(performance_query, conn)
-                
+                _perf = pd.read_sql_query(performance_query, conn, params=(_cap + 1,))
+                self.historical_performance_truncated = len(_perf) > _cap
+                if self.historical_performance_truncated:
+                    logger.warning(f"历史性能数据超{_cap}上限截断,已标truncated")
+                    _perf = _perf.head(_cap).reset_index(drop=True)
+                _perf.attrs['truncated'] = bool(self.historical_performance_truncated)
+                self.historical_performance = _perf
+
                 # 加载历史配置变更数据
                 try:
                     change_query = """
-                        SELECT 
+                        SELECT
                             config_id,
                             optimization_type,
                             original_config,
@@ -280,21 +291,32 @@ class ConfigImpactAnalyzer:
                         FROM auto_optimization_logs
                         WHERE created_at >= datetime('now', '-30 days')
                         ORDER BY created_at DESC
+                        LIMIT ?
                     """
-                    
-                    change_df = pd.read_sql_query(change_query, conn)
+                    change_df = pd.read_sql_query(change_query, conn, params=(_cap + 1,))
+                    self.historical_changes_truncated = len(change_df) > _cap
+                    if self.historical_changes_truncated:
+                        logger.warning(f"历史变更数据超{_cap}上限截断,已标truncated")
+                        change_df = change_df.head(_cap).reset_index(drop=True)
                     self.historical_changes = change_df.to_dict('records')
-                    
                 except Exception:
                     # 表不存在时的处理
                     self.historical_changes = []
-                
+                    self.historical_changes_truncated = False
+
+                self.historical_data_truncated = bool(
+                    self.historical_performance_truncated
+                    or self.historical_changes_truncated)
                 logger.info(f"加载历史数据: 性能记录{len(self.historical_performance)}条, 变更记录{len(self.historical_changes)}条")
-                
+
         except Exception as e:
             logger.error(f"加载历史数据失败: {e}")
             self.historical_performance = pd.DataFrame()
+            self.historical_performance.attrs['truncated'] = False
             self.historical_changes = []
+            self.historical_performance_truncated = False
+            self.historical_changes_truncated = False
+            self.historical_data_truncated = False
 
     def _build_dependency_graph(self):
         """构建配置依赖关系图"""

@@ -228,13 +228,18 @@ class Order:
                 raise ValueError(
                     f'client_order_id须非空字符串: {self.client_order_id!r}')
             self.client_order_id = self.client_order_id.strip()
-            if _md_client is not None \
-                    and str(_md_client).strip() != self.client_order_id:
+            if _md_client is not None and (
+                    not isinstance(_md_client, str)
+                    or _md_client.strip() != self.client_order_id):
                 raise ValueError('client_order_id与metadata冲突拒绝静默取一')
+            if _md_client is not None:
+                # metadata 同步规范值,防空白变体落盘后扫描比对失配
+                self.metadata['client_order_id'] = self.client_order_id
         elif _md_client is not None:
             if not isinstance(_md_client, str) or not _md_client.strip():
                 raise ValueError('metadata.client_order_id须非空字符串')
             self.client_order_id = _md_client.strip()
+            self.metadata['client_order_id'] = self.client_order_id
         for _k in ('create_time', 'update_time', 'execute_time',
                    'expiry_date'):
             _v = getattr(self, _k)
@@ -337,10 +342,14 @@ class Order:
         if metadata is None or metadata == "":
             return {}
         if isinstance(metadata, dict):
+            from core.strict_json import reject_nonfinite_values
+            reject_nonfinite_values(metadata)
             return __import__('copy').deepcopy(metadata)
         if isinstance(metadata, str):
-            import json
-            parsed = json.loads(metadata)  # 坏JSON抛错,不静默丢路由信息
+            # 严格解析:重复键后值覆盖可翻转 is_simulated 等路由标记,
+            # NaN/Infinity 不得洗进 metadata;坏JSON抛错不静默丢信息
+            from core.strict_json import strict_json_loads
+            parsed = strict_json_loads(metadata)
             if not isinstance(parsed, dict):
                 raise ValueError("metadata须为dict")
             return parsed
@@ -450,9 +459,9 @@ class Order:
         _tags = data.get('tags') or []
         if isinstance(_tags, str):
             # 落库为JSON字符串,回读须解析(此前直接拒绝致查单/对账全挂)
-            import json as _json
+            from core.strict_json import strict_json_loads as _sloads
             try:
-                _tags = _json.loads(_tags)
+                _tags = _sloads(_tags)
             except Exception:
                 raise ValueError('tags JSON解析失败')
         if not isinstance(_tags, list) or not all(isinstance(t, str) for t in _tags):
@@ -547,8 +556,11 @@ class OrderRequest:
                 or not self.client_order_id.strip()):
             return False
         _md_client = self.metadata.get('client_order_id')
+        if _md_client is not None and (
+                not isinstance(_md_client, str) or not _md_client.strip()):
+            return False
         if self.client_order_id and _md_client is not None \
-                and str(_md_client).strip() != self.client_order_id.strip():
+                and _md_client.strip() != self.client_order_id.strip():
             return False
         if self.option_type is not None and (
                 not isinstance(self.option_type, str)

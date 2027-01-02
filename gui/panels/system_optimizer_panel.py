@@ -224,6 +224,7 @@ class SystemOptimizerPanel(QWidget):
         log_layout = QVBoxLayout(log_group)
 
         self.log_text = QTextEdit()
+        self.log_text.document().setMaximumBlockCount(2000)
         self.log_text.setMaximumHeight(120)
         self.log_text.setReadOnly(True)
         self.log_text.setStyleSheet("""

@@ -586,21 +586,42 @@ class StrategyService(BaseService):
                     for row in db_configs:
                         try:
                             rec = self._row_dict(self._CONFIG_COLUMNS, row)
+                            # iter223B: DB 回读严格解析,重复键翻参数
+                            # (stop_loss 0.05->0.9)/NaN 整行拒绝跳过标 degraded
+                            from core.strict_json import (
+                                strict_json_loads as _sj223,
+                                reject_nonfinite_values as _rnf223)
                             parameters = rec.get("parameters") or {}
                             if isinstance(parameters, str):
-                                parameters = json.loads(parameters)
+                                parameters = _sj223(parameters)
                             metadata = rec.get("metadata") or {}
                             if isinstance(metadata, str):
-                                metadata = json.loads(metadata)
+                                metadata = _sj223(metadata)
                             if not isinstance(parameters, dict):
-                                parameters = {}
+                                raise ValueError('parameters非dict拒绝该行')
                             if not isinstance(metadata, dict):
-                                metadata = {}
-                            owner_id = rec.get("owner_id") or metadata.get("owner_id")
+                                raise ValueError('metadata非dict拒绝该行')
+                            _rnf223(parameters); _rnf223(metadata)
+                            # owner 全别名互核:rec 列与 metadata 内
+                            # owner_id/owner/tenant_id 任一冲突整行拒绝,
+                            # 不取首不以空值洗掉租户归属
+                            _owners = []
+                            for _src in (rec, metadata):
+                                for _k in ("owner_id", "owner", "tenant_id"):
+                                    if _k in _src and _src[_k] is not None:
+                                        _v = _src[_k]
+                                        if isinstance(_v, bool) or not isinstance(_v, (str, int)):
+                                            raise ValueError(f'owner别名类型非法拒绝: {_k}={_v!r}')
+                                        _owners.append(str(_v).strip())
+                            if len(set(_owners)) > 1:
+                                raise ValueError(f'owner别名冲突拒绝该行: {_owners!r}')
+                            owner_id = _owners[0] if _owners and _owners[0] else None
                             if owner_id:
                                 metadata["owner_id"] = owner_id
                             else:
                                 metadata.pop("owner_id", None)
+                            for _k in ("owner", "tenant_id"):
+                                metadata.pop(_k, None)
                             def _dt(v):
                                 return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
                             strategy_config = StrategyConfig(
@@ -656,10 +677,21 @@ class StrategyService(BaseService):
                     try:
                         metadata = strategy_dict.get('metadata', {})
                         if isinstance(metadata, str):
-                            metadata = json.loads(metadata) if metadata else {}
-                    except json.JSONDecodeError:
-                        logger.warning(f"解析策略 {strategy_name} 的元数据失败，使用空字典")
-                        metadata = {}
+                            from core.strict_json import strict_json_loads as _sj223b
+                            metadata = _sj223b(metadata) if metadata else {}
+                        if not isinstance(metadata, dict):
+                            raise ValueError('metadata非dict')
+                        from core.strict_json import reject_nonfinite_values as _rnf223b
+                        _rnf223b(metadata)
+                    except Exception as _e_meta:
+                        # iter223B: 重复键/NaN 元数据不得空字典洗白后
+                        # 重建为 enabled=True 副本,跳过该行标 degraded
+                        self._load_skipped_rows += 1
+                        self._load_degraded = True
+                        self.__dict__.setdefault(
+                            '_load_skipped_ids', set()).add(strategy_id)
+                        logger.warning(f"策略 {strategy_name} 元数据严格解析失败,跳过: {_e_meta}")
+                        continue
                     
                     parameters = metadata.get('parameters', {})
                     
@@ -3270,6 +3302,63 @@ class StrategyService(BaseService):
         except Exception as e:
             logger.error(f"加载内置策略模板失败: {e}")
     
+    def _validate_template(self, template) -> bool:
+        """模板共用校验(iter224B):create/update/load同一口径。
+
+        name非空/plugin_type须在已加载factories(裸构造无注册表时
+        无法核验不误杀,真实服务__init__必加载)/参数有限JSON/
+        parameter_descriptions须dict[str,str]/时间过future_gate。
+        """
+        try:
+            if not isinstance(template, StrategyTemplate):
+                return False
+            if not self._valid_id(template.template_id):
+                return False
+            if not isinstance(template.name, str) or not template.name.strip() \
+                    or len(template.name) > 500:
+                return False
+            if not isinstance(template.description, str) \
+                    or not isinstance(template.category, str) \
+                    or not template.category.strip():
+                return False
+            if not isinstance(template.plugin_type, str) \
+                    or not template.plugin_type.strip():
+                return False
+            _factories = getattr(self, '_plugin_factories', None)
+            if isinstance(_factories, dict) and template.plugin_type not in _factories:
+                logger.warning(f"模板plugin_type不在factories拒绝: {template.plugin_type!r}")
+                return False
+            if not isinstance(template.default_parameters, dict) \
+                    or not all(isinstance(k, str) for k in template.default_parameters):
+                return False
+            from core.strict_json import reject_nonfinite_values
+            reject_nonfinite_values(template.default_parameters)
+            json.dumps(template.default_parameters, ensure_ascii=False, allow_nan=False)
+            if not isinstance(template.parameter_descriptions, dict) \
+                    or not all(isinstance(k, str) and isinstance(v, str)
+                               for k, v in template.parameter_descriptions.items()):
+                return False
+            if template.icon is not None and not isinstance(template.icon, str):
+                return False
+            if template.owner_id is not None and (
+                    not isinstance(template.owner_id, str) or not template.owner_id.strip()):
+                return False
+            if not isinstance(template.is_builtin, bool):
+                return False
+            from core.future_gate import moment_is_future
+            for _ts in (template.created_at, template.updated_at):
+                if not isinstance(_ts, datetime) or moment_is_future(_ts):
+                    logger.warning(f"模板时间非法/未来拒绝: {_ts!r}")
+                    return False
+            if (template.created_at.tzinfo is None) != (template.updated_at.tzinfo is None):
+                return False
+            if template.updated_at < template.created_at:
+                return False
+            return True
+        except Exception as e:
+            logger.warning(f"模板校验失败: {e}")
+            return False
+
     def _persist_custom_templates_groups(self) -> bool:
         """R5: 持锁+唯一临时文件+返回成败(原吞异常报成功/并发同tmp截断)。"""
         path = getattr(self, '_template_store_path', None)
@@ -3288,8 +3377,15 @@ class StrategyService(BaseService):
                 import tempfile
                 fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix='.tmp')
                 try:
+                    _text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+                    from core.strict_json import strict_json_loads as _sj224
+                    _back = _sj224(_text)  # 回读验证:非法JSON不落盘毒化整表
+                    if not isinstance(_back, dict) \
+                            or len(_back.get('templates', [])) != len(data['templates']) \
+                            or len(_back.get('groups', [])) != len(data['groups']):
+                        raise ValueError('模板落盘回读验证不一致')
                     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                        f.write(json.dumps(data, ensure_ascii=False, indent=2))
+                        f.write(_text)
                     os.chmod(tmp_name, 0o600)
                     os.replace(tmp_name, path)
                 finally:
@@ -3300,38 +3396,95 @@ class StrategyService(BaseService):
                 logger.error(f"持久化模板/分组失败: {e}")
                 return False
 
+    _MAX_TEMPLATE_STORE_BYTES = 8 * 1024 * 1024
+    _MAX_TEMPLATES_PER_LOAD = 1000
+    _MAX_GROUPS_PER_LOAD = 1000
+
     def _load_custom_templates_groups(self) -> None:
-        path=getattr(self,'_template_store_path',None)
-        if path is None or not path.exists(): return
+        path = getattr(self, '_template_store_path', None)
+        if path is None or not path.exists():
+            return
         try:
-            data=json.loads(path.read_text(encoding='utf-8'))
+            # bounded read + strict_json重复键拒绝
+            with open(path, 'rb') as _f:
+                _raw = _f.read(self._MAX_TEMPLATE_STORE_BYTES + 1)
+            if len(_raw) > self._MAX_TEMPLATE_STORE_BYTES:
+                raise ValueError(
+                    f'模板/分组文件超上限{self._MAX_TEMPLATE_STORE_BYTES}')
+            from core.strict_json import strict_json_loads
+            data = strict_json_loads(_raw.decode('utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError('模板/分组文件须JSON对象')
             _bad = 0
-            for r in data.get('templates',[]):
+            for _list_key, _cap in (('templates', self._MAX_TEMPLATES_PER_LOAD),
+                                    ('groups', self._MAX_GROUPS_PER_LOAD)):
+                _rows = data.get(_list_key, [])
+                if not isinstance(_rows, list):
+                    _bad += 1
+                    logger.warning(f"跳过坏{_list_key}: 须list")
+                    data[_list_key] = []
+                elif len(_rows) > _cap:
+                    _bad += len(_rows) - _cap
+                    logger.warning(f"{_list_key}超上限{_cap},超出计bad")
+                    data[_list_key] = _rows[:_cap]
+            _seen_t = set()
+            for r in data.get('templates', []):
                 try:
-                    r={k:v for k,v in r.items() if k in StrategyTemplate.__dataclass_fields__}
-                    for k in ('created_at','updated_at'):
-                        if isinstance(r.get(k),str): r[k]=datetime.fromisoformat(r[k])
-                    r['is_builtin']=False; t=StrategyTemplate(**r)
-                    if not self._valid_id(t.template_id) or not isinstance(t.default_parameters, dict):
-                        raise ValueError('模板行不合法')
-                    _k=self._key(t.owner_id, t.template_id)
-                    if _k not in self._strategy_templates: self._strategy_templates[_k]=t
+                    if not isinstance(r, dict):
+                        raise ValueError('模板行须对象')
+                    r = {k: v for k, v in r.items()
+                         if k in StrategyTemplate.__dataclass_fields__}
+                    for k in ('created_at', 'updated_at'):
+                        if isinstance(r.get(k), str):
+                            r[k] = datetime.fromisoformat(r[k])
+                    r['is_builtin'] = False
+                    t = StrategyTemplate(**r)
+                    if not self._validate_template(t) \
+                            or not isinstance(t.tags, list) \
+                            or len(t.tags) > self.MAX_TAGS_PER_CONFIG \
+                            or not self._item_within_cap(t, self.MAX_TEMPLATE_BYTES):
+                        raise ValueError('模板行不合法/超限')
+                    _k = self._key(t.owner_id, t.template_id)
+                    if _k in _seen_t or _k in self._strategy_templates:
+                        raise ValueError(f'重复模板身份: {t.template_id}')
+                    _seen_t.add(_k)
+                    self._strategy_templates[_k] = t
                 except Exception as _e:
-                    _bad += 1; logger.warning(f"跳过坏模板行: {_e}")
-            for r in data.get('groups',[]):
+                    _bad += 1
+                    logger.warning(f"跳过坏模板行: {_e}")
+            _seen_g = set()
+            for r in data.get('groups', []):
                 try:
-                    r={k:v for k,v in r.items() if k in StrategyGroup.__dataclass_fields__}
-                    if isinstance(r.get('created_at'),str): r['created_at']=datetime.fromisoformat(r['created_at'])
-                    r['is_builtin']=False; g=StrategyGroup(**r)
-                    if not self._valid_id(g.group_id):
-                        raise ValueError('分组行不合法')
-                    _k=self._key(g.owner_id, g.group_id)
-                    if _k not in self._strategy_groups: self._strategy_groups[_k]=g
+                    if not isinstance(r, dict):
+                        raise ValueError('分组行须对象')
+                    r = {k: v for k, v in r.items()
+                         if k in StrategyGroup.__dataclass_fields__}
+                    if isinstance(r.get('created_at'), str):
+                        r['created_at'] = datetime.fromisoformat(r['created_at'])
+                    r['is_builtin'] = False
+                    g = StrategyGroup(**r)
+                    if not self._valid_id(g.group_id) \
+                            or not self._item_within_cap(g, self.MAX_GROUP_BYTES):
+                        raise ValueError('分组行不合法/超限')
+                    _k = self._key(g.owner_id, g.group_id)
+                    if _k in _seen_g or _k in self._strategy_groups:
+                        raise ValueError(f'重复分组身份: {g.group_id}')
+                    _seen_g.add(_k)
+                    self._strategy_groups[_k] = g
                 except Exception as _e:
-                    _bad += 1; logger.warning(f"跳过坏分组行: {_e}")
+                    _bad += 1
+                    logger.warning(f"跳过坏分组行: {_e}")
+            self._template_load_bad_count = _bad
             if _bad:
-                self._load_degraded = True; self._load_error = f'模板/分组坏行{_bad}条已跳过,部分加载'
+                self._load_degraded = True
+                self._template_load_degraded = True
+                self._load_error = f'模板/分组坏行{_bad}条已跳过,部分加载'
         except Exception as e:
+            self._load_degraded = True
+            self._template_load_degraded = True
+            self._template_load_bad_count = \
+                getattr(self, '_template_load_bad_count', 0) + 1
+            self._load_error = f'加载自定义模板/分组失败: {e}'
             logger.error(f"加载自定义模板/分组失败(保留内置): {e}")
 
     @staticmethod
@@ -3401,6 +3554,9 @@ class StrategyService(BaseService):
                 if not self._valid_id(template.template_id):
                     logger.warning(f"模板ID不合法: {template.template_id!r}")
                     return False
+                if not self._validate_template(template):
+                    logger.warning(f"模板校验不通过拒绝创建: {template.template_id!r}")
+                    return False
                 _owner = owner_id if owner_id is not None else template.owner_id
                 if self._key(_owner, template.template_id) in self._strategy_templates:
                     logger.warning(f"模板 {template.template_id} 已存在")
@@ -3411,9 +3567,9 @@ class StrategyService(BaseService):
                         if getattr(t, 'owner_id', None) == owner_id) >= 200:
                     logger.warning(f"租户 {owner_id} 模板数已达上限200")
                     return False
+                template.is_builtin = False  # create恒为自定义,防builtin不落盘假成功
                 if owner_id is not None:
                     template.owner_id = owner_id
-                    template.is_builtin = False
                 _tags = self._clean_tags(template.tags)
                 if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
                     logger.warning("模板 tags/单项字节超过上限")
@@ -3440,11 +3596,19 @@ class StrategyService(BaseService):
                     logger.warning(f"模板 {template_id} 不存在")
                     return False
                 existing = self._strategy_templates[_k]
+                if getattr(template, 'template_id', None) != template_id or (
+                        getattr(template, 'owner_id', None) is not None
+                        and template.owner_id != existing.owner_id):
+                    logger.warning(f"模板身份不符拒绝更新: {template_id} vs {getattr(template,'template_id',None)!r}")
+                    return False
                 if existing.is_builtin or not self._visible(owner_id, existing) or (owner_id is not None and existing.owner_id != owner_id):
                     logger.warning(f"不能更新内置/他人模板: {template_id}")
                     return False
                 template.owner_id = existing.owner_id
                 template.is_builtin = False
+                if not self._validate_template(template):
+                    logger.warning(f"模板校验不通过拒绝更新: {template_id!r}")
+                    return False
                 _tags = self._clean_tags(template.tags)
                 if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
                     logger.warning("模板 tags/单项字节超过上限")
@@ -3580,7 +3744,7 @@ class StrategyService(BaseService):
             
             # 保存到文件
             with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(template_dict, f, ensure_ascii=False, indent=2)
+                json.dump(template_dict, f, ensure_ascii=False, indent=2, allow_nan=False)
             
             logger.info(f"导出模板 {template.name} 到 {file_path}")
             return True
@@ -3590,19 +3754,36 @@ class StrategyService(BaseService):
             return False
     
     def import_template(self, file_path: str) -> Optional[StrategyTemplate]:
-        """从文件导入模板"""
+        """从文件导入模板(bounded+strict_json,必填缺失不编造默认值)。"""
         try:
-            # 读取文件
-            with open(file_path, 'r', encoding='utf-8') as f:
-                template_dict = json.load(f)
-            
+            with open(file_path, 'rb') as f:
+                _raw = f.read(self.MAX_TEMPLATE_BYTES + 1)
+            if len(_raw) > self.MAX_TEMPLATE_BYTES:
+                logger.warning("导入模板文件超上限拒绝")
+                return None
+            from core.strict_json import strict_json_loads
+            template_dict = strict_json_loads(_raw.decode('utf-8'))
+            if not isinstance(template_dict, dict):
+                logger.warning("导入模板须JSON对象")
+                return None
+            for _req in ('template_id', 'name', 'plugin_type'):
+                if not isinstance(template_dict.get(_req), str) \
+                        or not template_dict[_req].strip():
+                    logger.warning(f"导入模板缺必填{_req}拒绝编造默认值")
+                    return None
+            if not isinstance(template_dict.get('default_parameters'), dict) \
+                    or not isinstance(template_dict.get('tags', []), list) \
+                    or len(template_dict.get('tags', [])) > self.MAX_TAGS_PER_CONFIG:
+                logger.warning("导入模板default_parameters/tags不合法")
+                return None
+
             # 创建模板对象
             template = StrategyTemplate(
-                template_id=template_dict.get('template_id', f"imported_{int(datetime.now().timestamp())}"),
-                name=template_dict.get('name', '未命名模板'),
+                template_id=template_dict['template_id'],
+                name=template_dict['name'],
                 description=template_dict.get('description', ''),
-                plugin_type=template_dict.get('plugin_type', 'factorweave'),
-                default_parameters=template_dict.get('default_parameters', {}),
+                plugin_type=template_dict['plugin_type'],
+                default_parameters=template_dict['default_parameters'],
                 parameter_descriptions=template_dict.get('parameter_descriptions', {}),
                 tags=template_dict.get('tags', []),
                 category=template_dict.get('category', 'general'),
@@ -3747,6 +3928,11 @@ class StrategyService(BaseService):
                     return False
             
                 existing_group = self._strategy_groups[_k]
+                if getattr(group, 'group_id', None) != group_id or (
+                        getattr(group, 'owner_id', None) is not None
+                        and group.owner_id != existing_group.owner_id):
+                    logger.warning(f"分组身份不符拒绝更新: {group_id} vs {getattr(group,'group_id',None)!r}")
+                    return False
                 if existing_group.is_builtin or (owner_id is not None and existing_group.owner_id != owner_id):
                     logger.warning(f"不能修改内置/他人分组: {group_id}")
                     return False

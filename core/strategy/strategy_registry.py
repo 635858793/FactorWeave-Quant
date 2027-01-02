@@ -38,14 +38,79 @@ def _valid_database_id(v):
     return None
 
 
+def _norm_strategy_name(v):
+    """iter220:策略名统一 strip 归一。空白变体(' Foo ')与正名
+    同一身份,不得绕禁用/墓碑复活;非字符串/纯空白返回 None。"""
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    return None
+
+
+def _row_strategy_name(row):
+    """DB 行名 strip 归一,非法行名返回 None。"""
+    if isinstance(row, dict):
+        return _norm_strategy_name(row.get('name'))
+    return None
+
+
+def _clean_db_metadata(raw, row):
+    """DB行metadata身份互核(iter213):严格JSON解析(拒重复键/NaN),
+    name/database_id与行冲突拒绝不洗身份;强制name/database_id=行id,
+    persisted以行存在为准。冲突/非法返回None。"""
+    if raw is None:
+        raw = {}
+    if isinstance(raw, str):
+        if not raw.strip():
+            raw = {}
+        else:
+            try:
+                from core.strict_json import strict_json_loads
+                raw = strict_json_loads(raw)
+            except Exception:
+                return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        from core.strict_json import reject_nonfinite_values
+        reject_nonfinite_values(raw)
+    except Exception:
+        return None
+    import copy as _cp213
+    meta = _cp213.deepcopy(raw)
+    row_name = _row_strategy_name(row)
+    if row_name is None:
+        return None
+    row_id = _valid_database_id(row.get('id')) if isinstance(row, dict) else None
+    if meta.get('name') is not None \
+            and _norm_strategy_name(meta.get('name')) != row_name:
+        return None
+    if 'persisted' in meta:
+        from core.bool_parsing import is_valid_bool_value as _ivb213
+        if not _ivb213(meta.get('persisted')):
+            return None
+        if strict_bool(meta.get('persisted')) and row_id is None:
+            return None  # 声称已持久化却无行id,身份无据
+    if meta.get('database_id') is not None:
+        _mid = _valid_database_id(meta.get('database_id'))
+        if _mid is None or row_id is None or str(_mid) != str(row_id):
+            return None
+    meta['name'] = row_name
+    if row_id is not None:
+        meta['database_id'] = row_id
+        meta['persisted'] = True
+    else:
+        meta.pop('database_id', None)
+        meta['persisted'] = False
+    return meta
+
+
 def _conflicting_strategy_names(rows):
     """同名多行(active+disabled双行或重复active)身份歧义集合:
-    三读路径(get_class/metadata/list)统一fail-closed,不按行序放行。"""
+    三读路径(get_class/metadata/list)统一fail-closed,不按行序放行。
+    iter220:按 strip 后同名分组,' Foo ' 与 'Foo' 双行即冲突。"""
     _seen = {}
     for _r in rows or []:
-        if not isinstance(_r, dict):
-            continue
-        _n = _r.get('name')
+        _n = _row_strategy_name(_r)
         if _n is None:
             continue
         _seen.setdefault(_n, []).append(strict_bool(_r.get('is_active')))
@@ -108,6 +173,45 @@ class StrategyRegistry:
             self.logger.warning(f"无法获取DatabaseService: {e}")
             self.database_service = None
 
+    def _canonicalize_memory_locked(self):
+        """内存三表键 strip 归一(iter220,调用方须持锁)。
+
+        存量空白变体键与正名合并;同名碰撞且值不同(不同类/
+        不同 metadata)身份歧义 fail-closed:驱逐该名并留墓碑,
+        不按插入序放行任一变体。非法键直接剔除。"""
+        _conflicts = set()
+        for _attr in ('_strategies', '_metadata', '_tombstones'):
+            _table = getattr(self, _attr, None)
+            if not isinstance(_table, dict):
+                continue
+            _new = type(_table)()
+            for _k, _v in list(_table.items()):
+                _n = _norm_strategy_name(_k)
+                if _n is None:
+                    continue
+                if _n in _new and _new[_n] is not _v \
+                        and _new[_n] != _v:
+                    _conflicts.add(_n)
+                    continue
+                _new[_n] = _v
+            setattr(self, _attr, _new)
+        for _n in _conflicts:
+            self._strategies.pop(_n, None)
+            self._metadata.pop(_n, None)
+            self._tombstones[_n] = True
+            self.last_db_error = f'strategy_name_variant_conflict:{_n}'
+        # metadata 内嵌 name 与键 strip 同名则归一,异名身份冲突驱逐
+        for _n, _m in list(self._metadata.items()):
+            if isinstance(_m, dict) and _m.get('name') is not None:
+                if _norm_strategy_name(_m.get('name')) == _n:
+                    _m['name'] = _n
+                else:
+                    self._metadata.pop(_n, None)
+                    self._strategies.pop(_n, None)
+                    self._tombstones[_n] = True
+                    self.last_db_error = (
+                        f'metadata_identity_conflict:{_n}')
+
     def register(self, strategy_name: str, strategy_class: Type[BaseStrategy],
                  metadata: Optional[Dict[str, Any]] = None) -> bool:
         """
@@ -122,7 +226,11 @@ class StrategyRegistry:
             是否注册成功
         """
         try:
+            strategy_name = _norm_strategy_name(strategy_name)
+            if strategy_name is None:
+                raise ValueError('策略名须非空字符串')
             with self._lock:
+                self._canonicalize_memory_locked()
                 # 验证策略类
                 if not issubclass(strategy_class, BaseStrategy):
                     raise ValueError(f"策略类必须继承自BaseStrategy: {strategy_class}")
@@ -137,9 +245,7 @@ class StrategyRegistry:
                         extracted_metadata = self._extract_metadata(strategy_class)
                         metadata['strategy_type'] = extracted_metadata['strategy_type']
 
-                # 确保元数据包含必要信息
-                if not isinstance(strategy_name,str) or not strategy_name.strip():
-                    raise ValueError('策略名须非空字符串')
+                # 确保元数据包含必要信息(名已 strip 归一)
                 metadata['name'] = strategy_name  # 强制一致防注销查不到重启复活
                 metadata['class_name'] = strategy_class.__name__
                 metadata['module'] = strategy_class.__module__
@@ -164,7 +270,8 @@ class StrategyRegistry:
                         _listed = self.database_service.list_strategies()
                         if _listed is None:
                             raise IOError('策略列表查询失败,禁用状态未知拒绝注册')
-                        _same = [_i for _i in _listed if _i.get('name') == strategy_name]
+                        _same = [_i for _i in _listed
+                                 if _row_strategy_name(_i) == strategy_name]
                         if len(_same) > 1:
                             raise IOError('同名策略多行身份歧义,拒绝注册待清理')
                         for _info in _same:
@@ -225,7 +332,11 @@ class StrategyRegistry:
             if isinstance(for_reload, str) and for_reload.strip().lower() not in ('true','false','1','0','yes','no'):
                 return False
             for_reload = _sb(for_reload)
+            strategy_name = _norm_strategy_name(strategy_name)
+            if strategy_name is None:
+                return False
             with self._lock:
+                self._canonicalize_memory_locked()
                 if strategy_name not in self._strategies:
                     if for_reload:
                         return False
@@ -235,7 +346,7 @@ class StrategyRegistry:
                         _found=False
                         if self.database_service:
                             for info in (self.database_service.list_strategies() or []):
-                                if info.get('name') == strategy_name:
+                                if _row_strategy_name(info) == strategy_name:
                                     _found=True
                                     if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.delete_strategy(info.get('id'))):
                                         raise IOError('数据库删除返回失败')
@@ -258,7 +369,7 @@ class StrategyRegistry:
                     self.logger.error("策略墓碑容量耗尽(8192),拒绝注销防复活")
                     return False
                 strategy_class = self._strategies.pop(strategy_name)
-                metadata = self._metadata.pop(strategy_name)
+                metadata = self._metadata.pop(strategy_name, {})
                 if for_reload:
                     # 热重载卸载只换类,不软删除DB active状态,否则重注册被禁用门拒
                     self._notify_listeners('unregister', strategy_name, metadata)
@@ -268,17 +379,22 @@ class StrategyRegistry:
                     self._ensure_database_service()
                     database_id = _valid_database_id(metadata.get('database_id'))
                     if self.database_service:
-                        if database_id is None:
-                            # 无id时按名查DB,防删后从DB复活
-                            for info in (self.database_service.list_strategies() or []):
-                                if info.get('name') == strategy_name:
-                                    database_id = info.get('id'); break
-                        database_id = _valid_database_id(database_id)
+                        # strip 同名行全删:只删一变体行另一行仍可复活
+                        _rows = self.database_service.list_strategies() or []
+                        _matching = [info for info in _rows
+                                     if _row_strategy_name(info)
+                                     == strategy_name]
                         if database_id is not None:
-                            for info in (self.database_service.list_strategies() or []):
-                                if str(info.get('id')) == str(database_id) and info.get('name') != strategy_name:
+                            for info in _rows:
+                                if isinstance(info, dict) and str(info.get('id')) == str(database_id) and _row_strategy_name(info) != strategy_name:
                                     raise IOError(f"数据库ID身份不符: id={database_id} 属 {info.get('name')!r} 非 {strategy_name!r},拒绝删除")
-                            if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.delete_strategy(database_id)):
+                        _ids = [_valid_database_id(info.get('id'))
+                                for info in _matching]
+                        _ids = [i for i in _ids if i is not None]
+                        if not _ids and database_id is not None:
+                            _ids = [database_id]
+                        for _del_id in _ids:
+                            if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.delete_strategy(_del_id)):
                                 raise IOError("数据库删除返回失败")
                     elif database_id is not None or __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(metadata.get('persisted')):
                         raise IOError("DatabaseService不可用，无法从数据库删除")
@@ -309,8 +425,12 @@ class StrategyRegistry:
         Returns:
             策略类或None
         """
+        strategy_name = _norm_strategy_name(strategy_name)
+        if strategy_name is None:
+            return None
         self._ensure_database_service()  # 迭代129: 降级注册后DB可用须复核禁用
         with self._lock:
+            self._canonicalize_memory_locked()
             if strategy_name in self._tombstones and strategy_name not in self._strategies:
                 return None
             # 外部禁用复核:DB已初始化时查is_active,禁用驱逐缓存不复活
@@ -320,7 +440,7 @@ class StrategyRegistry:
                     if _lst is None:
                         return None  # 禁用状态未知fail-closed,不复活
                     if _lst is not None:
-                        if len(_lst) >= 5000 and all(_i.get('name') != strategy_name for _i in _lst):
+                        if len(_lst) >= 5000 and all(_row_strategy_name(_i) != strategy_name for _i in _lst):
                             return None  # 分页截断禁用状态未知fail-closed
                         if strategy_name in _conflicting_strategy_names(_lst):
                             self._strategies.pop(strategy_name, None)
@@ -328,7 +448,7 @@ class StrategyRegistry:
                             self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
                             return None
                         for _info in _lst:
-                            if _info.get('name') == strategy_name and not strict_bool(_info.get('is_active')):
+                            if _row_strategy_name(_info) == strategy_name and not strict_bool(_info.get('is_active')):
                                 self._strategies.pop(strategy_name, None)
                                 self._metadata.pop(strategy_name, None)
                                 return None
@@ -352,7 +472,11 @@ class StrategyRegistry:
         Returns:
             策略元数据或None
         """
+        strategy_name = _norm_strategy_name(strategy_name)
+        if strategy_name is None:
+            return None
         with self._lock:
+            self._canonicalize_memory_locked()
             if strategy_name in self._tombstones and strategy_name not in self._strategies:
                 return None  # 已注销不从DB回载元数据复活
             metadata = self._metadata.get(strategy_name)
@@ -371,11 +495,31 @@ class StrategyRegistry:
                             self._metadata.pop(strategy_name, None)
                             self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
                             return None
+                        # iter213:满5000窗外禁用未知,与get_strategy_class
+                        # 同口径fail-closed,不交付缓存元数据冒充已核
+                        if len(_lst) >= 5000 and all(
+                                _row_strategy_name(_i) != strategy_name for _i in _lst):
+                            self.last_db_error = (
+                                f'strategy_list_truncated:{strategy_name}')
+                            self.last_list_degraded = True
+                            return None
                         for _info in _lst:
-                            if _info.get('name') == strategy_name and not strict_bool(_info.get('is_active')):
-                                self._strategies.pop(strategy_name, None)
-                                self._metadata.pop(strategy_name, None)
-                                return None
+                            if _row_strategy_name(_info) == strategy_name:
+                                if not strict_bool(_info.get('is_active')):
+                                    self._strategies.pop(strategy_name, None)
+                                    self._metadata.pop(strategy_name, None)
+                                    return None
+                                # 缓存身份与行互核:database_id冲突驱逐
+                                _cid = metadata.get('database_id') \
+                                    if isinstance(metadata, dict) else None
+                                if _cid is not None and str(
+                                        _valid_database_id(_cid)) != str(
+                                        _valid_database_id(_info.get('id'))):
+                                    self._strategies.pop(strategy_name, None)
+                                    self._metadata.pop(strategy_name, None)
+                                    self.last_db_error = (
+                                        f'metadata_identity_conflict:{strategy_name}')
+                                    return None
                     except Exception:
                         return None
             if metadata is None:
@@ -401,27 +545,42 @@ class StrategyRegistry:
                         self._metadata.pop(strategy_name, None)
                         self.last_db_error = f'duplicate_strategy_rows:{strategy_name}'
                         return None
+                    if len(all_strategies) >= 5000 and all(
+                            _row_strategy_name(_i) != strategy_name
+                            for _i in all_strategies):
+                        self.last_db_error = (
+                            f'strategy_list_truncated:{strategy_name}')
+                        self.last_list_degraded = True
+                        return None
                     for strategy_info in all_strategies:
+                        _row_name = _row_strategy_name(strategy_info)
+                        if _row_name is None:
+                            continue
                         # 一次全表扫描缓存全部元数据,list_strategies不再O(n^2)
-                        if strict_bool(strategy_info.get('is_active')) and strategy_info['name'] not in _conflicts and strategy_info['name'] not in self._metadata and len(self._metadata) < 1024:
-                            import copy as _c2
-                            _m = _c2.deepcopy(strategy_info.get('metadata', {}) or {})
-                            _m.update({'name': strategy_info['name'], 'version': strategy_info.get('version'),
-                                       'author': strategy_info.get('author'), 'description': strategy_info.get('description'),
-                                       'category': strategy_info.get('category'), 'database_id': strategy_info.get('id')})
-                            self._metadata[strategy_info['name']] = _m
-                        if strategy_info['name'] == strategy_name:
+                        # iter213:身份冲突/严格JSON非法行不缓存不交付
+                        # iter220:缓存键 strip 归一,墓碑名不缓存复活
+                        if strict_bool(strategy_info.get('is_active')) and _row_name not in _conflicts and _row_name not in self._metadata and len(self._metadata) < 1024 and not (_row_name in self._tombstones and _row_name not in self._strategies):
+                            _m = _clean_db_metadata(
+                                strategy_info.get('metadata', {}), strategy_info)
+                            if _m is not None:
+                                _m.update({'version': strategy_info.get('version'),
+                                           'author': strategy_info.get('author'), 'description': strategy_info.get('description'),
+                                           'category': strategy_info.get('category')})
+                                self._metadata[_row_name] = _m
+                        if _row_name == strategy_name:
                             if not strict_bool(strategy_info.get('is_active')):
                                 return None  # DB 禁用不回载复活
-                            import copy as _c
-                            metadata = _c.deepcopy(strategy_info.get('metadata', {}) or {})
+                            metadata = _clean_db_metadata(
+                                strategy_info.get('metadata', {}), strategy_info)
+                            if metadata is None:
+                                self.last_db_error = (
+                                    f'metadata_identity_conflict:{strategy_name}')
+                                return None
                             metadata.update({
-                                'name': strategy_info['name'],
-                                'version': strategy_info['version'],
-                                'author': strategy_info['author'],
-                                'description': strategy_info['description'],
-                                'category': strategy_info['category'],
-                                'database_id': strategy_info['id']
+                                'version': strategy_info.get('version'),
+                                'author': strategy_info.get('author'),
+                                'description': strategy_info.get('description'),
+                                'category': strategy_info.get('category'),
                             })
                             self._metadata[strategy_name] = metadata
                             break
@@ -444,10 +603,14 @@ class StrategyRegistry:
             策略名称列表
         """
         with self._lock:
-            # 合并内存和数据库中的策略
-            all_strategies = set(self._strategies.keys())
-
-            # 从数据库获取策略列表
+            self._canonicalize_memory_locked()
+            # iter213:单次DB扫描建metadata映射过滤,不再逐名
+            # get_strategy_metadata全表扫描O(n^2);满5000截断标
+            # degraded且窗外内存策略禁用未知fail-closed排除
+            _meta_map = {}
+            _db_ok = False
+            _truncated = False
+            _db_names = set()
             try:
                 self._ensure_database_service()
                 if self.database_service:
@@ -456,46 +619,84 @@ class StrategyRegistry:
                     except TypeError:
                         db_strategies = self.database_service.list_strategies()
                     if db_strategies is None:
-                        # DB故障: 列表仅内存部分, 标degraded不冒充完整
                         self.last_list_degraded = True
                         self.last_db_error = getattr(
                             self.database_service, 'last_list_strategies_error', 'db_error')
+                        if not getattr(self, '_database_service_initialized', False):
+                            _meta_map = dict(self._metadata)
                     else:
-                        self.last_list_degraded = False
-                        _disabled = {s['name'] for s in db_strategies if not strict_bool(s.get('is_active'))}
+                        _db_ok = True
+                        _truncated = len(db_strategies) >= 5000
+                        self.last_list_degraded = bool(_truncated)
+                        if _truncated:
+                            self.last_db_error = 'strategy_list_truncated:5000'
+                        _disabled = {_row_strategy_name(s) for s in db_strategies if _row_strategy_name(s) and not strict_bool(s.get('is_active'))}
                         _conflicts = _conflicting_strategy_names(db_strategies)
                         _excluded = _disabled | _conflicts
                         for _dn in _excluded:
                             self._strategies.pop(_dn, None); self._metadata.pop(_dn, None)
-                        all_strategies -= _excluded
                         if _conflicts:
                             self.last_db_error = f'duplicate_strategy_rows:{sorted(map(str,_conflicts))}'
-                        all_strategies.update(s['name'] for s in db_strategies if strict_bool(s.get('is_active')) and s['name'] not in _excluded and (s['name'] not in self._tombstones or s['name'] in self._strategies))
+                            self.last_list_degraded = True
+                        for _row in db_strategies:
+                            _n = _row_strategy_name(_row)
+                            if _n is None:
+                                continue
+                            _db_names.add(_n)
+                            if _n in _excluded or not strict_bool(_row.get('is_active')):
+                                continue
+                            if _n in self._tombstones and _n not in self._strategies:
+                                continue
+                            _m = _clean_db_metadata(_row.get('metadata', {}), _row)
+                            if _m is None:
+                                self.last_list_degraded = True
+                                self.last_db_error = f'metadata_identity_conflict:{_n}'
+                                continue
+                            _m.update({'version': _row.get('version'),
+                                       'author': _row.get('author'),
+                                       'description': _row.get('description'),
+                                       'category': _row.get('category')})
+                            # 内存缓存优先(已核禁用/冲突/截断),DB行补缺;
+                            # 缓存database_id与行冲突则整名排除
+                            _cached = self._metadata.get(_n)
+                            if isinstance(_cached, dict) and _cached.get(
+                                    'database_id') is not None and str(
+                                    _valid_database_id(_cached.get('database_id'))) != str(
+                                    _valid_database_id(_row.get('id'))):
+                                self.last_list_degraded = True
+                                self.last_db_error = f'metadata_identity_conflict:{_n}'
+                                continue
+                            _meta_map[_n] = _cached if _cached is not None else _m
+                            if _n not in self._metadata and len(self._metadata) < 1024:
+                                import copy as _cp213
+                                self._metadata[_n] = _cp213.deepcopy(_m)
+                        # 内存策略不在DB窗内:未截断时禁用已核可交付,
+                        # 截断时窗外禁用未知排除
+                        if not _truncated:
+                            for _n, _m in self._metadata.items():
+                                if _n not in _db_names and _n not in _excluded and not (_n in self._tombstones and _n not in self._strategies):
+                                    _meta_map.setdefault(_n, _m)
                 else:
                     self.logger.warning("DatabaseService不可用，无法从数据库获取策略列表")
+                    _meta_map = dict(self._metadata)
             except Exception as e:
                 self.logger.warning(f"从数据库获取策略列表失败: {e}")
                 self.last_list_degraded = True
                 self.last_db_error = str(e)
+                _meta_map = {}
 
-            # 过滤策略
             filtered_strategies = []
-            for strategy_name in all_strategies:
-                metadata = self.get_strategy_metadata(strategy_name)
-                if metadata:
-                    # 分类过滤
-                    if category and metadata.get('category') != category:
+            for strategy_name, metadata in _meta_map.items():
+                if not metadata or not isinstance(metadata, dict):
+                    continue
+                if category and metadata.get('category') != category:
+                    continue
+                if strategy_type:
+                    _st = metadata.get('strategy_type', 'CUSTOM')
+                    _st = getattr(_st, 'value', _st)
+                    if _st != strategy_type.value:
                         continue
-
-                    # 类型过滤
-                    if strategy_type:
-                        strategy_type_str = metadata.get(
-                            'strategy_type', 'CUSTOM')
-                        if strategy_type_str != strategy_type.value:
-                            continue
-
-                    filtered_strategies.append(strategy_name)
-
+                filtered_strategies.append(strategy_name)
             return sorted(filtered_strategies)
 
     def get_all_metadata(self) -> Dict[str, Dict[str, Any]]:
@@ -528,7 +729,9 @@ class StrategyRegistry:
         Returns:
             匹配的策略名称列表
         """
-        query_lower = query.lower()
+        if not isinstance(query, str):
+            return []
+        query_lower = query.strip().lower()
         matched_strategies = []
 
         all_metadata = self.get_all_metadata()
@@ -576,7 +779,7 @@ class StrategyRegistry:
                 # 创建策略信息对象
                 strategy_info = StrategyInfo(
                     strategy_id=metadata.get('database_id', strategy_name),
-                    name=metadata.get('name', strategy_name),
+                    name=_norm_strategy_name(metadata.get('name')) or strategy_name,
                     description=metadata.get('description', ''),
                     category=metadata.get('category', ''),
                     author=metadata.get('author', ''),
@@ -593,17 +796,29 @@ class StrategyRegistry:
             self.last_db_error = str(e)
             return []
 
-    def add_listener(self, listener: Callable[[str, str, Dict[str, Any]], None]):
-        """
-        添加事件监听器
-
-        Args:
-            listener: 监听器函数，接收(event_type, strategy_name, metadata)参数
-        """
+    def add_listener(self, listener: Callable[[str, str, Dict[str, Any]], None]) -> bool:
+        """添加事件监听器(iter219):非 callable/async 拒绝入表
+        (async 监听器同步通知时协程永不 await=假送达);超 256
+        上限返回 False 不静默丢弃;成功/已存在幂等返回 True。"""
+        import inspect as _ins
+        _u = listener
+        while hasattr(_u, 'func'):
+            _u = _u.func
+        if not callable(listener) \
+                or _ins.iscoroutinefunction(_u) \
+                or _ins.isasyncgenfunction(_u):
+            self.logger.warning(
+                f"拒绝非callable/async监听器: {listener!r}")
+            return False
         with self._lock:
-            if listener not in self._listeners and len(self._listeners) < 256:
-                self._listeners.append(listener)
-                self.logger.debug(f"添加策略事件监听器: {listener}")
+            if listener in self._listeners:
+                return True
+            if len(self._listeners) >= 256:
+                self.logger.warning("监听器超256上限拒绝添加")
+                return False
+            self._listeners.append(listener)
+            self.logger.debug(f"添加策略事件监听器: {listener}")
+            return True
 
     def remove_listener(self, listener: Callable):
         """
@@ -661,8 +876,12 @@ class StrategyRegistry:
                                     obj.__module__ == module_name):
 
                                 # 检查是否已注册
-                                strategy_name = getattr(
-                                    obj, '_strategy_name', name)
+                                strategy_name = _norm_strategy_name(getattr(
+                                    obj, '_strategy_name', name))
+                                if strategy_name is None:
+                                    continue
+                                with self._lock:
+                                    self._canonicalize_memory_locked()
                                 if strategy_name in getattr(self, '_tombstones', set()):
                                     continue  # 注销墓碑不被自动发现复活
                                 if strategy_name not in self._strategies:
@@ -693,14 +912,18 @@ class StrategyRegistry:
             是否重新加载成功
         """
         try:
+            strategy_name = _norm_strategy_name(strategy_name)
+            if strategy_name is None:
+                return False
             with self._lock:
+                self._canonicalize_memory_locked()
                 if strategy_name not in self._strategies:
                     self.logger.warning(f"策略不存在: {strategy_name}")
                     return False
 
                 # 获取原始信息
                 old_class = self._strategies[strategy_name]
-                old_metadata = self._metadata[strategy_name]
+                old_metadata = self._metadata.get(strategy_name, {})
 
                 # 重新导入模块
                 module_name = old_class.__module__
@@ -735,6 +958,18 @@ class StrategyRegistry:
                 try:
                     self._ensure_database_service()
                     if self.database_service:
+                        # iter220:reload 查 DB strip 同名行,禁用/
+                        # 多行冲突不借 reload 复活
+                        _listed = self.database_service.list_strategies()
+                        if _listed is None:
+                            raise IOError('策略列表查询失败,禁用状态未知拒绝reload')
+                        _same = [_i for _i in _listed
+                                 if _row_strategy_name(_i) == strategy_name]
+                        if len(_same) > 1:
+                            raise IOError('同名策略多行身份歧义,拒绝reload待清理')
+                        for _info in _same:
+                            if not strict_bool(_info.get('is_active')):
+                                raise IOError('策略已禁用,reload不复活须显式启用')
                         sid = _valid_database_id(
                             self.database_service.register_strategy(new_class, new_metadata))
                         if sid is None:
@@ -762,6 +997,7 @@ class StrategyRegistry:
     def get_registry_stats(self) -> Dict[str, Any]:
         """获取注册器统计信息"""
         with self._lock:
+            self._canonicalize_memory_locked()
             stats = {
                 'total_strategies': len(self._strategies),
                 'memory_strategies': len(self._strategies),
@@ -833,6 +1069,12 @@ class StrategyRegistry:
 
     def _load_strategy_from_database(self, strategy_name: str) -> Optional[Type[BaseStrategy]]:
         """从数据库加载策略类"""
+        strategy_name = _norm_strategy_name(strategy_name)
+        if strategy_name is None:
+            return None
+        if strategy_name in getattr(self, '_tombstones', {}) \
+                and strategy_name not in getattr(self, '_strategies', {}):
+            return None  # 注销墓碑不从DB回载复活
         try:
             if not self.database_service:
                 return None
@@ -853,13 +1095,17 @@ class StrategyRegistry:
                 return None
             db_info = None
             for strategy_info in all_strategies:
-                if strategy_info['name'] == strategy_name:
+                if _row_strategy_name(strategy_info) == strategy_name:
                     if not strict_bool(strategy_info.get('is_active')):
                         return None
                     db_info = strategy_info
                     break
 
             if not db_info:
+                if len(all_strategies) >= 5000:
+                    self.last_db_error = (
+                        f'strategy_list_truncated:{strategy_name}')
+                    self.last_list_degraded = True
                 return None
 
             class_path = db_info.get('class_path', '')
@@ -879,11 +1125,13 @@ class StrategyRegistry:
             if not issubclass(strategy_class, BaseStrategy):
                 return None
 
-            # 注册到内存
-            metadata = db_info.get('metadata', {})
-            if isinstance(metadata,str):
-                import json as _j; metadata=_j.loads(metadata)
-            if not isinstance(metadata,dict): return None
+            # 注册到内存:iter213严格JSON+身份互核,重复键/NaN/
+            # name/database_id冲突拒绝回载不洗身份
+            metadata = _clean_db_metadata(db_info.get('metadata', {}), db_info)
+            if metadata is None:
+                self.last_db_error = (
+                    f'metadata_identity_conflict:{strategy_name}')
+                return None
             if strategy_name not in self._strategies and len(self._strategies) >= 1024:
                 self.logger.error("DB回载超注册表容量上限1024拒绝")
                 return None
@@ -940,8 +1188,8 @@ def get_strategy_registry() -> StrategyRegistry:
             if _r['attempts']<5: _remain.append(_r)
     if _remain:
         with _pending_registrations_lock:
-            _names={r['strategy_name'] for r in _pending_registrations}
-            _pending_registrations.extend([r for r in _remain if r['strategy_name'] not in _names])
+            _names={_norm_strategy_name(r.get('strategy_name')) for r in _pending_registrations}
+            _pending_registrations.extend([r for r in _remain if _norm_strategy_name(r.get('strategy_name')) not in _names])
     return _strategy_registry
 
 def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = None):
@@ -953,12 +1201,15 @@ def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = N
         metadata: 策略元数据
     """
     def decorator(strategy_class: Type[BaseStrategy]):
-        # 设置策略名称属性
-        strategy_class._strategy_name = strategy_name
+        _norm_name = _norm_strategy_name(strategy_name)
+        if _norm_name is None:
+            raise ValueError('策略名须非空字符串')
+        # 设置策略名称属性(strip 归一,空白变体同身份)
+        strategy_class._strategy_name = _norm_name
 
         # 合并元数据
         import copy as _c; final_metadata = _c.deepcopy(metadata) if metadata else {}
-        final_metadata['name'] = strategy_name
+        final_metadata['name'] = _norm_name
 
         # 尝试获取注册器
         try:
@@ -966,18 +1217,18 @@ def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = N
             container = get_service_container()
             if container.is_registered(StrategyRegistry):
                 registry = container.resolve(StrategyRegistry)
-                if not registry.register(strategy_name, strategy_class, final_metadata):
+                if not registry.register(_norm_name, strategy_class, final_metadata):
                     raise Exception("StrategyRegistry register failed")
             else:
                 raise Exception("StrategyRegistry not registered")
         except Exception:
             # 如果服务容器未初始化，将注册信息保存到待注册队列
             with _pending_registrations_lock:
-                _pending_registrations[:] = [r for r in _pending_registrations if r['strategy_name'] != strategy_name]
+                _pending_registrations[:] = [r for r in _pending_registrations if _norm_strategy_name(r.get('strategy_name')) != _norm_name]
                 if len(_pending_registrations) >= 512:
                     raise RuntimeError('待注册队列已满拒绝无界增长')
                 _pending_registrations.append({
-                    'strategy_name': strategy_name,
+                    'strategy_name': _norm_name,
                     'strategy_class': strategy_class,
                     'metadata': final_metadata,
                     'attempts': 0,

@@ -143,12 +143,12 @@ class BaostockPlugin(IDataSourcePlugin):
         }
 
     def get_priority(self) -> int:
-        """获取插件优先级（数值越小优先级越高，用于TET路由）"""
-        return 40
+        """获取插件优先级(配置 priority 真应用)"""
+        return getattr(self, '_priority_override', 40)
 
     def get_weight(self) -> float:
-        """获取插件权重"""
-        return 1.0
+        """获取插件权重(配置 weight 真应用)"""
+        return getattr(self, '_weight_override', 1.0)
 
     def get_plugin_info(self) -> PluginInfo:
         """获取插件信息（方法形式，兼容部分调用方）"""
@@ -178,65 +178,82 @@ class BaostockPlugin(IDataSourcePlugin):
         'enabled', 'min_request_interval', 'timeout', 'priority',
         'weight', 'max_retries', 'retry_count'})
 
+    _CONFIG_RANGES = {
+        'min_request_interval': (0, 60, False, False),
+        'timeout': (0, 300, True, False),
+        'priority': (0, 1000, False, True),
+        'weight': (0, 10, False, False),
+        'max_retries': (1, 10, False, True),
+        'retry_count': (1, 10, False, True),
+    }
+
     def initialize(self, config: Dict[str, Any] = None) -> bool:
-        """插件初始化:config须dict/None,未知键拒绝,enabled strict,
-        SDK不可用返False;日志只打键名不打值(防凭据进日志)。"""
+        """插件初始化:白名单+逐项校验整批在改状态前完成,失败不半应用
+        (含 _enabled 不先改);enabled strict,无参不复活禁用。"""
         try:
             if config is None:
                 config = {}
             if not isinstance(config, dict):
                 self._login_error = f"config_type_invalid:{type(config).__name__}"
-                self.logger.error(f"Baostock插件初始化失败: config须dict/None, got {type(config).__name__}")
                 return False
             _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
             self._config_unknown_keys = _unknown
             if _unknown:
                 self._login_error = f"config_unknown_keys:{_unknown}"
-                self.logger.error(f"Baostock插件初始化失败: 未知配置键 {_unknown}")
                 return False
-            if config:
-                self.logger.debug(f"Baostock插件初始化配置键: {sorted(config)}")
+            import math as _m
+            _vals = {}
+            for _k, (_lo, _hi, _open, _int_only) in self._CONFIG_RANGES.items():
+                if _k not in config:
+                    continue
+                _v = config[_k]
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) \
+                        or (_int_only and not isinstance(_v, int)) \
+                        or (float(_v) <= _lo if _open else float(_v) < _lo) \
+                        or float(_v) > _hi:
+                    self._login_error = f"config_{_k}_invalid"
+                    return False
+                _vals[_k] = _v
+            if 'max_retries' in _vals and 'retry_count' in _vals \
+                    and _vals['max_retries'] != _vals['retry_count']:
+                self._login_error = "config_retry_alias_conflict"
+                return False
             from core.bool_parsing import strict_bool, is_valid_bool_value
             if 'enabled' in config:
                 if not is_valid_bool_value(config['enabled']):
                     self._login_error = "config_enabled_invalid"
-                    self.logger.error("Baostock插件初始化失败: enabled非合法bool值")
                     return False
-                self._enabled = strict_bool(config['enabled'], default=False)
-                if not self._enabled:
-                    self._login_error = "config_disabled"
-                    self._is_connected_flag = False
-                    self.logger.warning("Baostock插件配置enabled=false,不初始化")
-                    return False
+                _enabled = strict_bool(config['enabled'], default=False)
             elif getattr(self, '_enabled', True) is False:
-                # 无参/无 enabled 键重初始化不得复活显式禁用
                 self._login_error = "config_disabled"
                 self.logger.warning("Baostock插件已显式禁用,无参重初始化不复活")
                 return False
             else:
-                self._enabled = True
-            import math as _m
-            if 'min_request_interval' in config:
-                _v = config['min_request_interval']
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
-                        or not _m.isfinite(float(_v)) or not (0 <= float(_v) <= 60):
-                    self._login_error = "config_min_request_interval_invalid"
-                    self.logger.error("Baostock插件初始化失败: min_request_interval非法")
-                    return False
-                self._min_request_interval = float(_v)
-            if 'timeout' in config:
-                _v = config['timeout']
-                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
-                        or not _m.isfinite(float(_v)) or not (0 < float(_v) <= 300):
-                    self._login_error = "config_timeout_invalid"
-                    self.logger.error("Baostock插件初始化失败: timeout非法")
-                    return False
-                self._config_timeout = float(_v)
+                _enabled = True
+            if not _enabled:
+                self._enabled = False
+                self._login_error = "config_disabled"
+                self._is_connected_flag = False
+                self.logger.warning("Baostock插件配置enabled=false,不初始化")
+                return False
             if not BAOSTOCK_AVAILABLE:
                 self._login_error = "baostock_sdk_unavailable"
-                self.logger.error("Baostock插件初始化失败: baostock SDK未安装")
                 return False
-            self._config = dict(config)
+            # 原子应用
+            if 'min_request_interval' in _vals:
+                self._min_request_interval = float(_vals['min_request_interval'])
+            if 'timeout' in _vals:
+                self._config_timeout = float(_vals['timeout'])
+            if 'priority' in _vals:
+                self._priority_override = int(_vals['priority'])
+            if 'weight' in _vals:
+                self._weight_override = float(_vals['weight'])
+            _retry = _vals.get('max_retries', _vals.get('retry_count'))
+            if _retry is not None:
+                self._config_max_retries = int(_retry)
+            self._enabled = True
+            self._config = {**_vals, 'enabled': True}
             self._login_error = None
             return True
         except Exception as e:
@@ -248,13 +265,15 @@ class BaostockPlugin(IDataSourcePlugin):
     # 连接管理
     # ========================================================================
 
-    def _login_with_timeout(self, timeout: float = 15.0):
+    def _login_with_timeout(self, timeout: float = None):
         """带超时保护的 baostock login
 
         baostock SDK 底层 socket 未设置超时(_apply_socket_timeout 仅在登录成功后生效),
         网络半开/服务端挂起时 bs.login() 可能无限阻塞, 导致整个数据管道挂起。
         此处将 login 放入独立线程并限时等待, 超时则放弃本次登录并返回 None。
         """
+        if timeout is None:
+            timeout = getattr(self, '_config_timeout', 15.0)
         import concurrent.futures
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = executor.submit(bs.login)
@@ -285,7 +304,12 @@ class BaostockPlugin(IDataSourcePlugin):
                 return False
 
             self.logger.info("[NET] Baostock login 发起...")
-            lg = self._login_with_timeout()
+            # 配置 max_retries/retry_count 真应用为 login 总尝试次数(默认1)
+            lg = None
+            for _attempt in range(getattr(self, '_config_max_retries', 1)):
+                lg = self._login_with_timeout()
+                if lg is not None and getattr(lg, 'error_code', None) == '0':
+                    break
             elapsed = time.time() - t0
             if lg is None:
                 # login 超时/异常, 不产生可用的 login 返回值
@@ -302,7 +326,7 @@ class BaostockPlugin(IDataSourcePlugin):
                 self._probe_ok_at = self._last_connection_time
                 self._login_error = None
                 self._connection_info = self._create_connection_info()
-                self._apply_socket_timeout()
+                self._apply_socket_timeout(getattr(self, '_config_timeout', 30.0))
                 self.logger.info(f"[NET] Baostock连接成功 (login耗时 {elapsed:.2f}s)")
                 return True
             else:

@@ -96,9 +96,9 @@ def _validate_mode_config(config):
                 raise ValueError(f'ModeContext配置{_k}须正整数: {_v!r}')
     if 'symbol' in config and config['symbol'] is not None:
         _sym = config['symbol']
-        if not isinstance(_sym, str) or not _sym.strip() \
-                or any(_c.isspace() for _c in _sym.strip()):
-            raise ValueError(f'ModeContext配置symbol须非空字符串: {_sym!r}')
+        from core.symbol_identity import is_valid_identity_value as _iiv_sym
+        if not _iiv_sym(_sym) or any(_c.isspace() for _c in _sym.strip()):
+            raise ValueError(f'ModeContext配置symbol须非空非占位字符串: {_sym!r}')
         config['symbol'] = _sym.strip()
     for _sk in ('_source', '_strategy'):
         if _sk in config and config[_sk] is not None:
@@ -189,13 +189,15 @@ class ModeContext:
         _md = self.metadata
         for _rk in ('mode', 'trading_mode'):
             if _rk in _md and _md[_rk] is not None:
+                if not isinstance(_md[_rk], (TradingMode, str)):
+                    raise ValueError(f'ModeContext metadata.{_rk}类型非法: {_md[_rk]!r}')
                 _mv = _md[_rk].value if isinstance(_md[_rk], TradingMode) else str(_md[_rk]).strip().lower()
                 if _mv != self.mode.value:
                     raise ValueError(f'ModeContext metadata.{_rk}与mode冲突: {_md[_rk]!r} vs {self.mode.value!r}')
         if 'type' in _md and _md['type'] is not None:
             _type_ok = {'backtest': ('backtest',), 'paper': ('paper', 'paper_trading'),
                         'live': ('live', 'live_trading')}[self.mode.value]
-            if str(_md['type']).strip().lower() not in _type_ok:
+            if not isinstance(_md['type'], str) or str(_md['type']).strip().lower() not in _type_ok:
                 raise ValueError(f"ModeContext metadata.type与mode冲突: {_md['type']!r} vs {self.mode.value!r}")
         for _bk, _expect in (('is_live', self.mode.is_live),
                              ('is_real_trading', self.mode.is_real_trading),
@@ -204,15 +206,34 @@ class ModeContext:
                 from core.bool_parsing import strict_bool as _sb_md, is_valid_bool_value as _ivb_md
                 if not _ivb_md(_md[_bk]) or _sb_md(_md[_bk]) != _expect:
                     raise ValueError(f'ModeContext metadata.{_bk}与mode冲突: {_md[_bk]!r}')
-        if 'symbol' in _md and _md['symbol'] is not None \
-                and self.config.get('symbol') is not None \
-                and str(_md['symbol']).strip() != str(self.config.get('symbol')).strip():
-            raise ValueError('ModeContext metadata.symbol与config.symbol冲突')
+        # metadata-only 保留键独立校验:config 无对应键时也不得放行
+        # symbol=12345/占位、未来/倒置日期(迭代207)
+        if 'symbol' in _md and _md['symbol'] is not None:
+            from core.symbol_identity import is_valid_identity_value as _iiv_md
+            if not _iiv_md(_md['symbol']):
+                raise ValueError(
+                    f"ModeContext metadata.symbol须非空非占位字符串: {_md['symbol']!r}")
+            _md['symbol'] = _md['symbol'].strip()
+            if self.config.get('symbol') is not None \
+                    and _md['symbol'] != str(self.config.get('symbol')).strip():
+                raise ValueError('ModeContext metadata.symbol与config.symbol冲突')
+        _md_dates = {}
         for _dk in ('start_date', 'end_date'):
-            if _dk in _md and _md[_dk] is not None and self.config.get(_dk) is not None:
+            if _dk in _md and _md[_dk] is not None:
                 _probe = _validate_mode_config({_dk: _md[_dk]})
-                if _probe[_dk] != self.config.get(_dk):
+                _md_dates[_dk] = _probe[_dk]
+                _md[_dk] = _probe[_dk]
+                if self.config.get(_dk) is not None \
+                        and _probe[_dk] != self.config.get(_dk):
                     raise ValueError(f'ModeContext metadata.{_dk}与config冲突')
+        from datetime import date as _date_md
+        for _dk, _dv in _md_dates.items():
+            if datetime.fromisoformat(str(_dv)[:19]).date() > _date_md.today():
+                raise ValueError(f'ModeContext metadata.{_dk}未来日期拒绝: {_dv!r}')
+        _eff_sd = _md_dates.get('start_date', self.config.get('start_date'))
+        _eff_ed = _md_dates.get('end_date', self.config.get('end_date'))
+        if _eff_sd and _eff_ed and str(_eff_sd) > str(_eff_ed):
+            raise ValueError('ModeContext start_date>end_date倒置拒绝(metadata)')
         if 'enable_lookahead' in _md and _md['enable_lookahead'] not in (None, False, 0, 'false', '0'):
             raise ValueError('ModeContext metadata.enable_lookahead未来函数永关')
         _sd,_ed=self.config.get('start_date'),self.config.get('end_date')
@@ -460,9 +481,23 @@ class ModeAwareMixin:
     
     @mode_context.setter
     def mode_context(self, context: ModeContext) -> None:
-        """设置模式上下文"""
+        """设置模式上下文:非 ModeContext 拒绝(不留半状态);
+        回调失败回滚旧上下文,不得已切 LIVE 后报错。"""
+        if context is not None and not isinstance(context, ModeContext):
+            raise TypeError(
+                f'mode_context须ModeContext或None: {type(context).__name__}')
+        _prev = getattr(self, '_mode_context', None)
         self._mode_context = __import__('copy').deepcopy(context)
-        self._on_mode_changed(self._mode_context)
+        _snapshot = __import__('copy').deepcopy(self._mode_context)
+        try:
+            # iter214:回调只拿深拷贝,不得拿到内部活上下文把纸面改
+            # 实盘/开 enable_lookahead;回调内篡改内部引用亦回滚快照。
+            self._on_mode_changed(__import__('copy').deepcopy(self._mode_context))
+        except Exception:
+            self._mode_context = _prev
+            raise
+        if self._mode_context != _snapshot:
+            self._mode_context = _snapshot
 
     def set_mode_context(self, context: ModeContext) -> None:
         """设置模式上下文（方法形式，兼容旧接口）"""

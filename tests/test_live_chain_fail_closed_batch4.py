@@ -208,12 +208,14 @@ def test_normalize_simulated_and_no_id():
     order = _order()
     r = ex._normalize_submit_result(order, ExecutionResult(
         order_id=order.order_id, status=ExecutionStatus.SUCCESS,
-        exchange_order_id="EXC1"), "simulated")
+        exchange_order_id="EXC1",
+        details={"operation": "submit"}), "simulated")  # iter214:裸SUCCESS降UNKNOWN
     assert r.status == ExecutionStatus.SIMULATED and r.simulated is True
     assert r.exchange_order_id == "SIM-EXC1"
     r2 = ex._normalize_submit_result(order, ExecutionResult(
         order_id=order.order_id, status=ExecutionStatus.SUCCESS,
-        exchange_order_id=None), "real")
+        exchange_order_id=None,
+        details={"operation": "submit"}), "real")
     assert r2.status == ExecutionStatus.UNKNOWN
 
 
@@ -248,7 +250,8 @@ def test_execution_boundary_receipt():
     assert unknown.status == BoundaryStatus.NOT_SUBMITTED
     real = receipt_for_result(order, ExecutionResult(
         order_id=order.order_id, status=ExecutionStatus.SUCCESS,
-        exchange_order_id="EX-9"))
+        exchange_order_id="EX-9",
+        details={"operation": "submit"}))  # iter214:裸SUCCESS降UNKNOWN
     assert real.status == BoundaryStatus.SUBMITTED
 
 

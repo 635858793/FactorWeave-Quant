@@ -177,11 +177,47 @@ class StrategyTemplateManager:
 
 
 class StrategyConfigValidator:
-    """策略配置验证器"""
+    """策略配置验证器:dict/有限非bool数值/权重非负总和合格,NaN不假通过。"""
+
+    _TYPES = ("technical", "momentum", "value", "growth", "quality",
+              "dividend", "quantitative", "hybrid", "comprehensive")
 
     @staticmethod
-    def validate_parameters(strategy_type: str, parameters: Dict) -> Tuple[bool, List[str]]:
+    def _finite_nonbool(v) -> bool:
+        import math as _m
+        return (not isinstance(v, bool) and isinstance(v, (int, float))
+                and _m.isfinite(v))
+
+    @classmethod
+    def _deep_finite(cls, value, path, errors):
+        import math as _m
+        if isinstance(value, float) and not _m.isfinite(value):
+            errors.append(f"{path}须有限数值: {value!r}")
+        elif isinstance(value, dict):
+            for _k, _v in value.items():
+                if not isinstance(_k, str):
+                    errors.append(f"{path}键须字符串: {_k!r}")
+                cls._deep_finite(_v, f"{path}.{_k}", errors)
+        elif isinstance(value, (list, tuple)):
+            for _i, _v in enumerate(value):
+                cls._deep_finite(_v, f"{path}[{_i}]", errors)
+
+    @classmethod
+    def validate_parameters(cls, strategy_type: str, parameters: Dict) -> Tuple[bool, List[str]]:
         errors = []
+        if not isinstance(strategy_type, str) or strategy_type not in cls._TYPES:
+            errors.append(f"strategy_type非法: {strategy_type!r}")
+        if not isinstance(parameters, dict):
+            return False, errors + ["parameters必须是dict"]
+        cls._deep_finite(parameters, 'parameters', errors)
+        def _num(key, lo, hi, lo_open=False):
+            if key not in parameters:
+                return
+            _v = parameters[key]
+            if not cls._finite_nonbool(_v):
+                errors.append(f"{key}须有限非bool数值: {_v!r}")
+            elif (_v <= lo if lo_open else _v < lo) or (hi is not None and _v > hi):
+                errors.append(f"{key}超出范围({lo},{hi}]: {_v!r}")
         if strategy_type == "technical":
             if "indicators" not in parameters:
                 errors.append("技术分析策略必须包含indicators参数")
@@ -189,49 +225,130 @@ class StrategyConfigValidator:
                 errors.append("indicators参数必须是列表")
             elif len(parameters["indicators"]) == 0:
                 errors.append("indicators参数不能为空")
+            elif any(not isinstance(x, str) or not x.strip()
+                     for x in parameters["indicators"]):
+                errors.append("indicators元素须非空字符串")
+            elif len(set(parameters["indicators"])) != len(parameters["indicators"]):
+                errors.append("indicators元素重复")
         elif strategy_type == "value":
-            if "pe_threshold" in parameters and parameters["pe_threshold"] <= 0:
-                errors.append("pe_threshold必须大于0")
-            if "pb_threshold" in parameters and parameters["pb_threshold"] <= 0:
-                errors.append("pb_threshold必须大于0")
+            _num("pe_threshold", 0, None, lo_open=True)
+            _num("pb_threshold", 0, None, lo_open=True)
         elif strategy_type == "growth":
-            if "revenue_growth_threshold" in parameters and not (0 <= parameters["revenue_growth_threshold"] <= 1):
-                errors.append("revenue_growth_threshold必须在0和1之间")
-            if "earnings_growth_threshold" in parameters and not (0 <= parameters["earnings_growth_threshold"] <= 1):
-                errors.append("earnings_growth_threshold必须在0和1之间")
+            _num("revenue_growth_threshold", 0, 1)
+            _num("earnings_growth_threshold", 0, 1)
         elif strategy_type == "quality":
-            if "roe_threshold" in parameters and not (0 <= parameters["roe_threshold"] <= 1):
-                errors.append("roe_threshold必须在0和1之间")
-            if "debt_to_equity_threshold" in parameters and not (0 <= parameters["debt_to_equity_threshold"] <= 1):
-                errors.append("debt_to_equity_threshold必须在0和1之间")
+            _num("roe_threshold", 0, 1)
+            _num("debt_to_equity_threshold", 0, 1)
+            _num("current_ratio_threshold", 0, None, lo_open=True)
         elif strategy_type == "dividend":
-            if "dividend_yield_threshold" in parameters and not (0 <= parameters["dividend_yield_threshold"] <= 1):
-                errors.append("dividend_yield_threshold必须在0和1之间")
-            if "payout_ratio_threshold" in parameters and not (0 <= parameters["payout_ratio_threshold"] <= 1):
-                errors.append("payout_ratio_threshold必须在0和1之间")
+            _num("dividend_yield_threshold", 0, 1)
+            _num("payout_ratio_threshold", 0, 1)
+            _num("dividend_growth_threshold", 0, 1)
+        # 通用数值键:lookback/window须正整数,threshold类有限非bool
+        for _k in ("lookback_period", "window_size", "period"):
+            if _k in parameters and (isinstance(parameters[_k], bool)
+                                     or not isinstance(parameters[_k], int)
+                                     or parameters[_k] <= 0):
+                errors.append(f"{_k}须正整数: {parameters[_k]!r}")
         return len(errors) == 0, errors
 
-    @staticmethod
-    def validate_weight_config(weight_config: Dict) -> Tuple[bool, List[str]]:
+    @classmethod
+    def validate_weight_config(cls, weight_config: Dict) -> Tuple[bool, List[str]]:
         errors = []
-        if "custom_weights" in weight_config:
-            custom_weights = weight_config["custom_weights"]
-            if not isinstance(custom_weights, dict):
+        if not isinstance(weight_config, dict):
+            return False, ["weight_config必须是dict"]
+        cls._deep_finite(weight_config, 'weight_config', errors)
+        _equal = weight_config.get('equal_weight', True)
+        from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+        if 'equal_weight' in weight_config and not _ivb(_equal):
+            errors.append(f"equal_weight须布尔: {_equal!r}")
+            _equal = True
+        else:
+            _equal = _sb(_equal, default=True)
+        _custom = weight_config.get('custom_weights')
+        if _custom is not None:
+            if not isinstance(_custom, dict):
                 errors.append("custom_weights必须是字典")
-            else:
-                total_weight = sum(custom_weights.values())
-                if abs(total_weight - 1.0) > 0.01:
-                    errors.append(f"权重总和必须为1.0，当前为{total_weight:.2f}")
+            elif _custom:
+                if _equal:
+                    errors.append("equal_weight与custom_weights冲突:等权时不得带自定义权重")
+                _total = 0.0
+                for _k, _v in _custom.items():
+                    if not isinstance(_k, str) or not _k.strip():
+                        errors.append(f"custom_weights键须非空字符串: {_k!r}")
+                    if not cls._finite_nonbool(_v):
+                        errors.append(f"权重{_k}须有限非bool数值: {_v!r}")
+                    elif _v < 0:
+                        errors.append(f"权重{_k}不得为负: {_v!r}")
+                    else:
+                        _total += float(_v)
+                if not errors and abs(_total - 1.0) > 0.01:
+                    errors.append(f"权重总和必须为1.0，当前为{_total:.4f}")
+            elif not _equal:
+                errors.append("非等权时custom_weights不能为空")
+        elif not _equal:
+            errors.append("非等权时必须提供custom_weights")
         return len(errors) == 0, errors
 
-    @staticmethod
-    def validate_risk_config(risk_config: Dict) -> Tuple[bool, List[str]]:
+    @classmethod
+    def validate_risk_config(cls, risk_config: Dict) -> Tuple[bool, List[str]]:
         errors = []
-        for key in ["max_position_size", "max_drawdown", "volatility_limit"]:
-            if key in risk_config and not (0 < risk_config[key] <= 1):
-                errors.append(f"{key}必须在0和1之间")
+        if not isinstance(risk_config, dict):
+            return False, ["risk_config必须是dict"]
+        cls._deep_finite(risk_config, 'risk_config', errors)
+        for key in ["max_position_size", "max_drawdown", "volatility_limit",
+                    "max_single_position", "stop_loss"]:
+            if key in risk_config:
+                _v = risk_config[key]
+                if not cls._finite_nonbool(_v):
+                    errors.append(f"{key}须有限非bool数值: {_v!r}")
+                elif not (0 < _v <= 1):
+                    errors.append(f"{key}必须在0和1之间")
         return len(errors) == 0, errors
 
+    @classmethod
+    def validate_strategy_data(cls, strategy_data) -> Tuple[bool, List[str]]:
+        """整批校验:保存/emit前调用,任一不合格整批拒绝。"""
+        if not isinstance(strategy_data, dict):
+            return False, ["strategy_data必须是dict"]
+        errors = []
+        _name = strategy_data.get('name')
+        if not isinstance(_name, str) or not _name.strip():
+            errors.append("策略名称不能为空")
+        for _fn, _args in (
+                (cls.validate_parameters,
+                 (strategy_data.get('strategy_type'), strategy_data.get('parameters'))),
+                (cls.validate_weight_config, (strategy_data.get('weight_config'),)),
+                (cls.validate_risk_config, (strategy_data.get('risk_config'),))):
+            _ok, _errs = _fn(*_args)
+            if not _ok:
+                errors.extend(_errs)
+        return len(errors) == 0, errors
+
+
+
+def _editor_strategy_data(editor) -> Dict[str, Any]:
+    """编辑器文本strict JSON解析(重复键/NaN拒绝)+整批校验,失败抛ValueError。"""
+    from core.strict_json import strict_json_loads as _sj
+    _params_text = editor.params_edit.toPlainText().strip()
+    _weight_text = editor.weight_edit.toPlainText().strip()
+    strategy_data = {
+        'name': editor.name_edit.text(),
+        'description': editor.description_edit.toPlainText(),
+        'strategy_type': editor.strategy_type_combo.currentText(),
+        'tags': editor.tags_edit.text(),
+        'parameters': _sj(_params_text) if _params_text else {},
+        'weight_config': {'equal_weight': editor.equal_weight_check.isChecked(),
+                          'custom_weights': (_sj(_weight_text)
+                                             if not editor.equal_weight_check.isChecked()
+                                             and _weight_text else {})},
+        'risk_config': {'max_position_size': editor.max_position_spin.value(),
+                        'max_drawdown': editor.max_drawdown_spin.value(),
+                        'volatility_limit': editor.volatility_spin.value()}}
+    _ok, _errs = StrategyConfigValidator.validate_strategy_data(strategy_data)
+    if not _ok:
+        raise ValueError("配置校验失败: " + "; ".join(_errs))
+    return strategy_data
 
 class StrategyEditorWidget(QWidget):
     """策略编辑组件"""
@@ -325,6 +442,7 @@ class StrategyEditorWidget(QWidget):
     def _load_strategy_data(self):
         if not self.strategy_data:
             return
+        self._config_fill_errors = []
         self.name_edit.setText(self.strategy_data.get('name', ''))
         self.description_edit.setPlainText(self.strategy_data.get('description', ''))
         self.strategy_type_combo.setCurrentText(self.strategy_data.get('strategy_type', 'technical'))
@@ -342,49 +460,32 @@ class StrategyEditorWidget(QWidget):
                 self.weight_edit.setPlainText(json.dumps(weight_config['custom_weights'], indent=2, ensure_ascii=False))
         if 'risk_config' in self.strategy_data:
             risk_config = self.strategy_data['risk_config']
-            self.max_position_spin.setValue(risk_config.get('max_position_size', 0.1))
-            self.max_drawdown_spin.setValue(risk_config.get('max_drawdown', 0.15))
-            self.volatility_spin.setValue(risk_config.get('volatility_limit', 0.2))
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_position_size', self.max_position_spin, risk_config, 'max_position_size')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_drawdown', self.max_drawdown_spin, risk_config, 'max_drawdown')])
+            self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('volatility_limit', self.volatility_spin, risk_config, 'volatility_limit')])
 
     def _on_equal_weight_toggled(self, checked: bool):
         self.weight_edit.setEnabled(not checked)
 
     def _validate_config(self):
         try:
-            strategy_type = self.strategy_type_combo.currentText()
-            parameters = json.loads(self.params_edit.toPlainText())
-            weight_config = json.loads(self.weight_edit.toPlainText()) if not self.equal_weight_check.isChecked() else {'equal_weight': True}
-            risk_config = {"max_position_size": self.max_position_spin.value(), "max_drawdown": self.max_drawdown_spin.value(), "volatility_limit": self.volatility_spin.value()}
-            errors = []
-            valid, param_errors = StrategyConfigValidator.validate_parameters(strategy_type, parameters)
-            if not valid: errors.extend(param_errors)
-            valid, weight_errors = StrategyConfigValidator.validate_weight_config(weight_config)
-            if not valid: errors.extend(weight_errors)
-            valid, risk_errors = StrategyConfigValidator.validate_risk_config(risk_config)
-            if not valid: errors.extend(risk_errors)
-            if errors:
-                QMessageBox.warning(self, "配置验证失败", "\n".join(errors))
-            else:
-                QMessageBox.information(self, "配置验证成功", "策略配置验证通过！")
-        except json.JSONDecodeError as e:
-            show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
+            _editor_strategy_data(self)  # strict JSON+整批校验,与保存同口径
+            QMessageBox.information(self, "配置验证成功", "策略配置验证通过！")
+        except ValueError as e:
+            show_user_error(self, "配置验证失败", e, context='JSON/配置错误:', level='critical')
 
     def _apply_changes(self):
+        if getattr(self, '_config_fill_errors', None):
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(self._config_fill_errors))
+            return
         try:
-            strategy_data = {
-                'name': self.name_edit.text(), 'description': self.description_edit.toPlainText(),
-                'strategy_type': self.strategy_type_combo.currentText(), 'tags': self.tags_edit.text(),
-                'parameters': json.loads(self.params_edit.toPlainText()),
-                'weight_config': {'equal_weight': self.equal_weight_check.isChecked(),
-                                  'custom_weights': json.loads(self.weight_edit.toPlainText()) if not self.equal_weight_check.isChecked() else {}},
-                'risk_config': {'max_position_size': self.max_position_spin.value(),
-                                'max_drawdown': self.max_drawdown_spin.value(),
-                                'volatility_limit': self.volatility_spin.value()}
-            }
+            strategy_data = _editor_strategy_data(self)
             self.strategy_data = strategy_data
             self.strategy_changed.emit(strategy_data)
-        except json.JSONDecodeError as e:
-            show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
+        except ValueError as e:
+            show_user_error(self, "配置验证失败", e, context='JSON/配置错误,未保存:', level='critical')
 
 
 class _StrategyConfigDialog(QDialog):
@@ -1599,7 +1700,11 @@ class StrategyManagerDialog(BaseDialog):
     def _on_ai_strategy_data_changed(self, strategy_data: Dict):
         if not self.current_strategy_id or not self.database_service: return
         try:
-            self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data)
+            _ok, _errs = StrategyConfigValidator.validate_strategy_data(strategy_data)
+            if not _ok:
+                QMessageBox.warning(self, "配置验证失败", "\n".join(_errs)); return
+            if not self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data):
+                QMessageBox.warning(self, "保存失败", "策略不存在或未更新，未保存"); return
             if hasattr(self, 'ai_status_label'): self.ai_status_label.setText(f"策略已更新: {self.current_strategy_id}")
             self.strategy_updated.emit(self.current_strategy_id); self._load_ai_strategies()
         except Exception as e: logger.error(f"更新AI策略失败: {e}")
@@ -1660,18 +1765,14 @@ class StrategyManagerDialog(BaseDialog):
     def _save_ai_edited_strategy(self, dialog: QDialog, editor: StrategyEditorWidget):
         try:
             if not self.current_strategy_id: QMessageBox.warning(self, "警告", "策略ID不存在"); return
-            strategy_data = {'name': editor.name_edit.text(), 'description': editor.description_edit.toPlainText(),
-                             'strategy_type': editor.strategy_type_combo.currentText(), 'tags': editor.tags_edit.text(),
-                             'parameters': json.loads(editor.params_edit.toPlainText()),
-                             'weight_config': {'equal_weight': editor.equal_weight_check.isChecked(),
-                                               'custom_weights': json.loads(editor.weight_edit.toPlainText()) if not editor.equal_weight_check.isChecked() else {}},
-                             'risk_config': {'max_position_size': editor.max_position_spin.value(),
-                                             'max_drawdown': editor.max_drawdown_spin.value(),
-                                             'volatility_limit': editor.volatility_spin.value()}}
+            if getattr(editor, '_config_fill_errors', None):
+                QMessageBox.warning(self, "配置未完整加载",
+                    "以下字段非法/缺失,禁止保存: " + ", ".join(editor._config_fill_errors)); return
+            strategy_data = _editor_strategy_data(editor)
             if not self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data):
                 QMessageBox.warning(self, "保存失败", "策略不存在或未更新，未保存"); return
             QMessageBox.information(self, "成功", "策略已更新"); dialog.accept(); self._load_ai_strategies()
-        except json.JSONDecodeError as e: show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
+        except ValueError as e: show_user_error(self, "配置验证失败", e, context='JSON/配置错误,未保存:', level='critical')
         except Exception as e: show_user_error(self, "错误", e, context='保存策略失败:', level='critical')
 
     def _duplicate_ai_strategy(self):
@@ -1807,11 +1908,16 @@ class StrategyManagerDialog(BaseDialog):
             if not self.strategy_service: QMessageBox.warning(self, "警告", "策略服务未初始化"); return
             file_path, _ = QFileDialog.getOpenFileName(self, "导入策略", "", "策略文件 (*.json);;所有文件 (*.*)")
             if not file_path: return
-            with open(file_path, 'r', encoding='utf-8') as f: strategy_data = json.load(f)
+            # iter223B: capped+strict 读,重复键翻 enabled/NaN 参数
+            # 在调用服务前拒绝(1MiB 上限)
+            from core.strict_json import strict_json_load_file as _sjf223
+            strategy_data = _sjf223(file_path, 1024 * 1024)
             if not isinstance(strategy_data, dict): QMessageBox.warning(self, "警告", "策略文件格式错误：必须是JSON对象"); return
             required_fields = ['strategy_id', 'plugin_type']
             missing = [f for f in required_fields if f not in strategy_data]
             if missing: QMessageBox.warning(self, "警告", f"缺少必需字段: {', '.join(missing)}"); return
+            if not isinstance(strategy_data.get('strategy_id'), str) or not isinstance(strategy_data.get('plugin_type'), str):
+                QMessageBox.warning(self, "警告", "策略ID/插件类型须为字符串"); return
             strategy_id = strategy_data.get('strategy_id', '').strip()
             if not strategy_id or not re.match(r'^[a-zA-Z0-9_-]+$', strategy_id): QMessageBox.warning(self, "警告", "策略ID格式不正确"); return
             if not strategy_data.get('plugin_type', '').strip(): QMessageBox.warning(self, "警告", "插件类型不能为空"); return
@@ -1819,6 +1925,8 @@ class StrategyManagerDialog(BaseDialog):
             if not isinstance(parameters, dict): QMessageBox.warning(self, "警告", "参数格式错误"); return
             metadata = strategy_data.get('metadata', {})
             if not isinstance(metadata, dict): QMessageBox.warning(self, "警告", "元数据格式错误"); return
+            from core.strict_json import reject_nonfinite_values as _rnf223
+            _rnf223(parameters); _rnf223(metadata)
             existing = self.strategy_service.get_strategy_config(strategy_id)
             _raw_enabled = strategy_data.get('enabled', None)
             if _raw_enabled is None:
@@ -2326,17 +2434,71 @@ class StrategyManagerDialog(BaseDialog):
         except Exception as e: logger.error(f"添加优化参数失败: {e}")
 
     def _import_optimization_ranges(self):
+        # iter223B: capped+strict 读,先全量校验再替换;任一坏行
+        # 保留旧表并弹窗,不先清表后半应用静默丢旧表
         try:
             file_path, _ = QFileDialog.getOpenFileName(self, "导入优化范围", "", "JSON文件 (*.json);;所有文件 (*.*)")
             if not file_path: return
-            with open(file_path, 'r', encoding='utf-8') as f: param_ranges = json.load(f)
+            from core.strict_json import strict_json_load_file as _sjf223
+            param_ranges = _sjf223(file_path, 256 * 1024)
+            import math as _math223
+            if not isinstance(param_ranges, list):
+                raise ValueError('优化范围须为JSON数组')
+            if len(param_ranges) > 200:
+                raise ValueError(f'优化范围行数超上限200: {len(param_ranges)}')
+            _validated = []
+            _seen_names = set()
+            for _i, _pr in enumerate(param_ranges):
+                if not isinstance(_pr, dict):
+                    raise ValueError(f'第{_i + 1}行非对象')
+                _unknown = set(_pr) - {'name', 'min', 'max', 'step', 'type'}
+                if _unknown:
+                    raise ValueError(f'第{_i + 1}行未知字段: {sorted(_unknown)}')
+                _name = _pr.get('name')
+                if not isinstance(_name, str) or not _name.strip():
+                    raise ValueError(f'第{_i + 1}行参数名为空')
+                _name = _name.strip()
+                if _name in _seen_names:
+                    raise ValueError(f'参数名重复: {_name}')
+                _seen_names.add(_name)
+                _vals = {}
+                for _k in ('min', 'max', 'step'):
+                    _v = _pr.get(_k)
+                    if isinstance(_v, bool) or _v is None:
+                        raise ValueError(f'{_name}.{_k}须有限数值')
+                    try:
+                        _fv = float(_v)
+                    except (TypeError, ValueError):
+                        raise ValueError(f'{_name}.{_k}须有限数值: {_v!r}')
+                    if not _math223.isfinite(_fv):
+                        raise ValueError(f'{_name}.{_k}须有限数值: {_v!r}')
+                    _vals[_k] = _fv
+                if not _vals['min'] < _vals['max']:
+                    raise ValueError(f"{_name} 须 min<max: {_vals['min']} !< {_vals['max']}")
+                if not _vals['step'] > 0:
+                    raise ValueError(f"{_name} 须 step>0: {_vals['step']}")
+                _type = _pr.get('type', 'float')
+                if _type not in ('int', 'float'):
+                    raise ValueError(f'{_name}.type须int/float: {_type!r}')
+                if _type == 'int' and any(
+                        _vals[_k] != int(_vals[_k])
+                        for _k in ('min', 'max', 'step')):
+                    raise ValueError(f'{_name} int类型数值须整数')
+                _validated.append((_name, _vals, _type))
+            # 全量校验通过才替换旧表
             self.opt_param_table.setRowCount(0)
-            for param_range in param_ranges:
+            for _name, _vals, _type in _validated:
                 row = self.opt_param_table.rowCount(); self.opt_param_table.insertRow(row)
-                self.opt_param_table.setItem(row, 0, QTableWidgetItem(param_range.get('name', ''))); self.opt_param_table.setItem(row, 1, QTableWidgetItem(str(param_range.get('min', ''))))
-                self.opt_param_table.setItem(row, 2, QTableWidgetItem(str(param_range.get('max', '')))); self.opt_param_table.setItem(row, 3, QTableWidgetItem(str(param_range.get('step', ''))))
-                self.opt_param_table.setItem(row, 4, QTableWidgetItem(param_range.get('type', 'float')))
-        except Exception as e: logger.error(f"导入优化范围失败: {e}")
+                _fmt = (lambda _x: str(int(_x))) if _type == 'int' else (lambda _x: str(_x))
+                self.opt_param_table.setItem(row, 0, QTableWidgetItem(_name))
+                self.opt_param_table.setItem(row, 1, QTableWidgetItem(_fmt(_vals['min'])))
+                self.opt_param_table.setItem(row, 2, QTableWidgetItem(_fmt(_vals['max'])))
+                self.opt_param_table.setItem(row, 3, QTableWidgetItem(_fmt(_vals['step'])))
+                self.opt_param_table.setItem(row, 4, QTableWidgetItem(_type))
+        except Exception as e:
+            logger.error(f"导入优化范围失败: {e}")
+            QMessageBox.warning(self, "导入失败",
+                                f"优化范围导入被拒绝,旧表已保留:\n{e}")
 
     def _export_optimization_ranges(self):
         try:

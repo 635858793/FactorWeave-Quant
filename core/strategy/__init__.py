@@ -327,24 +327,225 @@ def get_strategy_info(strategy_name: str) -> Optional[Dict[str, Any]]:
 
 
 def optimize_strategy_parameters(strategy_name: str, data,
-                                 parameter_ranges: Dict[str, Any], **kwargs) -> Dict[str, Any]:
+                                 parameter_ranges: Dict[str, Any],
+                                 objective_function=None,
+                                 **kwargs) -> Dict[str, Any]:
     """
-    优化策略参数
+    优化策略参数(迭代212:旧版把策略名当实例且缺 objective_function
+    恒 TypeError 失败)。
 
     Args:
-        strategy_name: 策略名称
+        strategy_name: 已注册策略名称(经 factory 建实例),或
+            BaseStrategy 实例直传
         data: 市场数据
-        parameter_ranges: 参数范围
-        **kwargs: 优化参数
+        parameter_ranges: {参数名: ParameterRange | (min, max) |
+            [候选值...] | {'min_value'/'min', 'max_value'/'max',
+            'step', 'values'}}
+        objective_function: 必填,签名 (signals, data) -> float
+            分数(越大越优);缺失明确报错,不假装优化过
+        **kwargs: method(grid_search/random_search/bayesian/
+            genetic/particle_swarm 或枚举)、max_evaluations、
+            parallel、strategy_kwargs(factory 建实例参数)
 
     Returns:
-        优化结果
+        dict: success/best_parameters/best_score/total_evaluations/
+        failed_combinations/partial/error_message
     """
     try:
+        if objective_function is None:
+            objective_function = kwargs.pop('objective_function', None)
+        if not callable(objective_function):
+            return {'success': False,
+                    'error': 'objective_function_required',
+                    'error_message': 'objective_function 必填: '
+                                     '(signals, data) -> float 分数函数'}
+        _unknown = set(kwargs) - {'method', 'max_evaluations',
+                                  'parallel', 'strategy_kwargs'}
+        if _unknown:
+            return {'success': False,
+                    'error': 'unknown_kwargs',
+                    'error_message': f'未知优化参数拒绝假应用: '
+                                     f'{sorted(_unknown)}'}
+        if not isinstance(parameter_ranges, dict) or not parameter_ranges:
+            return {'success': False, 'error': 'invalid_parameter_ranges',
+                    'error_message': 'parameter_ranges 须非空 dict'}
+        from .parameter_manager import (
+            ParameterRange, ParameterOptimizationMethod)
+        import math as _m_spec
+
+        def _invalid_range(_name, _why):
+            return {'success': False,
+                    'error': 'invalid_parameter_range',
+                    'error_message': f'参数 {_name} 范围非法: {_why}'}
+
+        def _spec_num(_v):
+            """有限数值归一(float),bool/字符串/NaN/inf 返回 None。"""
+            if isinstance(_v, bool):
+                return None
+            import numbers as _nums_spec
+            from decimal import Decimal as _Dec_spec
+            if isinstance(_v, (_nums_spec.Real, _Dec_spec)) or (
+                    type(_v).__module__.startswith('numpy')
+                    and type(_v).__name__ in (
+                        'float16', 'float32', 'float64', 'int8',
+                        'int16', 'int32', 'int64', 'uint8', 'uint16',
+                        'uint32', 'uint64')):
+                try:
+                    _f = float(_v)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                return _f if _m_spec.isfinite(_f) else None
+            return None
+
+        def _check_range(_name, _lo, _hi, _step, _vals):
+            """返回错误说明或 None;values 须数值有限不重复且在界内。"""
+            if _step is not None:
+                _sf = _spec_num(_step)
+                if _sf is None or _sf <= 0:
+                    return f'step 须正有限数值: {_step!r}'
+            _lof = _spec_num(_lo) if _lo is not None else None
+            _hif = _spec_num(_hi) if _hi is not None else None
+            if _lo is not None and _lof is None:
+                return f'min 须有限数值: {_lo!r}'
+            if _hi is not None and _hif is None:
+                return f'max 须有限数值: {_hi!r}'
+            if _lof is not None and _hif is not None and _lof > _hif:
+                return f'min>max: {_lo!r}>{_hi!r}'
+            if _vals is not None:
+                if isinstance(_vals, (str, bytes)) or not isinstance(
+                        _vals, (list, tuple)) or not _vals:
+                    return f'values 须非空数值列表: {_vals!r}'
+                _vf = [_spec_num(_v) for _v in _vals]
+                if any(_v is None for _v in _vf):
+                    return f'values 含非有限/非数值: {_vals!r}'
+                if len(set(_vf)) != len(_vf):
+                    return f'values 重复: {_vals!r}'
+                if _lof is not None and min(_vf) < _lof:
+                    return f'values 小于 min: {_vals!r}'
+                if _hif is not None and max(_vf) > _hif:
+                    return f'values 大于 max: {_vals!r}'
+            elif _lof is None or _hif is None:
+                return '无 values 时 min/max 必填'
+            return None
+
+        _ranges = {}
+        for _raw_name, _spec in parameter_ranges.items():
+            if not isinstance(_raw_name, str) \
+                    or not _raw_name.strip():
+                return _invalid_range(_raw_name, '参数名须非空字符串')
+            _name = _raw_name.strip()
+            if _name in _ranges:
+                return _invalid_range(
+                    _raw_name, '参数名 strip 后与已有参数冲突')
+            if isinstance(_spec, ParameterRange):
+                _err = _check_range(_name, _spec.min_value,
+                                    _spec.max_value, _spec.step,
+                                    _spec.values)
+                if _err is None and _spec.distribution not in (
+                        'uniform', 'normal', 'log_uniform'):
+                    _err = f'distribution 未知: {_spec.distribution!r}'
+                if _err is not None:
+                    return _invalid_range(_name, _err)
+                _ranges[_name] = _spec
+            elif isinstance(_spec, dict):
+                # iter220:spec 键白名单,未知键不得静默忽略假应用;
+                # min/min_value、max/max_value 别名冲突不得静默
+                # 取首值,等值/一侧 None 才兼容
+                _spec_keys = {'values', 'min_value', 'min',
+                              'max_value', 'max', 'step'}
+                _unknown_spec = set(_spec) - _spec_keys
+                if _unknown_spec:
+                    return _invalid_range(
+                        _name, f'未知 spec 键: '
+                               f'{sorted(map(str, _unknown_spec))}')
+                _bounds = {}
+                for _canon, _aliases in (
+                        ('min', ('min_value', 'min')),
+                        ('max', ('max_value', 'max'))):
+                    _present = [_spec[_a] for _a in _aliases
+                                if _a in _spec
+                                and _spec[_a] is not None]
+                    _nums = [_spec_num(_v) for _v in _present]
+                    if any(_v is None for _v in _nums):
+                        return _invalid_range(
+                            _name, f'{_canon} 别名须有限数值: '
+                                   f'{_present!r}')
+                    if len(set(_nums)) > 1:
+                        return _invalid_range(
+                            _name, f'{_canon} 别名冲突: {_present!r}')
+                    _bounds[_canon] = _present[0] if _present else None
+                _vals = _spec.get('values')
+                _lo, _hi = _bounds['min'], _bounds['max']
+                _err = _check_range(_name, _lo, _hi,
+                                    _spec.get('step'), _vals)
+                if _err is not None:
+                    return _invalid_range(_name, _err)
+                if _vals is not None and (_lo is None or _hi is None):
+                    _lo = min(_vals) if _lo is None else _lo
+                    _hi = max(_vals) if _hi is None else _hi
+                _ranges[_name] = ParameterRange(
+                    min_value=_lo, max_value=_hi,
+                    step=_spec.get('step'), values=_vals)
+            elif isinstance(_spec, (list, tuple)) and len(_spec) == 2 \
+                    and all(_spec_num(_v) is not None for _v in _spec):
+                _err = _check_range(_name, _spec[0], _spec[1],
+                                    None, None)
+                if _err is not None:
+                    return _invalid_range(_name, _err)
+                _ranges[_name] = ParameterRange(
+                    min_value=_spec[0], max_value=_spec[1])
+            elif isinstance(_spec, (list, tuple)) and len(_spec) > 2:
+                _err = _check_range(_name, None, None, None,
+                                    list(_spec))
+                if _err is not None:
+                    return _invalid_range(_name, _err)
+                _ranges[_name] = ParameterRange(
+                    min_value=min(_spec), max_value=max(_spec),
+                    values=list(_spec))
+            else:
+                return {'success': False,
+                        'error': 'invalid_parameter_range',
+                        'error_message': f'参数 {_name} 范围形态非法: '
+                                         f'{_spec!r}'}
+        _method = kwargs.get('method',
+                             ParameterOptimizationMethod.GRID_SEARCH)
+        if isinstance(_method, str):
+            try:
+                _method = ParameterOptimizationMethod(_method)
+            except ValueError:
+                return {'success': False, 'error': 'invalid_method',
+                        'error_message': f'未知优化方法: {_method!r}'}
+        if isinstance(strategy_name, BaseStrategy):
+            _strategy = strategy_name
+            _label = strategy_name.name
+        else:
+            _strategy = create_strategy(
+                strategy_name, **(kwargs.get('strategy_kwargs') or {}))
+            _label = strategy_name
+            if _strategy is None:
+                return {'success': False, 'error': 'unknown_strategy',
+                        'error_message': f'策略未注册或创建失败: '
+                                         f'{strategy_name!r}'}
         parameter_manager = get_parameter_manager()
-        return parameter_manager.optimize_parameters(
-            strategy_name, data, parameter_ranges, **kwargs
-        )
+        _result = parameter_manager.optimize_parameters(
+            _strategy, data, _ranges, objective_function,
+            method=_method,
+            max_evaluations=kwargs.get('max_evaluations', 100),
+            parallel=kwargs.get('parallel', True))
+        import math as _m_opt
+        _best_score = _result.best_score
+        _success = bool(_result.best_parameters) \
+            and _result.error is None \
+            and isinstance(_best_score, (int, float)) \
+            and _m_opt.isfinite(float(_best_score))
+        return {'success': _success,
+                'strategy_name': _label,
+                'best_parameters': dict(_result.best_parameters or {}),
+                'best_score': (float(_best_score) if _success else None),
+                'total_evaluations': _result.total_evaluations,
+                'failed_combinations': _result.failed_combinations,
+                'partial': bool(_result.partial),
+                'error_message': _result.error}
     except Exception as e:
         logger.error(f"参数优化失败 {strategy_name}: {e}")
         return {'success': False, 'error_message': str(e)}

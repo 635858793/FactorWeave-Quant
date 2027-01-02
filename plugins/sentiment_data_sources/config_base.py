@@ -62,8 +62,11 @@ class ConfigurablePlugin(ABC):
             return __import__('copy').deepcopy(self._config)
 
         try:
-            with open(self._config_file, 'r', encoding='utf-8') as f:
-                file_config = json.load(f)
+            # 重复键拒绝+解析前限1MB:后值不得翻启用
+            from core.strict_json import strict_json_load_file as _sjf221
+            file_config = _sjf221(self._config_file, 1024 * 1024)
+            if not isinstance(file_config, dict):
+                raise ValueError('插件配置顶层须dict')
 
             default_config = self.get_default_config()
             _unknown=set(file_config)-set(default_config)-{'enabled','load_error','_last_updated'}
@@ -98,16 +101,30 @@ class ConfigurablePlugin(ABC):
             self._config = self.get_default_config()
         _prev=__import__('copy').deepcopy(self._config)
         if config is not None:
+            if not isinstance(config, dict):
+                self._safe_log("error", "配置须dict,拒绝保存")
+                return False
             _unknown=set(config)-set(self.get_default_config())-{'enabled','load_error','_last_updated'}
             if _unknown:
                 self._safe_log("error", f"未知配置键拒绝假应用: {sorted(_unknown)}")
                 return False
-            # 验证配置
-            is_valid, error_msg = self.validate_config(config)
+            # partial保存合并到现配置再整批校验:缺键不得覆盖全配置丢字段
+            _candidate = __import__('copy').deepcopy(self._config)
+            _candidate.update(__import__('copy').deepcopy(
+                {k: v for k, v in config.items() if k != '_last_updated'}))
+            if 'load_error' not in config:
+                _candidate.pop('load_error', None)
+            try:
+                from core.strict_json import reject_nonfinite_values as _rnf
+                _rnf(_candidate)
+            except ValueError as _e:
+                self._safe_log("error", f"配置含非有限值拒绝保存: {_e}")
+                return False
+            is_valid, error_msg = self.validate_config(_candidate)
             if not is_valid:
                 self._safe_log("error", f"配置验证失败: {error_msg}")
                 return False
-            self._config = __import__('copy').deepcopy(config)
+            self._config = _candidate
 
         if not self._config_file:
             self._config=_prev
@@ -238,7 +255,7 @@ def create_config_file_path(plugin_name: str) -> str:
 
 def validate_api_key(api_key: str, required_format: str = None) -> tuple[bool, str]:
     """验证API Key格式"""
-    if not api_key or not api_key.strip():
+    if not isinstance(api_key, str) or not api_key.strip():
         return False, "API Key不能为空"
 
     if len(api_key.strip()) < 10:
@@ -252,21 +269,39 @@ def validate_api_key(api_key: str, required_format: str = None) -> tuple[bool, s
     return True, "API Key格式正确"
 
 def validate_number_range(value: Union[int, float], min_val: float = None, max_val: float = None) -> tuple[bool, str]:
-    """验证数值范围"""
-    if isinstance(value, bool):
+    """验证数值范围:类型严格,字符串"70"/bool/None 不冒充数值通过。"""
+    import math
+    import numbers
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return False, "必须是有效的数值"
-    try:
-        num_value = float(value)
-        if num_value != num_value or abs(num_value) == float('inf'):
-            return False, "必须是有限数值"
+    num_value = float(value)
+    if not math.isfinite(num_value):
+        return False, "必须是有限数值"
+    for _bound, _name in ((min_val, 'min'), (max_val, 'max')):
+        if _bound is not None and (isinstance(_bound, bool)
+                                   or not isinstance(_bound, numbers.Real)
+                                   or not math.isfinite(float(_bound))):
+            return False, f"{_name}界限非法"
+    if min_val is not None and num_value < float(min_val):
+        return False, f"值不能小于 {min_val}"
+    if max_val is not None and num_value > float(max_val):
+        return False, f"值不能大于 {max_val}"
+    return True, "数值范围正确"
 
-        if min_val is not None and num_value < min_val:
-            return False, f"值不能小于 {min_val}"
 
-        if max_val is not None and num_value > max_val:
-            return False, f"值不能大于 {max_val}"
-
-        return True, "数值范围正确"
-
-    except (ValueError, TypeError):
-        return False, "必须是有效的数值"
+def validate_str_list(value, *, options=None, allow_empty=False) -> tuple[bool, str]:
+    """list[str] 严格校验:字符串不拆字当列表,元素须非空字符串。"""
+    if not isinstance(value, list):
+        return False, "必须是字符串列表"
+    if not value and not allow_empty:
+        return False, "不能为空列表"
+    if len(value) > 64:
+        return False, "列表过长"
+    for _v in value:
+        if not isinstance(_v, str) or not _v.strip():
+            return False, "列表元素必须是非空字符串"
+        if options is not None and _v not in options:
+            return False, f"无效选项: {_v}"
+    if len(set(value)) != len(value):
+        return False, "列表元素重复"
+    return True, "列表正确"

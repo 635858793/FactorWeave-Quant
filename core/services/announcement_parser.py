@@ -65,7 +65,7 @@ class ParsedAnnouncement:
     sentiment_label: str = "未知"  # 正面/负面/中性/未知
 
     # 重要性评级
-    importance_level: int = 5  # 1-5级，5最重要;未评估默认最高不报中等
+    importance_level: Optional[int] = None  # 1-5级;None=未评估(失败占位不冒充最高/中等)
     impact_assessment: str = ""
 
     # 实体识别
@@ -77,6 +77,9 @@ class ParsedAnnouncement:
     source_id: Any = None
     source_symbol: Any = None
     parse_error: str = None
+    degraded: bool = False  # 重复source_id等降级披露,不冒充完整成功
+    duplicate_source_id: bool = False
+    degraded_reasons: List[str] = field(default_factory=list)  # iter224B 越界/远期披露
     confidence_calibrated: bool = False  # 份额分未校准,不得当概率
 
     # 元数据
@@ -201,9 +204,12 @@ class AnnouncementParser:
 
             # 2. 关键信息提取
             key_metrics = self._extract_key_metrics(title, content, category)
-            key_dates = self._extract_dates(content)
+            key_dates, _date_reasons = self._extract_dates_with_flags(content)
             key_amounts = self._extract_amounts(content)
-            key_percentages = self._extract_percentages(content)
+            key_percentages, _pct_reasons = self._extract_percentages_with_flags(content)
+            _degraded_reasons = _date_reasons + _pct_reasons
+            if any(str(k).endswith('_越界') for k in key_metrics):
+                _degraded_reasons.append('关键指标百分比越界')
 
             # 3. 情绪分析
             sentiment_score, sentiment_label = self._analyze_sentiment(title, content)
@@ -235,7 +241,9 @@ class AnnouncementParser:
                 impact_assessment=impact_assessment,
                 mentioned_companies=mentioned_companies,
                 mentioned_products=mentioned_products,
-                mentioned_regions=mentioned_regions
+                mentioned_regions=mentioned_regions,
+                degraded=bool(_degraded_reasons),
+                degraded_reasons=_degraded_reasons
             )
 
             logger.info(f"公告解析完成: 分类={category}, 重要性={importance_level}, 情绪={sentiment_label}")
@@ -369,10 +377,13 @@ class AnnouncementParser:
                         metrics['营业收入'] = _v
 
                 # 同比增长率
-                _gm=re.search(r'同比.*?(增长|上升|下降|减少|下滑).*?(\d+\.?\d*)%', text)
-                if _gm:
+                _gm=re.search(r'同比.*?(增长|上升|下降|减少|下滑)?[^。；;]{0,8}?([+-]?\d+\.?\d*)%', text)
+                if _gm and (_gm.group(1) or _gm.group(2).startswith(('+', '-'))):
                     _gv=float(_gm.group(2))
-                    metrics['同比增长率'] = -_gv if _gm.group(1) in ('下降','减少','下滑') else _gv
+                    if _gm.group(2).startswith(('+', '-')):
+                        metrics['同比增长率'] = _gv  # 显式符号优先,不被方向词翻转
+                    else:
+                        metrics['同比增长率'] = -_gv if _gm.group(1) in ('下降','减少','下滑') else _gv
 
             elif category == "重大事项":
                 # 提取投资金额
@@ -432,33 +443,37 @@ class AnnouncementParser:
             return {}
 
     def _extract_dates(self, content: str) -> List[datetime]:
-        """提取日期"""
-        try:
-            dates = []
+        return self._extract_dates_with_flags(content)[0]
 
-            # 日期模式
-            date_patterns = [
-                r'(\d{4})年(\d{1,2})月(\d{1,2})日',
-                r'(\d{4})-(\d{1,2})-(\d{1,2})',
-                r'(\d{4})\.(\d{1,2})\.(\d{1,2})'
-            ]
+    def _extract_dates_with_flags(self, content: str):
+        """提取日期(iter224B):远未来/过古/非法日期排除并记degraded。
 
-            for pattern in date_patterns:
-                matches = re.findall(pattern, content)
-                for match in matches:
-                    try:
-                        year, month, day = map(int, match)
-                        date = datetime(year, month, day)
-                        if date not in dates:
-                            dates.append(date)
-                    except ValueError:
-                        continue
-
-            return sorted(dates)
-
-        except Exception as e:
-            logger.error(f"提取日期失败: {e}")
-            return []
+        上限今日+20年(债券到期/锁定期等远期安排合法,2099类垃圾拒绝),
+        下限1900年。
+        """
+        from datetime import timedelta as _td
+        dates, reasons = [], []
+        _max_date = datetime.now() + _td(days=20 * 366)
+        _min_date = datetime(1900, 1, 1)
+        date_patterns = [
+            r'(\d{4})年(\d{1,2})月(\d{1,2})日',
+            r'(\d{4})-(\d{1,2})-(\d{1,2})',
+            r'(\d{4})\.(\d{1,2})\.(\d{1,2})'
+        ]
+        for pattern in date_patterns:
+            for match in re.findall(pattern, content):
+                try:
+                    year, month, day = map(int, match)
+                    date = datetime(year, month, day)
+                except ValueError:
+                    reasons.append(f'非法日期排除: {match}')
+                    continue
+                if date > _max_date or date < _min_date:
+                    reasons.append(f'日期超出合理范围排除: {date.date()}')
+                    continue
+                if date not in dates:
+                    dates.append(date)
+        return sorted(dates), reasons
 
     def _extract_amounts(self, content: str) -> List[float]:
         """提取金额"""
@@ -481,27 +496,35 @@ class AnnouncementParser:
             return []
 
     def _extract_percentages(self, content: str) -> List[float]:
-        """提取百分比"""
-        try:
-            percentages = []
+        return self._extract_percentages_with_flags(content)[0]
 
-            # 百分比模式
-            percentage_pattern = r'(\d+\.?\d*)%'
-            matches = re.findall(percentage_pattern, content)
+    def _extract_percentages_with_flags(self, content: str):
+        """提取百分比(iter224B):显式负号/下降上下文符号不丢;
 
-            for match in matches:
-                try:
-                    percentage = float(match)
-                    if 0 <= percentage <= 100:  # 合理范围内的百分比
-                        percentages.append(percentage)
-                except ValueError:
-                    continue
-
-            return sorted(set(percentages), reverse=True)  # 去重并降序排列
-
-        except Exception as e:
-            logger.error(f"提取百分比失败: {e}")
-            return []
+        >100%保留(增长率可超100)但记degraded披露,不静默丢弃;
+        abs>10000视为垃圾排除并记degraded。下降至X%是水平值不取负。
+        """
+        percentages, reasons = [], []
+        for m in re.finditer(r'([+\-−]?)(\d+(?:\.\d+)?)\s*%', content):
+            try:
+                value = float(m.group(2))
+            except ValueError:
+                continue
+            sign = m.group(1)
+            if sign in ('-', '−'):
+                value = -value
+            elif not sign:
+                _ctx = content[max(0, m.start() - 16):m.start()]
+                if re.search(r'(下降|减少|下滑|负增长)(了|幅度)?\s*$', _ctx) \
+                        or re.search(r'(下降|减少|下滑)[^。；;至为]{0,6}$', _ctx):
+                    value = -value
+            if abs(value) > 10000:
+                reasons.append(f'百分比越界排除: {value}%')
+                continue
+            if abs(value) > 100:
+                reasons.append(f'百分比超过100%保留并披露: {value}%')
+            percentages.append(value)
+        return sorted(set(percentages), reverse=True), reasons
 
     def _analyze_sentiment(self, title: str, content: str) -> Tuple[float, str]:
         """情绪分析"""
@@ -745,80 +768,105 @@ class AnnouncementParser:
             return None
 
     def batch_parse_announcements(self, announcements: List[Dict[str, str]]) -> List[ParsedAnnouncement]:
-        """批量解析公告"""
-        try:
-            logger.info(f"开始批量解析公告: {len(announcements)}条")
-
-            parsed_results = []
-
-            if isinstance(announcements,(str,bytes)) or not isinstance(announcements,(list,tuple)) or len(announcements)>10000:
-                raise ValueError('announcements须列表且<=10000')
-            for i, announcement in enumerate(announcements):
-                try:
-                    if not isinstance(announcement,dict):
-                        raise TypeError('公告条目须dict')
-                    title = announcement.get('title', '')
-                    content = announcement.get('content', '')
-                    parsed = self.parse_announcement(title, content)
-                    parsed.source_id = announcement.get('id', i)
-                    parsed.source_symbol = announcement.get('symbol')
-                    parsed_results.append(parsed)
-                    if (i + 1) % 10 == 0:
-                        logger.info(f"批量解析进度: {i + 1}/{len(announcements)}")
-                except Exception as e:
-                    # iter178: 逐项回执占位,下标不与输入错位
-                    logger.error(f"解析第{i+1}条公告失败: {e}")
-                    _fail=ParsedAnnouncement(original_title='',original_content='',category='其他公告',subcategory='',confidence_score=0.0,parse_error=f'{type(e).__name__}: {e}')
-                    _fail.source_id=announcement.get('id',i) if isinstance(announcement,dict) else i
-                    _fail.source_symbol=announcement.get('symbol') if isinstance(announcement,dict) else None
-                    parsed_results.append(_fail)
-
-            logger.info(f"批量解析完成: 成功{len(parsed_results)}/{len(announcements)}条")
-            return parsed_results
-
-        except Exception as e:
-            logger.error(f"批量解析公告失败: {e}")
-            return []
+        """批量解析:输入非法/超限抛错不返裸[];逐项失败占位importance=None。"""
+        if isinstance(announcements, (str, bytes)) or not isinstance(announcements, (list, tuple)):
+            raise TypeError('announcements须列表')
+        if len(announcements) > 10000:
+            raise ValueError('announcements超上限10000')
+        logger.info(f"开始批量解析公告: {len(announcements)}条")
+        parsed_results = []
+        _seen_source_ids = set()
+        for i, announcement in enumerate(announcements):
+            try:
+                if not isinstance(announcement, dict):
+                    raise TypeError('公告条目须dict')
+                # 身份别名互核:symbol/stock_code/code/ts_code冲突,
+                # id/source_id/announcement_id冲突标parse_error
+                _sym_aliases = [announcement[k] for k in
+                                ('symbol', 'stock_code', 'code', 'ts_code')
+                                if announcement.get(k) is not None]
+                _id_aliases = [announcement[k] for k in
+                               ('id', 'source_id', 'announcement_id')
+                               if announcement.get(k) is not None]
+                _identity_error = None
+                if _sym_aliases:
+                    from core.symbol_identity import identity_conflict
+                    if identity_conflict(_sym_aliases):
+                        _identity_error = f'身份别名冲突: {_sym_aliases!r}'
+                if len(_id_aliases) > 1 and len(
+                        {str(v).strip() for v in _id_aliases}) > 1:
+                    _identity_error = f'source_id别名冲突: {_id_aliases!r}'
+                if any(isinstance(v, bool) for v in _id_aliases):
+                    _identity_error = f'source_id身份非法: {_id_aliases!r}'
+                parsed = self.parse_announcement(
+                    announcement.get('title', ''), announcement.get('content', ''))
+                parsed.source_id = _id_aliases[0] if _id_aliases else i
+                parsed.source_symbol = _sym_aliases[0] if _sym_aliases else None
+                if _identity_error:
+                    parsed.parse_error = (
+                        f'{parsed.parse_error}; {_identity_error}'
+                        if parsed.parse_error else _identity_error)
+                    parsed.degraded = True
+                # 重复source_id(显式)标degraded,后续重复项不冒充独立公告
+                if _id_aliases:
+                    _sid_key = str(parsed.source_id).strip()
+                    if _sid_key in _seen_source_ids:
+                        parsed.degraded = True
+                        parsed.duplicate_source_id = True
+                    else:
+                        _seen_source_ids.add(_sid_key)
+                parsed_results.append(parsed)
+                if (i + 1) % 10 == 0:
+                    logger.info(f"批量解析进度: {i + 1}/{len(announcements)}")
+            except Exception as e:
+                logger.error(f"解析第{i+1}条公告失败: {e}")
+                _fail = ParsedAnnouncement(
+                    original_title='', original_content='', category='其他公告',
+                    subcategory='', confidence_score=0.0, importance_level=None,
+                    parse_error=f'{type(e).__name__}: {e}', degraded=True)
+                _fail.source_id = announcement.get('id', i) if isinstance(announcement, dict) else i
+                _fail.source_symbol = announcement.get('symbol') if isinstance(announcement, dict) else None
+                parsed_results.append(_fail)
+        _ok = sum(1 for r in parsed_results if not getattr(r, 'parse_error', None))
+        logger.info(f"批量解析完成: 成功{_ok}/{len(announcements)}条,失败{len(parsed_results)-_ok}条")
+        return parsed_results
 
     def get_parsing_statistics(self, parsed_announcements: List[ParsedAnnouncement]) -> Dict[str, Any]:
-        """获取解析统计信息"""
-        try:
-            if not parsed_announcements:
-                return {}
-
-            # 分类统计
-            category_counts = {}
-            for parsed in parsed_announcements:
-                category = parsed.category
-                category_counts[category] = category_counts.get(category, 0) + 1
-
-            # 重要性统计
-            importance_counts = {}
-            for parsed in parsed_announcements:
-                level = parsed.importance_level
-                importance_counts[level] = importance_counts.get(level, 0) + 1
-
-            # 情绪统计
-            sentiment_counts = {}
-            for parsed in parsed_announcements:
-                sentiment = parsed.sentiment_label
-                sentiment_counts[sentiment] = sentiment_counts.get(sentiment, 0) + 1
-
-            # 平均置信度
-            avg_confidence = sum(p.confidence_score for p in parsed_announcements) / len(parsed_announcements)
-
-            stats = {
-                'total_announcements': len(parsed_announcements),
-                'category_distribution': category_counts,
-                'importance_distribution': importance_counts,
-                'sentiment_distribution': sentiment_counts,
-                'average_confidence': avg_confidence,
-                'high_importance_count': sum(1 for p in parsed_announcements if p.importance_level >= 4),
-                'key_metrics_extracted': sum(1 for p in parsed_announcements if p.key_metrics)
-            }
-
-            return stats
-
-        except Exception as e:
-            logger.error(f"获取解析统计失败: {e}")
-            return {}
+        """解析统计:parse_error失败项排除出分布/均值并披露failed_count;
+        空输入total=0/assessed=False,不返裸{}冒充。"""
+        if parsed_announcements is None or isinstance(parsed_announcements, (str, bytes)) \
+                or not isinstance(parsed_announcements, (list, tuple)):
+            raise TypeError('parsed_announcements须列表')
+        _all = list(parsed_announcements)
+        _failed = [p for p in _all if getattr(p, 'parse_error', None)]
+        _ok = [p for p in _all if not getattr(p, 'parse_error', None)]
+        category_counts, importance_counts, sentiment_counts = {}, {}, {}
+        for parsed in _ok:
+            category_counts[parsed.category] = category_counts.get(parsed.category, 0) + 1
+            _lvl = getattr(parsed, 'importance_level', None)
+            if isinstance(_lvl, int) and not isinstance(_lvl, bool) and 1 <= _lvl <= 5:
+                importance_counts[_lvl] = importance_counts.get(_lvl, 0) + 1
+            sentiment_counts[parsed.sentiment_label] = sentiment_counts.get(parsed.sentiment_label, 0) + 1
+        _confs = [float(p.confidence_score) for p in _ok
+                  if isinstance(getattr(p, 'confidence_score', None), (int, float))
+                  and not isinstance(p.confidence_score, bool)
+                  and p.confidence_score == p.confidence_score
+                  and abs(p.confidence_score) != float('inf')]
+        return {
+            'total': len(_all),
+            'total_announcements': len(_all),
+            'assessed': bool(_ok),
+            'assessed_count': len(_ok),
+            'failed_count': len(_failed),
+            'degraded_count': sum(1 for p in _all
+                                  if getattr(p, 'degraded', False)),
+            'degraded': any(getattr(p, 'degraded', False) for p in _all),
+            'category_distribution': category_counts,
+            'importance_distribution': importance_counts,
+            'sentiment_distribution': sentiment_counts,
+            'average_confidence': (sum(_confs) / len(_confs)) if _confs else None,
+            'high_importance_count': sum(
+                1 for p in _ok if isinstance(getattr(p, 'importance_level', None), int)
+                and not isinstance(p.importance_level, bool) and p.importance_level >= 4),
+            'key_metrics_extracted': sum(1 for p in _ok if p.key_metrics),
+        }

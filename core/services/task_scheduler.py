@@ -15,6 +15,7 @@ import os
 import time
 import threading
 import json
+from core.strict_json import strict_json_loads
 from typing import Dict, Any, Optional, List, Callable, Union
 from datetime import datetime, timedelta
 from enum import Enum
@@ -105,6 +106,30 @@ class TaskExecution:
     result: Optional[Any] = None
     error_message: Optional[str] = None
 
+    def __post_init__(self):
+        if not isinstance(self.execution_id, str) or not self.execution_id.strip():
+            raise ValueError('execution_id须非空字符串')
+        if isinstance(self.status, str):
+            self.status = TaskStatus(self.status)
+        if not isinstance(self.status, TaskStatus):
+            raise ValueError(f'execution status非法: {self.status!r}')
+        if not isinstance(self.scheduled_time, str):
+            raise ValueError('scheduled_time须ISO字符串')
+        _parse_dt(self.scheduled_time, 'scheduled_time')
+        _times = {}
+        for _f in ('start_time', 'end_time'):
+            _v = getattr(self, _f)
+            if _v is not None:
+                if not isinstance(_v, str):
+                    raise ValueError(f'{_f}须ISO字符串或None')
+                _times[_f] = _parse_dt(_v, _f)
+        if 'start_time' in _times and 'end_time' in _times \
+                and _times['end_time'] < _times['start_time']:
+            raise ValueError('execution end_time早于start_time')
+        if self.error_message is not None and not isinstance(
+                self.error_message, str):
+            raise ValueError('error_message须字符串或None')
+
     def to_dict(self) -> dict:
         """转换为字典"""
         data = asdict(self)
@@ -119,41 +144,99 @@ class ScheduledTask:
     task_type: TaskType
     task_function: str  # 任务函数名称
     task_data: dict
-
-    # 调度配置
-    schedule_expression: Optional[str] = None  # Cron表达式或时间表达式
-    start_time: Optional[str] = None  # 开始时间
-    end_time: Optional[str] = None  # 结束时间
-    interval_seconds: Optional[int] = None  # 间隔秒数
-    max_executions: Optional[int] = None  # 最大执行次数
-
-    # 任务状态
+    schedule_expression: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    interval_seconds: Optional[int] = None
+    max_executions: Optional[int] = None
     status: TaskStatus = TaskStatus.PENDING
     created_at: str = None
     last_execution_at: Optional[str] = None
     next_execution_at: Optional[str] = None
     execution_count: int = 0
     cancel_requested: bool = False
-
-    # 执行历史
     executions: List[TaskExecution] = None
-
-    # 依赖关系
-    dependencies: List[str] = None  # 依赖的任务ID列表
+    dependencies: List[str] = None
 
     def __post_init__(self):
-        # 迭代121: 落盘 "false" 不得真值把任务当已取消跳过
-        from core.bool_parsing import strict_bool
-        self.cancel_requested = strict_bool(self.cancel_requested, default=False)
-        if isinstance(self.task_data, dict):
-            import copy as _copy
-            self.task_data = _copy.deepcopy(self.task_data)  # 隔离生产者活引用
+        """新建与回读同口径校验(iter221B):坏记录整条拒绝计数披露,
+        不接受 interval=-5/max=-1/count=-100/next=2999 类毒化记录。"""
+        from core.bool_parsing import strict_bool, is_valid_bool_value
+        if not is_valid_bool_value(self.cancel_requested):
+            raise ValueError(f'cancel_requested非法: {self.cancel_requested!r}')
+        self.cancel_requested = strict_bool(self.cancel_requested)
+        for _f in ('task_id', 'name', 'task_function'):
+            _v = getattr(self, _f)
+            if not isinstance(_v, str) or not _v.strip() or len(_v) > 512:
+                raise ValueError(f'{_f}须非空字符串')
+        if isinstance(self.task_type, str):
+            self.task_type = TaskType(self.task_type)
+        if not isinstance(self.task_type, TaskType):
+            raise ValueError(f'task_type非法: {self.task_type!r}')
+        if isinstance(self.status, str):
+            self.status = TaskStatus(self.status)
+        if not isinstance(self.status, TaskStatus):
+            raise ValueError(f'status非法: {self.status!r}')
+        self.task_data = _validate_task_data(self.task_data)
+        if self.schedule_expression is not None:
+            if not isinstance(self.schedule_expression, str) \
+                    or not self.schedule_expression.strip():
+                raise ValueError('schedule_expression须非空字符串或None')
+            if self.task_type is TaskType.CRON:
+                cron_match.parse(self.schedule_expression)
+        elif self.task_type is TaskType.CRON:
+            raise ValueError('CRON任务须schedule_expression')
+        if self.interval_seconds is not None:
+            self.interval_seconds = _validate_interval(self.interval_seconds)
+        elif self.task_type is TaskType.INTERVAL:
+            raise ValueError('INTERVAL任务须interval_seconds')
+        self.max_executions = _validate_max_executions(self.max_executions)
+        if isinstance(self.execution_count, bool) or not isinstance(
+                self.execution_count, int) \
+                or not (0 <= self.execution_count <= 1000000):
+            raise ValueError(f'execution_count须0..1000000整数: '
+                             f'{self.execution_count!r}')
+        if self.max_executions is not None \
+                and self.execution_count > self.max_executions:
+            raise ValueError('execution_count超过max_executions')
+        _now = datetime.now()
+        _parsed = {}
+        for _f in ('start_time', 'end_time', 'created_at',
+                   'last_execution_at', 'next_execution_at'):
+            _v = getattr(self, _f)
+            if _v is not None:
+                if not isinstance(_v, str):
+                    raise ValueError(f'{_f}须ISO字符串或None')
+                _parsed[_f] = _parse_dt(_v, _f)
+                setattr(self, _f, _parsed[_f].isoformat())
+        if 'start_time' in _parsed and 'end_time' in _parsed \
+                and _parsed['end_time'] <= _parsed['start_time']:
+            raise ValueError('end_time须晚于start_time')
+        for _f in ('created_at', 'last_execution_at'):
+            if _f in _parsed and _parsed[_f] > _now + timedelta(minutes=5):
+                raise ValueError(f'{_f}在未来拒绝')
+        if 'next_execution_at' in _parsed and _parsed['next_execution_at'] \
+                > _now + timedelta(days=3660):
+            raise ValueError('next_execution_at过远(>10年)拒绝')
         if self.created_at is None:
-            self.created_at = datetime.now().isoformat()
+            self.created_at = _now.isoformat()
         if self.executions is None:
             self.executions = []
+        if not isinstance(self.executions, list) or len(self.executions) > 10000 \
+                or not all(isinstance(e, TaskExecution)
+                           for e in self.executions):
+            raise ValueError('executions须TaskExecution列表')
+        _exec_ids = [e.execution_id for e in self.executions]
+        if len(set(_exec_ids)) != len(_exec_ids):
+            raise ValueError('executions含重复execution_id')
         if self.dependencies is None:
             self.dependencies = []
+        if not isinstance(self.dependencies, list) \
+                or not all(isinstance(d, str) and d.strip()
+                           for d in self.dependencies) \
+                or len(set(self.dependencies)) != len(self.dependencies) \
+                or self.task_id in self.dependencies:
+            raise ValueError('dependencies须唯一非空字符串列表且不自依赖')
 
     def to_dict(self) -> dict:
         """转换为字典"""
@@ -165,21 +248,40 @@ class ScheduledTask:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'ScheduledTask':
-        """从字典创建(深拷贝入参,不篡改调用方 dict)"""
+        """从字典创建(深拷贝入参;未知/缺失键拒绝,与新建同口径校验)"""
         import copy as _copy
+        if not isinstance(data, dict):
+            raise ValueError('调度任务记录须dict')
         data = _copy.deepcopy(data)
+        _allowed = {'task_id', 'name', 'task_type', 'task_function',
+                    'task_data', 'schedule_expression', 'start_time',
+                    'end_time', 'interval_seconds', 'max_executions',
+                    'status', 'created_at', 'last_execution_at',
+                    'next_execution_at', 'execution_count',
+                    'cancel_requested', 'executions', 'dependencies'}
+        _unknown = set(data) - _allowed
+        if _unknown:
+            raise ValueError(f'调度任务未知键拒绝: {sorted(_unknown)}')
+        for _req in ('task_id', 'name', 'task_type', 'task_function',
+                     'task_data', 'status'):
+            if _req not in data:
+                raise ValueError(f'调度任务缺{_req}')
         executions_data = data.pop('executions', [])
-        task_type = TaskType(data.pop('task_type'))
-        status = TaskStatus(data.pop('status'))
-
+        if not isinstance(executions_data, list):
+            raise ValueError('executions须list')
         executions = []
         for exec_data in executions_data:
-            exec_status = TaskStatus(exec_data.pop('status'))
-            execution = TaskExecution(status=exec_status, **exec_data)
-            executions.append(execution)
-
-        task = cls(task_type=task_type, status=status, executions=executions, **data)
-        return task
+            if not isinstance(exec_data, dict):
+                raise ValueError('execution记录须dict')
+            _e_allowed = {'execution_id', 'scheduled_time', 'start_time',
+                          'end_time', 'status', 'result', 'error_message'}
+            if set(exec_data) - _e_allowed:
+                raise ValueError('execution未知键拒绝')
+            if 'execution_id' not in exec_data \
+                    or 'scheduled_time' not in exec_data:
+                raise ValueError('execution缺必填字段')
+            executions.append(TaskExecution(**exec_data))
+        return cls(executions=executions, **data)
 
 class CronParser:
     """Cron解析:统一委托 cron_match 单一语义源"""
@@ -224,6 +326,7 @@ class TaskScheduler(QObject):
         self.task_timers: Dict[str, QTimer] = {}
         self.task_executors: Dict[str, Callable] = {}
         self._load_incomplete = False
+        self.last_load_bad_count = 0
         self.last_save_error = None
         self._save_lock = threading.RLock()  # 快照->落盘与变更->保存全程串行
 
@@ -834,8 +937,8 @@ class TaskScheduler(QObject):
         """加载持久化任务"""
         try:
             if self.storage_path.exists():
-                with open(self.storage_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
+                from core.strict_json import strict_json_load_file as _sjf221
+                data = _sjf221(self.storage_path, 1024 * 1024)
 
                 if not isinstance(data, dict) or not isinstance(data.get('tasks', []), list):
                     raise ValueError("调度任务文件顶层结构非法")
@@ -851,6 +954,7 @@ class TaskScheduler(QObject):
                     except Exception as e:
                         bad += 1
                         logger.error(f"调度任务记录损坏已跳过: {e}")
+                self.last_load_bad_count = bad
                 if bad:
                     self._load_incomplete = True
                     logger.error(f"{bad}条调度任务记录损坏,保存前将备份原文件")

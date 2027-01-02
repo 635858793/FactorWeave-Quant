@@ -52,6 +52,61 @@ class StrategyStatus(Enum):
     ERROR = "error"            # 错误状态
     COMPLETED = "completed"    # 已完成
 
+_STATUS_ALIASES = {
+    'inactive': StrategyStatus.INACTIVE, 'disabled': StrategyStatus.INACTIVE,
+    'active': StrategyStatus.ACTIVE, 'running': StrategyStatus.RUNNING,
+    'paused': StrategyStatus.PAUSED, 'stopped': StrategyStatus.STOPPED,
+    'terminated': StrategyStatus.STOPPED, 'killed': StrategyStatus.STOPPED,
+    'error': StrategyStatus.ERROR, 'failed': StrategyStatus.ERROR,
+    'completed': StrategyStatus.COMPLETED, 'complete': StrategyStatus.COMPLETED,
+    'finished': StrategyStatus.COMPLETED, 'ended': StrategyStatus.COMPLETED,
+    'done': StrategyStatus.COMPLETED,
+}
+_TERMINAL_STATUSES = frozenset({
+    StrategyStatus.STOPPED, StrategyStatus.COMPLETED, StrategyStatus.ERROR})
+
+
+IDENTITY_COLUMNS = ('code', 'symbol', 'stock_code', 'ts_code')
+
+
+def data_identity_value(data):
+    """单标的数据身份:任一身份列须全行同一合法值、跨列不冲突,
+    返回首个身份列的原值(strip);无身份列/多值/冲突/非法返 None。
+    信号 metadata 与引擎互核共用此口径,无身份不得冒充已知标的。"""
+    try:
+        if data is None or not hasattr(data, 'columns') or len(data) == 0:
+            return None
+        from core.symbol_identity import (
+            is_valid_identity_value as _iiv, identity_conflict as _ic)
+        _found = []
+        for _c in IDENTITY_COLUMNS:
+            if _c not in data.columns:
+                continue
+            _raw = list(data[_c])
+            if not _raw or any(not _iiv(_v) for _v in _raw):
+                return None
+            _uniq = {str(_v).strip() for _v in _raw}
+            if len(_uniq) != 1:
+                return None
+            _found.append(next(iter(_uniq)))
+        if not _found or _ic(_found):
+            return None
+        return _found[0]
+    except Exception:
+        return None
+
+
+def normalize_strategy_status(value):
+    """状态规范化:枚举/已知字符串别名(terminated 等终态同义词)归一;
+    未知/bool/数值/None 返回 None,fail-closed 不得绕终态复活守卫。"""
+    if isinstance(value, StrategyStatus):
+        return value
+    _v = getattr(value, 'value', value)
+    if isinstance(_v, str):
+        return _STATUS_ALIASES.get(_v.strip().lower().replace('-', '_'))
+    return None
+
+
 @dataclass
 class StrategySignal:
     """策略信号数据类"""
@@ -82,7 +137,13 @@ class StrategySignal:
                 raise ValueError(f'StrategySignal.{_f}须有限数')
         if self.price <= 0: raise ValueError('StrategySignal.price须>0,零价拒绝(与下游适配器同门)')
         if not (0 <= self.confidence <= 1): raise ValueError('StrategySignal.confidence须[0,1]未校准评分')
+        if not isinstance(self.reason, str): raise ValueError('StrategySignal.reason须字符串')
         if not isinstance(self.metadata, dict): raise ValueError('StrategySignal.metadata须dict')
+        # iter214:metadata 深拷贝断活引用(外部改 account_id 不得同步
+        # 篡改已构造信号)+递归拒绝 NaN/Inf 洗入信号身份/参数。
+        from core.strict_json import reject_nonfinite_values as _rnf_ss
+        _rnf_ss(self.metadata)
+        self.metadata = __import__('copy').deepcopy(self.metadata)
         for _f in ('stop_loss','take_profit'):
             _v=getattr(self,_f)
             if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v <= 0):
@@ -215,6 +276,10 @@ class BaseStrategy(ABC, ModeAwareMixin):
         # 事件系统相关
         self._event_bus: Optional[EventBus] = None
         self._event_handlers: Dict[str, List[Tuple[str, Callable]]] = {}
+        # iter222: 事件未送达须degraded披露(engine读last_degraded)
+        self.last_publish_error = None
+        self.event_degraded = False
+        self.last_degraded = None
 
         # 初始化默认参数
         self._init_default_parameters()
@@ -235,26 +300,32 @@ class BaseStrategy(ABC, ModeAwareMixin):
             event_type: 事件类型
             data: 事件数据
         """
-        if not EVENT_BUS_AVAILABLE:
-            self.last_publish_error = 'event_bus_unavailable'
+        def _undelivered(_err):
+            self.last_publish_error = _err
+            self.event_degraded = True
+            self.last_degraded = f'event_undelivered:{_err}'
             return False
+        if not EVENT_BUS_AVAILABLE:
+            return _undelivered('event_bus_unavailable')
         bus = self._get_event_bus()
         if bus is None:
-            self.last_publish_error = 'event_bus_unavailable'
-            return False
+            return _undelivered('event_bus_unavailable')
         try:
             _receipt = bus.publish(f"strategy.{event_type}", **data)
             from core.bool_parsing import receipt_delivered as _rd
             if not _rd(_receipt):
-                self.last_publish_error = f"{event_type}: undelivered {_receipt}"
-                logger.error(f"发布策略事件部分失败: {self.last_publish_error}")
-                return False
+                logger.error(
+                    f"发布策略事件部分失败: {event_type}: {_receipt}")
+                return _undelivered(f"{event_type}: undelivered {_receipt}")
             self.last_publish_error = None
+            self.event_degraded = False
+            if isinstance(getattr(self, 'last_degraded', None), str) \
+                    and self.last_degraded.startswith('event_undelivered:'):
+                self.last_degraded = None
             return True
         except Exception as e:
-            self.last_publish_error = str(e)
             logger.error(f"发布策略事件失败: {e}")
-            return False
+            return _undelivered(str(e))
 
     @staticmethod
     def _event_receipt_ok(_r, none_ok=False):
@@ -318,30 +389,30 @@ class BaseStrategy(ABC, ModeAwareMixin):
                     return True
         return False
 
-    def _trigger_signal_generated_event(self, signals: List[StrategySignal]) -> None:
-        """触发信号生成事件"""
-        self.publish_event('signal_generated', {
+    def _trigger_signal_generated_event(self, signals: List[StrategySignal]) -> bool:
+        """触发信号生成事件;未送达返False+degraded标记"""
+        return self.publish_event('signal_generated', {
             'signal_count': len(signals),
             'signals': [s.to_dict() for s in signals]
         })
 
-    def _trigger_strategy_started_event(self) -> None:
-        """触发策略启动事件"""
-        self.publish_event('started', {
-            'status': self.status.value,
+    def _trigger_strategy_started_event(self) -> bool:
+        """触发策略启动事件;未送达返False+degraded标记"""
+        return self.publish_event('started', {
+            'status': (normalize_strategy_status(getattr(self, 'status', None)).value if normalize_strategy_status(getattr(self, 'status', None)) else 'unknown'),
             'parameters': self.get_parameters_dict()
         })
 
-    def _trigger_strategy_stopped_event(self) -> None:
-        """触发策略停止事件"""
-        self.publish_event('stopped', {
-            'status': self.status.value,
+    def _trigger_strategy_stopped_event(self) -> bool:
+        """触发策略停止事件;未送达返False+degraded标记"""
+        return self.publish_event('stopped', {
+            'status': (normalize_strategy_status(getattr(self, 'status', None)).value if normalize_strategy_status(getattr(self, 'status', None)) else 'unknown'),
             'performance_metrics': self.performance_metrics
         })
 
-    def _trigger_strategy_error_event(self, error: str) -> None:
-        """触发策略错误事件"""
-        self.publish_event('error', {
+    def _trigger_strategy_error_event(self, error: str) -> bool:
+        """触发策略错误事件;未送达返False+degraded标记"""
+        return self.publish_event('error', {
             'error': error,
             'status': self.status.value
         })
@@ -369,12 +440,18 @@ class BaseStrategy(ABC, ModeAwareMixin):
         self._trigger_signal_generated_event(signals)
         return signals
 
+    def _normalized_status(self):
+        return normalize_strategy_status(getattr(self, 'status', None))
+
     def _start_with_event(self) -> bool:
         """启动策略（带事件触发）"""
-        if self.status in (StrategyStatus.STOPPED, StrategyStatus.COMPLETED, StrategyStatus.ERROR):
-            logger.warning(f"终态策略拒绝直接复活启动: {self.name} {self.status}")
+        _status = self._normalized_status()
+        if _status is None or _status in _TERMINAL_STATUSES:
+            # 字符串终态('stopped'/'terminated')与未知状态一律拒绝复活,
+            # 且不覆盖原状态掩盖终态证据
+            logger.warning(f"终态/未知状态策略拒绝直接复活启动: {self.name} {self.status!r}")
             return False
-        if self.status == StrategyStatus.RUNNING:
+        if _status == StrategyStatus.RUNNING:
             logger.warning(f"策略已运行,拒绝重复启动假成功: {self.name}")
             return False
         valid, errors = self.validate_parameters()
@@ -388,8 +465,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     def _stop_with_event(self) -> bool:
         """停止策略（带事件触发）"""
-        if self.status in (StrategyStatus.COMPLETED, StrategyStatus.ERROR, StrategyStatus.STOPPED):
-            logger.warning(f"终态策略拒绝stop覆盖: {self.name} {self.status}")
+        _status = self._normalized_status()
+        if _status is None or _status in _TERMINAL_STATUSES:
+            logger.warning(f"终态/未知状态策略拒绝stop覆盖: {self.name} {self.status!r}")
             return False
         self.status = StrategyStatus.STOPPED
         self._trigger_strategy_stopped_event()
@@ -397,19 +475,74 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     def add_parameter(self, name: str, value: Any, param_type: type,
                       description: str = "", min_value=None, max_value=None,
-                      choices=None, required=True):
-        """添加策略参数"""
-        self.parameters[name] = StrategyParameter(
-            name=name,
+                      choices=None, required=True, replace=False):
+        """添加策略参数(iter214:重名默认拒绝,显式 replace=True 才覆写;
+        封顶 1024;name strip 非空;值/界/choices/required 全验,
+        非法不落半状态。存量调用方均唯一名合法值,无依赖静默覆写。)"""
+        import math as _math_ap
+        from core.bool_parsing import strict_bool as _sb_ap, \
+            is_valid_bool_value as _ivb_ap
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"参数名须非空字符串: {name!r}")
+        _name = name.strip()
+        if len(_name) > 128:
+            raise ValueError("参数名超长拒绝")
+        if not isinstance(param_type, type):
+            raise ValueError(f"param_type须为type: {param_type!r}")
+        if not isinstance(description, str):
+            raise ValueError("description须为字符串")
+        if not _ivb_ap(required):
+            raise ValueError(f"required须合法bool: {required!r}")
+        _required = _sb_ap(required)
+        if not _ivb_ap(replace):
+            raise ValueError(f"replace须合法bool: {replace!r}")
+        _replace = _sb_ap(replace)
+        if _name in self.parameters and not _replace:
+            raise ValueError(
+                f"参数{_name}已存在拒绝静默覆写(显式replace=True)")
+        if _name not in self.parameters and len(self.parameters) >= 1024:
+            raise ValueError("策略参数数超上限1024拒绝")
+        for _bname, _b in (('min_value', min_value), ('max_value', max_value)):
+            if _b is not None and (isinstance(_b, bool) or not isinstance(
+                    _b, (int, float)) or not _math_ap.isfinite(float(_b))):
+                raise ValueError(f"{_bname}须有限数值或None: {_b!r}")
+        if min_value is not None and max_value is not None \
+                and min_value > max_value:
+            raise ValueError("min_value>max_value拒绝")
+        _choices = None
+        if choices is not None:
+            if isinstance(choices, (str, bytes)) or not isinstance(
+                    choices, (list, tuple, set, frozenset)):
+                raise ValueError("choices须list/tuple/set,字符串子串匹配拒绝")
+            _choices = __import__('copy').deepcopy(list(choices))
+            if not _choices:
+                raise ValueError("choices不得为空(无合法值)")
+            from core.strict_json import reject_nonfinite_values as _rnf_ap
+            _rnf_ap(_choices)
+        if value is None:
+            if _required:
+                raise ValueError(f"required参数{_name}值不得为None")
+        else:
+            from core.strict_json import reject_nonfinite_values as _rnf_ap2
+            _rnf_ap2(value)
+        _param = StrategyParameter(
+            name=_name,
             value=__import__('copy').deepcopy(value),
             param_type=param_type,
             description=description,
             min_value=min_value,
             max_value=max_value,
-            choices=__import__('copy').deepcopy(choices),
-            required=required,
+            choices=_choices,
+            required=_required,
             default_value=__import__('copy').deepcopy(value)
         )
+        if value is not None and not _param.validate(value):
+            raise ValueError(
+                f"参数{_name}值非法拒绝: {value!r}(类型/范围/choices)")
+        if _choices is not None and any(
+                not _param.validate(_c) for _c in _choices):
+            raise ValueError(f"参数{_name} choices含非法值拒绝: {_choices!r}")
+        self.parameters[_name] = _param
 
     def set_parameter(self, name: str, value: Any) -> bool:
         """设置参数值"""
@@ -471,6 +604,15 @@ class BaseStrategy(ABC, ModeAwareMixin):
         """获取策略所需的数据列 - 可被子类重写"""
         return ['open', 'high', 'low', 'close', 'volume']
 
+    @staticmethod
+    def _signal_metadata(data: pd.DataFrame) -> Dict[str, Any]:
+        """信号身份元数据:写入数据身份(symbol+stock_code同值),
+        下游/引擎可互核标的;无身份返空dict(validate_data已拒绝)。"""
+        _ident = data_identity_value(data)
+        if _ident is None:
+            return {}
+        return {'symbol': _ident, 'stock_code': _ident}
+
     def validate_data(self, data: pd.DataFrame) -> Tuple[bool, List[str]]:
         """验证输入数据"""
         errors = []
@@ -479,6 +621,16 @@ class BaseStrategy(ABC, ModeAwareMixin):
         required_columns = self.get_required_columns()
         if data.columns.has_duplicates:
             return False, ["Duplicate column names"]
+        # attrs 降级/未评估计 errors(迭代212):降级数据不得报
+        # validate 通过冒充干净数据
+        try:
+            from core.cache_freshness import attrs_degraded_reason
+            _attrs_reason = attrs_degraded_reason(
+                getattr(data, 'attrs', None))
+        except Exception:
+            _attrs_reason = 'attrs_unverifiable'
+        if _attrs_reason:
+            errors.append(f"Data attrs degraded: {_attrs_reason}")
 
         for col in required_columns:
             if col not in data.columns:
@@ -508,11 +660,20 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 except Exception as _e:
                     errors.append(f"OHLC check failed: {_e}")
             _id_seen=set()
+            _id_present=[_c for _c in IDENTITY_COLUMNS if _c in data.columns]
+            if not _id_present:
+                # iter216:无身份列单标的数据标的不可核,validate不得
+                # 通过冒充已知标的(信号将无身份入缓存/下单串号)
+                errors.append(
+                    "Identity column missing: one of "
+                    "code/symbol/stock_code/ts_code required "
+                    "(single-symbol identity unverifiable)")
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if _idc in data.columns:
                     _raw=data[_idc]
-                    if any(not isinstance(_v, str) for _v in _raw.tolist()):
-                        errors.append(f"Identity column '{_idc}' has non-string identity (bool/numeric rejected)")
+                    from core.symbol_identity import is_valid_identity_value as _iiv_bs
+                    if any(not _iiv_bs(_v) for _v in _raw.tolist()):
+                        errors.append(f"Identity column '{_idc}' has invalid identity (non-string identity bool/numeric/placeholder rejected)")
                         continue
                     _ids=_raw.astype(str).str.strip()
                     _bad=_raw.isna()|(_ids=='')|(_ids.str.lower().isin(('nan','none','<na>')))
@@ -554,9 +715,35 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 _axes = {}
                 if isinstance(data.index, _pd3.DatetimeIndex):
                     _axes['index'] = _pd3.Series(data.index)
-                for _dc in ('date', 'datetime', 'timestamp', 'trade_date'):
+                for _dc in ('date', 'datetime', 'timestamp', 'trade_date',
+                            'time'):
                     if _dc in data.columns:
                         _col = data[_dc]
+                        # 纯时分秒 time 列(HH:MM[:SS])只核时分秒与
+                        # 索引一致,不按日期轴误杀日内数据(迭代212)
+                        if _dc == 'time' and len(_col) and all(
+                                isinstance(_v, str)
+                                and len(_v.strip()) <= 8
+                                and ':' in _v for _v in _col):
+                            _parsed_t = _pd3.to_datetime(
+                                _col, errors='coerce')
+                            if _parsed_t.isna().any():
+                                errors.append(
+                                    "Time axis 'time' has unparseable "
+                                    "timestamps")
+                            elif isinstance(data.index,
+                                            _pd3.DatetimeIndex) and (
+                                    [ _t.time() for _t in _parsed_t]
+                                    != [_t.time() for _t in data.index]):
+                                # 索引为午夜日期轴时时分秒无可比基准,
+                                # 仅日内索引才逐行核时分秒
+                                if not bool((data.index
+                                             == data.index.normalize()
+                                             ).all()):
+                                    errors.append(
+                                        "Time axes conflict: 'time' vs "
+                                        "'index'时分秒不一致")
+                            continue
                         if _pd3.api.types.is_numeric_dtype(_col) and not _pd3.api.types.is_bool_dtype(_col):
                             _axes[_dc] = _pd3.to_datetime(_col.astype(str), format='%Y%m%d', errors='coerce')
                         else:
@@ -678,16 +865,38 @@ class BaseStrategy(ABC, ModeAwareMixin):
                     }
                     for name, param in self.parameters.items()
                 },
-                'metadata': __import__('copy').deepcopy(self.metadata),
+                # iter213:身份键不落盘,防load侧自产自拒/洗身份
+                'metadata': {k: __import__('copy').deepcopy(v)
+                             for k, v in self.metadata.items()
+                             if k not in ('name', 'database_id', 'persisted')},
                 'created_at': self.created_at.isoformat(),
                 'last_updated': self.last_updated.isoformat()
             }
 
             _text = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
-            _tmp = str(filepath) + '.tmp'
-            with open(_tmp, 'w', encoding='utf-8') as f:
-                f.write(_text)
-            import os as _os; _os.replace(_tmp, filepath)
+            # iter216:固定 .tmp 名跟随预置 symlink 可覆盖任意文件;
+            # 同目录 mkstemp 随机名 O_EXCL 创建(不跟随 symlink),
+            # 写完 os.replace 原子替换(目标 symlink 本身被替换,
+            # 不写穿到其指向文件);失败清理自建临时文件。
+            import os as _os, tempfile as _tf
+            _dest = Path(filepath)
+            if not str(_dest).strip():
+                return False
+            _fd, _tmp = _tf.mkstemp(
+                dir=str(_dest.parent) if str(_dest.parent) else '.',
+                prefix=_dest.name + '.', suffix='.tmp')
+            try:
+                with _os.fdopen(_fd, 'w', encoding='utf-8') as f:
+                    f.write(_text)
+                    f.flush()
+                    _os.fsync(f.fileno())
+                _os.replace(_tmp, _dest)
+            except Exception:
+                try:
+                    _os.unlink(_tmp)
+                except OSError:
+                    pass
+                raise
             return True
         except Exception as e:
             logger.info(f"Failed to save strategy config: {e}")
@@ -697,7 +906,10 @@ class BaseStrategy(ABC, ModeAwareMixin):
         """加载策略配置"""
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
-                config = json.load(f)
+                # 严格解析:重复键取后值会洗策略身份/参数,NaN/
+                # Infinity 洗进参数一律拒绝(迭代212)
+                from core.strict_json import strict_json_loads
+                config = strict_json_loads(f.read())
 
             if not isinstance(config, dict):
                 return False
@@ -709,10 +921,29 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 return False
             if not isinstance(config.get('metadata', {}), dict):
                 return False
+            # iter213:metadata身份键互核/剔除——name冲突拒绝,
+            # database_id/persisted与现行冲突拒绝,无现行时剔除不
+            # 采信文件身份(旧存档含身份键仍可加载其余metadata)
+            _meta_in = config.get('metadata', {})
+            if _meta_in.get('name') is not None and _meta_in.get('name') != self.name:
+                logger.warning(
+                    f"load_config metadata身份不匹配拒绝: {_meta_in.get('name')}")
+                return False
+            for _ik in ('database_id', 'persisted'):
+                if _ik in _meta_in and _ik in self.metadata and \
+                        str(_meta_in.get(_ik)) != str(self.metadata.get(_ik)):
+                    logger.warning(
+                        f"load_config metadata身份键冲突拒绝: {_ik}")
+                    return False
             # 加载参数:逐项校验原子应用,未知/非法不静默跳过报成功
             if 'parameters' not in config or not isinstance(config.get('parameters'), dict):
                 logger.warning("load_config缺parameters段拒绝假成功"); return False
-            _required={n for n,p in self.parameters.items() if getattr(p,'required',False)}
+            from core.bool_parsing import strict_bool as _sb_lc, \
+                is_valid_bool_value as _ivb_lc
+            def _cur_required(_p):
+                _rv = getattr(_p, 'required', True)
+                return _sb_lc(_rv) if _ivb_lc(_rv) else True
+            _required={n for n,p in self.parameters.items() if _cur_required(p)}
             if not _required.issubset(set(config['parameters'])):
                 logger.warning(f"load_config缺required参数: {_required-set(config['parameters'])}"); return False
             _pending = {}
@@ -727,11 +958,32 @@ class BaseStrategy(ABC, ModeAwareMixin):
                     for _rk in ('min_value','max_value'):
                         if _rk in param_config and param_config[_rk] != getattr(self.parameters[name],_rk,None):
                             logger.warning(f"load_config参数{name}.{_rk}与现行范围不一致拒绝假应用"); return False
+                    # iter214:choices/required/type/name 与现行定义互核,
+                    # 不一致整批拒绝——此前静默忽略假应用(文件宣称放宽
+                    # choices/改 required/改类型却报加载成功)。
+                    _cur = self.parameters[name]
+                    if 'name' in param_config and param_config['name'] != name:
+                        logger.warning(f"load_config参数{name}.name不一致拒绝"); return False
+                    if 'type' in param_config and param_config['type'] != _cur.param_type.__name__:
+                        logger.warning(f"load_config参数{name}.type与现行不一致拒绝假应用: {param_config['type']!r} vs {_cur.param_type.__name__}"); return False
+                    if 'required' in param_config and (
+                            not _ivb_lc(param_config['required'])
+                            or _sb_lc(param_config['required']) != _cur_required(_cur)):
+                        logger.warning(f"load_config参数{name}.required与现行不一致拒绝假应用"); return False
+                    if 'choices' in param_config:
+                        _file_choices = param_config['choices']
+                        _cur_choices = (list(_cur.choices)
+                                        if isinstance(_cur.choices, (list, tuple, set, frozenset))
+                                        else _cur.choices)
+                        if _file_choices != _cur_choices:
+                            logger.warning(f"load_config参数{name}.choices与现行不一致拒绝假应用"); return False
                 _v = param_config.get('value') if isinstance(param_config, dict) else None
-                if not self.parameters[name].validate(_v):
+                if _v is None and not _cur_required(self.parameters[name]):
+                    pass  # 可选参数 None 存档往返合法
+                elif not self.parameters[name].validate(_v):
                     logger.warning(f"load_config参数非法拒绝: {name}={_v!r}")
                     return False
-                _pending[name] = _v
+                _pending[name] = __import__('copy').deepcopy(_v)
             _old={n:self.parameters[n].value for n in _pending}
             for name, _v in _pending.items():
                 self.parameters[name].value = _v
@@ -741,8 +993,10 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 logger.warning(f"load_config跨参数校验失败原子拒绝: {_errs}")
                 return False
 
-            # 加载元数据
-            self.metadata.update(config.get('metadata', {}))
+            # 加载元数据(身份键已互核,合并前剔除不覆盖现行身份)
+            self.metadata.update({
+                k: v for k, v in config.get('metadata', {}).items()
+                if k not in ('name', 'database_id', 'persisted')})
 
             self.last_updated = datetime.now()
             self._clear_cache()
@@ -752,15 +1006,127 @@ class BaseStrategy(ABC, ModeAwareMixin):
             logger.info(f"Failed to load strategy config: {e}")
             return False
 
+    @staticmethod
+    def _hash_typed(hasher, value, _depth=0, _seen=None):
+        """带类型指纹流式哈希:1/'1'/True/1.0 不得同键。
+
+        容器逐元素喂哈希不物化全量字符串;深度/循环有界。
+        """
+        def _upd(text):
+            hasher.update(text.encode('utf-8', 'surrogatepass'))
+            hasher.update(b'\x00')
+        if _seen is None:
+            _seen = set()
+        if value is None or isinstance(value, bool):
+            _upd(f"{type(value).__name__}:{value!r}")
+        elif isinstance(value, int):
+            _upd(f"int:{value}")
+        elif isinstance(value, float):
+            _upd(f"float:{value!r}")
+        elif isinstance(value, str):
+            _upd(f"str:{len(value)}:{value}")
+        elif isinstance(value, (bytes, bytearray)):
+            _upd(f"{type(value).__name__}:{len(value)}")
+            hasher.update(bytes(value))
+        elif isinstance(value, Enum):
+            _upd(f"enum:{type(value).__module__}.{type(value).__qualname__}")
+            BaseStrategy._hash_typed(hasher, value.value, _depth + 1, _seen)
+        elif isinstance(value, datetime):
+            _upd(f"datetime:{value.isoformat()}:{value.tzinfo!r}")
+        elif _depth >= 8:
+            _upd(f"deep:{type(value).__module__}.{type(value).__qualname__}:"
+                 f"{repr(value)[:512]}")
+        elif isinstance(value, dict):
+            if id(value) in _seen:
+                _upd('dict:cycle'); return
+            _seen.add(id(value))
+            try:
+                _upd(f"dict:{len(value)}")
+                def _key_fp(item):
+                    _kh = hashlib.md5(usedforsecurity=False)
+                    BaseStrategy._hash_typed(_kh, item[0], _depth + 1, set())
+                    return _kh.digest()
+                for _k, _v in sorted(value.items(), key=_key_fp):
+                    BaseStrategy._hash_typed(hasher, _k, _depth + 1, _seen)
+                    BaseStrategy._hash_typed(hasher, _v, _depth + 1, _seen)
+            finally:
+                _seen.discard(id(value))
+        elif isinstance(value, (list, tuple)):
+            if id(value) in _seen:
+                _upd('seq:cycle'); return
+            _seen.add(id(value))
+            try:
+                _upd(f"{type(value).__name__}:{len(value)}")
+                for _item in value:
+                    BaseStrategy._hash_typed(hasher, _item, _depth + 1, _seen)
+            finally:
+                _seen.discard(id(value))
+        elif isinstance(value, (set, frozenset)):
+            _upd(f"{type(value).__name__}:{len(value)}")
+            _fps = []
+            for _item in value:
+                _ih = hashlib.md5(usedforsecurity=False)
+                BaseStrategy._hash_typed(_ih, _item, _depth + 1, set())
+                _fps.append(_ih.digest())
+            for _fp in sorted(_fps):
+                hasher.update(_fp)
+        elif isinstance(value, np.ndarray):
+            _upd(f"ndarray:{value.dtype}:{value.shape}")
+            if value.dtype == object:
+                for _item in value.flat:
+                    BaseStrategy._hash_typed(hasher, _item, _depth + 1, _seen)
+            else:
+                _view = memoryview(np.ascontiguousarray(value)).cast('B')
+                for _i in range(0, len(_view), 1 << 20):
+                    hasher.update(_view[_i:_i + (1 << 20)])
+        elif isinstance(value, (pd.DataFrame, pd.Series)):
+            _upd(f"{type(value).__name__}:{value.shape}:"
+                 f"{[str(d) for d in getattr(value, 'dtypes', [value.dtype])]}")
+            _hv = pd.util.hash_pandas_object(value, index=True).values
+            _view = memoryview(np.ascontiguousarray(_hv)).cast('B')
+            for _i in range(0, len(_view), 1 << 20):
+                hasher.update(_view[_i:_i + (1 << 20)])
+        elif isinstance(value, np.generic):
+            _upd(f"np:{type(value).__name__}:{value!r}")
+        elif hasattr(value, '__dict__'):
+            if id(value) in _seen:
+                _upd('obj:cycle'); return
+            _seen.add(id(value))
+            try:
+                _upd(f"obj:{type(value).__module__}.{type(value).__qualname__}")
+                BaseStrategy._hash_typed(
+                    hasher,
+                    {k: v for k, v in vars(value).items()
+                     if not callable(v)},
+                    _depth + 1, _seen)
+            finally:
+                _seen.discard(id(value))
+        else:
+            _upd(f"{type(value).__module__}.{type(value).__qualname__}:"
+                 f"{repr(value)[:512]}")
+
     def get_cache_key(self, data: pd.DataFrame) -> str:
-        """生成缓存键"""
-        # 基于数据哈希和参数生成缓存键
-        _dims = f"{list(data.columns)}|{[str(d) for d in data.dtypes]}|{data.shape}|{data.index.dtype}|{list(data.index.astype(str))}"
-        data_hash = hashlib.md5(
-            (_dims.encode()+pd.util.hash_pandas_object(data,index=True).values.tobytes()), usedforsecurity=False).hexdigest()[:16]
-        _ident = f"{sorted((str(k),str(v)) for k,v in (getattr(data,'attrs',{}) or {}).items())}|{sorted((str(k),str(v)) for k,v in (self.metadata or {}).items())}|{sorted((str(k),str(v)) for k,v in vars(self).items() if k not in ('_cache',) and not callable(v))}"
-        params_hash = hashlib.md5(
-            (str(self.get_parameters_dict())+_ident).encode(), usedforsecurity=False).hexdigest()
+        """生成缓存键:类型敏感指纹,索引流式哈希不物化全索引。"""
+        _dh = hashlib.md5(usedforsecurity=False)
+        self._hash_typed(_dh, list(data.columns))
+        self._hash_typed(_dh, [str(d) for d in data.dtypes])
+        self._hash_typed(_dh, data.shape)
+        self._hash_typed(_dh, str(data.index.dtype))
+        self._hash_typed(_dh, list(data.index.names))
+        self._hash_typed(_dh, getattr(data, 'attrs', {}) or {})
+        # hash_pandas_object(index=True) 已含索引值(类型敏感),
+        # 分块喂哈希,不再 list(index.astype(str)) 物化全索引
+        _hv = pd.util.hash_pandas_object(data, index=True).values
+        _view = memoryview(np.ascontiguousarray(_hv)).cast('B')
+        for _i in range(0, len(_view), 1 << 20):
+            _dh.update(_view[_i:_i + (1 << 20)])
+        data_hash = _dh.hexdigest()[:16]
+        _ph = hashlib.md5(usedforsecurity=False)
+        self._hash_typed(_ph, self.get_parameters_dict())
+        self._hash_typed(_ph, self.metadata or {})
+        self._hash_typed(_ph, {k: v for k, v in vars(self).items()
+                               if k != '_cache' and not callable(v)})
+        params_hash = _ph.hexdigest()
         return f"{type(self).__module__}.{type(self).__qualname__}:{self.name}_{data_hash}_{params_hash}"
 
     def _clear_cache(self):
@@ -768,7 +1134,8 @@ class BaseStrategy(ABC, ModeAwareMixin):
         self._cache.clear()
 
     def __str__(self) -> str:
-        return f"{self.__class__.__name__}(name='{self.name}', type='{self.strategy_type.value}', status='{self.status.value}')"
+        _st = normalize_strategy_status(getattr(self, 'status', None))
+        return f"{self.__class__.__name__}(name='{self.name}', type='{getattr(self.strategy_type, 'value', self.strategy_type)}', status='{_st.value if _st else 'unknown'}')"
 
     def __repr__(self) -> str:
         return self.__str__()

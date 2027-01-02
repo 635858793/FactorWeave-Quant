@@ -44,7 +44,10 @@ def test_risk_metrics_inf_to_none():
     from core.risk_metrics import summarize_returns
     out = summarize_returns([0.01, 0.02, 0.015])
     assert out['sortino_ratio'] is None or math.isfinite(out['sortino_ratio'])
-    assert out['assessed'] is True and out['sample_size'] == 3
+    # iter206: assessed/degraded 口径统一,扩展指标缺失时 assessed=False,
+    # 核心可读由 core_assessed/partially_assessed 披露
+    assert out['assessed'] is False and out['degraded'] is True
+    assert out['core_assessed'] is True and out['sample_size'] == 3
     assert summarize_returns([])['assessed'] is False
 
 

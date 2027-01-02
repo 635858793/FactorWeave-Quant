@@ -21,6 +21,7 @@ from filelock import FileLock
 
 from core.events import EventBus, get_event_bus, AnalysisCompleteEvent
 from core.services.cache_service import CacheService
+from core.strict_json import strict_json_loads
 
 @dataclass
 class BacktestResult:
@@ -44,6 +45,7 @@ class BacktestResult:
             raise ValueError('stock_name须字符串')
         if not isinstance(self.strategy_name, str) or not self.strategy_name.strip():
             raise ValueError(f'strategy_name须非空字符串: {self.strategy_name!r}')
+        self.strategy_name = self.strategy_name.strip()  # 与stock_code同口径(iter221)
         for _f in ('backtest_time', 'duration'):
             _v = getattr(self, _f)
             if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
@@ -162,6 +164,7 @@ class BacktestResultManager:
         self._max_stock_keys = 1000  # distinct stock key上限,超限淘汰最旧
         self.degraded = False
         self.last_query_error = None
+        self.last_query_dropped = 0
         self.last_evicted_stock = None
         self._lock = RLock()  # add/delete 持锁调用 _save_to_json 再入锁, Lock 必死锁
         
@@ -361,17 +364,52 @@ class BacktestResultManager:
         except Exception as e:
             logger.error(f"初始化持久化目录失败: {e}")
     
+    @staticmethod
+    def _revalidate_result(result):
+        """入内存/落盘前整体复验(iter221):构造后变异
+        (backtest_time改未来、is_professional改"false"字符串、
+        results塞NaN等)不得落盘毒化重载。重跑构造校验生成
+        规范副本;is_professional 须严格 bool 类型(构造期字符串
+        形态已归一为bool,字符串出现即变异)。失败返 None。"""
+        try:
+            if not isinstance(result, BacktestResult):
+                return None
+            if not isinstance(result.is_professional, bool):
+                return None
+            return BacktestResult(
+                stock_code=result.stock_code,
+                stock_name=result.stock_name,
+                strategy_name=result.strategy_name,
+                backtest_time=result.backtest_time,
+                backtest_results=__import__('copy').deepcopy(
+                    result.backtest_results),
+                trades=__import__('copy').deepcopy(result.trades),
+                duration=result.duration,
+                is_professional=result.is_professional)
+        except Exception:
+            return None
+
     def add_result(self, result: BacktestResult) -> bool:
         """添加回测结果
-        
+
         Args:
             result: 回测结果实例
         """
         if getattr(self, '_disposed', False):
             logger.error('BacktestResultManager已dispose,拒绝add复活')
             return False
-        result = __import__('copy').deepcopy(result)
+        result = self._revalidate_result(result)
+        if result is None:
+            self.last_add_error = 'backtest_result_revalidation_failed'
+            logger.error('回测结果复验失败拒绝入内存/落盘,不污染既有持久化')
+            return False
         with self._lock:
+            # iter220:变更前整体快照。旧版落盘失败只 remove 新
+            # 结果,stock-key 淘汰的旧股票、10 条截断丢弃的旧结果
+            # 连带丢失且新 key 空表残留;失败须整体恢复原状。
+            _snap_results = {c: list(rs)
+                             for c, rs in self._results.items()}
+            _snap_evicted = getattr(self, 'last_evicted_stock', None)
             if result.stock_code not in self._results:
                 if len(self._results) >= self._max_stock_keys:
                     _oldest = min(self._results, key=lambda c: max(
@@ -385,14 +423,17 @@ class BacktestResultManager:
             self._results[result.stock_code].sort(key=lambda r: r.backtest_time)
             if len(self._results[result.stock_code]) > 10:
                 self._results[result.stock_code] = self._results[result.stock_code][-10:]
-            
-            _persisted = self._save_to_db(result)
+
+            try:
+                _persisted = self._save_to_db(result)
+            except Exception as _se:
+                logger.error(f"回测结果落盘异常: {_se}")
+                _persisted = False
+            if not _persisted:
+                self._results = _snap_results
+                self.last_evicted_stock = _snap_evicted
         if not _persisted:
-            with self._lock:
-                _lst = self._results.get(result.stock_code, [])
-                if result in _lst:
-                    _lst.remove(result)
-            logger.error(f"回测结果落盘失败已移出内存, 不发完成事件: {result.stock_code}")
+            logger.error(f"回测结果落盘失败已整体恢复内存, 不发完成事件: {result.stock_code}")
             return False
         try:
             if self._event_bus is None:
@@ -413,6 +454,10 @@ class BacktestResultManager:
     
     def _save_to_db(self, result: BacktestResult) -> bool:
         """保存单条结果到 DuckDB"""
+        result = self._revalidate_result(result)
+        if result is None:
+            logger.error('回测结果落盘前复验失败拒绝写入')
+            return False
         if not self._duckdb_available:
             return self._save_to_json(result.stock_code)
         
@@ -464,7 +509,13 @@ class BacktestResultManager:
             with lock:
                 with self._lock:
                     results = self._results.get(stock_code, [])
-                    results_dict = [result.to_dict() for result in results]
+                    # 落盘前逐条复验(iter221):内存中被变异毒化的
+                    # 条目不得写盘污染既有持久化
+                    _checked = [self._revalidate_result(r) for r in results]
+                    if any(r is None for r in _checked):
+                        logger.error('回测结果含复验失败条目拒绝写JSON')
+                        return False
+                    results_dict = [result.to_dict() for result in _checked]
                 
                 import tempfile as _tf
                 _fd, _tmp = _tf.mkstemp(dir=os.path.dirname(file_path), suffix='.tmp')
@@ -493,6 +544,8 @@ class BacktestResultManager:
         Returns:
             最新的回测结果，如果没有则返回None
         """
+        # stock_code strip归一(iter221):' 600000 ' 不得假空
+        stock_code = stock_code.strip() if isinstance(stock_code, str) else stock_code
         with self._lock:
             if stock_code in self._results and self._results[stock_code]:
                 return __import__('copy').deepcopy(self._results[stock_code][-1])
@@ -507,6 +560,7 @@ class BacktestResultManager:
         Returns:
             回测结果列表
         """
+        stock_code = stock_code.strip() if isinstance(stock_code, str) else stock_code
         with self._lock:
             return __import__('copy').deepcopy(list(self._results.get(stock_code, [])))
     
@@ -520,6 +574,8 @@ class BacktestResultManager:
             return False
         if stock_code is not None and (not isinstance(stock_code,str) or not stock_code.strip()):
             raise ValueError('stock_code须非空字符串或None(全清)')
+        if isinstance(stock_code, str):
+            stock_code = stock_code.strip()
         ok = True
         with self._lock:
             import copy as _copy
@@ -594,6 +650,7 @@ class BacktestResultManager:
         """
         if getattr(self,'_disposed',False): return False
         if isinstance(result_index,bool) or not isinstance(result_index,int): return False
+        stock_code = stock_code.strip() if isinstance(stock_code, str) else stock_code
         with self._lock:
             if stock_code in self._results and 0 <= result_index < len(self._results[stock_code]):
                 _removed = self._results[stock_code][result_index]
@@ -614,25 +671,33 @@ class BacktestResultManager:
 
     @staticmethod
     def _metric(result, keys, nested):
+        # iter221:同义别名全列互核——avg_return=0.9 与
+        # total_return=-0.5 并存冲突时指标未评估(None),
+        # 过滤不匹配,不得取首假通过。任一别名形态非法
+        # (bool/非数值/非有限)同样未评估,不跳过取次列。
         d=result.backtest_results if isinstance(result.backtest_results,dict) else {}
-        for k in keys:
-            if k in d and d[k] is not None:
-                if isinstance(d[k], bool): continue
-                try:
-                    _v=float(d[k])
-                    if _v==_v and abs(_v)!=float('inf'): return _v
-                except (TypeError,ValueError): pass
-        for sec,ks in nested:
-            sub=d.get(sec)
-            if isinstance(sub,dict):
-                for k in ks:
-                    if k in sub and sub[k] is not None:
-                        if isinstance(sub[k], bool): continue
-                        try:
-                            _v=float(sub[k])
-                            if _v==_v and abs(_v)!=float('inf'): return _v
-                        except (TypeError,ValueError): pass
-        return None
+        _vals=[]
+        _sources=[d]+[d.get(sec) for sec,_ks in nested]
+        _key_groups=[keys]+[ks for _sec,ks in nested]
+        for _src,_ks in zip(_sources,_key_groups):
+            if not isinstance(_src,dict):
+                continue
+            for k in _ks:
+                if k in _src and _src[k] is not None:
+                    if isinstance(_src[k], bool):
+                        return None
+                    try:
+                        _v=float(_src[k])
+                    except (TypeError,ValueError):
+                        return None
+                    if _v!=_v or abs(_v)==float('inf'):
+                        return None
+                    _vals.append(_v)
+        if not _vals:
+            return None
+        if max(_vals)-min(_vals) > 1e-6 + 1e-9*max(1.0,abs(max(_vals))):
+            return None
+        return _vals[0]
 
     @classmethod
     def _matches(cls,result,min_return,max_return,min_success_rate,max_success_rate):
@@ -682,6 +747,8 @@ class BacktestResultManager:
         for _n, _v in (('stock_code', stock_code), ('strategy_name', strategy_name)):
             if _v is not None and (not isinstance(_v, str) or not _v.strip()):
                 raise ValueError(f'{_n}须非空字符串或None: {_v!r}')
+        stock_code = stock_code.strip() if isinstance(stock_code, str) else stock_code
+        strategy_name = strategy_name.strip() if isinstance(strategy_name, str) else strategy_name
         if isinstance(page,bool) or not isinstance(page,int) or page < 1:
             raise ValueError(f'page须正整数: {page!r}')
         if isinstance(page_size,bool) or not isinstance(page_size,int) \
@@ -752,11 +819,13 @@ class BacktestResultManager:
                 select_sql = f"SELECT * FROM {self._TABLE_NAME} WHERE {where_clause} ORDER BY backtest_time DESC LIMIT ? OFFSET ?"
                 columns, data = self._execute_sql(select_sql, params+[page_size,_offset])
             results = []
+            self.last_query_dropped = 0
             if not _has_metric_filter and columns and data:
                 for row in data:
+                  try:
                     row_dict = dict(zip(columns, row))
-                    backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
-                    trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
+                    backtest_results = strict_json_loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
+                    trades = strict_json_loads(row_dict['trades']) if row_dict.get('trades') else []
                     bt_time = row_dict['backtest_time']
                     bt_timestamp = bt_time.timestamp() if isinstance(bt_time, datetime.datetime) else float(bt_time)
                     results.append(BacktestResult(
@@ -765,7 +834,15 @@ class BacktestResultManager:
                         backtest_results=backtest_results, trades=trades,
                         duration=float(row_dict.get('duration', 0)),
                         is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
+                  except Exception as _re:
+                    # 坏行(重复键/NaN洗收益等)跳过计数,不整查回退内存冒充
+                    self.last_query_dropped += 1
+                    self.degraded = True
+                    self.last_query_error = f'bad_db_row_skipped:{_re}'
+                    continue
             if not _has_metric_filter:
+                if self.last_query_dropped:
+                    _total = max(0, _total - self.last_query_dropped)
                 return results, _total
             else:
                 # return/success 在 JSON 内:分批扫描轻列(不含trades),
@@ -786,7 +863,7 @@ class BacktestResultManager:
                     for row in data:
                         row_dict = dict(zip(columns, row))
                         try:
-                            _br = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
+                            _br = strict_json_loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
                             _bt = row_dict['backtest_time']
                             _r = BacktestResult(
                                 stock_code=row_dict['stock_code'],
@@ -797,6 +874,7 @@ class BacktestResultManager:
                                 duration=float(row_dict.get('duration', 0) or 0),
                                 is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False)))
                         except Exception as _re:
+                            self.last_query_dropped += 1
                             self.degraded = True
                             self.last_query_error = f'bad_db_row_skipped:{_re}'
                             continue
@@ -814,12 +892,21 @@ class BacktestResultManager:
                     _tc, _td = self._execute_sql(
                         f"SELECT rowid AS _rowid, trades FROM {self._TABLE_NAME} WHERE rowid IN ({_ph})", _ids)
                     _tmap = {dict(zip(_tc, row))['_rowid']: dict(zip(_tc, row)).get('trades') for row in (_td or [])}
+                    _kept = []
                     for rid, r in _page:
-                        _tj = _tmap.get(rid)
-                        _tr = json.loads(_tj) if _tj else []
-                        if not isinstance(_tr, list) or not all(isinstance(t, dict) for t in _tr):
-                            raise ValueError('DB trades形态非法')
-                        r.trades = _tr
+                        try:
+                            _tj = _tmap.get(rid)
+                            _tr = strict_json_loads(_tj) if _tj else []
+                            if not isinstance(_tr, list) or not all(isinstance(t, dict) for t in _tr):
+                                raise ValueError('DB trades形态非法')
+                            r.trades = _tr
+                            _kept.append(r)
+                        except Exception as _re:
+                            self.last_query_dropped += 1
+                            self.degraded = True
+                            self.last_query_error = f'bad_db_row_skipped:{_re}'
+                            total = max(0, total - 1)
+                    return _kept, total
                 return [r for _, r in _page], total
         except Exception as e:
             logger.warning(f"DuckDB 查询失败，回退到内存: {e}")
@@ -939,12 +1026,13 @@ class BacktestResultManager:
             select_sql = f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY backtest_time DESC) AS _rn FROM {self._TABLE_NAME}) WHERE _rn<=10 ORDER BY stock_code, backtest_time ASC"""
             columns, data = self._execute_sql(select_sql)
             _bad_rows = 0
+            self.last_query_dropped = 0
             stock_results: Dict[str, List[BacktestResult]] = {}
             for row in (data or []):
               try:
                 row_dict = dict(zip(columns, row))
-                backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
-                trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
+                backtest_results = strict_json_loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
+                trades = strict_json_loads(row_dict['trades']) if row_dict.get('trades') else []
                 bt_time = row_dict['backtest_time']
                 bt_timestamp = bt_time.timestamp() if isinstance(bt_time, datetime.datetime) else float(bt_time)
                 _loaded_r = BacktestResult(
@@ -956,6 +1044,7 @@ class BacktestResultManager:
                 stock_results.setdefault(_loaded_r.stock_code, []).append(_loaded_r)
               except Exception as _re:
                 _bad_rows += 1
+                self.last_query_dropped = _bad_rows
                 self.degraded = True
                 self.last_query_error = f'bad_db_row_skipped:{_re}'
                 continue
@@ -1000,7 +1089,7 @@ class BacktestResultManager:
             try:
                 with FileLock(file_path + ".lock", timeout=10):
                     with open(file_path, 'r', encoding='utf-8') as f:
-                        results_dict = json.load(f)
+                        results_dict = strict_json_loads(f.read())
                 _items = [BacktestResult.from_dict(d) for d in results_dict]
                 if any(r.stock_code != stock_code for r in _items):
                     raise ValueError(f'文件内stock_code与文件名不一致: {filename}')

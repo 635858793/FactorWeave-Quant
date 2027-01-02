@@ -24,7 +24,131 @@ from .base_service import BaseService
 from ..containers import ServiceContainer, get_service_container
 from ..events import EventBus, get_event_bus
 from utils.imports import get_sklearn, np, pd, safe_import, sklearn_metrics
+from core.bool_parsing import strict_bool as _strict_bool
 
+
+def _cancel_requested(task) -> bool:
+    """cancel_requested严格解析:'false'字符串不得触发停止,缺失/歧义默认False。"""
+    if not isinstance(task, dict):
+        return False
+    _v = task.get('cancel_requested', False)
+    _r = _strict_bool(_v, default=False)
+    task['cancel_requested'] = _r  # 加载/读取时规范化回写
+    return _r
+
+
+
+def _mt_parse_time(v, name, *, required=False):
+    """时间回读校验:可解析/不未来;required缺失拒绝。返回原值(字符串保留)。"""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        if required:
+            raise ValueError(f'{name}缺失拒绝')
+        return None
+    _dt = v
+    if isinstance(v, str):
+        try:
+            _dt = datetime.fromisoformat(v.replace('Z', '+00:00'))
+        except ValueError as _e:
+            raise ValueError(f'{name}时间非法: {v!r}') from _e
+    if not isinstance(_dt, datetime):
+        raise ValueError(f'{name}须datetime/ISO字符串: {v!r}')
+    from datetime import timezone as _tz
+    _now = datetime.now(_tz.utc) if _dt.tzinfo else datetime.now()
+    _vv = _dt.astimezone(_tz.utc) if _dt.tzinfo else _dt
+    if (_vv - _now).total_seconds() > 300:
+        raise ValueError(f'{name}不得为未来: {v!r}')
+    return _dt
+
+def _mt_strict_dict(v, name, *, allow_empty=False):
+    from core.strict_json import strict_json_loads as _sj, reject_nonfinite_values as _rnf
+    if v is None or (isinstance(v, str) and not v.strip()):
+        if allow_empty:
+            return {}
+        raise ValueError(f'{name}缺失/空JSON拒绝')
+    _out = _sj(v) if isinstance(v, str) else v
+    if not isinstance(_out, dict):
+        raise ValueError(f'{name}须dict: {type(_out).__name__}')
+    _rnf(_out)
+    return __import__('copy').deepcopy(_out)
+
+def _mt_nonempty_str(v, name):
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError(f'{name}须非空字符串: {v!r}')
+    return v
+
+def _validate_time_aliases(df):
+    """训练 K 线时间别名全互核(iter222B):返回规范 DatetimeIndex 或 None。
+
+    此前 _convert_to_dataframe 只取首个时间列排序,其余别名列
+    未来/冲突/重复被忽略,trade_date 甚至不在候选内。无时间列返 None
+    (由调用方决定),有则全列+DatetimeIndex 互核/未来/重复门。
+    """
+    if pd is None or df is None or len(df) == 0:
+        return None
+    _axes = []
+    if isinstance(df.index, pd.DatetimeIndex):
+        _axes.append(('index', df.index))
+    for _c in ('datetime', 'date', 'time', 'timestamp', 'trade_date'):
+        if _c in df.columns:
+            _parsed = pd.to_datetime(df[_c], errors='coerce')
+            if _parsed.isna().any():
+                raise ValueError(f'训练数据时间列{_c}含不可解析/NaT')
+            try:
+                _axes.append((_c, pd.DatetimeIndex(_parsed)))
+            except Exception as _e:
+                raise ValueError(f'训练数据时间列{_c}时区混杂') from _e
+    if not _axes:
+        return None
+    from core.future_gate import axis_has_future as _ahf_mt
+    for _name, _times in _axes:
+        if _times.isna().any():
+            raise ValueError(f'训练数据时间{_name}含NaT')
+        if _ahf_mt(_times):
+            raise ValueError(f'训练数据时间{_name}含未来bar拒绝训练')
+        if _times.duplicated().any():
+            raise ValueError(f'训练数据时间{_name}重复拒绝训练')
+    for _i in range(len(_axes)):
+        for _j in range(_i + 1, len(_axes)):
+            _a, _b = _axes[_i][1], _axes[_j][1]
+            if len(_a) != len(_b) or (_a.tz is None) != (_b.tz is None):
+                raise ValueError('训练数据时间别名长度/时区冲突')
+            _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+            _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+            if (_an.normalize() != _bn.normalize()).any():
+                raise ValueError(
+                    f'训练数据时间别名冲突:{_axes[_i][0]}vs{_axes[_j][0]}')
+            _a_day = bool((_an == _an.normalize()).all()) if len(_an) else True
+            _b_day = bool((_bn == _bn.normalize()).all()) if len(_bn) else True
+            if not _a_day and not _b_day and bool(
+                    (abs((_an - _bn).total_seconds()) > 1).any()):
+                raise ValueError(
+                    f'训练数据时间别名冲突:{_axes[_i][0]}vs{_axes[_j][0]}')
+    return _axes[0][1]
+
+
+def _validate_training_metadata(md):
+    if not isinstance(md, dict):
+        raise ValueError('training_metadata须dict')
+    from core.strict_json import reject_nonfinite_values as _rnf
+    _rnf(md)
+    _vh = md.get('val_history', [])
+    if isinstance(_vh, (str, bytes, dict)) or not isinstance(_vh, (list, tuple)):
+        raise ValueError('val_history须list')
+    for _x in _vh:
+        _v = _x.get('val_loss', _x.get('loss')) if isinstance(_x, dict) else _x
+        if _v is not None and (isinstance(_v, bool)
+                               or not isinstance(_v, (int, float))
+                               or not math.isfinite(_v)):
+            raise ValueError(f'val_history含非有限值: {_x!r}')
+    _bvl = md.get('best_val_loss')
+    if _bvl is not None and (isinstance(_bvl, bool)
+                             or not isinstance(_bvl, (int, float))
+                             or not math.isfinite(_bvl)):
+        raise ValueError(f'best_val_loss须有限或None: {_bvl!r}')
+    _be = md.get('best_epoch')
+    if _be is not None and (isinstance(_be, bool) or not isinstance(_be, int) or _be < 0):
+        raise ValueError(f'best_epoch须非负整数或None: {_be!r}')
+    return __import__('copy').deepcopy(md)
 
 class TrainingTaskStatus(Enum):
     """训练任务状态"""
@@ -339,31 +463,86 @@ class ModelTrainingService(BaseService):
             raise
 
     def _load_existing_tasks(self) -> None:
-        """加载现有的训练任务"""
+        """加载训练任务:strict JSON+状态/进度/时间一致性,坏行隔离,
+        LIMIT 1001探截断标truncated/degraded不静默截断。"""
+        self._training_tasks_truncated = False
+        self._training_tasks_dropped = 0
+        self._training_tasks_degraded = False
         try:
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM training_tasks ORDER BY created_at DESC LIMIT 1000")  # 迭代129: 启动不全表物化
+                    cursor.execute("SELECT * FROM training_tasks ORDER BY created_at DESC LIMIT 1001")
                     rows = cursor.fetchall()
-
+                    self._training_tasks_truncated = len(rows) > 1000
+                    self._training_tasks_degraded = self._training_tasks_truncated
+                    rows = rows[:1000]
+                    _statuses = {e.value for e in TrainingTaskStatus}
                     for row in rows:
-                        task_id = row[0]
-                        self._training_tasks[task_id] = {
-                            'task_id': task_id,
-                            'task_name': row[1],
-                            'task_description': row[2],
-                            'model_type': row[3],
-                            'status': row[4],
-                            'config': json.loads(row[5]) if row[5] else {},
-                            'progress': row[6] or 0.0,
-                            'error_message': row[7],
-                            'created_at': row[8],
-                            'updated_at': row[9],
-                            'started_at': row[10],
-                            'completed_at': row[11],
-                            'training_metadata': self._load_training_metadata(task_id)
-                        }
+                        try:
+                            if len(row) < 12:
+                                raise ValueError(f'训练任务行列数不足: {len(row)}')
+                            task_id = _mt_nonempty_str(row[0], 'task_id')
+                            if task_id in self._training_tasks:
+                                raise ValueError(f'训练任务重复id: {task_id}')
+                            _status = row[4]
+                            if not isinstance(_status, str) \
+                                    or _status.strip().lower() not in _statuses:
+                                raise ValueError(f'训练任务status非法: {_status!r}')
+                            _status = _status.strip().lower()
+                            _progress = 0.0 if row[6] is None else row[6]
+                            if isinstance(_progress, bool) \
+                                    or not isinstance(_progress, (int, float)) \
+                                    or not math.isfinite(_progress) \
+                                    or not (0.0 <= _progress <= 100.0):
+                                raise ValueError(f'训练任务progress须有限[0,100]: {row[6]!r}')
+                            if row[2] is not None and not isinstance(row[2], str):
+                                raise ValueError('task_description须字符串')
+                            if row[7] is not None and not isinstance(row[7], str):
+                                raise ValueError('error_message须字符串')
+                            _created = _mt_parse_time(row[8], 'created_at', required=True)
+                            _updated = _mt_parse_time(row[9], 'updated_at', required=True)
+                            _started = _mt_parse_time(row[10], 'started_at')
+                            _completed = _mt_parse_time(row[11], 'completed_at')
+                            def _cmp(a, b):
+                                return (a.tzinfo is None) == (b.tzinfo is None)
+                            if not _cmp(_created, _updated) or _updated < _created:
+                                raise ValueError('训练任务updated_at早于created_at/时区不一致')
+                            if _started is not None and (not _cmp(_created, _started)
+                                                         or _started < _created):
+                                raise ValueError('训练任务started_at早于created_at')
+                            if _completed is not None and _started is not None \
+                                    and (not _cmp(_started, _completed)
+                                         or _completed < _started):
+                                raise ValueError('训练任务completed_at早于started_at')
+                            if _status in ('pending', 'preparing') and _completed is not None:
+                                raise ValueError(f'{_status}不得带completed_at')
+                            if _status in ('training', 'evaluating', 'paused'):
+                                if _started is None or _completed is not None:
+                                    raise ValueError(f'{_status}须started_at且无completed_at')
+                            if _status in ('completed', 'failed', 'cancelled') \
+                                    and _completed is None:
+                                raise ValueError(f'{_status}须completed_at')
+                            self._training_tasks[task_id] = {
+                                'task_id': task_id,
+                                'task_name': _mt_nonempty_str(row[1], 'task_name'),
+                                'task_description': row[2],
+                                'model_type': _mt_nonempty_str(row[3], 'model_type'),
+                                'status': _status,
+                                'config': _mt_strict_dict(row[5], 'config'),
+                                'progress': float(_progress),
+                                'error_message': row[7],
+                                'created_at': row[8],
+                                'updated_at': row[9],
+                                'started_at': row[10],
+                                'completed_at': row[11],
+                                'cancel_requested': False,
+                                'training_metadata': self._load_training_metadata(task_id)
+                            }
+                        except Exception as _e:
+                            self._training_tasks_dropped += 1
+                            self._training_tasks_degraded = True
+                            logger.warning(f"训练任务坏行隔离: {_e}")
             logger.info(f"加载了 {len(self._training_tasks)} 个现有训练任务")
         except Exception as e:
             logger.error(f"加载现有训练任务失败: {e}")
@@ -380,7 +559,7 @@ class ModelTrainingService(BaseService):
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             _tmp = metadata_path.with_name(metadata_path.name+f'.{__import__("os").getpid()}.{__import__("uuid").uuid4().hex}.tmp')
             with open(_tmp, 'w', encoding='utf-8') as f:
-                json.dump(__import__('copy').deepcopy(metadata), f, ensure_ascii=False, indent=2)
+                json.dump(_validate_training_metadata(metadata), f, ensure_ascii=False, indent=2, allow_nan=False)
             _tmp.replace(metadata_path)
             return True
         except Exception as e:
@@ -391,8 +570,9 @@ class ModelTrainingService(BaseService):
         try:
             metadata_path = self._get_metadata_file(task_id)
             if metadata_path.exists():
-                with open(metadata_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                from core.strict_json import strict_json_load_file as _sjf221
+                return _validate_training_metadata(
+                    _sjf221(metadata_path, 1024 * 1024))
         except Exception as e:
             logger.warning(f"加载训练元数据失败({task_id}): {e}")
             return {'val_history': [], 'best_val_loss': None, 'best_epoch': None,
@@ -400,44 +580,80 @@ class ModelTrainingService(BaseService):
         return {'val_history': [], 'best_val_loss': None, 'best_epoch': None}
 
     def _load_existing_versions(self) -> None:
-        """加载现有的模型版本"""
+        """加载模型版本:strict JSON+身份/is_current一致性,坏行隔离,
+        LIMIT 1001探截断标truncated/degraded。"""
+        self._model_versions_truncated = False
+        self._model_versions_dropped = 0
+        self._model_versions_degraded = False
         try:
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT * FROM model_versions ORDER BY created_at DESC LIMIT 1000")
+                    cursor.execute("SELECT * FROM model_versions ORDER BY created_at DESC LIMIT 1001")
                     rows = cursor.fetchall()
-
+                    self._model_versions_truncated = len(rows) > 1000
+                    self._model_versions_degraded = self._model_versions_truncated
+                    rows = rows[:1000]
+                    from core.bool_parsing import is_valid_bool_value as _ivb, strict_bool as _sb
+                    _seen_numbers = set()
+                    _current_by_type = set()
                     for row in rows:
-                        version_id = row[0]
-                        self._model_versions[version_id] = {
-                            'version_id': version_id,
-                            'version_number': row[1],
-                            'model_type': row[2],
-                            'model_file_path': row[3],
-                            'training_task_id': row[4],
-                            'performance_metrics': json.loads(row[5]) if row[5] else {},
-                            'config': json.loads(row[6]) if row[6] else {},
-                            'is_current': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row[7]),
-                            'created_at': row[8],
-                            'created_by': row[9],
-                            'description': row[10]
-                        }
-                        metrics = self._model_versions[version_id]['performance_metrics']
-                        training_meta = metrics.get('training_metadata') if isinstance(metrics, dict) else {}
-                        if not training_meta and isinstance(metrics, dict):
-                            validation_curve = metrics.get('validation_curve', [])
-                            if validation_curve:
-                                training_meta = {'val_history': validation_curve}
-                        self._model_versions[version_id]['training_metadata'] = training_meta or {}
-                        metrics = self._model_versions[version_id]['performance_metrics']
-                        training_meta = metrics.get('training_metadata') if isinstance(metrics, dict) else {}
-                        if not training_meta and isinstance(metrics, dict):
-                            validation_curve = metrics.get('validation_curve', [])
-                            if validation_curve:
-                                training_meta = {'val_history': validation_curve}
-                        self._model_versions[version_id]['training_metadata'] = training_meta or {}
-
+                        try:
+                            if len(row) < 11:
+                                raise ValueError(f'模型版本行列数不足: {len(row)}')
+                            version_id = _mt_nonempty_str(row[0], 'version_id')
+                            if version_id in self._model_versions:
+                                raise ValueError(f'模型版本重复id: {version_id}')
+                            _number = _mt_nonempty_str(row[1], 'version_number')
+                            if _number in _seen_numbers:
+                                raise ValueError(f'模型版本重复version_number: {_number}')
+                            _model_type = _mt_nonempty_str(row[2], 'model_type')
+                            if row[4] is not None:
+                                _mt_nonempty_str(row[4], 'training_task_id')
+                            if not _ivb(row[7]):
+                                raise ValueError(f'is_current须布尔: {row[7]!r}')
+                            _is_current = _sb(row[7])
+                            _mt_parse_time(row[8], 'created_at', required=True)
+                            for _idx, _name in ((9, 'created_by'), (10, 'description')):
+                                if row[_idx] is not None and not isinstance(row[_idx], str):
+                                    raise ValueError(f'{_name}须字符串')
+                            _metrics = _mt_strict_dict(row[5], 'performance_metrics',
+                                                       allow_empty=True)
+                            _config = _mt_strict_dict(row[6], 'config', allow_empty=True)
+                            if _is_current and _model_type in _current_by_type:
+                                # 同model_type多个current矛盾:后续降非current标degraded
+                                _is_current = False
+                                self._model_versions_degraded = True
+                                logger.warning(f"模型版本多current降级: {_model_type}/{version_id}")
+                            elif _is_current:
+                                _current_by_type.add(_model_type)
+                            _seen_numbers.add(_number)
+                            _training_meta = _metrics.get('training_metadata')
+                            if _training_meta is not None:
+                                _training_meta = _validate_training_metadata(_training_meta)
+                            elif _metrics.get('validation_curve'):
+                                _training_meta = _validate_training_metadata(
+                                    {'val_history': _metrics['validation_curve']})
+                            else:
+                                _training_meta = {}
+                            self._model_versions[version_id] = {
+                                'version_id': version_id,
+                                'version_number': _number,
+                                'model_type': _model_type,
+                                'model_file_path': _mt_nonempty_str(row[3], 'model_file_path'),
+                                'training_task_id': row[4],
+                                'performance_metrics': _metrics,
+                                'config': _config,
+                                'is_current': _is_current,
+                                'created_at': row[8],
+                                'created_by': row[9],
+                                'description': row[10],
+                                'training_metadata': _training_meta,
+                            }
+                        except Exception as _e:
+                            self._model_versions_dropped += 1
+                            self._model_versions_degraded = True
+                            logger.warning(f"模型版本坏行隔离: {_e}")
             logger.info(f"加载了 {len(self._model_versions)} 个现有模型版本")
         except Exception as e:
             logger.error(f"加载现有模型版本失败: {e}")
@@ -475,6 +691,7 @@ class ModelTrainingService(BaseService):
                 'updated_at': datetime.now().isoformat(),
                 'started_at': None,
                 'completed_at': None,
+                'cancel_requested': False,
                 'training_metadata': self._load_training_metadata(task_id)
             }
 
@@ -520,7 +737,7 @@ class ModelTrainingService(BaseService):
                         task_data['task_description'],
                         task_data['model_type'],
                         task_data['status'],
-                        json.dumps(task_data['config']),
+                        json.dumps(task_data['config'], allow_nan=False),
                         task_data['progress'],
                         task_data['error_message'],
                         task_data['created_at'],
@@ -590,10 +807,13 @@ class ModelTrainingService(BaseService):
                         raise ValueError(f"progress非法(须有限0-100): {progress!r}")
                     progress = float(progress)
                 _terminal = {TrainingTaskStatus.COMPLETED.value, TrainingTaskStatus.FAILED.value, TrainingTaskStatus.CANCELLED.value}
-                if task.get('status') in _terminal:
+                # DB 状态大小写规范化后判终态:COMPLETED 不得被改回 training
+                _cur_status = str(getattr(task.get('status'), 'value',
+                                          task.get('status')) or '').strip().lower()
+                if _cur_status in _terminal:
                     logger.warning(f"终态不可覆盖(含同终态): {task_id} {task.get('status')} -> {status.value} 已拒绝")
                     return
-                if task.get('cancel_requested') and status != TrainingTaskStatus.CANCELLED:
+                if _cancel_requested(task) and status != TrainingTaskStatus.CANCELLED:
                     # 取消请求优先: 进度/完成回写不得复活已请求取消的任务
                     status = TrainingTaskStatus.CANCELLED
                     progress = task.get('progress')
@@ -724,8 +944,8 @@ class ModelTrainingService(BaseService):
                         version_data['model_type'],
                         version_data['model_file_path'],
                         version_data['training_task_id'],
-                        json.dumps(version_data['performance_metrics']),
-                        json.dumps(version_data['config']),
+                        json.dumps(version_data['performance_metrics'], allow_nan=False),
+                        json.dumps(version_data['config'], allow_nan=False),
                         1 if version_data['is_current'] else 0,
                         version_data['created_at'],
                         version_data['created_by'],
@@ -954,7 +1174,7 @@ class ModelTrainingService(BaseService):
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
-                    cursor.execute("INSERT INTO training_logs (training_task_id, log_level, log_message, log_data_json) VALUES (?, ?, ?, ?)", (task_id, log_level, log_message, json.dumps(log_data)))
+                    cursor.execute("INSERT INTO training_logs (training_task_id, log_level, log_message, log_data_json) VALUES (?, ?, ?, ?)", (task_id, log_level, log_message, json.dumps(log_data, allow_nan=False)))
                     conn.commit()
         except Exception as e:
             logger.error(f"记录训练日志失败: {e}")
@@ -1003,7 +1223,8 @@ class ModelTrainingService(BaseService):
                 with self._task_lock:
                     _exists = task_id in self._training_tasks
                     _st = self._training_tasks.get(task_id, {}).get('status')
-                if _exists and _st not in (TrainingTaskStatus.COMPLETED.value,
+                _st_norm = str(getattr(_st, 'value', _st) or '').strip().lower()
+                if _exists and _st_norm not in (TrainingTaskStatus.COMPLETED.value,
                                            TrainingTaskStatus.FAILED.value,
                                            TrainingTaskStatus.CANCELLED.value):
                     self.update_task_status(task_id, TrainingTaskStatus.FAILED,
@@ -1220,7 +1441,7 @@ class ModelTrainingService(BaseService):
         task = self.get_training_task(task_id)
         if not task:
             return True
-        return bool(task.get('cancel_requested')) or task['status'] in [TrainingTaskStatus.CANCELLED.value,
+        return _cancel_requested(task) or task['status'] in [TrainingTaskStatus.CANCELLED.value,
                                   TrainingTaskStatus.FAILED.value]
 
     def _prepare_training_data(self, model_type: str, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -1260,19 +1481,25 @@ class ModelTrainingService(BaseService):
                     logger.error(f"从数据管理器获取数据失败: {data_err}", exc_info=True)
 
             if df is not None and symbol:
-                for _idcol in ('symbol', 'code', 'stock_code'):
-                    if _idcol in df.columns:
-                        _vals = {str(v).strip() for v in df[_idcol].dropna().unique()}
-                        _norm = {v.upper().removesuffix('.SH').removesuffix('.SZ').removesuffix('.BJ')
-                                 for v in _vals}
-                        _want = str(symbol).strip().upper().removesuffix('.SH').removesuffix('.SZ').removesuffix('.BJ')
-                        if _norm and _norm != {_want}:
-                            logger.error(f"训练数据身份不符: 请求{symbol} 实际{_vals},拒绝训练")
-                            return {'kdata': None, 'symbol': symbol,
-                                    'features': np.empty((0, 0)), 'targets': np.array([]),
-                                    'future_returns': np.array([]),
-                                    'source': 'identity_mismatch'}
-                        break
+                # 身份全列互核含 ts_code/ticker(iter222B):此前 break 只核首列
+                try:
+                    from core.symbol_identity import (
+                        validate_identity_columns as _vic_mt,
+                        identity_conflict as _icf_mt,
+                        is_valid_identity_value as _iviv_mt)
+                    _vic_mt(df, expected=symbol)
+                    if 'ticker' in df.columns:
+                        _traw = list(df['ticker'])
+                        if any(not _iviv_mt(v) for v in _traw) or _icf_mt(
+                                list(dict.fromkeys(
+                                    str(v).strip() for v in _traw)) + [symbol]):
+                            raise ValueError('ticker身份冲突')
+                except ValueError as _ie:
+                    logger.error(f"训练数据身份不符: 请求{symbol} {_ie},拒绝训练")
+                    return {'kdata': None, 'symbol': symbol,
+                            'features': np.empty((0, 0)), 'targets': np.array([]),
+                            'future_returns': np.array([]),
+                            'source': 'identity_mismatch'}
             if df is None or len(df.index) < min_samples:
                 if symbol:
                     logger.warning(
@@ -1367,9 +1594,15 @@ class ModelTrainingService(BaseService):
         if 'volume' not in df.columns:
             df['volume'] = 0.0
 
-        time_col = next((col for col in ['datetime', 'date', 'time', 'timestamp'] if col in df.columns), None)
-        if time_col:
-            df = df.sort_values(time_col)
+        # 时间别名全互核/未来/重复门;坏时间整批拒绝不静默排序训练
+        try:
+            _times = _validate_time_aliases(df)
+        except ValueError as _te:
+            logger.warning(f"训练数据时间校验失败: {_te}")
+            return None
+        if _times is not None:
+            df = df.assign(_mt_time=_times).sort_values('_mt_time') \
+                   .drop(columns=['_mt_time'])
 
         df = df.reset_index(drop=True)
         return df
@@ -2361,7 +2594,7 @@ class ModelTrainingService(BaseService):
                     'training_task_id': row[0],
                     'log_level': row[1],
                     'log_message': row[2],
-                    'log_data': json.loads(row[3]) if row[3] else None,
+                    'log_data': (__import__('core.strict_json', fromlist=['strict_json_loads']).strict_json_loads(row[3]) if isinstance(row[3], str) else row[3]) if row[3] else None,
                     'created_at': row[4]
                 })
             return logs

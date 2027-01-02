@@ -110,6 +110,12 @@ class OrderCache:
                 import math as _mm
                 if _nv is not None and (isinstance(_nv,bool) or not isinstance(_nv,(int,float)) or not _mm.isfinite(float(_nv)) or float(_nv) < 0):
                     return False  # 台账NaN/负值毒化不覆盖终态缓存
+                if _k == 'reserved_amount' and (
+                        (_ev is None) != (_nv is None)
+                        or (isinstance(_ev, (int, float))
+                            and isinstance(_nv, (int, float))
+                            and abs(float(_nv) - float(_ev)) > 1e-9)):
+                    return False  # 终态冻结总额后到改账(增/减/抹除/后补)拒绝(iter223)
                 if isinstance(_ev,(int,float)) and isinstance(_nv,(int,float)) and float(_nv) < float(_ev) - 1e-9:
                     return False  # 台账回退旧快照不覆盖终态缓存
         if ns not in _term and ns not in _rank:
@@ -129,6 +135,16 @@ class OrderCache:
             if isinstance(_oq, bool) or not isinstance(_oq, (int, float)) \
                     or not _m.isfinite(float(_oq)) or float(_oq) <= 0:
                 return False
+            # 小数数量毒化(iter223):委托/成交量须整数值,
+            # 100.5 股不得入缓存掩盖账本(100.0 整数值放行)
+            for _qf in ('order_quantity', 'filled_quantity'):
+                _qv = getattr(_o, _qf, None)
+                if _qv is not None and (
+                        isinstance(_qv, bool)
+                        or not isinstance(_qv, (int, float))
+                        or not _m.isfinite(float(_qv))
+                        or float(_qv) != int(float(_qv))):
+                    return False
             _cat = str(getattr(getattr(_o, 'order_category', None), 'value',
                                getattr(_o, 'order_category', '')) or '').strip().lower()
             _op = getattr(_o, 'order_price', None)
@@ -177,9 +193,32 @@ class OrderCache:
         _em = getattr(existing, 'metadata', None)
         _sm = getattr(stored, 'metadata', None)
         if isinstance(_em, dict) and isinstance(_sm, dict):
-            for _k in ('reconciliation_required', 'persist_pending'):
-                if _em.get(_k):
-                    _sm[_k] = True
+            # 保护键扩至全部对账/待办标记(iter223):
+            # fill_pending_reconcile/reconcile_pending 等后到
+            # 快照抹除不得丢待办;显式清单+reconcil/*_pending/
+            # *_required 模式兜底新标记,真值口径防'false'误保
+            _protect = {
+                'reconciliation_required', 'persist_pending',
+                'fill_pending_reconcile', 'reconcile_pending',
+                'pending_reconcile', 'create_unknown_pending_reconcile',
+                'funds_settlement_pending', 'persist_failed',
+                'persistence_failed', 'reconcile_failed',
+                'fill_persist_unconfirmed', 'cancel_requested',
+                'submit_receipt_after_terminal'}
+            for _k, _v in _em.items():
+                if not isinstance(_k, str):
+                    continue
+                if _k not in _protect and 'reconcil' not in _k \
+                        and not _k.endswith(('_pending', '_required')):
+                    continue
+                if _v is None or _v is False \
+                        or (isinstance(_v, (int, float)) and _v == 0) \
+                        or (isinstance(_v, str)
+                            and _v.strip().lower()
+                            in ('', 'false', '0', 'none', 'null', 'no')):
+                    continue
+                _sm[_k] = copy.deepcopy(_v) \
+                    if not isinstance(_v, bool) else True
         _ef = getattr(existing, 'filled_quantity', None)
         _sf = getattr(stored, 'filled_quantity', None)
         _ec = getattr(existing, 'commission', None)
@@ -188,6 +227,38 @@ class OrderCache:
                for _v in (_ef, _sf, _ec, _sc)) \
                 and float(_sf) >= float(_ef) and float(_sc) < float(_ec):
             stored.commission = _ec
+        # 成交价单调保护(非终态同等):已有成交时后到快照不得把
+        # filled_price 改写/抹零;成交量未增时均价不得变更,成交量
+        # 增加时新均价合法放行(须为正数,否则保留旧均价)
+        _ep = getattr(existing, 'filled_price', None)
+        _sp = getattr(stored, 'filled_price', None)
+        if isinstance(_ep, (int, float)) and not isinstance(_ep, bool) \
+                and float(_ep) > 0 \
+                and isinstance(_ef, (int, float)) \
+                and not isinstance(_ef, bool) and float(_ef) > 0:
+            _qty_grew = isinstance(_sf, (int, float)) \
+                and not isinstance(_sf, bool) and float(_sf) > float(_ef)
+            _new_ok = isinstance(_sp, (int, float)) \
+                and not isinstance(_sp, bool) and float(_sp) > 0
+            if not _new_ok or not _qty_grew:
+                stored.filled_price = _ep
+        # 预留台账字段单调保护:reserved_amount/reserved_released 等
+        # 累计台账不得随后到(旧)快照回滚/抹除,取大保留(与终态
+        # _accepts 回退拒绝同口径,非终态合并保护不堵状态推进)
+        if isinstance(_em, dict) and isinstance(_sm, dict):
+            for _k in ('reserved_amount', 'reserved_released',
+                       'reserved_settled', 'sell_settled_qty',
+                       'reserved_margin_amount', 'reserved_fee_estimate',
+                       'margin_held_amount', 'restricted_proceeds_amount',
+                       'close_entry_value', 'close_margin_amount',
+                       'close_restricted_amount', 'close_settled_qty'):
+                _ev, _nv = _em.get(_k), _sm.get(_k)
+                if isinstance(_ev, (int, float)) \
+                        and not isinstance(_ev, bool):
+                    if not (isinstance(_nv, (int, float))
+                            and not isinstance(_nv, bool)) \
+                            or float(_nv) < float(_ev):
+                        _sm[_k] = _ev
         return stored
 
     @staticmethod
@@ -320,12 +391,16 @@ class OrderCache:
 
     def size(self) -> int:
         """
-        获取缓存大小
+        获取缓存大小(只计未过期条目,过期/无时间戳条目先淘汰)
 
         Returns:
-            int: 缓存中的订单数量
+            int: 缓存中的有效订单数量
         """
         with self._lock:
+            self.cleanup_expired()
+            for _k in [k for k in self._cache
+                       if k not in self._timestamps]:
+                self._evict(_k)
             return len(self._cache)
 
     def cleanup_expired(self):

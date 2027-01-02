@@ -304,6 +304,22 @@ class CurrencyConverter(QDialog):
         # 更新汇率显示
         self._update_rates_display()
 
+    @staticmethod
+    def _format_value(value: float, min_decimals: int = 2) -> str:
+        """自适应精度(iter224B):小额非零结果不得显示0.00假零。"""
+        import math as _math
+        if value == 0:
+            return f"{0:.{min_decimals}f}"
+        if not _math.isfinite(value):
+            return "—"
+        if abs(value) < 1e-8:
+            return f"{value:.4e}"
+        if abs(value) >= 0.01:
+            return f"{value:.{min_decimals}f}"
+        _decimals = min(10, max(min_decimals, int(_math.ceil(-_math.log10(abs(value)))) + 3))
+        _text = f"{value:.{_decimals}f}".rstrip('0')
+        return _text if not _text.endswith('.') else _text + '0'
+
     def _convert_currency(self) -> None:
         """执行货币转换"""
         try:
@@ -333,8 +349,8 @@ class CurrencyConverter(QDialog):
                 rate = to_rate / from_rate
 
             # 显示结果
-            self.to_amount.setText(f"{result:.2f}")
-            self.rate_info.setText(f"1 {from_code} = {rate:.6f} {to_code}（静态示例，非实时）")
+            self.to_amount.setText(self._format_value(result))
+            self.rate_info.setText(f"1 {from_code} = {self._format_value(rate, 6)} {to_code}（静态示例，非实时）")
 
             # 添加到历史记录
             self._add_to_history(from_code, to_code, amount, result, rate)
@@ -362,7 +378,7 @@ class CurrencyConverter(QDialog):
         """添加到历史记录"""
         try:
             timestamp = datetime.now().strftime("%H:%M:%S")
-            history_line = f"[{timestamp}] {amount:.2f} {from_code} = {result:.2f} {to_code} (汇率: {rate:.6f})"
+            history_line = f"[{timestamp}] {amount:.2f} {from_code} = {self._format_value(result)} {to_code} (汇率: {self._format_value(rate, 6)})"
 
             current_text = self.history_text.toPlainText()
             lines = current_text.split('\n') if current_text else []

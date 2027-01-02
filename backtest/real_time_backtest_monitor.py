@@ -62,6 +62,7 @@ class RealTimeMetrics:
     cpu_usage: Optional[float]
     returns_coverage: Optional[float] = None
     degraded: bool = False
+    degraded_reason: Optional[str] = None  # iter213:降级原因披露
 
     @property
     def position_count(self):  # 兼容别名:实为position_bars
@@ -518,10 +519,40 @@ class RealTimeBacktestMonitor:
 
     def _calculate_real_time_metrics(self, backtest_result: Any, start_time: float) -> RealTimeMetrics:
         """计算实时指标"""
+        _deg_reasons = []
+
+        def _df_freshness(_df):
+            """iter213:df末根超7天/未来不得冒新鲜timestamp=now交付,
+            标degraded;无时间轴不判(纯returns帧合法)。"""
+            _axes = []
+            try:
+                if isinstance(_df.index, pd.DatetimeIndex) and len(_df.index):
+                    _axes.append(_df.index)
+                for _tc in ('date', 'datetime', 'trade_date', 'timestamp', 'time'):
+                    if _tc in _df.columns and len(_df):
+                        _axes.append(pd.DatetimeIndex(
+                            pd.to_datetime(_df[_tc], errors='coerce')))
+            except Exception:
+                return 'kdata_time_invalid'
+            for _ax in _axes:
+                if _ax.isna().any() or not _ax.is_monotonic_increasing:
+                    return 'kdata_time_invalid'
+                _now = (pd.Timestamp.now(tz=_ax.tz) if _ax.tz is not None
+                        else pd.Timestamp.now())
+                from core.future_gate import axis_has_future as _ahf_rt
+                if _ahf_rt(_ax):
+                    return 'kdata_time_future'
+                if (_now - _ax[-1]) > pd.Timedelta(days=7):
+                    return 'kdata_stale'
+            return None
+
         try:
             # 处理不同的结果格式
             if isinstance(backtest_result, pd.DataFrame):
                 result_df = backtest_result
+                _fresh = _df_freshness(result_df)
+                if _fresh:
+                    _deg_reasons.append(_fresh)
                 for _bc in ('returns','position'):
                     if _bc in result_df.columns and (result_df[_bc].dtype==bool
                             or (result_df[_bc].dtype==object and result_df[_bc].map(lambda v: isinstance(v,bool)).any())):
@@ -589,7 +620,9 @@ class RealTimeBacktestMonitor:
                 # 透传degraded,不洗白成正常
                 from core.bool_parsing import receipt_ok as _rok, strict_bool as _sb_rt, is_valid_bool_value as _ivb_rt, _negative_marker_bad as _nmb_rt
                 _markers = ('success','ok','status','degraded','partial','error',
-                            'errors','error_code','error_message','failed','stale')
+                            'errors','error_code','error_message','failed','stale',
+                            'assessed','persist_pending','identity_conflict',
+                            'reconciliation_required','cancel_confirmed','complete')
                 _receipt_degraded = None
                 if any(_k in backtest_result for _k in _markers):
                     _hard = False
@@ -609,13 +642,10 @@ class RealTimeBacktestMonitor:
                     if _hard:
                         logger.error(f"回测回执失败/矛盾,拒绝产正常指标: { {k: backtest_result.get(k) for k in _markers if k in backtest_result} }")
                         return None
-                    for _k in ('degraded','partial'):
-                        if _k in backtest_result and backtest_result.get(_k) is not None:
-                            _v = backtest_result.get(_k)
-                            if isinstance(_v, str) and _v.strip() and _v.strip().lower() not in ('false','0','none','null','no'):
-                                _receipt_degraded = f'{_k}:{_v}'
-                            elif not _ivb_rt(_v) or _sb_rt(_v):
-                                _receipt_degraded = _k
+                    from core.bool_parsing import markers_bad as _mb_rt
+                    if _mb_rt(backtest_result.get,
+                              lambda _k: _k in backtest_result):
+                        _receipt_degraded = 'receipt_markers_bad'
                     if isinstance(_st, str) and _st.strip().lower() in ('degraded','partial','stale','unknown','pending','queued','processing','in_progress','submitted'):
                         _receipt_degraded = _receipt_degraded or f'status:{_st}'
                 result_df = backtest_result.get('backtest_result', pd.DataFrame())
@@ -626,25 +656,90 @@ class RealTimeBacktestMonitor:
                         logger.error('backtest_result非DataFrame,拒绝产指标')
                         return None
                 risk_metrics = backtest_result.get('risk_metrics', None)
-                trade_stats = backtest_result.get('trade_statistics') or {
-                    'total_trades': backtest_result.get('total_trades')}
-                if risk_metrics is None and 'total_return' in backtest_result:
-                    # 统一引擎扁平结果契约
+                # iter213:dict别名互核——risk_metrics对象/dict、扁平键、
+                # trade_statistics、cumulative_return/total_trades别名
+                # 双写冲突不得拼成一套正常指标,冲突标degraded保留主源;
+                # 主源缺失时别名补位,非法别名不静默忽略
+                import math as _m_alias
+                def _alias_num(_v):
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or not _m_alias.isfinite(float(_v)):
+                        return None
+                    return float(_v)
+                def _alias_check(_name, _primary, _alias_present, _alias):
+                    """返回应采用值;冲突/非法别名记degraded原因。"""
+                    if not _alias_present or _alias is None:
+                        return _primary
+                    _an = _alias_num(_alias)
+                    if _an is None:
+                        _deg_reasons.append(f'alias_invalid:{_name}')
+                        return _primary
+                    _pn = _alias_num(_primary)
+                    if _primary is not None and _pn is None:
+                        _deg_reasons.append(f'alias_invalid:{_name}')
+                        return _primary
+                    if _pn is None:
+                        return _an
+                    if abs(_pn - _an) > 1e-6 + 1e-6 * max(abs(_pn), abs(_an)):
+                        _deg_reasons.append(f'alias_conflict:{_name}')
+                    return _primary
+                _rm_fields = ('total_return', 'max_drawdown', 'sharpe_ratio',
+                              'volatility', 'var_95', 'win_rate',
+                              'profit_factor', 'current_drawdown')
+                _rm_values = {}
+                for _f in _rm_fields:
+                    if isinstance(risk_metrics, dict):
+                        _primary = risk_metrics.get(_f)
+                    elif risk_metrics is not None:
+                        _primary = getattr(risk_metrics, _f, None)
+                    else:
+                        _primary = None
+                    _rm_values[_f] = _alias_check(
+                        _f, _primary, _f in backtest_result,
+                        backtest_result.get(_f))
+                _rm_values['total_return'] = _alias_check(
+                    'total_return', _rm_values.get('total_return'),
+                    'cumulative_return' in backtest_result,
+                    backtest_result.get('cumulative_return'))
+                _ts_raw = backtest_result.get('trade_statistics')
+                if _ts_raw is not None and not isinstance(_ts_raw, dict):
+                    _deg_reasons.append('alias_invalid:trade_statistics')
+                    _ts_raw = {}
+                _ts = _ts_raw or {}
+                for _f in ('win_rate', 'profit_factor'):
+                    _rm_values[_f] = _alias_check(
+                        _f, _rm_values.get(_f), _f in _ts, _ts.get(_f))
+                _tt = _ts.get('total_trades') if 'total_trades' in _ts else None
+                _tt = _alias_check('total_trades', _tt,
+                                   'total_trades' in backtest_result,
+                                   backtest_result.get('total_trades'))
+                _tt = _alias_check('total_trades', _tt,
+                                   'trade_count' in backtest_result,
+                                   backtest_result.get('trade_count'))
+                _tt = _alias_check('total_trades', _tt,
+                                   'trade_count' in _ts, _ts.get('trade_count'))
+                trade_stats = {'total_trades': _tt}
+                # current_drawdown幅值不得超max_drawdown(拼指标信号)
+                _cd_n, _md_n = (_alias_num(_rm_values.get('current_drawdown')),
+                                _alias_num(_rm_values.get('max_drawdown')))
+                if _cd_n is not None and _md_n is not None and \
+                        abs(_cd_n) > abs(_md_n) + 1e-6:
+                    _deg_reasons.append(
+                        'alias_conflict:current_drawdown_exceeds_max')
+                if risk_metrics is None or isinstance(risk_metrics, dict):
                     from backtest.unified_backtest_engine import UnifiedRiskMetrics
-                    _g = lambda k: backtest_result.get(k)
                     risk_metrics = UnifiedRiskMetrics(
-                        total_return=_g('total_return'), max_drawdown=_g('max_drawdown'),
-                        sharpe_ratio=_g('sharpe_ratio'), volatility=_g('volatility'),
-                        var_95=_g('var_95'), win_rate=_g('win_rate'),
-                        profit_factor=_g('profit_factor'))
+                        total_return=_rm_values.get('total_return'),
+                        max_drawdown=_rm_values.get('max_drawdown'),
+                        sharpe_ratio=_rm_values.get('sharpe_ratio'),
+                        volatility=_rm_values.get('volatility'),
+                        var_95=_rm_values.get('var_95'),
+                        win_rate=_rm_values.get('win_rate'),
+                        profit_factor=_rm_values.get('profit_factor'))
                 
-                # 确保我们有所有必要的数据
-                if risk_metrics is None:
-                    from backtest.unified_backtest_engine import UnifiedRiskMetrics
-                    risk_metrics = UnifiedRiskMetrics(
-                        total_return=None, max_drawdown=None, sharpe_ratio=None,
-                        volatility=None, var_95=None, win_rate=None, profit_factor=None)
-                
+                _fresh = _df_freshness(result_df)
+                if _fresh:
+                    _deg_reasons.append(_fresh)
                 for _bc in ('returns','position'):
                     if _bc in result_df.columns and (result_df[_bc].dtype==bool or (result_df[_bc].dtype==object and result_df[_bc].map(lambda v: isinstance(v,bool)).any())):
                         return None
@@ -654,11 +749,20 @@ class RealTimeBacktestMonitor:
                     _rv = _rv[np.isfinite(_rv.astype(float)) & (_rv.astype(float) >= -1.0)]
                     cumulative_series = (1 + _rv).cumprod()
                     cumulative_return = float(cumulative_series.iloc[-1] - 1) if len(_rv) else None
+                    # iter213:df累计与total_return别名冲突=拼指标,降级
+                    _tr_alias = _rm_values.get('total_return')
+                    if cumulative_return is not None and isinstance(
+                            _tr_alias, (int, float)) and not isinstance(
+                            _tr_alias, bool) and abs(
+                            cumulative_return - float(_tr_alias)) > (
+                            1e-4 + 1e-4 * max(abs(cumulative_return),
+                                               abs(float(_tr_alias)))):
+                        _deg_reasons.append('alias_conflict:df_cumulative_vs_total_return')
                 else:
-                    cumulative_return = risk_metrics.total_return
+                    cumulative_return = _rm_values.get('total_return')
                 
                 # 计算当前回撤
-                current_drawdown = getattr(risk_metrics, 'current_drawdown', None)
+                current_drawdown = _rm_values.get('current_drawdown')
                 
                 # 获取最新的单期收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
@@ -681,19 +785,28 @@ class RealTimeBacktestMonitor:
                 try: latest_return=float(latest_return)
                 except Exception: latest_return=None
                 if latest_return is not None and (not _m.isfinite(latest_return) or latest_return < -1.0): latest_return=None
-            _cov=None; _deg=False
+            _cov=None; _deg=bool(_deg_reasons)
             _rd = locals().get('_receipt_degraded')
             if _rd:
                 _deg = True
+                _deg_reasons.append(str(_rd))
             try:
                 _attrs = getattr(result_df, 'attrs', None) or {}
-                if isinstance(_attrs, dict):
-                    for _k in ('degraded','partial','error','failed'):
-                        _v = _attrs.get(_k)
-                        if _v is True or (isinstance(_v, str) and _v.strip()
-                                          and _v.strip().lower() not in ('false','0','none','null','no')):
+                if isinstance(_attrs, dict) and _attrs:
+                    from core.bool_parsing import markers_bad as _mb_at, \
+                        strict_bool as _sb_at, is_valid_bool_value as _ivb_at
+                    if _mb_at(_attrs.get, lambda _k: _k in _attrs):
+                        _deg = True
+                    for _k in ('success', 'ok'):
+                        if _k in _attrs and (not _ivb_at(_attrs.get(_k))
+                                             or not _sb_at(_attrs.get(_k))):
                             _deg = True
-                    if _attrs.get('assessed') is False:
+                    _st_at = getattr(_attrs.get('status'), 'value',
+                                     _attrs.get('status'))
+                    if 'status' in _attrs and (not isinstance(_st_at, str)
+                            or _st_at.strip().lower() not in (
+                                'ok', 'success', 'complete', 'completed',
+                                'ready')):
                         _deg = True
             except Exception:
                 _deg = True
@@ -704,6 +817,53 @@ class RealTimeBacktestMonitor:
                     _cov=float((np.isfinite(_av) & (_av>=-1.0)).mean())
                     _deg=_deg or _cov<1.0  # 任一剔除(NaN/Inf/<-100%)即degraded,不覆盖回执降级
             except Exception: pass
+            # 扁平/对象指标有限性与范围校验:NaN/Inf/越界(win_rate>1、
+            # max_drawdown>1、volatility<0 等)标 degraded 并置 None,
+            # 不得原样交付冒充正常指标
+            def _metric(_v, _lo=None, _hi=None):
+                nonlocal _deg
+                if _v is None:
+                    return None
+                if isinstance(_v, bool) or type(_v).__name__ == 'bool_' \
+                        or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) \
+                        or (_lo is not None and float(_v) < _lo) \
+                        or (_hi is not None and float(_v) > _hi):
+                    _deg = True
+                    return None
+                return float(_v)
+            _rmv = locals().get('_rm_values') or {}
+            def _rm_get(_f):
+                return _rmv[_f] if _f in _rmv else getattr(risk_metrics, _f, None)
+            cumulative_return = _metric(cumulative_return, _lo=-1.0)
+            current_drawdown = _metric(current_drawdown, _lo=-1.0, _hi=1.0)
+            _max_dd_out = _metric(_rm_get('max_drawdown'),
+                                  _lo=0.0, _hi=1.0)
+            _sharpe_out = _metric(_rm_get('sharpe_ratio'))
+            _vol_out = _metric(_rm_get('volatility'), _lo=0.0)
+            _var_out = _metric(_rm_get('var_95'), _lo=-1.0)
+            _win_out = _metric(_rm_get('win_rate'),
+                               _lo=0.0, _hi=1.0)
+            _pf_out = _metric(_rm_get('profit_factor'),
+                              _lo=0.0)
+            _tc = trade_stats.get('total_trades') \
+                if isinstance(trade_stats, dict) else None
+            if _tc is not None and (isinstance(_tc, bool)
+                    or not isinstance(_tc, (int, float))
+                    or not _m.isfinite(float(_tc))
+                    or float(_tc) != int(float(_tc)) or float(_tc) < 0):
+                _deg = True
+                _tc = None
+            elif _tc is not None:
+                _tc = int(_tc)
+            # risk_metrics 对象自身降级标记透传
+            try:
+                from core.bool_parsing import markers_bad as _mb_rm
+                if _mb_rm(lambda _k: getattr(risk_metrics, _k, None),
+                          lambda _k: hasattr(risk_metrics, _k)):
+                    _deg = True
+            except Exception:
+                _deg = True
             execution_time = time.time() - start_time
             memory_usage = self._get_memory_usage()
             cpu_usage = self._get_cpu_usage()
@@ -713,17 +873,18 @@ class RealTimeBacktestMonitor:
                 current_return=latest_return,
                 cumulative_return=cumulative_return,
                 current_drawdown=current_drawdown,
-                max_drawdown=risk_metrics.max_drawdown,
-                sharpe_ratio=risk_metrics.sharpe_ratio,
-                volatility=risk_metrics.volatility,
-                var_95=risk_metrics.var_95,
+                max_drawdown=_max_dd_out,
+                sharpe_ratio=_sharpe_out,
+                volatility=_vol_out,
+                var_95=_var_out,
                 position_bars=position_count,
-                trade_count=trade_stats.get('total_trades'),
-                win_rate=risk_metrics.win_rate,
-                profit_factor=risk_metrics.profit_factor,
+                trade_count=_tc,
+                win_rate=_win_out,
+                profit_factor=_pf_out,
                 execution_time=execution_time,
                 memory_usage=memory_usage,
-                cpu_usage=cpu_usage, returns_coverage=_cov, degraded=_deg
+                cpu_usage=cpu_usage, returns_coverage=_cov, degraded=_deg,
+                degraded_reason=';'.join(dict.fromkeys(_deg_reasons)) or None
             )
 
         except Exception as e:

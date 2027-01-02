@@ -631,6 +631,7 @@ class StrategyDevelopmentWorkflow(QWidget):
         layout.addWidget(header)
 
         self.debug_output = QTextEdit()
+        self.debug_output.document().setMaximumBlockCount(5000)
         self.debug_output.setReadOnly(True)
         self.debug_output.setObjectName("debug_output")
         layout.addWidget(self.debug_output)
@@ -661,6 +662,7 @@ class StrategyDevelopmentWorkflow(QWidget):
         layout.addWidget(header)
 
         self.backtest_output = QTextEdit()
+        self.backtest_output.document().setMaximumBlockCount(5000)
         self.backtest_output.setReadOnly(True)
         self.backtest_output.setObjectName("backtest_output")
         layout.addWidget(self.backtest_output)
@@ -691,6 +693,7 @@ class StrategyDevelopmentWorkflow(QWidget):
         layout.addWidget(header)
 
         self.optimization_output = QTextEdit()
+        self.optimization_output.document().setMaximumBlockCount(5000)
         self.optimization_output.setReadOnly(True)
         self.optimization_output.setObjectName("optimization_output")
         layout.addWidget(self.optimization_output)

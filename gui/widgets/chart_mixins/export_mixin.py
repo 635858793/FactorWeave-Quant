@@ -251,10 +251,11 @@ class ExportMixin:
             return False
 
     def load_chart_template(self) -> bool:
-        """加载图表模板
+        """加载图表模板(iter223B 两阶段:先全量校验后应用,失败回滚)。
 
-        Returns:
-            bool: 加载是否成功
+        strict+capped 解析(重复键/NaN 拒绝);未知字段拒绝;
+        未消费字段(theme 无管理器/style_config 无 setter)明示
+        部分应用,不报全成功;应用/重绘失败状态不变。
         """
         try:
             file_path, _ = QFileDialog.getOpenFileName(
@@ -263,35 +264,120 @@ class ExportMixin:
             if not file_path:
                 return False
 
-            with open(file_path, 'r', encoding='utf-8') as f:
-                template_data = json.load(f)
+            from core.strict_json import strict_json_load_file as _sjf223
+            template_data = _sjf223(file_path, 1024 * 1024)
 
             if not isinstance(template_data, dict):
-                QMessageBox.warning(self,"错误","模板格式非法"); return False
+                QMessageBox.warning(self, "错误", "模板格式非法"); return False
+            _known = {'chart_type', 'period', 'indicators', 'theme',
+                      'zoom_level', 'crosshair_enabled', 'style_config'}
+            _unknown = set(template_data) - _known
+            if _unknown:
+                QMessageBox.warning(
+                    self, "错误",
+                    f"模板含未知字段拒绝加载: {sorted(_unknown)}")
+                return False
+
+            # ---- 阶段一:全量校验,暂存不落状态 ----
+            import copy as _copy223, math as _m223
+            _staged = {}
+            _unapplied = []
+            if 'chart_type' in template_data:
+                _v = template_data['chart_type']
+                if not isinstance(_v, str) or not _v.strip():
+                    QMessageBox.warning(self, "错误", "模板图表类型非法"); return False
+                _staged['chart_type'] = _v
             if 'period' in template_data:
-                if template_data['period'] not in ('1m','5m','15m','30m','60m','D','W','M','daily','weekly','monthly'):
-                    QMessageBox.warning(self,"错误","模板周期非法"); return False
-                self.current_period = template_data['period']
+                if template_data['period'] not in ('1m', '5m', '15m', '30m', '60m', 'D', 'W', 'M', 'daily', 'weekly', 'monthly'):
+                    QMessageBox.warning(self, "错误", "模板周期非法"); return False
+                _staged['current_period'] = template_data['period']
             if 'indicators' in template_data:
-                if not isinstance(template_data['indicators'], list):
-                    QMessageBox.warning(self,"错误","模板指标非法"); return False
-                self.active_indicators = template_data['indicators']
-            if 'theme' in template_data and hasattr(self, 'theme_manager'):
-                self.theme_manager.set_theme(template_data['theme'])
+                _inds = template_data['indicators']
+                if not isinstance(_inds, list) or any(
+                        not (isinstance(_i, str) and _i.strip())
+                        and not isinstance(_i, dict) for _i in _inds):
+                    QMessageBox.warning(self, "错误", "模板指标非法"); return False
+                from core.strict_json import reject_nonfinite_values as _rnf223
+                _rnf223(_inds)
+                _staged['active_indicators'] = _copy223.deepcopy(_inds)
+            if 'theme' in template_data:
+                _v = template_data['theme']
+                if not isinstance(_v, str) or not _v.strip():
+                    QMessageBox.warning(self, "错误", "模板主题非法"); return False
+                if hasattr(self, 'theme_manager'):
+                    _staged['_theme'] = _v
+                else:
+                    _unapplied.append('theme(无主题管理器)')
             if 'zoom_level' in template_data:
-                import math as _m
-                _z=template_data['zoom_level']
-                if isinstance(_z,bool) or not isinstance(_z,(int,float)) or not _m.isfinite(_z) or not (0.1<=_z<=10):
-                    QMessageBox.warning(self,"错误","模板缩放非法"); return False
-                self._zoom_level = _z
+                _z = template_data['zoom_level']
+                if isinstance(_z, bool) or not isinstance(_z, (int, float)) or not _m223.isfinite(_z) or not (0.1 <= _z <= 10):
+                    QMessageBox.warning(self, "错误", "模板缩放非法"); return False
+                _staged['_zoom_level'] = _z
             if 'crosshair_enabled' in template_data:
-                from core.bool_parsing import strict_bool
-                self.crosshair_enabled = strict_bool(template_data['crosshair_enabled'])
+                from core.bool_parsing import strict_bool, is_valid_bool_value
+                if not is_valid_bool_value(template_data['crosshair_enabled']):
+                    QMessageBox.warning(self, "错误", "模板十字线开关非法"); return False
+                _staged['crosshair_enabled'] = strict_bool(
+                    template_data['crosshair_enabled'])
+            if 'style_config' in template_data:
+                _v = template_data['style_config']
+                if not isinstance(_v, dict):
+                    QMessageBox.warning(self, "错误", "模板样式非法"); return False
+                from core.strict_json import reject_nonfinite_values as _rnf223b
+                _rnf223b(_v)
+                if _v:
+                    # 无 style setter:暂存备查并明示未应用,不假装生效
+                    _staged['_template_style_config'] = _copy223.deepcopy(_v)
+                    _unapplied.append('style_config(无样式应用入口)')
 
-            # 重新绘制图表（R267: 使用完整数据源）
-            if hasattr(self, 'current_kdata') and self.current_kdata is not None:
-                self.update_chart({'kdata': self._get_render_kdata() if hasattr(self, '_get_render_kdata') else self.current_kdata})
+            # ---- 阶段二:应用,失败回滚快照 ----
+            _attrs = ('chart_type', '_current_chart_type', 'current_period',
+                      'active_indicators', '_zoom_level',
+                      'crosshair_enabled', '_template_style_config')
+            _snapshot = {a: _copy223.deepcopy(getattr(self, a))
+                         for a in _attrs if hasattr(self, a)}
+            _old_theme = None
+            if '_theme' in _staged:
+                try:
+                    _old_theme = self.theme_manager.get_current_theme_name()
+                except Exception:
+                    _old_theme = None
+            try:
+                for _k, _v in _staged.items():
+                    if _k == '_theme':
+                        _r = self.theme_manager.set_theme(_v)
+                        from core.bool_parsing import receipt_ok as _rok223
+                        if _r is not None and not _rok223(_r, none_ok=True):
+                            raise ValueError(f'主题应用失败: {_v}')
+                    elif _k == 'chart_type':
+                        self.chart_type = _v
+                        self._current_chart_type = _v
+                    else:
+                        setattr(self, _k, _v)
+                if hasattr(self, 'current_kdata') and self.current_kdata is not None:
+                    self.update_chart({'kdata': self._get_render_kdata() if hasattr(self, '_get_render_kdata') else self.current_kdata})
+            except Exception as _e_apply:
+                for _a in _attrs:
+                    if _a in _snapshot:
+                        setattr(self, _a, _snapshot[_a])
+                    elif hasattr(self, _a):
+                        delattr(self, _a)
+                if _old_theme is not None:
+                    try:
+                        self.theme_manager.set_theme(_old_theme)
+                    except Exception:
+                        pass
+                logger.error(f"图表模板应用失败已回滚: {_e_apply}")
+                show_user_error(self, "错误", _e_apply,
+                                context='模板应用失败(已回滚):',
+                                level='critical')
+                return False
 
+            if _unapplied:
+                QMessageBox.warning(
+                    self, "部分应用",
+                    "模板已部分应用,以下字段未应用: "
+                    + ", ".join(_unapplied))
             logger.info(f"图表模板已加载: {file_path}")
             return True
 

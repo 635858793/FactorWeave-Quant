@@ -77,11 +77,12 @@ def _not_future(value, name, *, required=False):
             raise ValueError(f"{name}不得为空")
         return
     if isinstance(value, datetime):
-        _v = value.replace(tzinfo=None) if value.tzinfo else value
-        if _v > datetime.now() + _timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if _mif221(value):
             raise ValueError(f"{name}不得为未来日期: {value!r}")
     elif isinstance(value, date):
-        if value > date.today() + _timedelta(days=1):
+        from core.future_gate import moment_is_future as _mif221
+        if _mif221(value):
             raise ValueError(f"{name}不得为未来日期: {value!r}")
     else:
         raise ValueError(f"{name}须datetime/date: {value!r}")
@@ -524,9 +525,12 @@ def generate_table_name(plugin_name: str, data_type: str, period: str = None) ->
         标准化表名
     """
     import re as _re
-    for _v in (plugin_name,data_type,period):
-        if _v is not None and (not isinstance(_v,str) or not _re.fullmatch(r'[A-Za-z0-9_]{1,64}',_v)):
-            raise ValueError(f"表名成分非法拒绝: {_v!r}")
+    for _v in (plugin_name, data_type):
+        if not isinstance(_v, str) or not _re.fullmatch(r'[A-Za-z0-9_]{1,64}', _v):
+            raise ValueError(f"表名必填成分非法拒绝: {_v!r}")
+    if period is not None and (not isinstance(period, str)
+                               or not _re.fullmatch(r'[A-Za-z0-9_]{1,64}', period)):
+        raise ValueError(f"表名周期成分非法拒绝: {period!r}")
     base_name = f"{data_type}_{plugin_name}"
     if period:
         return f"{base_name}_{period}"
@@ -559,6 +563,17 @@ def validate_symbol(symbol: str, market: str) -> bool:
 
     return False  # 未知市场fail-closed
 
+def _finite_decimal(v):
+    """有限非bool数值->Decimal;字符串/None/NaN/inf返None。"""
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return None
+    try:
+        _d = v if isinstance(v, Decimal) else Decimal(str(v))
+    except Exception:
+        return None
+    return _d if _d.is_finite() else None
+
+
 def calculate_change_pct(current: Decimal, previous: Decimal) -> Optional[Decimal]:
     """
     计算涨跌幅
@@ -570,10 +585,10 @@ def calculate_change_pct(current: Decimal, previous: Decimal) -> Optional[Decima
     Returns:
         涨跌幅百分比
     """
-    if previous is None or previous == 0:
+    _c, _p = _finite_decimal(current), _finite_decimal(previous)
+    if _c is None or _p is None or _c <= 0 or _p <= 0:
         return None
-
-    return ((current - previous) / previous) * 100
+    return ((_c - _p) / _p) * 100
 
 def calculate_amplitude(high: Decimal, low: Decimal, previous_close: Decimal) -> Optional[Decimal]:
     """
@@ -587,10 +602,10 @@ def calculate_amplitude(high: Decimal, low: Decimal, previous_close: Decimal) ->
     Returns:
         振幅百分比
     """
-    if previous_close is None or previous_close == 0:
+    _h, _l, _pc = _finite_decimal(high), _finite_decimal(low), _finite_decimal(previous_close)
+    if _h is None or _l is None or _pc is None or _l <= 0 or _h < _l or _pc <= 0:
         return None
-
-    return ((high - low) / previous_close) * 100
+    return ((_h - _l) / _pc) * 100
 
 @dataclass
 class FinancialStatement:
@@ -949,13 +964,13 @@ class MacroEconomicData:
             previous_period_value: 上期值
             same_period_last_year_value: 去年同期值
         """
-        # 计算环比变化
-        if previous_period_value is not None and previous_period_value != 0:
-            self.mom_change = ((self.value - previous_period_value) / previous_period_value) * 100
-
-        # 计算同比变化
-        if same_period_last_year_value is not None and same_period_last_year_value != 0:
-            self.yoy_change = ((self.value - same_period_last_year_value) / same_period_last_year_value) * 100
+        _val = _finite_decimal(getattr(self, 'value', None))
+        _prev = _finite_decimal(previous_period_value)
+        self.mom_change = (((_val - _prev) / _prev) * 100
+                           if _val is not None and _prev not in (None, Decimal(0)) else None)
+        _yoy = _finite_decimal(same_period_last_year_value)
+        self.yoy_change = (((_val - _yoy) / _yoy) * 100
+                           if _val is not None and _yoy not in (None, Decimal(0)) else None)
 
 # 新增工具函数
 def calculate_financial_ratios(financial_data: FinancialStatement) -> FinancialStatement:
@@ -969,31 +984,35 @@ def calculate_financial_ratios(financial_data: FinancialStatement) -> FinancialS
         计算完比率的财务报表数据
     """
     financial_data = __import__('copy').deepcopy(financial_data)
-    financial_data = __import__('copy').deepcopy(financial_data)
-    # 盈利能力比率
-    if financial_data.net_profit is not None and financial_data.shareholders_equity is not None and financial_data.shareholders_equity > 0:
-        financial_data.roe = financial_data.net_profit / financial_data.shareholders_equity
-
-    if financial_data.net_profit is not None and financial_data.total_assets is not None and financial_data.total_assets > 0:
-        financial_data.roa = financial_data.net_profit / financial_data.total_assets
-
-    if financial_data.gross_profit is not None and financial_data.operating_revenue is not None and financial_data.operating_revenue > 0:
-        financial_data.gross_profit_margin = financial_data.gross_profit / financial_data.operating_revenue
-
-    if financial_data.net_profit is not None and financial_data.operating_revenue is not None and financial_data.operating_revenue > 0:
-        financial_data.net_profit_margin = financial_data.net_profit / financial_data.operating_revenue
-
-    # 偿债能力比率
-    if financial_data.current_assets is not None and financial_data.current_liabilities is not None and financial_data.current_liabilities > 0:
-        financial_data.current_ratio = financial_data.current_assets / financial_data.current_liabilities
-
-    if financial_data.total_liabilities is not None and financial_data.total_assets is not None and financial_data.total_assets > 0:
-        financial_data.debt_to_assets = financial_data.total_liabilities / financial_data.total_assets
-        financial_data.asset_liability_ratio = financial_data.total_liabilities / financial_data.total_assets
-
-    if financial_data.total_liabilities is not None and financial_data.shareholders_equity is not None and financial_data.shareholders_equity > 0:
-        financial_data.debt_to_equity = financial_data.total_liabilities / financial_data.shareholders_equity
-
+    _specs = {
+        'roe': ('net_profit', 'shareholders_equity'),
+        'roa': ('net_profit', 'total_assets'),
+        'gross_profit_margin': ('gross_profit', 'operating_revenue'),
+        'operating_profit_margin': ('operating_profit', 'operating_revenue'),
+        'net_profit_margin': ('net_profit', 'operating_revenue'),
+        'current_ratio': ('current_assets', 'current_liabilities'),
+        'debt_to_assets': ('total_liabilities', 'total_assets'),
+        'asset_liability_ratio': ('total_liabilities', 'total_assets'),
+        'debt_to_equity': ('total_liabilities', 'shareholders_equity'),
+    }
+    _prov = {}
+    for _ratio, (_num_f, _den_f) in _specs.items():
+        _source = _finite_decimal(getattr(financial_data, _ratio, None))
+        _num = _finite_decimal(getattr(financial_data, _num_f, None))
+        _den = _finite_decimal(getattr(financial_data, _den_f, None))
+        if _num is not None and _den is not None and _den > 0:
+            setattr(financial_data, _ratio, _num / _den)
+            _prov[_ratio] = 'computed'
+        elif _source is not None:
+            # 不可重算时保留源比率并标provenance,不冒充本次计算结果
+            setattr(financial_data, _ratio, _source)
+            _prov[_ratio] = 'source_unverified'
+        else:
+            setattr(financial_data, _ratio, None)  # 清陈旧/坏值,不可算=None
+            _prov[_ratio] = 'unassessed'
+    if not isinstance(financial_data.plugin_specific_data, dict):
+        financial_data.plugin_specific_data = {}
+    financial_data.plugin_specific_data['ratio_provenance'] = _prov
     return financial_data
 
 def normalize_financial_data(data: pd.DataFrame, method: str = 'zscore') -> pd.DataFrame:
@@ -1039,7 +1058,7 @@ def calculate_turnover_rate(volume: int, total_shares: int) -> Optional[Decimal]
     Returns:
         换手率 (小数形式，如0.1表示10%)
     """
-    if total_shares is None or total_shares == 0:
+    _v, _t = _finite_decimal(volume), _finite_decimal(total_shares)
+    if _v is None or _t is None or _v < 0 or _t <= 0:
         return None
-
-    return Decimal(volume) / Decimal(total_shares)
+    return _v / _t

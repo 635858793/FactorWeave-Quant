@@ -97,8 +97,9 @@ class EmailChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.smtp_server.setText(self.config.get('smtp_server', ''))
-        self.smtp_port.setValue(self.config.get('smtp_port', 587))
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('smtp_port', self.smtp_port, self.config, 'smtp_port')])
         self.use_tls.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('use_tls', True)))
         self.username.setText(self.config.get('username', ''))
         self.password.setText(self.config.get('password', ''))
@@ -204,6 +205,7 @@ class SMSChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.provider.setCurrentText(self.config.get('provider', 'mock'))
         self.api_key.setText(self.config.get('api_key', ''))
         self.api_secret.setText(self.config.get('api_secret', ''))
@@ -300,10 +302,11 @@ class WebhookChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.webhook_url.setText(self.config.get('webhook_url', ''))
         self.method.setCurrentText(self.config.get('method', 'POST'))
-        self.timeout.setValue(self.config.get('timeout', 10))
-        self.retry_count.setValue(self.config.get('retry_count', 3))
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('timeout', self.timeout, self.config, 'timeout')])
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('retry_count', self.retry_count, self.config, 'retry_count')])
         headers = self.config.get('headers', {})
         if headers:
             import json
@@ -390,6 +393,7 @@ class DingTalkChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.webhook_url.setText(self.config.get('webhook_url', ''))
         self.secret.setText(self.config.get('secret', ''))
         self.at_mobiles.setText(self.config.get('at_mobiles', ''))
@@ -572,8 +576,9 @@ class SoundChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.use_system_sound.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('use_system_sound', True)))
-        self.volume_slider.setValue(self.config.get('volume', 0.8))
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('volume', self.volume_slider, self.config, 'volume')])
         self.sound_type.setCurrentText(self.config.get('sound_type', '默认提示音'))
         self.custom_sound_path.setText(self.config.get('custom_sound_path', ''))
         self.critical_sound.setCurrentText(self.config.get('critical_sound', '高频急促音'))
@@ -676,12 +681,13 @@ class DesktopChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         self.show_icon.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_icon', True)))
         self.auto_dismiss.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('auto_dismiss', True)))
-        self.dismiss_timeout.setValue(self.config.get('dismiss_timeout', 5))
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('dismiss_timeout', self.dismiss_timeout, self.config, 'dismiss_timeout')])
         self.show_title.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_title', True)))
         self.show_content.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_content', True)))
-        self.max_content_length.setValue(self.config.get('max_content_length', 200))
+        self._config_fill_errors = getattr(self, '_config_fill_errors', []) + __import__('gui.config_fill', fromlist=['fill_spin_fields']).fill_spin_fields([('max_content_length', self.max_content_length, self.config, 'max_content_length')])
         self.critical_popup.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('critical_popup', True)))
         self.sound_with_desktop.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('sound_with_desktop', True)))
 
@@ -778,6 +784,7 @@ class ExternalAlertChannelConfigDialog(BaseDialog):
 
     def load_config(self):
         """加载配置"""
+        self._config_fill_errors = []
         pass
 
     def test_connection(self):
@@ -794,6 +801,12 @@ class ExternalAlertChannelConfigDialog(BaseDialog):
 
     def accept_config(self):
         """接受配置"""
+        _fill_errors = getattr(self.config_widget, '_config_fill_errors', None)
+        if _fill_errors:
+            QMessageBox.warning(self, "配置未完整加载",
+                "以下字段非法/缺失,禁止保存以免默认值覆盖真实配置: "
+                + ", ".join(_fill_errors))
+            return
         if not self.config_widget.validate():
             return
         

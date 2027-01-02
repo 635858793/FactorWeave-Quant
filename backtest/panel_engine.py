@@ -39,6 +39,27 @@ def _tick_half_up(v: np.ndarray) -> np.ndarray:
     return np.floor(v * 100.0 + 0.5 + 1e-9) / 100.0
 
 
+def _canonical_code_key(code):
+    """别名规范化键:600519/600519.SH/SH600519 同键;000001.SH 与
+    000001.SZ 不同市场不同键;未知代码整串大写。"""
+    from core.symbol_identity import parse_symbol
+    market, bare = parse_symbol(code)
+    if not bare or market == 'CONFLICT':
+        return None
+    if market is None:
+        market = infer_market(bare)
+    return f"{bare}.{market}" if market else bare
+
+
+def _reject_string_matrix(name, arr):
+    if arr is None:
+        return
+    a = np.asarray(arr)
+    if a.dtype.kind in 'US' or (a.dtype == object and any(
+            isinstance(v, (str, bytes)) for v in a.flat)):
+        raise ValueError(f"{name} 字符串矩阵拒绝冒充价格/量")
+
+
 @dataclass
 class PanelMasks:
     can_buy: np.ndarray    # (T, N) bool
@@ -72,13 +93,18 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     research that must not use any same-day information can pass
     use_volume_gate=False and rely on tradestatus alone.
     """
-    from core.bool_parsing import strict_bool as _sb
+    from core.bool_parsing import strict_bool as _sb, \
+        is_valid_bool_value as _ivb_gate
+    if not _ivb_gate(use_volume_gate):
+        raise ValueError(f'use_volume_gate须合法bool: {use_volume_gate!r}')
     use_volume_gate = _sb(use_volume_gate)
     prev_is_shifted_close = _sb(prev_is_shifted_close)
     _ep = np.asarray(exec_price)
     if _ep.dtype == bool or (_ep.dtype == object and any(isinstance(v,(bool,np.bool_)) for v in _ep.flat)):
         raise ValueError("exec_price bool矩阵拒绝")
+    _reject_string_matrix("exec_price", exec_price)
     for _nm2, _arr2 in (("prev_close",prev_close),("volume",volume),("tradestatus",tradestatus),("no_limit",no_limit)):
+        _reject_string_matrix(_nm2, _arr2)
         if _arr2 is not None:
             _a2 = np.asarray(_arr2)
             if _a2.dtype == bool or (_a2.dtype == object and any(isinstance(v,(bool,np.bool_)) for v in _a2.flat)):
@@ -89,7 +115,9 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     t_bars, n = price.shape
     if len(codes) != n:
         raise ValueError("codes length must match panel columns")
-    if len(set(map(str,codes)))!=len(codes): raise ValueError('codes重复拒绝')
+    _keys = [_canonical_code_key(c) for c in codes]
+    if any(k is None for k in _keys) or len(set(_keys)) != len(codes):
+        raise ValueError('codes重复/别名同票两列拒绝')
     if t_bars*n>50_000_000: raise ValueError('panel矩阵超预算')
     for _code in codes:
         _s=str(_code)
@@ -383,6 +411,26 @@ def _panel_core(exec_price, mark_price, signals, can_buy, can_sell,
         div_tax_out[j] = div_tax
 
 
+
+def _rates_valid(cm, stamp) -> bool:
+    """iter224a:清算费率域——stamp∈[0,0.01],其余费率有限非负
+    且<1,min_commission 有限非负。直构 PanelResult 负印花税率
+    曾灌大清算权益且 assessed=True。"""
+    import math as _m
+    def _ok(v, hi):
+        return not isinstance(v, bool) \
+            and isinstance(v, (int, float)) \
+            and _m.isfinite(float(v)) and 0.0 <= float(v) <= hi
+    if not _ok(stamp, 0.01):
+        return False
+    for _f in ('commission_pct', 'slippage_pct', 'transfer_fee_pct'):
+        if not _ok(getattr(cm, _f, None), 1.0):
+            return False
+    _mc = getattr(cm, 'min_commission', None)
+    return not isinstance(_mc, bool) \
+        and isinstance(_mc, (int, float)) \
+        and _m.isfinite(float(_mc)) and float(_mc) >= 0
+
 @dataclass
 class PanelResult:
     equity: np.ndarray        # (T, N) mark-to-market
@@ -438,8 +486,12 @@ class PanelResult:
         cm = self.cost_model or DEFAULT_COST_MODEL
         pos = self.positions[-1].astype(float)
         out = np.array(self.cash_end, dtype=float)
-        stamp = (cm.stamp_tax_pct if self.stamp_rate_last is None
+        stamp = (getattr(cm, 'stamp_tax_pct', None)
+                 if self.stamp_rate_last is None
                  else self.stamp_rate_last)
+        if not _rates_valid(cm, stamp):
+            # 费率非法:清算权益未评估 NaN,不灌大/灌小交付
+            return np.full(len(self.codes), np.nan)
         for j in range(len(pos)):
             if pos[j] == 0 or not (self.last_mark[j] > 0):
                 out[j] = float('nan') if pos[j] != 0 else out[j]  # 无mark未评估不冒充现金权益
@@ -463,8 +515,13 @@ class PanelResult:
         adjusted; mark_total_return keeps the old mark-only figure.
         Drawdown peak is seeded with initial_capital (seeding with
         eq[0] hid any first-bar loss below initial capital)."""
-        if isinstance(initial_capital, bool) or not np.isfinite(initial_capital) or initial_capital <= 0:
+        # iter224a:类型域统一 ValueError(str 曾抛 TypeError)
+        if isinstance(initial_capital, bool) \
+                or not isinstance(initial_capital, (int, float)) \
+                or not np.isfinite(float(initial_capital)) \
+                or float(initial_capital) <= 0:
             raise ValueError(f"initial_capital须有限为正: {initial_capital!r}")
+        initial_capital = float(initial_capital)
         eq = self.equity
         if eq.size == 0:
             _nan = np.full(len(self.codes), np.nan)
@@ -482,6 +539,14 @@ class PanelResult:
         liq = self.liquidation_equity()
         _final = self.final_equity  # 含从未有效mark有持仓→NaN守门
         _warnings = list(self.warnings)
+        _cm = self.cost_model or DEFAULT_COST_MODEL
+        _stamp = (getattr(_cm, 'stamp_tax_pct', None)
+                  if self.stamp_rate_last is None else self.stamp_rate_last)
+        if not _rates_valid(_cm, _stamp) and not any(
+                'invalid_fee_rates' in str(_w) for _w in _warnings):
+            _warnings.append(
+                f"invalid_fee_rates: stamp_rate_last={_stamp!r} "
+                "或cost_model费率非法,清算未评估")
         _no_mark = ~np.isfinite(_final) & np.isfinite(eq[-1])
         if _no_mark.any() and not any(
                 'no_valid_mark_open_position' in str(_w) for _w in _warnings):
@@ -536,6 +601,13 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     unless dividend_tax_pct overrides it; pass dividend_tax_pct=0
     only for pre-tax reconciliation (e.g. adjusted-price cross-check).
     """
+    # iter216:量门单一口径——入口 strict_bool 归一,"false" 真关门
+    # 且下方警告同口径,不再警告称生效实际已关(非法值抛错)
+    from core.bool_parsing import strict_bool as _sb_panel, \
+        is_valid_bool_value as _ivb_panel
+    if not _ivb_panel(use_volume_gate):
+        raise ValueError(f'use_volume_gate须合法bool: {use_volume_gate!r}')
+    use_volume_gate = _sb_panel(use_volume_gate)
     # 字节预算在拷贝前:多张float64矩阵+masks同时驻留,按格数放行2亿格可达十余GB
     _shape = np.shape(open_price)
     for _arr in (close_price,signals,prev_close,volume,tradestatus,is_st,cash_div,bonus_ratio):
@@ -555,6 +627,7 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
                       ("prev_close",prev_close),("volume",volume),("tradestatus",tradestatus),
                       ("cash_div",cash_div),("bonus_ratio",bonus_ratio)):
         _reject_bool(_nm, _arr)
+        _reject_string_matrix(_nm, _arr)
     open_price = np.ascontiguousarray(open_price, dtype=np.float64)
     close_price = np.ascontiguousarray(close_price, dtype=np.float64)
     signals = np.ascontiguousarray(signals, dtype=np.float64)
@@ -562,15 +635,16 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         raise ValueError("open/close/signals panels must share shape")
     if open_price.ndim != 2 or len(codes) != open_price.shape[1]:
         raise ValueError("codes length must match panel columns")
-    _norm=[__import__('re').sub(r'^(SH|SZ|BJ)','',str(c).strip().upper().split('.')[0]) for c in codes]
+    _norm=[_canonical_code_key(c) for c in codes]
     if len(set(_norm)) != len(codes) or any(not c for c in _norm):
-        raise ValueError("codes重复列拒绝重复计资本")
+        raise ValueError("codes重复/别名同票列拒绝重复计资本")
     if open_price.shape[0] == 0 or open_price.shape[1] == 0:
         raise ValueError("empty panel (T=0 or N=0) not evaluable")
     import math as _m
-    if isinstance(initial_capital,bool) or not _m.isfinite(float(initial_capital)) or not (initial_capital > 0):
+    # iter224a:类型域统一 ValueError(str/None 曾抛 TypeError)
+    if isinstance(initial_capital,bool) or not isinstance(initial_capital,(int,float)) or not _m.isfinite(float(initial_capital)) or not (initial_capital > 0):
         raise ValueError("initial_capital must be finite positive")
-    if isinstance(position_size,bool) or not _m.isfinite(float(position_size)) or not (0 < position_size <= 1.0):
+    if isinstance(position_size,bool) or not isinstance(position_size,(int,float)) or not _m.isfinite(float(position_size)) or not (0 < position_size <= 1.0):
         raise ValueError("position_size must be in (0, 1]; leverage unsupported")
     for _name, _arr in (("prev_close", prev_close), ("volume", volume),
                         ("tradestatus", tradestatus), ("is_st", is_st),
@@ -624,9 +698,13 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
     # Dividend tax: explicit override wins; otherwise the njit core
     # applies the statutory holding-period schedule from buy bar to
     # ex-date (<=30d 20%, <=365d 10%, >365d 0%; unknown = 20%).
+    if dividend_tax_pct is not None and (
+            isinstance(dividend_tax_pct, bool)
+            or not isinstance(dividend_tax_pct, (int, float))):
+        raise ValueError("dividend_tax_pct must be in [0, 1]")
     _div_tax_override = -1.0 if dividend_tax_pct is None \
         else float(dividend_tax_pct)
-    if dividend_tax_pct is not None and (isinstance(dividend_tax_pct,bool) or not (0.0 <= _div_tax_override <= 1.0)):
+    if dividend_tax_pct is not None and not (0.0 <= _div_tax_override <= 1.0):
         raise ValueError("dividend_tax_pct must be in [0, 1]")
     _date_ord = np.zeros(t_bars, dtype=np.int64)
     if dates is not None:
@@ -634,14 +712,20 @@ def run_panel_backtest(codes: Sequence[str], open_price: np.ndarray,
         for _i, _d in enumerate(dates):
             try:
                 if isinstance(_d, _dt.datetime):
-                    _date_ord[_i] = _d.date().toordinal()
+                    from core.quant_rules import parse_date as _pd9b
+                    _date_ord[_i] = _pd9b(_d).toordinal()
                 elif isinstance(_d, _dt.date):
                     _date_ord[_i] = _d.toordinal()
                 else:
+                    # iter224a:全串 parse_date——'2024-01-02GARBAGE'
+                    # 曾截断 [:10] 放行;aware 时间转上海取日期。
+                    from core.quant_rules import parse_date as _pd9
                     _ss = str(_d).strip()
                     if len(_ss) == 8 and _ss.isdigit():
                         _ss = f"{_ss[:4]}-{_ss[4:6]}-{_ss[6:]}"
-                    _date_ord[_i] = _dt.date.fromisoformat(_ss[:10]).toordinal()
+                        _date_ord[_i] = _dt.date.fromisoformat(_ss).toordinal()
+                    else:
+                        _date_ord[_i] = _pd9(_ss).toordinal()
             except Exception as _e:
                 raise ValueError(f"panel dates[{_i}] unparseable: {_d!r}") from _e
     if dates is not None and len(_date_ord)>1 and (np.diff(_date_ord) <= 0).any():
@@ -741,7 +825,10 @@ def ema_cross_signals(close: np.ndarray, fast: int = 12,
     Warmup: no signals before bar `slow`. NaN closes carry the EMA
     state forward without emitting a signal that bar.
     """
-    if isinstance(fast,bool) or isinstance(slow,bool) or int(fast)!=fast or int(slow)!=slow or fast <= 0 or slow <= 0 or fast >= slow:
+    if isinstance(fast, bool) or isinstance(slow, bool) \
+            or not isinstance(fast, (int, np.integer)) \
+            or not isinstance(slow, (int, np.integer)) \
+            or fast <= 0 or slow <= 0 or fast >= slow:
         raise ValueError("EMA fast/slow must be positive ints with fast<slow")
     _raw = np.asarray(close)
     if _raw.ndim != 2:
@@ -749,6 +836,7 @@ def ema_cross_signals(close: np.ndarray, fast: int = 12,
     if _raw.dtype == bool or (_raw.dtype == object and any(
             isinstance(v, (bool, np.bool_)) for v in _raw.flat)):
         raise ValueError("ema_cross_signals close bool矩阵拒绝冒充价格")
+    _reject_string_matrix("ema_cross_signals close", close)
     close = np.ascontiguousarray(close, dtype=np.float64)
     signals = np.zeros_like(close)
     if close.size:
@@ -786,6 +874,9 @@ def dividend_cross_check(codes, open_price, close_price, signals,
         rel = np.where(raw.final_equity != 0,
                        (adj.final_equity - raw.final_equity)
                        / np.abs(raw.final_equity), np.nan)
+    # iter224a:warnings 透传——双腿降级原因不得在对账结果里消失
+    _warnings = list(raw.warnings) + [
+        _w for _w in adj.warnings if _w not in raw.warnings]
     return {
         "raw_final_equity": raw.final_equity.copy(),
         "adj_final_equity": adj.final_equity.copy(),
@@ -793,6 +884,10 @@ def dividend_cross_check(codes, open_price, close_price, signals,
         "raw_trade_count": raw.trade_count.copy(),
         "adj_trade_count": adj.trade_count.copy(),
         "div_received": raw.div_received.copy(),
+        "warnings": _warnings,
+        "raw_warnings": list(raw.warnings),
+        "adj_warnings": list(adj.warnings),
+        "degraded": bool(_warnings),
         "note": "adjusted run lot/min-commission are approximate; "
                 "diff is a reconciliation tolerance, not proof of error",
     }

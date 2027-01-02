@@ -50,7 +50,19 @@ class QualityIssue:
 
 @dataclass
 class QualityReport:
-    """数据质量报告"""
+    """数据质量报告
+
+    iter217 构造校验:分数口径为[0,1](现有全部构造点均此口径,
+    非0-100);overall_score 须有限[0,1],NaN 分+EXCELLENT 不得成立。
+    等级阈值与 _determine_quality_level 一致(>=0.95 EXCELLENT/
+    >=0.85 GOOD/>=0.70 FAIR/>=0.50 POOR/其余 CRITICAL):等级不得
+    优于分数应得等级(夸大拒绝);差于应得等级是保守降级,合法
+    不误杀(如0.95分因问题降为GOOD)。metrics 数值须[0,1]有限
+    (None=该指标未评估,合法保留);timestamp 不得未来;
+    data_info 标记须严格 bool(degraded 原因字符串除外);
+    可变字段防御拷贝,外部改动
+    不得回污染报告。
+    """
     overall_score: float
     quality_level: QualityLevel
     metrics: Dict[str, float]
@@ -58,7 +70,133 @@ class QualityReport:
     recommendations: List[str]
     data_info: Dict[str, Any]
     timestamp: datetime = field(default_factory=datetime.now)
-    
+
+    def __post_init__(self):
+        import copy as _copy_qr
+        import math as _math_qr
+        import numbers as _numbers_qr
+        if isinstance(self.overall_score, bool) or not isinstance(
+                self.overall_score, _numbers_qr.Real) or not _math_qr.isfinite(
+                float(self.overall_score)) or not (
+                0 <= float(self.overall_score) <= 1):
+            raise ValueError(
+                f"overall_score须有限[0,1]: {self.overall_score!r}")
+        self.overall_score = float(self.overall_score)
+        if isinstance(self.quality_level, str):
+            _lvl_raw = self.quality_level.strip().lower()
+            try:
+                self.quality_level = QualityLevel(_lvl_raw)
+            except ValueError:
+                try:
+                    self.quality_level = QualityLevel[_lvl_raw.upper()]
+                except KeyError:
+                    raise ValueError(
+                        f"quality_level未知: {self.quality_level!r}") from None
+        if not isinstance(self.quality_level, QualityLevel):
+            raise ValueError("quality_level须QualityLevel枚举")
+        _rank = {QualityLevel.EXCELLENT: 4, QualityLevel.GOOD: 3,
+                 QualityLevel.FAIR: 2, QualityLevel.POOR: 1,
+                 QualityLevel.CRITICAL: 0}
+        _earned = (
+            QualityLevel.EXCELLENT if self.overall_score >= 0.95 else
+            QualityLevel.GOOD if self.overall_score >= 0.85 else
+            QualityLevel.FAIR if self.overall_score >= 0.70 else
+            QualityLevel.POOR if self.overall_score >= 0.50 else
+            QualityLevel.CRITICAL)
+        if _rank[self.quality_level] > _rank[_earned]:
+            raise ValueError(
+                f"quality_level优于分数应得等级: "
+                f"{self.quality_level.value} vs {self.overall_score}分"
+                f"(应{_earned.value}或更保守)")
+        if self.metrics is None:
+            self.metrics = {}
+        if not isinstance(self.metrics, dict):
+            raise ValueError("metrics须dict")
+        for _k, _v in self.metrics.items():
+            if not isinstance(_k, str) or not _k.strip():
+                raise ValueError(f"metrics键须非空字符串: {_k!r}")
+            if _v is None:
+                continue  # 未评估指标,不编造数值
+            # iter221:指标同为[0,1]分数口径,999/-5 不得直构放行
+            if isinstance(_v, bool) or not isinstance(
+                    _v, _numbers_qr.Real) or not _math_qr.isfinite(float(_v)) \
+                    or not (0 <= float(_v) <= 1):
+                raise ValueError(f"metrics[{_k!r}]须[0,1]有限数值或None: {_v!r}")
+        self.metrics = {_k: (None if _v is None else float(_v))
+                        for _k, _v in self.metrics.items()}
+        # iter222 子分互核:overall不得超过任一核心子分(内部口径
+        # overall=min(加权,各子分封顶));completeness=0却总分
+        # 0.99直构拒绝。未知指标/assessed标记不参与封顶不误杀;
+        # anomaly_score为罚分,overall<=1-0.1*anomaly。
+        _core = [self.metrics[_k] for _k in (
+            'completeness', 'accuracy', 'consistency', 'timeliness',
+            'validity', 'uniqueness')
+            if self.metrics.get(_k) is not None]
+        if _core and self.overall_score > min(_core) + 1e-9:
+            raise ValueError(
+                f"overall_score超过核心子分封顶: {self.overall_score} "
+                f"> min(子分)={min(_core)}")
+        _anom = self.metrics.get('anomaly_score')
+        if _anom is not None and self.overall_score > 1.0 - 0.1 * _anom + 1e-9:
+            raise ValueError(
+                f"overall_score与anomaly_score罚分矛盾: "
+                f"{self.overall_score} vs anomaly={_anom}")
+        if self.issues is None:
+            self.issues = []
+        if isinstance(self.issues, (str, bytes)) or not isinstance(
+                self.issues, (list, tuple)) or any(
+                not isinstance(_i, QualityIssue) for _i in self.issues):
+            raise ValueError("issues须list[QualityIssue]")
+        self.issues = _copy_qr.deepcopy(list(self.issues))
+        if self.recommendations is None:
+            self.recommendations = []
+        if isinstance(self.recommendations, (str, bytes)) or not isinstance(
+                self.recommendations, (list, tuple)) or any(
+                not isinstance(_r, str) for _r in self.recommendations):
+            raise ValueError("recommendations须字符串列表")
+        self.recommendations = list(self.recommendations)
+        if self.data_info is None:
+            self.data_info = {}
+        if not isinstance(self.data_info, dict):
+            raise ValueError("data_info须dict")
+        # iter221:标记严格校验——assessed='false' 字符串真值不得
+        # 冒充已评估;assessed/success/ok/partial/stale 须严格
+        # bool 类型,degraded 允许 bool 或非bool字面量的原因字符串
+        # (内部口径 degraded="unknown_data_type_unassessed")
+        for _mk in ('assessed', 'success', 'ok', 'partial', 'stale'):
+            if _mk in self.data_info \
+                    and self.data_info[_mk] is not None \
+                    and not isinstance(self.data_info[_mk], bool):
+                raise ValueError(
+                    f"data_info[{_mk!r}]须严格bool: {self.data_info[_mk]!r}")
+        if 'degraded' in self.data_info \
+                and self.data_info['degraded'] is not None:
+            _dv = self.data_info['degraded']
+            if not isinstance(_dv, bool) and not (
+                    isinstance(_dv, str) and _dv.strip()
+                    and _dv.strip().lower() not in (
+                        'true', 'false', '1', '0', 'yes', 'no')):
+                raise ValueError(
+                    f"data_info['degraded']须bool或原因字符串: {_dv!r}")
+        try:
+            self.data_info = _copy_qr.deepcopy(self.data_info)
+        except Exception:
+            self.data_info = dict(self.data_info)
+        if isinstance(self.timestamp, str):
+            try:
+                self.timestamp = datetime.fromisoformat(
+                    self.timestamp.strip().replace('Z', '+00:00'))
+            except Exception:
+                raise ValueError(
+                    f"timestamp不可解析: {self.timestamp!r}") from None
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError("timestamp须datetime")
+        # iter221:未来时间戳报告不得直构(容忍300s时钟偏差)
+        _now_qr = datetime.now(self.timestamp.tzinfo) \
+            if self.timestamp.tzinfo else datetime.now()
+        if (self.timestamp - _now_qr).total_seconds() > 300:
+            raise ValueError(f"timestamp未来拒绝: {self.timestamp!r}")
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
         return {

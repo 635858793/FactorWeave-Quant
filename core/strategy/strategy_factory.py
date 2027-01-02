@@ -431,6 +431,9 @@ class StrategyFactory:
         Returns:
             是否保存成功
         """
+        self.last_save_partial = None
+        _registered_id = None
+        _pre_existing = None  # True已存行/False新建/None未知
         try:
             strategy = self.get_strategy(instance_name)
             if not strategy:
@@ -454,18 +457,36 @@ class StrategyFactory:
                 'category': strategy.metadata.get('category', ''),
             }
 
+            # iter213:注册前探存量行——register是upsert,参数保存
+            # 失败回滚只能删新建行,删存量行会毁原策略
+            try:
+                try:
+                    _rows = self.database_service.list_strategies(limit=5000)
+                except TypeError:
+                    _rows = self.database_service.list_strategies()
+                if _rows is None:
+                    _pre_existing = None
+                else:
+                    _pre_existing = any(
+                        isinstance(_r, dict) and _r.get('name') == strategy.name
+                        for _r in _rows)
+            except Exception:
+                _pre_existing = None
+
             # 注册策略到数据库
             strategy_id = _valid_database_id(self.database_service.register_strategy(
                 type(strategy), metadata))
             if strategy_id is None:
                 self.logger.error("策略注册未返回ID, 保存失败不报成功")
                 return False
+            _registered_id = strategy_id
             parameters = {}
             if hasattr(strategy, 'parameters'):
                 for param_name, param in strategy.parameters.items():
                     parameters[param_name] = getattr(param, 'value', param)
             if not __import__('core.bool_parsing',fromlist=['receipt_ok']).receipt_ok(self.database_service.save_strategy_parameters(strategy_id, parameters)):
                 self.logger.error("策略参数保存失败, 不报保存成功")
+                self._rollback_saved_strategy(strategy_id, _pre_existing)
                 return False
 
             self.logger.info(
@@ -475,7 +496,36 @@ class StrategyFactory:
         except Exception as e:
             self.logger.error(
                 f"保存策略到数据库失败 '{instance_name}': {e}", exc_info=True)
+            if _registered_id is not None:
+                self._rollback_saved_strategy(_registered_id, _pre_existing)
             return False
+
+    def _rollback_saved_strategy(self, strategy_id, pre_existing):
+        """参数保存失败回滚已注册active行(iter213):新建行delete
+        核回执,失败试disable;存量/未知行不删,标last_save_partial。"""
+        from core.bool_parsing import receipt_ok as _rok213
+        if pre_existing is not False:
+            self.last_save_partial = (
+                f'parameters_failed_existing_row_retained:{strategy_id}'
+                if pre_existing else
+                f'parameters_failed_preexistence_unknown:{strategy_id}')
+            self.logger.error(f"保存部分完成已披露: {self.last_save_partial}")
+            return False
+        for _method in ('delete_strategy', 'disable_strategy'):
+            _fn = getattr(self.database_service, _method, None)
+            if not callable(_fn):
+                continue
+            try:
+                if _rok213(_fn(strategy_id)):
+                    self.last_save_partial = None
+                    self.logger.info(
+                        f"参数保存失败已回滚{_method}: {strategy_id}")
+                    return True
+            except Exception as _e:
+                self.logger.error(f"回滚{_method}失败: {_e}")
+        self.last_save_partial = f'parameters_failed_rollback_failed:{strategy_id}'
+        self.logger.error(f"保存部分完成已披露: {self.last_save_partial}")
+        return False
 
     def _import_strategy_class(self, class_path: str) -> Optional[Type[BaseStrategy]]:
         """动态导入策略类

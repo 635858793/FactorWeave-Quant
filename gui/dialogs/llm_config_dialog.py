@@ -292,7 +292,7 @@ class LLMConfigDialog(BaseDialog):
         self.temperature_spin.setValue(getattr(config, 'temperature', 0.7))
         self.max_tokens_spin.setValue(getattr(config, 'max_tokens', 2000))
         self.timeout_spin.setValue(getattr(config, 'timeout', 30))
-        self.enabled_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(config, 'enabled', True), default=True))
+        self.enabled_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(config, 'enabled', True), default=False))  # enabled垃圾值fail-closed不假启用;缺失才默认启用
         model = getattr(config, 'model', '') or ""
         if model:
             if self.model_combo.findText(model) < 0:

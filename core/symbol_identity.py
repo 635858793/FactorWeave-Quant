@@ -65,6 +65,35 @@ def all_symbols_match(values, expected) -> bool:
 IDENTITY_COLUMNS = ('symbol', 'code', 'stock_code', 'ts_code')
 
 
+_PLACEHOLDER_CODES = frozenset({
+    'TRUE', 'FALSE', 'YES', 'NO', 'NULL', 'NONE', 'NAN', '<NA>', 'NA',
+    'UNKNOWN', 'UNDEFINED', 'MISSING', 'ERROR', 'FAILED', 'PENDING'})
+_IDENTITY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
+
+
+def is_valid_identity_value(value) -> bool:
+    """身份列单值严格校验:须字符串、非占位词(true/false/unknown 等
+    bool/状态字符串不得冒充标的)、市场后缀须字母且 A 股后缀与代码段
+    一致。int/float/bool 身份(600000/600000.0/True)一律拒绝——
+    身份列类型即契约,数值强转会丢前导零/市场信息。"""
+    if not isinstance(value, str):
+        return False
+    _s = value.strip()
+    if not _s or _s.upper() in _PLACEHOLDER_CODES or not _IDENTITY_RE.match(_s):
+        return False
+    _market, _code = parse_symbol(_s)
+    if not _code or _market == 'CONFLICT' or _code in _PLACEHOLDER_CODES:
+        return False
+    if _market is not None and not _market.isalpha():
+        return False
+    if len(_code) == 6 and _code.isdigit() and _market is not None:
+        if _market not in ('SH', 'SZ', 'BJ'):
+            return False
+        if a_share_market_code(_s)[0] != _market:
+            return False
+    return True
+
+
 def canonical_key(value):
     """规范聚合键:带市场 CODE.MKT,裸码 CODE;冲突/无效返回 None。"""
     market, code = parse_symbol(value)
@@ -77,6 +106,12 @@ def identity_conflict(values) -> bool:
     """一组身份值两两互核:任一无效/冲突/不一致返回 True。"""
     vals = [v for v in values if v is not None and str(v).strip() not in ('', 'nan', 'None', 'NaN', '<NA>')]
     if not vals:
+        return True
+    # bool/float/占位词身份无效(True/'true'/600000.0 不得与真标的互核通过);
+    # int 裸码保留旧契约(部分调用方传 int 代码),身份列入口另做类型严检
+    if any(isinstance(v, (bool, float)) or type(v).__name__ == 'bool_'
+           or (isinstance(v, str) and not is_valid_identity_value(v))
+           for v in vals):
         return True
     # iter170: 单值无效/前后缀冲突/代码段与市场冲突也算冲突
     if any(canonical_key(v) is None for v in vals):
@@ -99,6 +134,8 @@ def validate_identity_columns(data, expected=None):
             _raw = list(data[col])
             if any(v is None or str(v).strip() in ('', 'nan', 'None', 'NaN', '<NA>') for v in _raw):
                 raise ValueError(f'身份列{col}含空身份行,拒绝串号')
+            if any(not is_valid_identity_value(v) for v in _raw):
+                raise ValueError(f'身份列{col}含无效身份(bool/数值/占位词拒绝): {_raw[:5]!r}')
             vals = [v for v in data[col].dropna().unique()
                     if str(v).strip() not in ('', 'nan', 'None', 'NaN', '<NA>')]
             if len(vals) != 1:

@@ -12,9 +12,47 @@ except ImportError:
 
 
 _IDENTITY_COLS = ('symbol', 'stock_code', 'code', 'ts_code')
+_TIME_COLS = ('date', 'datetime', 'trade_date', 'timestamp', 'time')
+
+def _col_map(df):
+    """iter224a:列名大小写不敏感归一——'Date'/'Symbol' 曾绕过
+    未来/身份门。同语义多列(date+Date)冲突抛错不猜哪列为准。"""
+    _out = {}
+    for _c in df.columns:
+        if not isinstance(_c, str):
+            continue
+        _k = _c.strip().lower()
+        if _k in _IDENTITY_COLS + _TIME_COLS + (
+                'buy_prob', 'sell_prob', 'close', 'volatility'):
+            if _k in _out and _out[_k] != _c:
+                raise ValueError(
+                    f'同语义列冲突拒绝: {_out[_k]!r} vs {_c!r}')
+            _out[_k] = _c
+    return _out
 
 def _identity_cols(df):
-    return [c for c in _IDENTITY_COLS if c in df.columns]
+    _m = _col_map(df)
+    return [_m[c] for c in _IDENTITY_COLS if c in _m]
+
+def _suspicious_cols(df):
+    """疑似时间/身份列名(tradeDate/stockCode/ticker 等)未识别:
+    返回(时间疑似, 身份疑似)实际列名列表。"""
+    _known = set(_IDENTITY_COLS + _TIME_COLS)
+    _time_like, _id_like = [], []
+    for _c in df.columns:
+        if not isinstance(_c, str):
+            continue
+        _k = _c.strip().lower()
+        if _k in _known:
+            continue
+        _flat = _k.replace('_', '').replace('-', '').replace(' ', '')
+        if _flat in ('tradedate', 'datetime', 'timestamp', 'date',
+                     'time', 'tradingdate', 'bardate'):
+            _time_like.append(_c)
+        elif _flat in ('stockcode', 'symbolcode', 'ticker',
+                       'securitycode', 'instrument', 'instrumentid'):
+            _id_like.append(_c)
+    return _time_like, _id_like
 
 def _canonical_row_keys(df):
     """逐行 canonical 标的键:600000 与 600000.SH 同键,错市场
@@ -82,9 +120,25 @@ def _identity_conflict_mask(df):
             mask[_pos] = True
     return pd.Series(mask, index=df.index)
 
+def _mark_degraded(result, reason):
+    """attrs degraded 追加披露(iter214),不覆盖既有降级原因。"""
+    _prev = result.attrs.get('degraded')
+    if _prev and reason not in str(_prev).split(';'):
+        result.attrs['degraded'] = f'{_prev};{reason}'
+    elif not _prev:
+        result.attrs['degraded'] = reason
+
+
 def _apply_identity_gate(result, out_col):
     """冲突行信号置0并披露 degraded(不串号保留信号)。按位置赋值,
     重复索引不崩不全零。"""
+    _t_like, _id_like = _suspicious_cols(result)
+    if _id_like and not _identity_cols(result):
+        # 疑似身份列未识别:身份不可核,信号全置0披露
+        result[out_col] = 0
+        _mark_degraded(result, 'identity_column_unrecognized')
+        result.attrs['identity_column_unrecognized'] = list(_id_like)
+        return result
     try:
         mask = _identity_conflict_mask(result)
     except Exception:
@@ -121,10 +175,16 @@ def _guard_time_axis(df):
                 return pd.DatetimeIndex(pd.to_datetime(
                     _txt, format='%Y%m%d', errors='raise'))
             return pd.DatetimeIndex(pd.to_datetime(_dc, errors='raise'))
+    _cmap = _col_map(df)
+    _t_like, _id_like = _suspicious_cols(df)
+    if _t_like and not any(_c in _cmap for _c in _TIME_COLS) \
+            and not isinstance(df.index, pd.DatetimeIndex):
+        # 疑似时间列未识别且无其他时间轴:未来门不可核,拒绝
+        raise ValueError(f'疑似时间列未识别拒绝过滤: {_t_like}')
     _axes = []
-    for _c in ('date', 'datetime', 'trade_date', 'timestamp', 'time'):
-        if _c in df.columns:
-            _axes.append((_c, _parse_time_series(df[_c], _c)))
+    for _c in _TIME_COLS:
+        if _c in _cmap:
+            _axes.append((_c, _parse_time_series(df[_cmap[_c]], _c)))
     if isinstance(df.index, pd.DatetimeIndex):
         if df.index.isna().any():
             raise ValueError('时间索引含NaT拒绝')
@@ -135,9 +195,8 @@ def _guard_time_axis(df):
     for _name, _vals in _axes:
         if _vals.isna().any():
             raise ValueError(f'{_name} 含NaT拒绝')
-        _now = (pd.Timestamp.now(tz=_vals.tz) if _vals.tz is not None
-                else pd.Timestamp.now())
-        if (_vals > _now + pd.Timedelta(days=1)).any():
+        from core.future_gate import axis_has_future as _ahf_sf
+        if _ahf_sf(_vals):
             raise ValueError(f'{_name} 未来日期拒绝,未来bar信号不保留')
         if _id_cols:
             _tmp = pd.DataFrame({'_k': _canonical_row_keys(df)})
@@ -192,19 +251,45 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
         raise ValueError("signal列bool非法,拒绝冒充买卖信号")
     result = df.copy()
     _sig=pd.to_numeric(result[signal_col],errors='coerce')
+    # 非法信号[2,NaN,-2]置0须计数披露(iter223),不静默
+    # 冒充无信号;与 prob_bad_rows 同口径 degraded+计数
+    _sig_bad = ~_sig.isin([-1, 0, 1])
+    if _sig_bad.any():
+        _mark_degraded(result, 'signal_bad_rows')
+        result.attrs['signal_bad_rows'] = int(_sig_bad.sum())
+        result.attrs['partial'] = True
     result['filtered_signal'] = _sig.where(_sig.isin([-1,0,1]), 0).astype(int)
     _prob_num = {}
-    for _pc in ('buy_prob','sell_prob'):
-        if _pc in result.columns:
-            if result[_pc].dtype==bool or result[_pc].map(lambda v: isinstance(v,bool)).any():
-                result.loc[result[_pc].map(lambda v: isinstance(v,bool)),'filtered_signal']=0
-            _pv=pd.to_numeric(result[_pc],errors='coerce')
+    _cmap = _col_map(result)
+    # iter214:概率坏值只杀对应方向——buy_prob=NaN 不得误杀强卖出
+    # (反之亦然),坏行标 degraded 披露而非静默全杀。
+    # iter224a:列名大小写不敏感;buy+sell 概率和>1+eps 标
+    # prob_bad_rows 并杀该行信号(0.99+0.99 曾放行)。
+    _bad_union = pd.Series(False, index=result.index)
+    for _pc, _dir in (('buy_prob', 1), ('sell_prob', -1)):
+        if _pc in _cmap:
+            _actual = _cmap[_pc]
+            _pv=pd.to_numeric(result[_actual],errors='coerce')
             _prob_num[_pc] = _pv
-            result.loc[(_pv.isna())|(_pv<0)|(_pv>1),'filtered_signal']=0
+            _bad = ((_pv.isna())|(_pv<0)|(_pv>1)
+                    | result[_actual].map(lambda v: isinstance(v, bool)))
+            _bad_union = _bad_union | _bad
+            if _bad.any():
+                result.loc[_bad & (_sig == _dir), 'filtered_signal'] = 0
+    if 'buy_prob' in _prob_num and 'sell_prob' in _prob_num:
+        _sum_bad = ((_prob_num['buy_prob'] + _prob_num['sell_prob'])
+                    > 1.0 + 1e-9)
+        if _sum_bad.any():
+            result.loc[_sum_bad, 'filtered_signal'] = 0
+            _bad_union = _bad_union | _sum_bad
+    if _bad_union.any():
+        _mark_degraded(result, 'prob_bad_rows')
+        result.attrs['prob_bad_rows'] = int(_bad_union.sum())
+        result.attrs['partial'] = True
 
     # 如果未指定强度列，使用默认的概率列
     if strength_cols is None:
-        if all(col in result.columns for col in ['buy_prob', 'sell_prob']):
+        if all(col in _prob_num for col in ['buy_prob', 'sell_prob']):
             # 基于概率强度过滤信号
 
             # 买入信号必须有足够强的买入概率
@@ -217,11 +302,11 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
             result.loc[sell_condition, 'filtered_signal'] = 0  # 低于阈值，取消卖出信号
         else:
             logger.warning("未找到概率列,信号fail-closed置0")
-            result['filtered_signal']=0; result.attrs['degraded']='strength_cols_missing'
+            result['filtered_signal']=0; _mark_degraded(result, 'strength_cols_missing')
     else:
         # 使用指定的强度列
         if not all(col in result.columns for col in strength_cols):
-            result['filtered_signal']=0; result.attrs['degraded']='strength_cols_missing'
+            result['filtered_signal']=0; _mark_degraded(result, 'strength_cols_missing')
         else:
             # 根据指定的强度列过滤信号:强度须有限[0,1]非bool,坏行置0(Inf/True不冒充强信号)
             for col in strength_cols:
@@ -230,7 +315,13 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
                         | result[col].map(lambda v: isinstance(v, bool)))
                 if _bad.any():
                     result.loc[_bad, 'filtered_signal'] = 0
-                    result.attrs['degraded'] = 'strength_bad_rows'
+                    _mark_degraded(result, 'strength_bad_rows')
+                    _prev_cnt = result.attrs.get('strength_bad_rows', 0)
+                    result.attrs['strength_bad_rows'] = (
+                        _prev_cnt if isinstance(_prev_cnt, int)
+                        and not isinstance(_prev_cnt, bool) else 0) \
+                        + int(_bad.sum())
+                    result.attrs['partial'] = True
                 condition = (_sig != 0) & (~(_sv >= threshold))
                 result.loc[condition, 'filtered_signal'] = 0  # 低于阈值，取消信号
 
@@ -270,7 +361,19 @@ def filter_signals_by_market_regime(df, signal_col='signal', regime_col='market_
         result['filtered_by_regime']=0; result.attrs['degraded']='string_regime_or_signal_rejected'; return result
     _reg=pd.to_numeric(result[regime_col],errors='coerce')
     _sig=pd.to_numeric(result[signal_col],errors='coerce')
-    result.loc[~_reg.isin([-1,0,1])|~_sig.isin([-1,0,1]),'filtered_by_regime']=0
+    # 非法信号/市场状态(market_state=99)置0须计数披露
+    # (iter223),不静默冒充正常过滤
+    _sig_bad = ~_sig.isin([-1, 0, 1])
+    _reg_bad = ~_reg.isin([-1, 0, 1])
+    if _sig_bad.any():
+        _mark_degraded(result, 'signal_bad_rows')
+        result.attrs['signal_bad_rows'] = int(_sig_bad.sum())
+        result.attrs['partial'] = True
+    if _reg_bad.any():
+        _mark_degraded(result, 'market_state_bad_rows')
+        result.attrs['market_state_bad_rows'] = int(_reg_bad.sum())
+        result.attrs['partial'] = True
+    result.loc[_reg_bad|_sig_bad,'filtered_by_regime']=0
 
     # 在熊市中过滤买入信号(用数值化序列比较)
     bear_market = _reg == -1
@@ -311,7 +414,10 @@ def filter_signals_by_volatility(df, signal_col='signal', volatility_col='volati
     # 检查波动率列
     if volatility_col not in result.columns:
         # 如果没有波动率列，尝试计算
-        if 'close' in result.columns:
+        _cmap_v = _col_map(result)
+        if 'close' in _cmap_v:
+            if _cmap_v['close'] != 'close':
+                result['close'] = result[_cmap_v['close']]
             # close 有限正数非bool守卫(同market_regime口径):负价/垃圾价
             # pct_change算出的波动是假波动,不得据此放行信号
             if result['close'].dtype == bool or result['close'].map(
@@ -352,21 +458,34 @@ def filter_signals_by_volatility(df, signal_col='signal', volatility_col='volati
     _vol=pd.to_numeric(result[volatility_col],errors='coerce')
     _vol_bad=_vol.isna()|(_vol<0)|~np.isfinite(_vol.values)|result[volatility_col].map(lambda v:isinstance(v,bool))
     if _vol_bad.any():
-        result.attrs['degraded']='volatility_bad_rows'
+        _mark_degraded(result, 'volatility_bad_rows')
+        result.attrs['volatility_bad_rows'] = int(_vol_bad.sum())
+        result.attrs['partial'] = True
     result.loc[_vol_bad,'filtered_by_volatility']=0
     high_volatility = _vol > threshold
 
     # 在高波动率期间，可以选择性地取消信号或保留更强的信号
-    if 'buy_prob' in result.columns and 'sell_prob' in result.columns:
+    _cmap_p = _col_map(result)
+    if 'buy_prob' in _cmap_p and 'sell_prob' in _cmap_p:
         # 高波动率时，使用更高的阈值
         high_vol_threshold = 0.7  # 更高的阈值
 
         # 买入信号必须更强才能在高波动率时保留
-        _bp=pd.to_numeric(result['buy_prob'],errors='coerce'); _sp=pd.to_numeric(result['sell_prob'],errors='coerce')
-        _prob_bool=result['buy_prob'].map(lambda v:isinstance(v,bool))|result['sell_prob'].map(lambda v:isinstance(v,bool))
-        if _prob_bool.any():
-            result.attrs['degraded']='prob_bool_rows'
-        result.loc[_prob_bool|(_bp.isna())|(_bp<0)|(_bp>1)|(_sp.isna())|(_sp<0)|(_sp>1),'filtered_by_volatility']=0
+        _bp=pd.to_numeric(result[_cmap_p['buy_prob']],errors='coerce'); _sp=pd.to_numeric(result[_cmap_p['sell_prob']],errors='coerce')
+        # iter214:概率坏值只杀对应方向+标degraded——对侧NaN不得
+        # 误杀强信号(强度过滤同口径)。
+        # iter224a:概率和>1+eps 同标 prob_bad_rows 杀行。
+        _buy_bad=(_bp.isna())|(_bp<0)|(_bp>1)|result[_cmap_p['buy_prob']].map(lambda v:isinstance(v,(bool,np.bool_)))
+        _sell_bad=(_sp.isna())|(_sp<0)|(_sp>1)|result[_cmap_p['sell_prob']].map(lambda v:isinstance(v,(bool,np.bool_)))
+        _sum_bad=(_bp + _sp) > 1.0 + 1e-9
+        if _buy_bad.any() or _sell_bad.any() or _sum_bad.any():
+            _mark_degraded(result, 'prob_bad_rows')
+            result.attrs['prob_bad_rows'] = int(
+                (_buy_bad | _sell_bad | _sum_bad).sum())
+            result.attrs['partial'] = True
+        result.loc[_buy_bad & (result[signal_col] == 1),'filtered_by_volatility']=0
+        result.loc[_sell_bad & (result[signal_col] == -1),'filtered_by_volatility']=0
+        result.loc[_sum_bad,'filtered_by_volatility']=0
         buy_condition = high_volatility & (result[signal_col] == 1) & (
             ~(_bp >= high_vol_threshold))
         result.loc[buy_condition, 'filtered_by_volatility'] = 0

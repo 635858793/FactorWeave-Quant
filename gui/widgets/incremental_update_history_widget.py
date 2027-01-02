@@ -30,6 +30,87 @@ except ImportError as e:
     CORE_AVAILABLE = False
 
 
+import math as _math
+
+
+def _valid_count(v):
+    return v if (not isinstance(v, bool) and isinstance(v, int) and v >= 0) else None
+
+
+def _valid_nonneg_float(v, upper=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    if not _math.isfinite(f) or f < 0 or (upper is not None and f > upper):
+        return None
+    return f
+
+
+def _iso_or_none(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, str) and v.strip():
+        try:
+            return datetime.fromisoformat(v.strip()).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def adapt_history_record(record):
+    """生产者 dataclass(UpdateHistoryItem)/dict -> GUI dict 边界适配。
+
+    缺失/坏数值=None(GUI 显 --),不填 0;完全无法识别返 None 由调用方计数明示。
+    """
+    if isinstance(record, dict):
+        get = record.get
+    elif record is not None and (hasattr(record, 'task_name')
+                                 or hasattr(record, 'id')):
+        get = lambda k, d=None: getattr(record, k, d)
+    else:
+        return None
+    task_id = get('task_id', get('id'))
+    if task_id is None or isinstance(task_id, bool) or not str(task_id).strip():
+        return None
+    symbols = get('symbols')
+    symbols = [str(x) for x in symbols] if isinstance(symbols, (list, tuple)) else []
+    symbols_count = _valid_count(get('symbols_count'))
+    if symbols_count is None and symbols:
+        symbols_count = len(symbols)
+    status = get('status')
+    return {
+        'task_id': str(task_id),
+        'task_name': str(get('task_name')).strip()
+                     if isinstance(get('task_name'), str) and get('task_name').strip() else '--',
+        'symbols': symbols,
+        'symbols_count': symbols_count,
+        'data_type': str(get('data_type') or get('update_type')).strip()
+                     if isinstance(get('data_type') or get('update_type'), str)
+                     and str(get('data_type') or get('update_type')).strip() else '--',
+        'frequency': get('frequency') if isinstance(get('frequency'), str) else None,
+        'start_time': _iso_or_none(get('start_time') or get('created_at')),
+        'end_time': _iso_or_none(get('end_time')),
+        'status': status.strip() if isinstance(status, str) and status.strip() else 'unknown',
+        'progress': _valid_nonneg_float(get('progress'), upper=100.0),
+        'execution_time': _valid_nonneg_float(get('execution_time')),
+        'success_count': _valid_count(get('success_count')),
+        'failed_count': _valid_count(get('failed_count')),
+        'skipped_count': _valid_count(get('skipped_count')),
+        'new_records_count': _valid_count(get('new_records_count')),
+        'logs': get('logs') if isinstance(get('logs'), (list, tuple)) else None,
+    }
+
+
+def _fmt(v, suffix='', digits=None):
+    if v is None:
+        return '--'
+    if digits is not None:
+        return f"{v:.{digits}f}{suffix}"
+    return f"{v}{suffix}"
+
+
 class UpdateHistoryWidget(QWidget):
     """增量更新历史管理组件"""
 
@@ -44,6 +125,8 @@ class UpdateHistoryWidget(QWidget):
         self.records: List[Dict[str, Any]] = []
         self.filtered_records: List[Dict[str, Any]] = []
         self.selected_record_id: Optional[str] = None
+        self._dropped_records = 0
+        self._load_error = None
         self.setup_ui()
         self.setup_connections()
         self.load_records()
@@ -230,6 +313,7 @@ class UpdateHistoryWidget(QWidget):
 
         # 基本信息
         self.basic_info = QTextEdit()
+        self.basic_info.document().setMaximumBlockCount(2000)
         self.basic_info.setReadOnly(True)
         self.basic_info.setFont(QFont("Consolas", 10))
         layout.addWidget(self.basic_info)
@@ -291,6 +375,7 @@ class UpdateHistoryWidget(QWidget):
         layout = QVBoxLayout()
 
         self.log_text = QTextEdit()
+        self.log_text.document().setMaximumBlockCount(2000)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 9))
         layout.addWidget(self.log_text)
@@ -335,12 +420,25 @@ class UpdateHistoryWidget(QWidget):
 
         try:
             recorder = get_incremental_update_recorder()
-            self.records = recorder.get_all_update_history()
+            self._set_records(recorder.get_all_update_history())
             self.apply_filters()
 
         except Exception as e:
+            self._load_error = str(e)
             logger.error(f"加载更新记录失败: {e}")
             show_user_error(self, "错误", e, context='加载更新记录失败:', level='critical')
+
+    def _set_records(self, raw_records):
+        adapted, dropped = [], 0
+        for r in raw_records or []:
+            d = adapt_history_record(r)
+            if d is None:
+                dropped += 1
+            else:
+                adapted.append(d)
+        self.records = adapted
+        self._dropped_records = dropped
+        self._load_error = None
 
     def apply_filters(self):
         """应用过滤器"""
@@ -352,6 +450,10 @@ class UpdateHistoryWidget(QWidget):
 
             self.filtered_records = []
 
+            # 外部直赋 dataclass 列表时同样走边界适配
+            if any(not isinstance(r, dict) or 'task_id' not in r
+                   for r in self.records):
+                self._set_records(self.records)
             for record in self.records:
                 # 任务名称过滤
                 if task_name and task_name not in record['task_name'].lower():
@@ -364,15 +466,17 @@ class UpdateHistoryWidget(QWidget):
                 if status != "全部" and record['status'] != _status_map.get(status, status):
                     continue
 
-                # 时间过滤
-                record_start = datetime.fromisoformat(record['start_time'])
-                if record_start < start_date or record_start > end_date:
-                    continue
+                # 时间过滤(缺失时间不冒充在范围内:仅无时间过滤需求时保留)
+                if record.get('start_time'):
+                    record_start = datetime.fromisoformat(record['start_time'])
+                    if record_start < start_date or record_start > end_date:
+                        continue
 
                 self.filtered_records.append(record)
 
         except Exception as e:
             logger.error(f"应用过滤器失败: {e}")
+            self._load_error = str(e)
             self.filtered_records = []  # 筛选失败不展示全部冒充筛选结果
 
         self.update_table()
@@ -392,22 +496,29 @@ class UpdateHistoryWidget(QWidget):
             # 任务名称
             self.table.setItem(i, 1, QTableWidgetItem(record['task_name']))
 
-            # 股票代码
-            symbols = ", ".join(record['symbols'][:5])
-            if len(record['symbols']) > 5:
-                symbols += f" (+{len(record['symbols']) - 5})"
+            # 股票代码(生产者只有 symbols_count 时显数量,不编造代码)
+            if record['symbols']:
+                symbols = ", ".join(record['symbols'][:5])
+                if len(record['symbols']) > 5:
+                    symbols += f" (+{len(record['symbols']) - 5})"
+            elif record.get('symbols_count') is not None:
+                symbols = f"{record['symbols_count']} 只"
+            else:
+                symbols = "--"
             self.table.setItem(i, 2, QTableWidgetItem(symbols))
 
             # 数据类型
             self.table.setItem(i, 3, QTableWidgetItem(record['data_type']))
 
             # 开始时间
-            start_time = datetime.fromisoformat(record['start_time'])
-            self.table.setItem(i, 4, QTableWidgetItem(start_time.strftime("%Y-%m-%d %H:%M")))
+            start_time = datetime.fromisoformat(record['start_time']) if record.get('start_time') else None
+            self.table.setItem(i, 4, QTableWidgetItem(
+                start_time.strftime("%Y-%m-%d %H:%M") if start_time else "--"))
 
             # 结束时间
-            end_time = datetime.fromisoformat(record['end_time']) if record['end_time'] else None
-            end_time_str = end_time.strftime("%Y-%m-%d %H:%M") if end_time else "进行中"
+            end_time = datetime.fromisoformat(record['end_time']) if record.get('end_time') else None
+            end_time_str = end_time.strftime("%Y-%m-%d %H:%M") if end_time else (
+                "进行中" if record.get('status') == 'running' else "--")
             self.table.setItem(i, 5, QTableWidgetItem(end_time_str))
 
             # 状态
@@ -416,9 +527,10 @@ class UpdateHistoryWidget(QWidget):
             status_item.setBackground(self.get_status_color(record['status']))
             self.table.setItem(i, 6, status_item)
 
-            # 进度
-            progress = record.get('progress', 0)
-            progress_item = QTableWidgetItem(f"{progress:.1f}%")
+            # 进度(缺失/NaN 显 --,不填 0 不崩)
+            progress = record.get('progress')
+            progress_item = QTableWidgetItem(
+                f"{progress:.1f}%" if progress is not None else "--")
             self.table.setItem(i, 7, progress_item)
 
             # 操作按钮
@@ -469,6 +581,10 @@ class UpdateHistoryWidget(QWidget):
             status_count[status] = status_count.get(status, 0) + 1
 
         stats_text = f"共 {total_count} 条记录 | "
+        if getattr(self, '_dropped_records', 0):
+            stats_text += f"异常记录 {self._dropped_records} 条已隔离 | "
+        if getattr(self, '_load_error', None):
+            stats_text += f"加载异常: {self._load_error} | "
         stats_text += " | ".join([f"{self.format_status(s)}: {count}" for s, count in status_count.items()])
         self.filter_stats.setText(stats_text)
 
@@ -498,28 +614,30 @@ class UpdateHistoryWidget(QWidget):
                 break
 
     def update_detail_panel(self, record: Dict[str, Any]):
-        """更新详细信息面板"""
-        # 更新基本信息
-        info_text = f"任务ID: {record['task_id']}\n"
-        info_text += f"任务名称: {record['task_name']}\n"
-        info_text += f"数据类型: {record['data_type']}\n"
-        info_text += f"频率: {record.get('frequency', '日线')}\n"
-        info_text += f"股票数量: {len(record['symbols'])}\n"
-        info_text += f"状态: {self.format_status(record['status'])}\n"
-        info_text += f"进度: {record.get('progress', 0):.1f}%\n"
-        info_text += f"开始时间: {datetime.fromisoformat(record['start_time']).strftime('%Y-%m-%d %H:%M:%S')}\n"
-        info_text += f"结束时间: {datetime.fromisoformat(record['end_time']).strftime('%Y-%m-%d %H:%M:%S') if record['end_time'] else '进行中'}\n"
-        info_text += f"执行时长: {record.get('execution_time', 0):.2f}秒\n"
-        info_text += f"成功数量: {record['success_count']}\n"
-        info_text += f"失败数量: {record['failed_count']}\n"
-        info_text += f"跳过数量: {record['skipped_count']}\n"
-
+        """更新详细信息面板(缺失显 --)"""
+        record = adapt_history_record(record) or record
+        _sym_count = record.get('symbols_count')
+        if _sym_count is None and record.get('symbols'):
+            _sym_count = len(record['symbols'])
+        info_text = f"任务ID: {record.get('task_id', '--')}\n"
+        info_text += f"任务名称: {record.get('task_name', '--')}\n"
+        info_text += f"数据类型: {record.get('data_type', '--')}\n"
+        info_text += f"频率: {record.get('frequency') or '--'}\n"
+        info_text += f"股票数量: {_fmt(_sym_count)}\n"
+        info_text += f"状态: {self.format_status(record.get('status', 'unknown'))}\n"
+        info_text += f"进度: {_fmt(record.get('progress'), '%', 1)}\n"
+        _st = record.get('start_time')
+        _et = record.get('end_time')
+        info_text += f"开始时间: {datetime.fromisoformat(_st).strftime('%Y-%m-%d %H:%M:%S') if _st else '--'}\n"
+        info_text += f"结束时间: {datetime.fromisoformat(_et).strftime('%Y-%m-%d %H:%M:%S') if _et else ('进行中' if record.get('status') == 'running' else '--')}\n"
+        info_text += f"执行时长: {_fmt(record.get('execution_time'), '秒', 2)}\n"
+        info_text += f"成功数量: {_fmt(record.get('success_count'))}\n"
+        info_text += f"失败数量: {_fmt(record.get('failed_count'))}\n"
+        info_text += f"跳过数量: {_fmt(record.get('skipped_count'))}\n"
         self.basic_info.setText(info_text)
-
-        # 更新进度条
-        self.progress_bar.setValue(int(record.get('progress', 0)))
-
-        # 更新日志
+        _prog = record.get('progress')
+        self.progress_bar.setValue(int(_prog) if _prog is not None else 0)
+        self.progress_bar.setFormat(f"{_prog:.1f}%" if _prog is not None else "--")
         self.update_log_panel(record)
 
     def update_log_panel(self, record: Dict[str, Any]):
@@ -530,11 +648,13 @@ class UpdateHistoryWidget(QWidget):
             for log in logs:
                 self.log_text.append(str(log))
             return
-        total = len(record.get('symbols') or [])
-        self.log_text.append(f"任务: {record.get('task_name', '')}")
+        total = record.get('symbols_count')
+        if total is None:
+            total = len(record.get('symbols') or []) or None
+        self.log_text.append(f"任务: {record.get('task_name', '--')}")
         self.log_text.append(
-            f"汇总: 成功 {record.get('success_count', 0)} / "
-            f"失败 {record.get('failed_count', 0)} / 共 {total}")
+            f"汇总: 成功 {_fmt(record.get('success_count'))} / "
+            f"失败 {_fmt(record.get('failed_count'))} / 共 {_fmt(total)}")
         self.log_text.append("逐只执行日志未接入，无逐只成败明细。")
 
     def refresh_records(self):
@@ -544,11 +664,13 @@ class UpdateHistoryWidget(QWidget):
 
         try:
             recorder = get_incremental_update_recorder()
-            self.records = recorder.get_all_update_history()
+            self._set_records(recorder.get_all_update_history())
             self.apply_filters()
 
         except Exception as e:
+            self._load_error = str(e)
             logger.error(f"刷新记录失败: {e}")
+            self.filter_stats.setText(f"刷新失败: {e}")
 
     def export_records(self):
         """导出记录"""
@@ -581,10 +703,10 @@ class UpdateHistoryWidget(QWidget):
                             'symbols': ', '.join(record['symbols']),
                             'data_type': record['data_type'],
                             'status': record['status'],
-                            'progress': record.get('progress', 0),
-                            'start_time': record['start_time'],
-                            'end_time': record['end_time'],
-                            'execution_time': record.get('execution_time', 0),
+                            'progress': record.get('progress'),
+                            'start_time': record.get('start_time'),
+                            'end_time': record.get('end_time'),
+                            'execution_time': record.get('execution_time'),
                             'success_count': record['success_count'],
                             'failed_count': record['failed_count'],
                             'skipped_count': record['skipped_count']
@@ -630,30 +752,39 @@ class UpdateHistoryWidget(QWidget):
 
         # 显示详细信息的只读文本框
         detail_text = QTextEdit()
+        detail_text.document().setMaximumBlockCount(2000)
         detail_text.setReadOnly(True)
 
+        record = adapt_history_record(record) or record
+        _total = record.get('symbols_count')
+        if _total is None and record.get('symbols'):
+            _total = len(record['symbols'])
+        _succ = record.get('success_count')
+        _rate = (f"{_succ / _total * 100:.1f}%"
+                 if _succ is not None and _total else "--")
+        _st, _et = record.get('start_time'), record.get('end_time')
         details = f"""
-任务ID: {record['task_id']}
-任务名称: {record['task_name']}
-数据类型: {record['data_type']}
-频率: {record.get('frequency', '日线')}
-状态: {self.format_status(record['status'])}
-进度: {record.get('progress', 0):.1f}%
+任务ID: {record.get('task_id', '--')}
+任务名称: {record.get('task_name', '--')}
+数据类型: {record.get('data_type', '--')}
+频率: {record.get('frequency') or '--'}
+状态: {self.format_status(record.get('status', 'unknown'))}
+进度: {_fmt(record.get('progress'), '%', 1)}
 
 股票列表:
-{chr(10).join(record['symbols'])}
+{chr(10).join(record.get('symbols') or []) or '--'}
 
 执行统计:
-- 总股票数: {len(record['symbols'])}
-- 成功数量: {record['success_count']}
-- 失败数量: {record['failed_count']}
-- 跳过数量: {record['skipped_count']}
-- 成功率: {record['success_count']/len(record['symbols'])*100:.1f}%
+- 总股票数: {_fmt(_total)}
+- 成功数量: {_fmt(_succ)}
+- 失败数量: {_fmt(record.get('failed_count'))}
+- 跳过数量: {_fmt(record.get('skipped_count'))}
+- 成功率: {_rate}
 
 时间信息:
-- 开始时间: {datetime.fromisoformat(record['start_time']).strftime('%Y-%m-%d %H:%M:%S')}
-- 结束时间: {datetime.fromisoformat(record['end_time']).strftime('%Y-%m-%d %H:%M:%S') if record['end_time'] else '进行中'}
-- 执行时长: {record.get('execution_time', 0):.2f}秒
+- 开始时间: {datetime.fromisoformat(_st).strftime('%Y-%m-%d %H:%M:%S') if _st else '--'}
+- 结束时间: {datetime.fromisoformat(_et).strftime('%Y-%m-%d %H:%M:%S') if _et else ('进行中' if record.get('status') == 'running' else '--')}
+- 执行时长: {_fmt(record.get('execution_time'), '秒', 2)}
         """
 
         detail_text.setText(details)

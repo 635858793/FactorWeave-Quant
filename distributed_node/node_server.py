@@ -33,7 +33,30 @@ except Exception:  # 独立部署无 plugins 包时本地等价封顶
         response.close()
         return b''.join(chunks)
     def _json_capped(response, cap=1024 * 1024):
-        return _json.loads(_read_capped(response, cap).decode('utf-8', 'replace'))
+        # iter223B: fallback 与 plugins 主路径同 strict 口径,
+        # 重复键/NaN 拒绝;core 不可用时本地等价实现
+        _raw = _read_capped(response, cap).decode('utf-8', 'replace')
+        try:
+            from core.strict_json import strict_json_loads as _sj
+            return _sj(_raw)
+        except ImportError:
+            import math as _math
+            def _no_dup(pairs):
+                _o = {}
+                for _k, _v in pairs:
+                    if _k in _o:
+                        raise ValueError(f'JSON重复键拒绝: {_k!r}')
+                    _o[_k] = _v
+                return _o
+            def _bad_const(c):
+                raise ValueError(f'非严格JSON常量拒绝: {c}')
+            def _fin(t):
+                _v = float(t)
+                if not _math.isfinite(_v):
+                    raise ValueError(f'非有限浮点拒绝: {t}')
+                return _v
+            return _json.loads(_raw, object_pairs_hook=_no_dup,
+                               parse_constant=_bad_const, parse_float=_fin)
     def _text_capped(response, cap=1024 * 1024):
         return _read_capped(response, cap).decode('utf-8', 'replace')
 

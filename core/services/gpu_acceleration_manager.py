@@ -17,6 +17,7 @@ GPU加速管理器
 
 import os
 import json
+from core.strict_json import strict_json_loads
 import threading
 import time
 from typing import Dict, Any, List, Optional, Union, Tuple
@@ -105,17 +106,23 @@ class GPUAccelerationConfig:
     def from_file(cls, config_path: Union[str, Path]) -> 'GPUAccelerationConfig':
         """从文件加载配置"""
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                config_dict = json.load(f)
+            from core.strict_json import strict_json_load_file as _sjf221
+            config_dict = _sjf221(config_path, 1024 * 1024)
             
             # 提取gpu_acceleration部分
             if 'gpu_acceleration' in config_dict:
                 config_dict = config_dict['gpu_acceleration']
             
-            return cls.from_dict(config_dict)
+            _cfg = cls.from_dict(config_dict)
+            _cfg.load_error = None
+            _cfg.load_degraded = False
+            return _cfg
         except Exception as e:
+            # 重复键/坏配置 fail-closed:保持禁用并披露,不取后值复活 enabled
             logger.warning(f"加载GPU配置失败，保持禁用: {e}")
-            _c = cls(); _c.enabled = False; return _c
+            _c = cls(); _c.enabled = False
+            _c.load_error = str(e); _c.load_degraded = True
+            return _c
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -301,7 +308,12 @@ class GPUAccelerationManager(BaseService):
             # 尝试从文件加载
             if self._config_path.exists():
                 self._config = GPUAccelerationConfig.from_file(self._config_path)
-                logger.info(f"从文件加载GPU加速配置: {self._config_path}")
+                self.last_load_error = getattr(self._config, 'load_error', None)
+                self.load_degraded = bool(getattr(self._config, 'load_degraded', False))
+                if self.load_degraded:
+                    logger.warning(f"GPU配置加载降级(保持禁用): {self.last_load_error}")
+                else:
+                    logger.info(f"从文件加载GPU加速配置: {self._config_path}")
             else:
                 # 使用默认配置
                 self._config = GPUAccelerationConfig()

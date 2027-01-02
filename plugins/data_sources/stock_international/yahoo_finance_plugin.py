@@ -56,10 +56,12 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         self.connection_time = None
         self.last_activity = None
         self.last_error = None
-        self.config = {}
+        self.config = default_config.copy()
+        self._enabled = True
         self.has_real_data = False
         self._context = None
         self._connected_ok = False
+        self._cleanup_terminal = False
 
     def get_plugin_info(self) -> PluginInfo:
         return PluginInfo(
@@ -80,31 +82,106 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             }
         )
 
-    def initialize(self, config: Dict[str, Any]) -> bool:
-        """
-        初始化插件（新接口：使用配置字典）
-        """
+    _CONFIG_KEYS = frozenset({
+        'enabled', 'api_timeout', 'timeout', 'retry_count', 'max_retries',
+        'cache_enabled', 'cache_duration', 'rate_limit', 'priority', 'weight'})
+
+    def initialize(self, config: Dict[str, Any] = None) -> bool:
+        """初始化:未知键拒绝,enabled strict且false返False不复活,
+        数值域校验,全部校验通过才应用(失败不半应用)。"""
         try:
-            # 合并配置
-            merged = self._config.copy()
-            merged.update(config or {})
-            from core.bool_parsing import strict_bool as _sb
-            merged['cache_enabled'] = _sb(merged.get('cache_enabled'), default=False)
-            _cd = merged.get('cache_duration')
-            if isinstance(_cd, bool) or not isinstance(_cd, (int, float)) or not (0 < _cd <= 86400):
-                merged['cache_duration'] = 300
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                self.last_error = f"config_type_invalid:{type(config).__name__}"
+                return False
+            _unknown = sorted(str(k) for k in config if k not in self._CONFIG_KEYS)
+            if _unknown:
+                self.last_error = f"config_unknown_keys:{_unknown}"
+                logger.error(f"Yahoo插件初始化失败: 未知配置键 {_unknown}")
+                return False
+            from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+            # cleanup 终态拒绝无参复活(安全默认,口径待主人确认):
+            # 须显式 enabled=True 才可重新初始化。
+            if getattr(self, '_cleanup_terminal', False) and not (
+                    'enabled' in config and _ivb(config['enabled'])
+                    and _sb(config['enabled'], default=False)):
+                self.last_error = "cleanup_terminal_no_revive"
+                self.initialized = False
+                logger.warning("Yahoo插件已cleanup终态,无显式enabled=True不复活")
+                return False
+            if 'enabled' in config:
+                if not _ivb(config['enabled']):
+                    self.last_error = "config_enabled_invalid"
+                    return False
+                _enabled = _sb(config['enabled'], default=False)
+            elif getattr(self, '_enabled', True) is False:
+                self.last_error = "config_disabled"
+                self.initialized = False
+                logger.warning("Yahoo插件已显式禁用,无参重初始化不复活")
+                return False
+            else:
+                _enabled = True
+            if not _enabled:
+                self._enabled = False
+                self.initialized = False
+                self.last_error = "config_disabled"
+                if getattr(self, 'session', None):
+                    try: self.session.close()
+                    except Exception: pass
+                    self.session = None
+                logger.warning("Yahoo插件配置enabled=false,不初始化")
+                return False
+            import math as _m
+            merged = dict(getattr(self, '_config', {}) or {})
+            for _k, _v in config.items():
+                if _k == 'enabled':
+                    continue
+                merged['api_timeout' if _k == 'timeout' else
+                       'retry_count' if _k == 'max_retries' else _k] = _v
+            def _num(key, lo, hi, integer=False):
+                _v = merged.get(key)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _m.isfinite(float(_v)) or not (lo < float(_v) <= hi) \
+                        or (integer and int(_v) != _v):
+                    return None
+                return int(_v) if integer else float(_v)
+            _timeout = _num('api_timeout', 0, 300)
+            _retry = _num('retry_count', -1, 10, integer=True)
+            _cache_dur = _num('cache_duration', 0, 86400)
+            _rate = _num('rate_limit', 0, 100000)
+            if _timeout is None or _retry is None or _cache_dur is None or _rate is None:
+                self.last_error = "config_numeric_invalid"
+                logger.error("Yahoo插件初始化失败: api_timeout/retry_count/cache_duration/rate_limit域外")
+                return False
+            if not _ivb(merged.get('cache_enabled', True)):
+                self.last_error = "config_cache_enabled_invalid"
+                return False
+            for _k in ('priority', 'weight'):
+                if _k in merged and (isinstance(merged[_k], bool)
+                        or not isinstance(merged[_k], (int, float))
+                        or not _m.isfinite(float(merged[_k]))):
+                    self.last_error = f"config_{_k}_invalid"
+                    return False
+            merged.update(api_timeout=_timeout, retry_count=_retry,
+                          cache_duration=_cache_dur, rate_limit=_rate,
+                          cache_enabled=_sb(merged.get('cache_enabled', True)))
+            import requests
+            _session = requests.Session()
+            _session.headers.update({
+                "User-Agent": "FactorWeave-Quant-YahooFinance/1.0",
+                "Accept": "application/json"})
+            # 全部成功才应用
+            if getattr(self, 'session', None):
+                try: self.session.close()
+                except Exception: pass
+            self.session = _session
             self.config = merged
             self._config = merged.copy()
-
-            # 创建会话
-            import requests
-            self.session = requests.Session()
-            self.session.headers.update({
-                "User-Agent": "FactorWeave-Quant-YahooFinance/1.0",
-                "Accept": "application/json"
-            })
-
+            self._enabled = True
             self.initialized = True
+            self._cleanup_terminal = False
+            self.last_error = None
             return True
         except Exception as e:
             logger.info(f"Yahoo Finance数据源插件初始化失败: {e}")
@@ -123,6 +200,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         except Exception:
             pass
         self.session = None; self.initialized = False
+        self._cleanup_terminal = True
         self._connected_ok = False; self._probe_ok_at = None
         self.connection_time = None
         try: self._cache.clear()
@@ -176,7 +254,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             url = f"{self.base_url}/v1/finance/trending/US"
             import time as _time
             _t0 = _time.perf_counter()
-            response = requests.get(url, timeout=self.config.get('api_timeout', 30), stream=True)
+            response = requests.get(url, timeout=self.config.get('api_timeout', 30), stream=True, allow_redirects=False)
             if response.status_code != 200:
                 response.close()
             _ms = (_time.perf_counter() - _t0) * 1000
@@ -248,11 +326,26 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             if _empty:
                 if not self.last_error:
                     self.last_error = f"Yahoo无数据: {symbol} ({data_type})"
-                _df = pd.DataFrame(); _df.attrs['error'] = self.last_error
+                _df = pd.DataFrame()
+                _df.attrs.update({'error': self.last_error, 'degraded': True,
+                                  'partial': True, 'status': 'empty',
+                                  'empty_result': True})
                 return _df
             _at = getattr(data, 'attrs', {}) or {}
-            if self._config['cache_enabled'] and not (
-                    _at.get('partial') or _at.get('degraded') or _at.get('error')):
+            from core.bool_parsing import strict_bool as _sb_yh
+            _is_degraded = bool(_sb_yh(_at.get('partial'))
+                                or _sb_yh(_at.get('degraded'))
+                                or _at.get('error')
+                                or str(_at.get('status', '')).lower()
+                                in ('degraded', 'partial', 'stale', 'empty',
+                                    'error', 'failed'))
+            if _is_degraded:
+                # degraded 外层契约:保留 last_error 并在 attrs 明示,
+                # 不清 error 冒充完整成功(口径待主人确认)
+                data.attrs['degraded'] = True
+                if not self.last_error:
+                    self.last_error = str(_at.get('error') or 'Yahoo数据降级')
+            if self._config['cache_enabled'] and not _is_degraded:
                 # 有界缓存:扫过期+条目上限,过期幽灵不永久留存
                 _now = datetime.now()
                 for _k in [k for k, (t, _v) in list(self._cache.items())
@@ -261,7 +354,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 self._cache[cache_key] = (_now, data.copy())
                 while len(self._cache) > 256:
                     self._cache.pop(next(iter(self._cache)), None)
-            self.last_error = None
+            if not _is_degraded:
+                self.last_error = None
             return data
 
         except Exception as e:
@@ -291,7 +385,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 _bar_ts = df.index[-1]
                 try:
                     _bt=pd.to_datetime(_bar_ts)
-                    if pd.isna(_bt) or _bt>pd.Timestamp.now()+pd.Timedelta(days=1):
+                    from core.future_gate import moment_is_future as _mif221
+                    if pd.isna(_bt) or _mif221(_bt):
                         raise ValueError('Yahoo bar未来日期')
                 except ValueError: raise
                 except Exception: pass
@@ -320,7 +415,15 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return result
         except Exception as e:
             self.last_error = str(e)
-            return {}
+            # 空结果契约:失败逐标的披露,不以 {} 冒充无标的/成功
+            try:
+                return {sym: {'symbol': sym, 'price': None, 'stale': True,
+                              'degraded': True, 'error': str(e)}
+                        for sym in (symbols or [])}
+            except Exception:
+                return {'_error': {'symbol': None, 'price': None,
+                                   'stale': True, 'degraded': True,
+                                   'error': str(e)}}
 
     def _fetch_daily_data(self, symbol: str, **params) -> pd.DataFrame:
         try:
@@ -641,7 +744,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         try:
             import requests
             test_url = f"{self.base_url}/v1/finance/trending/US"
-            response = self.session.get(test_url, timeout=self.config.get('api_timeout', 30), stream=True)
+            response = self.session.get(test_url, timeout=self.config.get('api_timeout', 30), stream=True, allow_redirects=False)
             if response.status_code != 200:
                 response.close()
             # R248: 原实现将 403(地域封锁)/429(限流)/451 误判为成功，
@@ -704,7 +807,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """获取资产列表"""
         try:
             url = f"{self.base_url}/v1/finance/trending/{market or 'US'}"
-            response = self.session.get(url, timeout=self.config.get('api_timeout', 30), stream=True)
+            response = self.session.get(url, timeout=self.config.get('api_timeout', 30), stream=True, allow_redirects=False)
             # 单次封顶读取后复用body,不二次读流
             data = response_json_capped(response) if response.status_code == 200 else None
             if response.status_code != 200:
@@ -791,9 +894,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 _bad = True
             if not _bad and 'date' in df.columns:
                 _dts = pd.to_datetime(df['date'], errors='coerce')
-                _mx = _dts.max()
-                _now = pd.Timestamp.now(tz=_mx.tzinfo) if getattr(_mx,'tzinfo',None) else pd.Timestamp.now()
-                if _dts.isna().any() or _dts.duplicated().any() or not _dts.is_monotonic_increasing or (_dts > _now + pd.Timedelta(hours=1)).any():
+                from core.future_gate import axis_has_future as _ahf221
+                if _dts.isna().any() or _dts.duplicated().any() or not _dts.is_monotonic_increasing or _ahf221(_dts, date_only=True):
                     _bad = True
                 # 请求区间外行拒绝交付(上游串区间不冒充)
                 _dnaive = _dts.dt.tz_localize(None) if getattr(_dts.dtype,'tz',None) is not None else _dts

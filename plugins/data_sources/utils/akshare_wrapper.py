@@ -163,6 +163,7 @@ def patch_akshare_headers():
         original_post = requests.post
 
         def _merge_headers(kwargs):
+            kwargs.setdefault('allow_redirects', False)  # 默认禁跟随3xx
             _h = kwargs.get('headers')
             if _h is None:
                 kwargs['headers'] = get_random_headers()

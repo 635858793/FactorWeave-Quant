@@ -22,6 +22,41 @@ from core.services.asset_service import AssetService
 from core.ui_asset_type_utils import UIAssetTypeUtils
 
 
+
+def _resolve_asset_code(asset):
+    """code/symbol 身份别名互核,返回 (代码或None, 是否冲突)。
+
+    两别名都存在且不一致时拒绝该资产(不静默取首);空/'nan'/'None'/
+    NaN 视为缺失;整数代码归一为字符串,浮点仅整数值可归一。
+    """
+    values = []
+    for key in ('code', 'symbol'):
+        try:
+            value = asset.get(key)
+        except Exception:
+            value = None
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, float):
+            if value != value or not value.is_integer():  # NaN/非整数
+                continue
+            value = str(int(value))
+        elif isinstance(value, int):
+            value = str(value)
+        elif isinstance(value, str):
+            value = value.strip()
+        else:
+            continue
+        if value and value not in ('nan', 'None'):
+            values.append(value)
+    if not values:
+        return None, False
+    # 等价形式(600000/600000.SH)不误杀,市场冲突/占位词拒绝
+    from core.symbol_identity import identity_conflict
+    if identity_conflict(values):
+        return None, True
+    return values[0], False
+
 class AssetSearchWorker(QObject):
     """资产搜索工作线程"""
     
@@ -208,9 +243,9 @@ class AssetSearchWorker(QObject):
                             search_lower = search_text.lower()
                             filtered_assets = [
                                 asset for asset in asset_list
-                                if search_lower in asset.get('code', '').lower() or
-                                   search_lower in asset.get('name', '').lower() or
-                                   search_lower in str(asset.get('symbol', '')).lower()
+                                if search_lower in str(asset.get('code') or '').lower() or
+                                   search_lower in str(asset.get('name') or '').lower() or
+                                   search_lower in str(asset.get('symbol') or '').lower()
                             ]
                         else:
                             filtered_assets = asset_list
@@ -218,10 +253,16 @@ class AssetSearchWorker(QObject):
                         # 标准化格式
                         standardized_assets = []
                         for asset in filtered_assets:
-                            code = str(asset.get('code', '') or asset.get('symbol', ''))
+                            code, _conflict = _resolve_asset_code(asset)
+                            if _conflict:
+                                self.last_asset_identity_conflicts = getattr(
+                                    self, 'last_asset_identity_conflicts', 0) + 1
+                                logger.warning(
+                                    f"资产身份冲突 code/symbol 不一致已拒绝: {asset!r}")
+                                continue
                             name = str(asset.get('name', ''))
-                            
-                            if code and code != 'nan' and code != 'None':
+
+                            if code:
                                 standardized_assets.append({
                                     'code': code,
                                     'name': name if name != 'nan' and name != 'None' else '',
@@ -278,10 +319,17 @@ class AssetSearchWorker(QObject):
                         
                         # 转换为标准格式
                         for _, row in filtered_df.iterrows():
-                            code = str(row.get('code', '') or row.get('symbol', ''))
+                            code, _conflict = _resolve_asset_code(row)
+                            if _conflict:
+                                self.last_asset_identity_conflicts = getattr(
+                                    self, 'last_asset_identity_conflicts', 0) + 1
+                                logger.warning(
+                                    "资产身份冲突 code/symbol 不一致已拒绝: "
+                                    f"code={row.get('code')!r} symbol={row.get('symbol')!r}")
+                                continue
                             name = str(row.get('name', ''))
-                            
-                            if code and code != 'nan' and code != 'None':
+
+                            if code:
                                 assets.append({
                                     'code': code,
                                     'name': name if name != 'nan' and name != 'None' else '',

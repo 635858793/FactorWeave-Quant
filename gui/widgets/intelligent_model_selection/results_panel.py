@@ -977,8 +977,9 @@ class PredictionResultsPanel(QWidget):
         from collections import defaultdict
         _by_model = defaultdict(list)
         for _r in getattr(self, 'historical_results', []) or []:
-            if _r.get('accuracy') is not None and _r.get('model'):
-                _by_model[_r['model']].append(float(_r['accuracy']))
+            _acc = self._valid_accuracy(_r) if isinstance(_r, dict) else None
+            if _acc is not None and _r.get('model'):
+                _by_model[_r['model']].append(_acc)
         comparison_data = []
         for _model, _accs in sorted(_by_model.items()):
             if len(_accs) >= 2:
@@ -1000,133 +1001,160 @@ class PredictionResultsPanel(QWidget):
                 item = QTableWidgetItem(str(item_text))
                 self.comparison_table.setItem(row, col, item)
     
+    @staticmethod
+    def _finite_num(value):
+        """有限数值才返回 float;bool/NaN/inf/缺失/非数值一律 None(未评估)。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        _v = float(value)
+        return _v if math.isfinite(_v) else None
+
+    @classmethod
+    def _valid_accuracy(cls, result):
+        _a = cls._finite_num(result.get('accuracy')) if isinstance(result, dict) else None
+        return _a if (_a is not None and 0.0 <= _a <= 1.0) else None
+
+    @classmethod
+    def _error_pct(cls, result):
+        """|error|/|predicted|*100;error=0 为 0%(小误差),predicted=0/缺失/NaN 为未评估。"""
+        if not isinstance(result, dict):
+            return None
+        _err = cls._finite_num(result.get('error'))
+        _pred = cls._finite_num(result.get('predicted_value'))
+        if _err is None or _pred is None or _pred == 0:
+            return None
+        _pct = abs(_err) / abs(_pred) * 100.0
+        return _pct if math.isfinite(_pct) else None
+
     def _update_accuracy_statistics(self):
-        """更新准确性统计"""
-        # 计算总体统计
-        completed_results = [r for r in self.historical_results if r.get('accuracy') is not None]
-        
+        """更新准确性统计:accuracy 非有限/缺失/越界计未评估,不计完成。"""
+        _all = [r for r in self.historical_results if isinstance(r, dict)]
+        completed_results = [r for r in _all if self._valid_accuracy(r) is not None]
         total_predictions = len(completed_results)
-        correct_predictions = sum(1 for r in completed_results if r.get('accuracy', 0) > 0.8)
-        
+        correct_predictions = sum(1 for r in completed_results
+                                  if self._valid_accuracy(r) > 0.8)
         self.accuracy_tracking['total_predictions'] = total_predictions
         self.accuracy_tracking['correct_predictions'] = correct_predictions
-        
-        _unfinished = len(self.historical_results) - total_predictions
+        _unfinished = len(_all) - total_predictions
+        self.accuracy_unevaluated_count = _unfinished
         if total_predictions > 0:
             overall_accuracy = correct_predictions / total_predictions
             if getattr(self, '_acc_hist_count', None) != total_predictions:
                 self._acc_hist_count = total_predictions
                 self.accuracy_tracking['accuracy_history'].append(overall_accuracy)
             self.total_predictions_label.setText(
-                f"已完成: {total_predictions}（未完成 {_unfinished}）")
+                f"已完成: {total_predictions}（未评估 {_unfinished}）")
             self.correct_predictions_label.setText(f"accuracy>0.8 数: {correct_predictions}")
             self.overall_accuracy_label.setText(f">0.8 占比: {overall_accuracy:.1%}")
         else:
-            self.total_predictions_label.setText(f"已完成: 0（未完成 {_unfinished}）")
+            self.total_predictions_label.setText(f"已完成: 0（未评估 {_unfinished}）")
             self.correct_predictions_label.setText("accuracy>0.8 数: --")
             self.overall_accuracy_label.setText(">0.8 占比: 未评估")
-        
-        # 更新模型准确性表格
         self._update_model_accuracy_table()
-        
-        # 更新错误分析
         self._update_error_analysis()
-    
+
     def _update_model_accuracy_table(self):
-        """更新模型准确性表格"""
+        """更新模型准确性表格:只统计有限 accuracy,坏行逐条隔离。"""
         self.model_accuracy_table.setRowCount(0)
-        
         models = ["LSTM预测模型", "ARIMA模型", "XGBoost模型", "随机森林模型"]
-        
         for model in models:
-            # 统计该模型的预测
-            model_results = [r for r in self.historical_results 
-                           if model in r.get('models_used', []) and r.get('accuracy') is not None]
-            
+            model_results = []
+            for r in self.historical_results:
+                if not isinstance(r, dict):
+                    continue
+                _used = r.get('models_used')
+                if not isinstance(_used, (list, tuple)) or model not in _used:
+                    continue
+                if self._valid_accuracy(r) is None:
+                    continue
+                model_results.append(r)
             if model_results:
                 predictions_count = len(model_results)
-                correct_count = sum(1 for r in model_results if r.get('accuracy', 0) > 0.8)
-                accuracy = correct_count / predictions_count if predictions_count > 0 else 0
-                
-                # 最近表现
-                recent_accuracy = sum(r.get('accuracy', 0) for r in model_results[-5:]) / min(5, len(model_results))
+                correct_count = sum(1 for r in model_results
+                                    if self._valid_accuracy(r) > 0.8)
+                accuracy = correct_count / predictions_count
+                _recent = [self._valid_accuracy(r) for r in model_results[-5:]]
+                recent_accuracy = sum(_recent) / len(_recent)
                 recent_performance = "优秀" if recent_accuracy > 0.85 else "良好" if recent_accuracy > 0.75 else "一般"
-                
                 row = self.model_accuracy_table.rowCount()
                 self.model_accuracy_table.insertRow(row)
-                
-                items = [
-                    model,
-                    str(predictions_count),
-                    str(correct_count),
-                    f"{accuracy:.1%}",
-                    recent_performance
-                ]
-                
+                items = [model, str(predictions_count), str(correct_count),
+                         f"{accuracy:.1%}", recent_performance]
                 for col, item_text in enumerate(items):
-                    item = QTableWidgetItem(str(item_text))
-                    self.model_accuracy_table.setItem(row, col, item)
-    
+                    self.model_accuracy_table.setItem(row, col, QTableWidgetItem(str(item_text)))
+
     def _update_error_analysis(self):
-        """更新错误分析"""
-        completed_results = [r for r in self.historical_results if r.get('actual_value') is not None]
-        
-        error_categories = {
-            'large_error': 0,    # > 5%
-            'medium_error': 0,   # 1-5%
-            'small_error': 0,    # < 1%
-            'direction_wrong': 0 # 方向错误
-        }
-        
-        for result in completed_results:
-            if result.get('error'):
-                error_pct = abs(result['error']) / result['predicted_value'] * 100
-                
-                if error_pct > 5:
-                    error_categories['large_error'] += 1
-                elif error_pct > 1:
-                    error_categories['medium_error'] += 1
-                else:
-                    error_categories['small_error'] += 1
-                
-                # 方向错误检查
-                if result.get('actual_value') and result.get('predicted_value'):
-                    if (result['actual_value'] - 100) * (result['predicted_value'] - 100) < 0:
-                        error_categories['direction_wrong'] += 1
-        
-        # 更新显示
+        """更新错误分析:NaN/缺失/predicted=0 计未评估排除分类,error=0 计小误差。"""
+        _all = [r for r in self.historical_results if isinstance(r, dict)]
+        error_categories = {'large_error': 0, 'medium_error': 0,
+                            'small_error': 0, 'direction_wrong': 0}
+        _unevaluated = 0
+        _evaluated = []
+        for result in _all:
+            _pct = self._error_pct(result)
+            if _pct is None:
+                _unevaluated += 1
+                continue
+            _evaluated.append(result)
+            if _pct > 5:
+                error_categories['large_error'] += 1
+            elif _pct > 1:
+                error_categories['medium_error'] += 1
+            else:
+                error_categories['small_error'] += 1
+            _act = self._finite_num(result.get('actual_value'))
+            _pred = self._finite_num(result.get('predicted_value'))
+            if _act is not None and _pred is not None:
+                if (_act - 100) * (_pred - 100) < 0:
+                    error_categories['direction_wrong'] += 1
+        self.error_unevaluated_count = _unevaluated
         self.error_categories['large_error'].setText(f"大误差(>5%): {error_categories['large_error']}")
         self.error_categories['medium_error'].setText(f"中等误差(1-5%): {error_categories['medium_error']}")
-        self.error_categories['small_error'].setText(f"小误差(<1%): {error_categories['small_error']}")
+        self.error_categories['small_error'].setText(
+            f"小误差(<1%): {error_categories['small_error']}（未评估 {_unevaluated}）")
         self.error_categories['direction_wrong'].setText(f"方向错误: {error_categories['direction_wrong']}")
-        
-        # 更新错误详情列表
-        self._update_error_details_list(completed_results)
-    
+        self._update_error_details_list(_all)
+
     def _update_error_details_list(self, results):
-        """更新错误详情列表"""
+        """更新错误详情:按 |error_pct| 降序;坏行逐条隔离并披露未评估,不整表崩。"""
         self.error_details_list.clear()
-        
-        # 按误差大小排序，取前10个
-        sorted_results = sorted(results, key=lambda x: x.get('error', 0), reverse=True)[:10]
-        
-        for result in sorted_results:
+        _scored = []
+        _bad = 0
+        for result in results or []:
+            _pct = self._error_pct(result)
+            if _pct is None:
+                _bad += 1
+                continue
+            _scored.append((_pct, result))
+        _scored.sort(key=lambda x: x[0], reverse=True)
+        for error_pct, result in _scored[:10]:
             item = QListWidgetItem()
-            error_pct = abs(result['error']) / result['predicted_value'] * 100
-            item.setText(f"{result['id']}: {result['type']} - 误差{error_pct:.2f}%")
-            item.setToolTip(f"预测值: {result['predicted_value']:.4f}\n实际值: {result['actual_value']:.4f}")
+            _id = result.get('id', '未知ID')
+            _type = result.get('type', '未知类型')
+            item.setText(f"{_id}: {_type} - 误差{error_pct:.2f}%")
+            _pred = self._finite_num(result.get('predicted_value'))
+            _act = self._finite_num(result.get('actual_value'))
+            item.setToolTip(
+                f"预测值: {_pred:.4f}\n实际值: {_act:.4f}" if _act is not None
+                else f"预测值: {_pred:.4f}\n实际值: 未评估")
             self.error_details_list.addItem(item)
-    
+        self.error_details_unevaluated_count = _bad
+        if _bad:
+            _item = QListWidgetItem()
+            _item.setText(f"未评估 {_bad} 条（误差缺失/非有限或预测值为0，已排除排名）")
+            self.error_details_list.addItem(_item)
+
     def _update_overall_status(self):
         """更新总体状态"""
         # 检查最近的预测准确性
         _now = datetime.now()
         recent_results = [r for r in self.historical_results
-                         if r.get('accuracy') is not None
+                         if isinstance(r, dict) and self._valid_accuracy(r) is not None
+                         and isinstance(r.get('timestamp'), datetime)
                          and 0 <= (_now - r['timestamp']).total_seconds() < 3600]
-        
+
         if recent_results:
-            recent_accuracy = sum(r.get('accuracy', 0) for r in recent_results) / len(recent_results)
+            recent_accuracy = sum(self._valid_accuracy(r) for r in recent_results) / len(recent_results)
             if recent_accuracy > 0.8:
                 status_text = "🟢 系统正常"
                 status_style = """

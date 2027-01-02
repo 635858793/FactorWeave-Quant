@@ -59,6 +59,10 @@ class FailureRecord:
     severity: str = "medium"
     context: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        # iter213:error_message无截断进历史(1000条xMB级),截500
+        self.error_message = str(self.error_message)[:500]
+
 
 @dataclass
 class CircuitBreakerConfig:
@@ -110,8 +114,15 @@ class CircuitBreakerConfig:
         for _f in ('failure_rate_threshold','slow_call_rate_threshold'):
             if not (0 < getattr(self, _f) <= 1):
                 raise ValueError(f"熔断配置非法: {_f}={getattr(self,_f)!r}")
-        from core.bool_parsing import strict_bool as _sb
+        from core.bool_parsing import (
+            strict_bool as _sb, is_valid_bool_value as _ivb_cb)
         for _f in ('enable_slow_call_trip','enable_adaptive_threshold','enable_degradation'):
+            # 非法布尔('yes'/'2'/2/'garbage'/'on')不得静默变
+            # False 关保护(iter223):构造期先验非法 raise,
+            # 合法口径与全仓一致(bool/0/1/'true'/'false'/'1'/'0')
+            if not _ivb_cb(getattr(self, _f)):
+                raise ValueError(
+                    f"熔断开关须合法布尔: {_f}={getattr(self, _f)!r}")
             setattr(self, _f, _sb(getattr(self, _f)))
         if isinstance(self.window_max_calls,bool) or not isinstance(self.window_max_calls,int) or self.window_max_calls < 0:
             raise ValueError(f"熔断配置非法: window_max_calls={self.window_max_calls!r}")
@@ -121,6 +132,14 @@ class CircuitBreakerConfig:
             _v=getattr(self,_f)
             if isinstance(_v,float) and not _v.is_integer():
                 raise ValueError(f"熔断配置整数阈值拒绝小数截断: {_f}={_v!r}")
+            # iter213:整数阈值无上限=永不熔断/永不恢复,封顶10000
+            # (窗口deque上限同为10000,minimum_calls超窗永不达标)
+            if _v > 10000:
+                raise ValueError(f"熔断配置整数阈值超上限10000: {_f}={_v!r}")
+        if self.window_max_calls > 0 and self.minimum_calls > self.window_max_calls:
+            raise ValueError(
+                f"minimum_calls({self.minimum_calls})超计数窗口"
+                f"window_max_calls({self.window_max_calls})永不达标")
         self.half_open_max_calls = max(int(self.half_open_max_calls), int(self.success_threshold), 1)
         for _f in ('timeout_seconds','slow_call_threshold','window_size_seconds'):
             if getattr(self,_f) > 86400*30:
@@ -135,8 +154,10 @@ class CircuitBreakerConfig:
         # iter178 配置域不全
         if self.adaptive_factor > 10:
             raise ValueError(f"adaptive_factor超上限10: {self.adaptive_factor!r}")
-        if self.window_max_calls > 1000000:
-            raise ValueError(f"window_max_calls超上限: {self.window_max_calls!r}")
+        # iter217:window_max_calls 直接用作 deque.maxlen,与其它整数
+        # 阈值同口径封顶10000,超限构造期拒绝(原1000000可无界占内存)
+        if self.window_max_calls > 10000:
+            raise ValueError(f"window_max_calls超上限10000: {self.window_max_calls!r}")
         if not isinstance(self.degradation_levels,(list,tuple)) or any(not isinstance(x,DegradationLevel) for x in self.degradation_levels):
             raise ValueError('degradation_levels须DegradationLevel列表')
 
@@ -151,7 +172,9 @@ class CircuitBreakerMetrics:
     
     current_failure_rate: float = 0.0
     current_slow_call_rate: float = 0.0
-    average_response_time: float = 0.0
+    # iter216:无有效样本为 None,不报假零冒充瞬时响应
+    average_response_time: Optional[float] = None
+    valid_response_time_count: int = 0
     
     state_changes: int = 0
     last_state_change: Optional[datetime] = None
@@ -159,6 +182,13 @@ class CircuitBreakerMetrics:
     
     # 故障类型统计
     failure_by_type: Dict[FailureType, int] = field(default_factory=lambda: defaultdict(int))
+
+
+def _validate_breaker_name(name) -> str:
+    """熔断器名称须非空字符串(strip 后登记,None/True/'' 拒绝)。"""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f'熔断器名称须非空字符串: {name!r}')
+    return name.strip()
 
 
 class EnhancedCircuitBreaker:
@@ -176,7 +206,7 @@ class EnhancedCircuitBreaker:
             name: 熔断器名称
             config: 熔断器配置
         """
-        self.name = name
+        self.name = _validate_breaker_name(name)
         import copy as _cp; self.config = _cp.deepcopy(config) if config is not None else CircuitBreakerConfig(); self.config.__post_init__()
         
         # 状态管理
@@ -512,6 +542,8 @@ class EnhancedCircuitBreaker:
         # 更新指标
         self.metrics.total_calls += 1
         self.metrics.failed_calls += 1
+        if response_time is not None:
+            self._update_average_response_time(response_time)
         self.metrics.failure_by_type[failure_type] += 1
         if not _stale:
             self.consecutive_failures += 1
@@ -529,7 +561,7 @@ class EnhancedCircuitBreaker:
             **call_record,
             "success": False,
             "response_time": response_time,
-            "error": str(exception),
+            "error": str(exception)[:500],
             "failure_type": failure_type.value,
             "end_time": time.time()
         })
@@ -813,20 +845,22 @@ class EnhancedCircuitBreaker:
             self.metrics.current_slow_call_rate = 0.0
     
     def _update_average_response_time(self, response_time: float) -> None:
-        """更新平均响应时间;非有限/负/bool不进EMA毒化均值"""
+        """更新平均响应时间;非有限/负/bool不进EMA;首个有效样本
+        直接定均值(此前非法样本不以0稀释),无有效样本保持None。"""
         import math as _m
         if isinstance(response_time, bool) or not isinstance(response_time, (int, float)) \
                 or not _m.isfinite(response_time) or response_time < 0:
             return
-        if self.metrics.total_calls == 1:
-            self.metrics.average_response_time = response_time
+        _cnt = getattr(self.metrics, 'valid_response_time_count', 0)
+        if _cnt == 0 or self.metrics.average_response_time is None:
+            self.metrics.average_response_time = float(response_time)
         else:
-            # 使用指数移动平均
             alpha = 0.1
             self.metrics.average_response_time = (
                 alpha * response_time + (1 - alpha) * self.metrics.average_response_time
             )
-    
+        self.metrics.valid_response_time_count = _cnt + 1
+
     def _adapt_thresholds(self) -> None:
         """自适应阈值调整"""
         if not self.config.enable_adaptive_threshold:
@@ -1129,7 +1163,8 @@ class EnhancedCircuitBreaker:
                 ),
                 "failure_rate": self.metrics.current_failure_rate if self.metrics.total_calls > 0 else None,
                 "slow_call_rate": self.metrics.current_slow_call_rate if self.metrics.total_calls > 0 else None,
-                "average_response_time": self.metrics.average_response_time if self.metrics.total_calls > 0 else None,
+                "average_response_time": (self.metrics.average_response_time if getattr(self.metrics, 'valid_response_time_count', 0) > 0 else None),
+                "valid_response_time_count": getattr(self.metrics, 'valid_response_time_count', 0),
                 "consecutive_failures": self.consecutive_failures,
                 "state_changes": self.metrics.state_changes
             },
@@ -1168,6 +1203,7 @@ class CircuitBreakerManager:
     def get_or_create_circuit_breaker(self, name: str, 
                                     config: CircuitBreakerConfig = None) -> EnhancedCircuitBreaker:
         """获取或创建熔断器"""
+        name = _validate_breaker_name(name)
         with self._lock:
             if name not in self.circuit_breakers:
                 if len(self.circuit_breakers) >= 4096:
@@ -1180,7 +1216,7 @@ class CircuitBreakerManager:
     
     def get_circuit_breaker(self, name: str) -> Optional[EnhancedCircuitBreaker]:
         """获取熔断器"""
-        return self.circuit_breakers.get(name)
+        return self.circuit_breakers.get(_validate_breaker_name(name))
     
     def get_all_health_reports(self) -> Dict[str, Dict[str, Any]]:
         """获取所有熔断器的健康报告"""
@@ -1225,6 +1261,7 @@ def circuit_breaker(name: str, config: CircuitBreakerConfig = None):
     Returns:
         装饰器函数
     """
+    _validate_breaker_name(name)  # 装饰期即拒绝垃圾名,不等首调
     def decorator(func):
         import inspect as _ins, functools as _ft
         if _ins.iscoroutinefunction(func):

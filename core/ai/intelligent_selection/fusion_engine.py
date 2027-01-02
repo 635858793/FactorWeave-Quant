@@ -79,9 +79,34 @@ def _valid_predictions(predictions):
     return valid, excluded
 
 
-def _exclusion_reasons(excluded):
+def _dedupe_predictions(valid):
+    """同模型重复(iter221B):完全相同只留一条;冲突预测整组剔除,
+    不挑最高分冒充该模型意见。返回 (kept, dup_excluded, reasons)。"""
+    _groups = {}
+    for _p in valid or []:
+        _groups.setdefault(_p.model_type, []).append(_p)
+    kept, dup_excluded, reasons = [], [], {}
+    for _model, _group in _groups.items():
+        if len(_group) == 1:
+            kept.append(_group[0]); continue
+        _sigs = {(float(_p.prediction_value), float(_p.score))
+                 for _p in _group}
+        if len(_sigs) == 1:
+            kept.append(_group[0])
+            dup_excluded.extend(_group[1:])
+            reasons[_model] = 'duplicate_identical'
+        else:
+            dup_excluded.extend(_group)
+            reasons[_model] = 'duplicate_conflict'
+    return kept, dup_excluded, reasons
+
+
+def _exclusion_reasons(excluded, overrides=None):
     reasons = {}
     for p in excluded or []:
+        if overrides and p.model_type in overrides:
+            reasons[p.model_type] = overrides[p.model_type]
+            continue
         md = p.metadata if isinstance(getattr(p, 'metadata', None), dict) else {}
         if md.get('is_real') is not True:
             reasons[p.model_type] = 'is_real_not_explicit_true'
@@ -114,14 +139,12 @@ class WeightedAverageFusion:
         """加权平均融合"""
         try:
             predictions, excluded = _valid_predictions(predictions)
-            # 同model_type重复权重折叠会放大:每模型只保留最高分一条
-            _best={}
-            for _p in predictions:
-                if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
-            excluded = excluded + [p for p in predictions if _best[p.model_type] is not p]
-            predictions=list(_best.values())
+            predictions, _dup_ex, _dup_reasons = _dedupe_predictions(predictions)
+            excluded = excluded + _dup_ex
             if not predictions:
-                return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value, predictions, excluded)
+                _r = _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value, predictions, excluded)
+                _r.metadata['excluded_reasons'] = _exclusion_reasons(excluded, _dup_reasons)
+                return _r
             # 计算动态权重
             weights = self.weight_calculator.calculate_weights(predictions)
             
@@ -157,7 +180,7 @@ class WeightedAverageFusion:
                     'weight_source': getattr(self.weight_calculator, 'last_weight_source', 'score_only'),
                     'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
                     'excluded_models': [p.model_type for p in excluded],
-                    'excluded_reasons': _exclusion_reasons(excluded),
+                    'excluded_reasons': _exclusion_reasons(excluded, _dup_reasons),
                     'method_specific': {
                         'total_weight': total_weight,
                         'prediction_count': len(predictions)
@@ -205,10 +228,8 @@ class WeightedAverageFusion:
             )
         
         predictions, excluded = _valid_predictions(predictions)
-        _best={}
-        for _p in predictions:
-            if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
-        predictions=list(_best.values())
+        predictions, _dup_ex, _dup_reasons = _dedupe_predictions(predictions)
+        excluded = excluded + _dup_ex
         if not predictions:
             return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value + "_fallback", predictions, excluded)
         _w = [float(p.score) for p in predictions]
@@ -224,7 +245,7 @@ class WeightedAverageFusion:
             timestamp=datetime.now(),
             metadata={'fallback': True, 'degraded': True,
                       'excluded_models': [p.model_type for p in excluded],
-                      'excluded_reasons': _exclusion_reasons(excluded)}
+                      'excluded_reasons': _exclusion_reasons(excluded, _dup_reasons)}
         )
 
 
@@ -238,13 +259,12 @@ class VotingFusion:
         """投票融合"""
         try:
             predictions, excluded = _valid_predictions(predictions)
-            _best={}
-            for _p in predictions:
-                if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
-            excluded = excluded + [p for p in predictions if _best[p.model_type] is not p]
-            predictions=list(_best.values())
+            predictions, _dup_ex, _dup_reasons = _dedupe_predictions(predictions)
+            excluded = excluded + _dup_ex
             if not predictions:
-                return _no_signal_result(FusionMethod.VOTING.value, predictions, excluded)
+                _r = _no_signal_result(FusionMethod.VOTING.value, predictions, excluded)
+                _r.metadata['excluded_reasons'] = _exclusion_reasons(excluded, _dup_reasons)
+                return _r
             # 基于未校准评分进行加权投票
             weighted_votes = {}
             total_weight = 0
@@ -277,7 +297,7 @@ class VotingFusion:
                 metadata={
                     'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
                     'excluded_models': [p.model_type for p in excluded],
-                    'excluded_reasons': _exclusion_reasons(excluded),
+                    'excluded_reasons': _exclusion_reasons(excluded, _dup_reasons),
                     'vote_counts': weighted_votes,
                     'total_weight': total_weight,
                     'winning_votes': winning_votes
@@ -301,10 +321,8 @@ class VotingFusion:
             )
         
         predictions, excluded = _valid_predictions(predictions)
-        _best={}
-        for _p in predictions:
-            if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
-        predictions=list(_best.values())
+        predictions, _dup_ex, _dup_reasons = _dedupe_predictions(predictions)
+        excluded = excluded + _dup_ex
         if not predictions:
             return _no_signal_result(FusionMethod.VOTING.value + "_fallback", predictions, excluded)
         # 使用多数预测值
@@ -325,7 +343,7 @@ class VotingFusion:
             timestamp=datetime.now(),
             metadata={'fallback': True, 'degraded': True,
                       'excluded_models': [p.model_type for p in excluded],
-                      'excluded_reasons': _exclusion_reasons(excluded)}
+                      'excluded_reasons': _exclusion_reasons(excluded, _dup_reasons)}
         )
 
 
@@ -425,8 +443,8 @@ class PredictionFusionEngine:
             else:
                 raise ValueError(f"不支持的融合方法: {method},拒绝静默降级加权平均")
             
-            # 添加到历史记录
-            self.fusion_history.append(result)
+            # 历史存副本:调用方改返回值/预测对象不毒化历史(iter221B)
+            self.fusion_history.append(__import__('copy').deepcopy(result))
             
             # 限制历史记录大小
             while len(self.fusion_history) > self.config.max_history_size:

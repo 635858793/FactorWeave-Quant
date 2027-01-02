@@ -347,7 +347,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             for attempt in range(retry_times + 1):
                 try:
                     # 调用真实的FMP API - 社交情绪数据
-                    response = requests.get("https://financialmodelingprep.com/api/v4/historical/social-sentiment", params={"symbol": symbol, "apikey": api_key}, timeout=timeout, stream=True)
+                    response = requests.get("https://financialmodelingprep.com/api/v4/historical/social-sentiment", params={"symbol": symbol, "apikey": api_key}, timeout=timeout, stream=True, allow_redirects=False)
                     if response.status_code != 200:
                         response.close()  # 非200不读体,关流防连接泄漏
 

@@ -108,7 +108,7 @@ class BondService(CacheableService, ConfigurableService):
                 pass
             return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
-        if f'{bond_code}|{period}|{count}' in self._no_data_cache:
+        if cache_key in self._no_data_cache:  # iter220B 负缓存复用结构化键,裸拼接防碰撞
             _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
             return _e
         
@@ -128,7 +128,7 @@ class BondService(CacheableService, ConfigurableService):
                     return df
                 else:
                     self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
-                    self._no_data_cache.add(f'{bond_code}|{period}|{count}', reason=self.last_error)
+                    self._no_data_cache.add(cache_key, reason=self.last_error)  # iter220B
             
             _e = self._generate_mock_kline_data(bond_code, period, count)
             _e.attrs.update(error=getattr(self, 'last_error', None) or 'udm_unavailable', stale=True)
@@ -337,7 +337,8 @@ class BondService(CacheableService, ConfigurableService):
         if bond_code is not None and (not isinstance(bond_code,str) or not bond_code.strip()):
             raise ValueError('bond_code须非空字符串或None(全清)')
         if bond_code is not None:
-            self._no_data_cache.discard(bond_code)
+            self._no_data_cache.discard(
+                f"bond_kline_|{len(str(bond_code))}:{bond_code}")  # iter220B 结构化前缀精确清负缓存
             # iter169: 正缓存同 fund/index 整命名空间清, 不假清后返旧K线
         else:
             self._no_data_cache.clear()

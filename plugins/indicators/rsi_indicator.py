@@ -15,6 +15,89 @@ from core.indicator_strategy_extensions import IIndicatorPluginV2
 from core.data_source_extensions import PluginInfo
 from core.plugin_types import PluginType
 
+def _validate_indicator_input(data):
+    """身份(大小写/别名)/日期列与索引互核/attrs降级门;返回 close 实际列名。
+    complete 垃圾值 fail-closed:未评估不得默认完整出指标。"""
+    import re as _re
+    def _canon(c):
+        if not isinstance(c, str):
+            return c
+        _k = _re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', c.strip().lower())
+        return {'symbol': 'symbol', 'code': 'code', 'stockcode': 'stock_code',
+                'tscode': 'ts_code', 'ticker': 'ticker',
+                'securitycode': 'stock_code', 'date': 'date',
+                'datetime': 'datetime', 'tradedate': 'trade_date',
+                'tradingdate': 'trade_date', 'timestamp': 'timestamp',
+                'reportdate': 'report_date', 'announcedate': 'announce_date',
+                'announcementdate': 'announcement_date',
+                'disclosuredate': 'disclosure_date', '日期': 'date',
+                '报告期': 'report_date', 'close': 'close',
+                'closingprice': 'close', '收盘': 'close',
+                '收盘价': 'close'}.get(_k, c)
+    from core.symbol_identity import validate_identity_columns as _vic, identity_conflict as _ic
+    _vic(data)
+    _id_cols = [c for c in data.columns
+                if _canon(c) in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker')]
+    _id_vals = []
+    for _c in _id_cols:
+        _raw = list(data[_c])
+        if any(v is None or str(v).strip() in ('', 'nan', 'None', 'NaN', '<NA>')
+               for v in _raw):
+            raise ValueError(f'指标身份列{_c}含空身份行,拒绝串号')
+        _uniq = list(dict.fromkeys(str(v).strip() for v in _raw))
+        if len(_uniq) != 1:
+            raise ValueError(f'指标身份列{_c}多标的面板,拒绝串联计算: {_uniq[:5]!r}')
+        _id_vals.append(_uniq[0])
+    if _id_vals and _ic(_id_vals):
+        raise ValueError(f'指标身份列互斥,拒绝串号: {_id_vals!r}')
+    if data.index.has_duplicates or not data.index.is_monotonic_increasing:
+        raise ValueError("指标数据索引重复/非单调,拒绝串联计算")
+    from core.future_gate import axis_has_future as _ahf221
+    if isinstance(data.index, pd.DatetimeIndex) and _ahf221(data.index):
+        raise ValueError("指标数据含未来时间戳,拒绝计算")
+    _attrs = getattr(data, 'attrs', {}) or {}
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    for _k in ('degraded', 'partial', 'stale', 'is_degraded'):
+        if _k in _attrs and _attrs[_k] is not None and (not _ivb(_attrs[_k]) or _sb(_attrs[_k])):
+            raise ValueError(f"指标输入attrs标记{_k}降级/未评估,拒绝计算")
+    if _attrs.get('error'):
+        raise ValueError(f"指标输入attrs带error,拒绝计算: {_attrs.get('error')}")
+    if str(_attrs.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale', 'error', 'failed'):
+        raise ValueError("指标输入attrs status降级,拒绝计算")
+    if 'complete' in _attrs and _attrs['complete'] is not None and \
+            (not _ivb(_attrs['complete']) or not _sb(_attrs['complete'])):
+        raise ValueError("指标输入attrs complete非真/未评估,拒绝计算")
+    _date_canon = ('date', 'datetime', 'trade_date', 'timestamp', 'report_date',
+                   'announce_date', 'announcement_date', 'disclosure_date')
+    _parsed_dates = {}
+    for _c in data.columns:
+        if _canon(_c) in _date_canon and len(data):
+            _parsed = pd.to_datetime(data[_c], errors='coerce')
+            if _parsed.isna().any():
+                raise ValueError(f"指标日期列{_c}含无效日期,拒绝计算")
+            _idx = pd.DatetimeIndex(_parsed)
+            _naive = _idx.tz_localize(None) if _idx.tz is not None else _idx
+            if not _naive.is_monotonic_increasing or (
+                    _naive.has_duplicates
+                    and not isinstance(data.index, pd.DatetimeIndex)):
+                raise ValueError(f"指标日期列{_c}重复/非单调(降序),拒绝串联计算")
+            from core.future_gate import axis_has_future as _ahf221
+            if _ahf221(_parsed, date_only=_c in ('date','trade_date')):
+                raise ValueError(f"指标日期列{_c}含未来日期,拒绝计算")
+            _parsed_dates[_c] = _naive.normalize()
+    _date_vals = list(_parsed_dates.values())
+    for _other in _date_vals[1:]:
+        if (_other != _date_vals[0]).any():
+            raise ValueError("指标日期别名列冲突,拒绝计算")
+    if _date_vals and isinstance(data.index, pd.DatetimeIndex) and len(data):
+        _didx = data.index.tz_localize(None) if data.index.tz is not None else data.index
+        if (_didx.normalize() != _date_vals[0]).any():
+            raise ValueError("指标日期列与DatetimeIndex冲突,拒绝计算")
+    _close_cols = [c for c in data.columns if _canon(c) == 'close']
+    if len(_close_cols) != 1:
+        raise ValueError(f"指标须恰一close列(大小写/别名): {_close_cols!r}")
+    return _close_cols[0]
+
 class RSIIndicatorPlugin(IIndicatorPluginV2):
     """RSI 指标插件（V2）"""
 
@@ -91,6 +174,7 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
             self._initialized = True
             return True
         except Exception:
+            self._initialized = False  # 异常重初始化不留旧参数可算
             return False
 
     def shutdown(self) -> None:
@@ -107,44 +191,15 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
         period = _merged['period']
         if len(data) < period + 1:
             raise ValueError(f"数据长度不足，需要至少{period + 1}个数据点")
-        # 身份/时序门:多标的面板串联计算拒绝,重复/未来索引拒绝
-        from core.symbol_identity import validate_identity_columns as _vic
-        _vic(data)
-        if data.index.has_duplicates or not data.index.is_monotonic_increasing:
-            raise ValueError("指标数据索引重复/非单调,拒绝串联计算")
-        if isinstance(data.index, pd.DatetimeIndex) and len(data) and \
-                data.index.max() > pd.Timestamp.now(tz=data.index.tz) + pd.Timedelta(hours=1):
-            raise ValueError("指标数据含未来时间戳,拒绝计算")
-        # attrs降级门+全日期别名列未来门:降级/未来数据不计算冒充正常指标
-        _attrs = getattr(data, 'attrs', {}) or {}
-        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
-        for _k in ('degraded', 'partial', 'stale', 'is_degraded'):
-            if _k in _attrs and _attrs[_k] is not None and (not _ivb(_attrs[_k]) or _sb(_attrs[_k])):
-                raise ValueError(f"指标输入attrs标记{_k}降级,拒绝计算")
-        if _attrs.get('error'):
-            raise ValueError(f"指标输入attrs带error,拒绝计算: {_attrs.get('error')}")
-        if str(_attrs.get('status') or '').strip().lower() in ('degraded', 'partial', 'stale', 'error', 'failed'):
-            raise ValueError("指标输入attrs status降级,拒绝计算")
-        if 'complete' in _attrs and _attrs['complete'] is not None and not _sb(_attrs['complete'], default=True):
-            raise ValueError("指标输入attrs complete=False,拒绝计算")
-        for _dc in ('date', 'datetime', 'trade_date', 'timestamp', 'report_date',
-                    'announce_date', 'announcement_date', 'disclosure_date', '日期', '报告期'):
-            if _dc in data.columns and len(data):
-                _parsed = pd.to_datetime(data[_dc], errors='coerce')
-                if _parsed.isna().any():
-                    raise ValueError(f"指标日期列{_dc}含无效日期,拒绝计算")
-                _max = _parsed.max()
-                _now = pd.Timestamp.now(tz=getattr(_parsed.dtype, 'tz', None))
-                if _max > _now + pd.Timedelta(hours=1):
-                    raise ValueError(f"指标日期列{_dc}含未来日期,拒绝计算")
-        _close_raw = data['close']
+        _close_col = _validate_indicator_input(data)
+        _close_raw = data[_close_col]
         if _close_raw.dtype == bool or (_close_raw.dtype == object and any(isinstance(v, bool) for v in _close_raw)):
             raise ValueError("指标close bool非法")
         _close_v = _close_raw.astype(float)
         if not np.isfinite(_close_v.values).all() or (_close_v <= 0).any():
             raise ValueError("指标close非有限/非正,拒绝计算")
         from core.indicators.indicators_algorithm import calc_rsi
-        _rsi = calc_rsi(data['close'].astype(float), period)
+        _rsi = calc_rsi(data[_close_col].astype(float), period)
         _signal = pd.Series('neutral', index=_rsi.index, dtype=object)
         _signal[_rsi >= _merged['overbought_level']] = 'overbought'
         _signal[_rsi <= _merged['oversold_level']] = 'oversold'

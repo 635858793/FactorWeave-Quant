@@ -2221,14 +2221,23 @@ class DataQualityMonitorTab(QWidget):
                     l1_stats = unified_stats.get('l1_memory', {})
                     l2_stats = unified_stats.get('l2_disk', {})
                     
+                    def _sum2(a, b):
+                        return a + b if (isinstance(a, (int, float))
+                                         and not isinstance(a, bool)
+                                         and isinstance(b, (int, float))
+                                         and not isinstance(b, bool)) else None
+                    _avg_acc = l1_stats.get('avg_access_time')
+                    _total_size = l1_stats.get('total_size')
                     data['cache_stats'] = {
-                        'total_hits': l1_stats.get('hits', 0) + l2_stats.get('hits', 0),
-                        'total_misses': l1_stats.get('misses', 0) + l2_stats.get('misses', 0),
-                        'cache_size': l1_stats.get('entry_count', 0) + l2_stats.get('entry_count', 0),
+                        'total_hits': _sum2(l1_stats.get('hits'), l2_stats.get('hits')),
+                        'total_misses': _sum2(l1_stats.get('misses'), l2_stats.get('misses')),
+                        'cache_size': _sum2(l1_stats.get('entry_count'), l2_stats.get('entry_count')),
                         'max_cache_size': unified_stats.get('max_cache_size'),
-                        'io_operations': l1_stats.get('sets', 0) + l2_stats.get('sets', 0),
-                        'avg_response_time': l1_stats.get('avg_access_time', 0) * 1000,
-                        'memory_usage_mb': l1_stats.get('total_size', 0) / (1024 * 1024),
+                        'io_operations': _sum2(l1_stats.get('sets'), l2_stats.get('sets')),
+                        'avg_response_time': (_avg_acc * 1000 if isinstance(
+                            _avg_acc, (int, float)) and not isinstance(_avg_acc, bool) else None),
+                        'memory_usage_mb': (_total_size / (1024 * 1024) if isinstance(
+                            _total_size, (int, float)) and not isinstance(_total_size, bool) else None),
                         'memory_usage_percent': unified_stats.get(
                             'memory_usage_percent'),
                         'namespace_count': len(namespaces),
@@ -2342,35 +2351,50 @@ class DataQualityMonitorTab(QWidget):
                 if cache_stats:
                     # 获取SmartDataCache的统计数据（如果可用）
                     smart_cache_stats = data.get('smart_cache_stats', {})
-                    if smart_cache_stats:
-                        # 合并SmartDataCache的内存使用信息
-                        cache_stats['memory_usage_mb'] = smart_cache_stats.get('memory_usage_mb', 0)
-                        cache_stats['memory_usage_percent'] = smart_cache_stats.get('memory_usage_percent', 0)
+                    if isinstance(smart_cache_stats, dict) and smart_cache_stats:
+                        if smart_cache_stats.get('memory_usage_mb') is not None:
+                            cache_stats['memory_usage_mb'] = smart_cache_stats.get('memory_usage_mb')
+                        if smart_cache_stats.get('memory_usage_percent') is not None:
+                            cache_stats['memory_usage_percent'] = smart_cache_stats.get('memory_usage_percent')
 
-                    # 适配async_io_manager.get_cache_stats()返回的数据格式
-                    self.cache_hits = cache_stats.get('total_hits', cache_stats.get('hits', 0))
-                    self.cache_misses = cache_stats.get('total_misses', cache_stats.get('misses', 0))
-                    self.cache_size = cache_stats.get('cache_size', cache_stats.get('size', 0))
-                    self.io_operations = cache_stats.get('io_operations', 0)
-
-                # 计算缓存命中率
-                total_requests = self.cache_hits + self.cache_misses
-                hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else None
+                # 单卡数值校验:坏值=None 显 --,不拖整组(迭代207)
+                import math as _math_dq
+                def _cnt(v):
+                    return v if (not isinstance(v, bool) and isinstance(v, int)
+                                 and v >= 0) else None
+                def _num(v, upper=None):
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        return None
+                    f = float(v)
+                    return f if (_math_dq.isfinite(f) and f >= 0
+                                 and (upper is None or f <= upper)) else None
+                if cache_stats:
+                    self.cache_hits = _cnt(cache_stats.get(
+                        'total_hits', cache_stats.get('hits')))
+                    self.cache_misses = _cnt(cache_stats.get(
+                        'total_misses', cache_stats.get('misses')))
+                    self.cache_size = _num(cache_stats.get(
+                        'cache_size', cache_stats.get('size')))
+                    self.io_operations = _cnt(cache_stats.get('io_operations'))
+                total_requests = (self.cache_hits + self.cache_misses
+                                  if self.cache_hits is not None
+                                  and self.cache_misses is not None else None)
+                hit_rate = (self.cache_hits / total_requests * 100) \
+                    if total_requests else None
 
                 # 计算缓存效率（实际反映命中率）
                 cache_efficiency = hit_rate
 
                 # 获取实际配置的最大缓存大小
-                max_cache_size = cache_stats.get('max_cache_size')
-
-                # 计算容量使用率（基于缓存项数量）
-                capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size else None
-
-                # 获取真实的响应时间统计（基于实际测量）
-                avg_response_time = cache_stats.get('avg_response_time')
-                max_response_time = cache_stats.get('max_response_time', 0)
-                response_time_samples = cache_stats.get('response_time_samples', 0)
-                async_operations = cache_stats.get('async_operations', 0)
+                max_cache_size = _num(cache_stats.get('max_cache_size'))
+                if max_cache_size is not None and max_cache_size <= 0:
+                    max_cache_size = None
+                capacity_usage = (self.cache_size / max_cache_size * 100) \
+                    if (self.cache_size is not None and max_cache_size) else None
+                avg_response_time = _num(cache_stats.get('avg_response_time'))
+                max_response_time = _num(cache_stats.get('max_response_time'))
+                response_time_samples = _cnt(cache_stats.get('response_time_samples'))
+                async_operations = _cnt(cache_stats.get('async_operations'))
 
                 # 存储供_show_cache_stats使用
                 self._cached_max_size = max_cache_size
@@ -2386,45 +2410,46 @@ class DataQualityMonitorTab(QWidget):
                 eviction_policy = cache_stats.get('eviction_policy') or "--"
 
                 # 获取SmartDataCache的内存使用信息（如果可用）
-                smart_cache_memory = cache_stats.get('memory_usage_mb', 0)
-                smart_cache_memory_percent = cache_stats.get('memory_usage_percent', 0)
+                smart_cache_memory = _num(cache_stats.get('memory_usage_mb'))
+                smart_cache_memory_percent = _num(
+                    cache_stats.get('memory_usage_percent'), upper=100.0)
 
                 # 更新缓存指标卡片（第一行：核心指标）
                 if "缓存命中率" in self.cache_cards:
-                    trend = "up" if (hit_rate or 0) > 80 else "down" if hit_rate is not None and hit_rate < 50 else "neutral"
+                    trend = "up" if hit_rate is not None and hit_rate > 80 else "down" if hit_rate is not None and hit_rate < 50 else "neutral"
                     self._update_cache_card_value("缓存命中率", f"{hit_rate:.1f}" if hit_rate is not None else "--", trend)
 
                 if "缓存大小" in self.cache_cards:
-                    trend = "up" if self.cache_size > 256 else "neutral"
-                    self._update_cache_card_value("缓存大小", f"{self.cache_size:.1f}", trend)
+                    trend = "up" if self.cache_size is not None and self.cache_size > 256 else "neutral"
+                    self._update_cache_card_value("缓存大小", f"{self.cache_size:.1f}" if self.cache_size is not None else "--", trend)
 
                 if "I/O操作数" in self.cache_cards:
-                    trend = "up" if self.io_operations > 1000 else "neutral"
-                    self._update_cache_card_value("I/O操作数", str(self.io_operations), trend)
+                    trend = "up" if self.io_operations is not None and self.io_operations > 1000 else "neutral"
+                    self._update_cache_card_value("I/O操作数", str(self.io_operations) if self.io_operations is not None else "--", trend)
 
                 if "缓存效率" in self.cache_cards:
-                    trend = "up" if (cache_efficiency or 0) > 85 else "neutral"
+                    trend = "up" if cache_efficiency is not None and cache_efficiency > 85 else "neutral"
                     self._update_cache_card_value("缓存效率", f"{cache_efficiency:.1f}" if cache_efficiency is not None else "--", trend)
 
                 if "命中次数" in self.cache_cards:
-                    trend = "up" if self.cache_hits > 100 else "neutral"
-                    self._update_cache_card_value("命中次数", str(self.cache_hits), trend)
+                    trend = "up" if self.cache_hits is not None and self.cache_hits > 100 else "neutral"
+                    self._update_cache_card_value("命中次数", str(self.cache_hits) if self.cache_hits is not None else "--", trend)
 
                 if "未命中次数" in self.cache_cards:
-                    trend = "down" if self.cache_misses > 50 else "neutral"
-                    self._update_cache_card_value("未命中次数", str(self.cache_misses), trend)
+                    trend = "down" if self.cache_misses is not None and self.cache_misses > 50 else "neutral"
+                    self._update_cache_card_value("未命中次数", str(self.cache_misses) if self.cache_misses is not None else "--", trend)
 
                 if "缓存清理" in self.cache_cards:
-                    _cc = cache_stats.get('cleanup_count', cache_stats.get('evictions'))
+                    _cc = _cnt(cache_stats.get('cleanup_count', cache_stats.get('evictions')))
                     self._update_cache_card_value("缓存清理", str(_cc) if _cc is not None else "--", "neutral")
 
                 if "响应时间" in self.cache_cards:
-                    trend = "down" if avg_response_time > 50 else "up"
-                    self._update_cache_card_value("响应时间", f"{avg_response_time:.1f}", trend)
+                    trend = "down" if avg_response_time is not None and avg_response_time > 50 else "neutral"
+                    self._update_cache_card_value("响应时间", f"{avg_response_time:.1f}" if avg_response_time is not None else "--", trend)
 
                 # 更新缓存指标卡片（第二行：扩展指标）
                 if "容量使用率" in self.cache_cards:
-                    trend = "down" if (capacity_usage or 0) > 80 else "neutral"
+                    trend = "down" if capacity_usage is not None and capacity_usage > 80 else "neutral"
                     self._update_cache_card_value("容量使用率", f"{capacity_usage:.1f}" if capacity_usage is not None else "--", trend)
 
                 if "预热状态" in self.cache_cards:
@@ -2435,41 +2460,38 @@ class DataQualityMonitorTab(QWidget):
                     self._update_cache_card_value("淘汰策略", eviction_policy, "neutral")
 
                 if "内存占用" in self.cache_cards:
-                    trend = "down" if smart_cache_memory_percent > 80 else "neutral"
-                    self._update_cache_card_value("内存占用", f"{smart_cache_memory:.1f}", trend)
+                    trend = "down" if smart_cache_memory_percent is not None and smart_cache_memory_percent > 80 else "neutral"
+                    self._update_cache_card_value("内存占用", f"{smart_cache_memory:.1f}" if smart_cache_memory is not None else "--", trend)
 
                 if "最大响应时间" in self.cache_cards:
-                    trend = "down" if max_response_time > 100 else "up"
-                    self._update_cache_card_value("最大响应时间", f"{max_response_time:.1f}", trend)
+                    trend = "down" if max_response_time is not None and max_response_time > 100 else "neutral"
+                    self._update_cache_card_value("最大响应时间", f"{max_response_time:.1f}" if max_response_time is not None else "--", trend)
 
                 # 获取异步操作数和数据样本数
-                async_operations = cache_stats.get('async_operations', 0)
-                response_time_samples = cache_stats.get('response_time_samples', 0)
-
                 if "异步操作数" in self.cache_cards:
-                    trend = "up" if async_operations > 1000 else "neutral"
-                    self._update_cache_card_value("异步操作数", str(async_operations), trend)
+                    trend = "up" if async_operations is not None and async_operations > 1000 else "neutral"
+                    self._update_cache_card_value("异步操作数", str(async_operations) if async_operations is not None else "--", trend)
 
                 if "数据样本数" in self.cache_cards:
-                    trend = "up" if response_time_samples > 50 else "neutral"
-                    self._update_cache_card_value("数据样本数", str(response_time_samples), trend)
+                    trend = "up" if response_time_samples is not None and response_time_samples > 50 else "neutral"
+                    self._update_cache_card_value("数据样本数", str(response_time_samples) if response_time_samples is not None else "--", trend)
 
                 if "缓存项上限" in self.cache_cards:
-                    self._update_cache_card_value("缓存项上限", str(max_cache_size) if max_cache_size else "--", "neutral")
+                    self._update_cache_card_value("缓存项上限", f"{max_cache_size:.0f}" if max_cache_size is not None else "--", "neutral")
 
                 # 更新缓存性能图表
                 if hasattr(self, 'cache_chart'):
                     if ModernPerformanceChart:
                         # 使用ModernPerformanceChart更新图表
                         if hit_rate is not None: self.cache_chart.add_data_point("缓存命中率", hit_rate)
-                        self.cache_chart.add_data_point("缓存大小", self.cache_size)
+                        if self.cache_size is not None: self.cache_chart.add_data_point("缓存大小", self.cache_size)
                         self.cache_chart.add_data_point("响应时间", avg_response_time) if avg_response_time is not None else None
                         if capacity_usage is not None: self.cache_chart.add_data_point("容量使用率", capacity_usage)
                         self.cache_chart.update_chart()
                     else:
                         # 使用原有图表更新
                         if hit_rate is not None: self.cache_chart.add_data_point("命中率", hit_rate)
-                        self.cache_chart.add_data_point("缓存大小", self.cache_size)
+                        if self.cache_size is not None: self.cache_chart.add_data_point("缓存大小", self.cache_size)
                         self.cache_chart.add_data_point("响应时间", avg_response_time) if avg_response_time is not None else None
 
                 # 更新缓存概览面板（新增）
@@ -2483,33 +2505,9 @@ class DataQualityMonitorTab(QWidget):
             self._show_cache_no_data(f"更新失败: {str(e)}")
 
     def _validate_cache_stats(self, cache_stats: Dict[str, Any]) -> bool:
-        """验证缓存统计数据的合理性"""
-        if not cache_stats:
-            return False
-
-        cache_size = cache_stats.get('cache_size') or 0
-        max_cache_size = cache_stats.get('max_cache_size')  # None=容量未知,不判超限
-        hit_rate = cache_stats.get('hit_rate') or 0
-        total_hits = cache_stats.get('total_hits', 0)
-        total_misses = cache_stats.get('total_misses', 0)
-
-        if cache_size < 0:
-            _get_logger().warning(f"缓存大小为负数: {cache_size}")
-            return False
-
-        if max_cache_size is not None and cache_size > max_cache_size:
-            _get_logger().warning(f"缓存大小超过最大值: {cache_size} > {max_cache_size}")
-            return False
-
-        if hit_rate < 0 or hit_rate > 1:
-            _get_logger().warning(f"缓存命中率超出范围: {hit_rate}")
-            return False
-
-        if total_hits < 0 or total_misses < 0:
-            _get_logger().warning(f"命中/未命中次数为负数: hits={total_hits}, misses={total_misses}")
-            return False
-
-        return True
+        """验证缓存统计:仅空/非 dict 整组拒绝;单字段缺失/坏值由
+        更新路径逐卡显 --,不拖整组。显式 None 检查,不用 or 0。"""
+        return isinstance(cache_stats, dict) and bool(cache_stats)
 
     def _update_cache_card_value(self, title: str, value: str, trend: str):
         """更新缓存卡片值 - 支持ModernMetricCard和降级方案"""
@@ -2548,50 +2546,84 @@ class DataQualityMonitorTab(QWidget):
 
     def _update_cache_overview_panel(self, data: dict):
         """更新缓存概览表格 - 支持统一缓存架构"""
-        unified_cache = data.get('unified_cache', {})
-        cache_stats = data.get('cache_stats', {})
-        namespace_stats = data.get('namespace_stats', {})
+        unified_cache = data.get('unified_cache', {}) if isinstance(data, dict) else {}
+        if not isinstance(unified_cache, dict):
+            unified_cache = {}
+        cache_stats = data.get('cache_stats', {}) if isinstance(data, dict) else {}
+        namespace_stats = data.get('namespace_stats', {}) if isinstance(data, dict) else {}
+        if not isinstance(namespace_stats, dict):
+            namespace_stats = {}
 
-        if unified_cache.get('available', False):
+        from core.bool_parsing import strict_bool as _sb214, \
+            is_valid_bool_value as _ivb214
+        _av214 = unified_cache.get('available')
+        if _av214 is not None and not _ivb214(_av214):
+            # available 歧义(如"yes"/2):显未知,不冒充活跃也不冒充不可用
+            for row in range(3):
+                status_item = QTableWidgetItem("⚠️ 未知")
+                status_item.setForeground(QColor("#f39c12"))
+                self.cache_overview_table.setItem(row, 2, status_item)
+                self.cache_overview_table.setItem(row, 3, QTableWidgetItem("available状态未知"))
+            if hasattr(self, 'namespace_stats_label'):
+                self.namespace_stats_label.setText("命名空间统计：缓存可用状态未知")
+            return
+        if _sb214(_av214):
             stats = unified_cache.get('stats', {})
+            if not isinstance(stats, dict):
+                stats = {}
             l1_stats = stats.get('l1_memory', {})
             l2_stats = stats.get('l2_disk', {})
+            if not isinstance(l1_stats, dict):
+                l1_stats = {}
+            if not isinstance(l2_stats, dict):
+                l2_stats = {}
 
-            total_hits = l1_stats.get('hits', 0) + l2_stats.get('hits', 0)
-            total_misses = l1_stats.get('misses', 0) + l2_stats.get('misses', 0)
-            total_requests = total_hits + total_misses
-            overall_hit_rate = (total_hits / total_requests * 100) if total_requests > 0 else None
+            def _c(v):
+                return v if (not isinstance(v, bool) and isinstance(v, int)
+                             and v >= 0) else None
+            _h = [_c(l1_stats.get('hits')), _c(l2_stats.get('hits'))]
+            _m = [_c(l1_stats.get('misses')), _c(l2_stats.get('misses'))]
+            total_hits = sum(_h) if None not in _h else None
+            total_misses = sum(_m) if None not in _m else None
+            total_requests = (total_hits + total_misses
+                              if total_hits is not None
+                              and total_misses is not None else None)
+            overall_hit_rate = (total_hits / total_requests * 100) if total_requests else None
 
             status_item = QTableWidgetItem("✅ 活跃")
             status_item.setForeground(QColor("#27ae60"))
             self.cache_overview_table.setItem(0, 2, status_item)
 
             namespace_count = stats.get('namespace_count', len(namespace_stats))
+            if isinstance(namespace_count, bool) or not isinstance(namespace_count, int) or namespace_count < 0:
+                namespace_count = '--'
             metrics_text = (f"命中率: {overall_hit_rate:.1f}% | 命名空间: {namespace_count}" if overall_hit_rate is not None else f"命中率: 无样本 | 命名空间: {namespace_count}")
             metrics_item = QTableWidgetItem(metrics_text)
             metrics_item.setForeground(QColor("#3498db"))
             self.cache_overview_table.setItem(0, 3, metrics_item)
 
             _hr=l1_stats.get('hit_rate'); l1_hit_rate = _hr*100 if isinstance(_hr,(int,float)) and not isinstance(_hr,bool) and _hr==_hr and abs(_hr)!=float('inf') else None
-            l1_entry_count = l1_stats.get('entry_count', 0)
-            l1_status = "✅ 活跃" if l1_entry_count > 0 or l1_stats.get('hits', 0) > 0 else "⚠️ 空闲"
+            l1_entry_count = _c(l1_stats.get('entry_count'))
+            l1_status = "✅ 活跃" if (l1_entry_count or 0) > 0 or (_c(l1_stats.get('hits')) or 0) > 0 else "⚠️ 空闲/未知"
             status_item1 = QTableWidgetItem(l1_status)
             status_item1.setForeground(QColor("#27ae60") if "活跃" in l1_status else QColor("#f39c12"))
             self.cache_overview_table.setItem(1, 2, status_item1)
 
-            l1_metrics = (f"命中率: {l1_hit_rate:.1f}% | 条目: {l1_entry_count}" if l1_hit_rate is not None else f"命中率: 未评估 | 条目: {l1_entry_count}")
+            _l1e = l1_entry_count if l1_entry_count is not None else '--'
+            l1_metrics = (f"命中率: {l1_hit_rate:.1f}% | 条目: {_l1e}" if l1_hit_rate is not None else f"命中率: 未评估 | 条目: {_l1e}")
             l1_metrics_item = QTableWidgetItem(l1_metrics)
             l1_metrics_item.setForeground(QColor("#3498db"))
             self.cache_overview_table.setItem(1, 3, l1_metrics_item)
 
             _hr=l2_stats.get('hit_rate'); l2_hit_rate = _hr*100 if isinstance(_hr,(int,float)) and not isinstance(_hr,bool) and _hr==_hr and abs(_hr)!=float('inf') else None
-            l2_entry_count = l2_stats.get('entry_count', 0)
-            l2_status = "✅ 活跃" if l2_entry_count > 0 or l2_stats.get('hits', 0) > 0 else "⚠️ 空闲"
+            l2_entry_count = _c(l2_stats.get('entry_count'))
+            l2_status = "✅ 活跃" if (l2_entry_count or 0) > 0 or (_c(l2_stats.get('hits')) or 0) > 0 else "⚠️ 空闲/未知"
             status_item2 = QTableWidgetItem(l2_status)
             status_item2.setForeground(QColor("#27ae60") if "活跃" in l2_status else QColor("#f39c12"))
             self.cache_overview_table.setItem(2, 2, status_item2)
 
-            l2_metrics = (f"命中率: {l2_hit_rate:.1f}% | 条目: {l2_entry_count}" if l2_hit_rate is not None else f"命中率: 未评估 | 条目: {l2_entry_count}")
+            _l2e = l2_entry_count if l2_entry_count is not None else '--'
+            l2_metrics = (f"命中率: {l2_hit_rate:.1f}% | 条目: {_l2e}" if l2_hit_rate is not None else f"命中率: 未评估 | 条目: {_l2e}")
             l2_metrics_item = QTableWidgetItem(l2_metrics)
             l2_metrics_item.setForeground(QColor("#e74c3c"))
             self.cache_overview_table.setItem(2, 3, l2_metrics_item)
@@ -2599,9 +2631,15 @@ class DataQualityMonitorTab(QWidget):
             if namespace_stats:
                 ns_parts = []
                 for ns_name, ns_data in namespace_stats.items():
-                    key_count = ns_data.get('key_count', 0)
-                    group_count = ns_data.get('group_count', 0)
+                    if not isinstance(ns_data, dict):
+                        ns_data = {}
+                    key_count = _c(ns_data.get('key_count'))
+                    group_count = _c(ns_data.get('group_count'))
+                    key_count = key_count if key_count is not None else '--'
+                    group_count = group_count if group_count is not None else '--'
                     priority = ns_data.get('priority', '--')
+                    if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+                        priority = '--'
                     ns_parts.append(f"{ns_name}({key_count}键/{group_count}组/P{priority})")
                 namespace_text = "命名空间统计：" + " | ".join(ns_parts)
             else:
@@ -2676,16 +2714,19 @@ class DataQualityMonitorTab(QWidget):
     def _show_cache_stats(self):
         """显示缓存统计 - 支持所有16个指标"""
         try:
-            total_requests = self.cache_hits + self.cache_misses
-            hit_rate = (self.cache_hits / total_requests * 100) if total_requests > 0 else None
+            total_requests = (self.cache_hits + self.cache_misses
+                              if isinstance(self.cache_hits, int)
+                              and isinstance(self.cache_misses, int) else None)
+            hit_rate = (self.cache_hits / total_requests * 100) if total_requests else None
             max_cache_size = getattr(self, '_cached_max_size', None)
-            capacity_usage = (self.cache_size / max_cache_size * 100) if max_cache_size else None
+            capacity_usage = (self.cache_size / max_cache_size * 100) \
+                if (isinstance(self.cache_size, (int, float)) and max_cache_size) else None
             warmup_status = "--"
             eviction_policy = "--"
 
             # 获取存储的响应时间数据
-            avg_response_time = getattr(self, '_cached_avg_response', 0)
-            max_response_time = getattr(self, '_cached_max_response', 0)
+            avg_response_time = getattr(self, '_cached_avg_response', None)
+            max_response_time = getattr(self, '_cached_max_response', None)
 
             # 计算缓存效率（实际反映命中率）
             cache_efficiency = hit_rate
@@ -2700,16 +2741,16 @@ class DataQualityMonitorTab(QWidget):
 - 缓存大小: {self.cache_size}
 - I/O操作数: {self.io_operations}
 - 缓存效率: {f'{cache_efficiency:.1f}%' if cache_efficiency is not None else '--'}
-- 平均响应时间: {avg_response_time:.2f} ms
-- 最大响应时间: {max_response_time:.2f} ms
+- 平均响应时间: {f'{avg_response_time:.2f} ms' if isinstance(avg_response_time, (int, float)) else '--'}
+- 最大响应时间: {f'{max_response_time:.2f} ms' if isinstance(max_response_time, (int, float)) else '--'}
 
 【扩展指标】
 - 容量使用率: {f'{capacity_usage:.1f}%' if capacity_usage is not None else '--'}
 - 预热状态: {warmup_status}
 - 淘汰策略: {eviction_policy}
 - 内存占用: 详见UI
-- 异步操作数: {getattr(self, '_cached_async_ops', 0)}
-- 数据样本数: {getattr(self, '_cached_response_samples', 0)}
+- 异步操作数: {getattr(self, '_cached_async_ops', None) if getattr(self, '_cached_async_ops', None) is not None else '--'}
+- 数据样本数: {getattr(self, '_cached_response_samples', None) if getattr(self, '_cached_response_samples', None) is not None else '--'}
 - 缓存项上限: {max_cache_size}
             """
 

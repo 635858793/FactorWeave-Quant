@@ -61,11 +61,196 @@ from core.containers import get_service_container
 from core.security.cwe_defenses import sanitize_error_message as _sanitize_err
 import math as _math
 def _safe_err(e): return _sanitize_err(e)
-def _json_safe(o):
-    if isinstance(o, float): return o if _math.isfinite(o) else None
-    if isinstance(o, dict): return {k: _json_safe(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple)): return [_json_safe(v) for v in o]
+def _json_safe(o, _depth=0, _seen=None):
+    """JSON 安全化:非有限->None;循环引用/超深嵌套->None 不递归爆栈。
+
+    iter222B:此前自引用 dict/list 与深嵌套直接 RecursionError 变 500,
+    且 numpy 标量原样穿透可能序列化失败。深度上限 32(业务结果远浅于此)。
+    """
+    if _depth > 32:
+        return None
+    if isinstance(o, bool) or o is None or isinstance(o, str):
+        return o
+    if isinstance(o, int):
+        return o
+    if isinstance(o, float):
+        return o if _math.isfinite(o) else None
+    # numpy/Decimal 等数值标量归一(不引入 numpy 依赖判断)
+    if type(o).__module__.startswith('numpy') or type(o).__name__ == 'Decimal':
+        try:
+            _f = float(o)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return _f if _math.isfinite(_f) else None
+    if isinstance(o, (dict, list, tuple, set, frozenset)):
+        _seen = set() if _seen is None else _seen
+        if id(o) in _seen:
+            return None  # 循环引用截断披露为 null,不爆栈
+        _seen = _seen | {id(o)}
+        if isinstance(o, dict):
+            return {str(k): _json_safe(v, _depth + 1, _seen)
+                    for k, v in o.items()}
+        return [_json_safe(v, _depth + 1, _seen) for v in o]
     return o
+
+
+_IDENTITY_KEYS = ('code', 'symbol', 'stock_code', 'ts_code', 'ticker')
+_TIME_KEYS = ('date', 'datetime', 'timestamp', 'time', 'trade_date')
+
+
+def _request_identity(params, *, required=False):
+    """请求身份别名全互核:code/symbol/stock_code/ts_code/ticker 任一
+    冲突/空/非字符串 400,不再只看 code or symbol 取首遮盖冲突。"""
+    _vals = []
+    for _k in _IDENTITY_KEYS:
+        if _k in params and params.get(_k) is not None:
+            _v = params.get(_k)
+            if not isinstance(_v, str) or not _v.strip():
+                raise HTTPException(status_code=400,
+                                    detail=f"{_k} 须非空字符串身份")
+            _vals.append(_v.strip())
+    if not _vals:
+        if required:
+            raise HTTPException(status_code=400, detail="缺少标的身份")
+        return None
+    from core.symbol_identity import identity_conflict as _icf
+    if _icf(_vals):
+        raise HTTPException(status_code=400, detail="请求身份别名互斥")
+    return _vals[0]
+
+
+def _validate_df_identity(df, expected=None):
+    """DataFrame 全身份列(含 ticker)互核且与 expected 一致;坏行 400。"""
+    from core.symbol_identity import (validate_identity_columns,
+                                      identity_conflict, is_valid_identity_value)
+    try:
+        validate_identity_columns(df, expected=expected)
+    except ValueError as _e:
+        raise HTTPException(status_code=400, detail=str(_e))
+    if 'ticker' in df.columns:
+        _raw = list(df['ticker'])
+        if any(not is_valid_identity_value(v) for v in _raw):
+            raise HTTPException(status_code=400, detail="身份列ticker含无效/空身份")
+        _vals = list(dict.fromkeys(str(v).strip() for v in _raw))
+        if len(_vals) != 1 or identity_conflict(
+                _vals + ([expected] if expected else [])):
+            raise HTTPException(status_code=400, detail="身份列ticker与标的互斥")
+
+
+def _parse_time_axis(values, name):
+    """时间轴严格解析:NaT/不可解析/bool/数值非 YYYYMMDD 拒绝。"""
+    import datetime as _dt
+    _out = []
+    for _v in values:
+        if isinstance(_v, bool) or _v is None:
+            raise HTTPException(status_code=400, detail=f"{name} 时间非法")
+        if isinstance(_v, (int, float)) or type(_v).__module__.startswith('numpy'):
+            _f = float(_v)
+            _s = str(int(_f)) if _math.isfinite(_f) and _f == int(_f) else ''
+            try:
+                if len(_s) == 8:
+                    _out.append(pd.Timestamp(_dt.datetime.strptime(_s, '%Y%m%d')))
+                elif len(_s) == 14:
+                    _out.append(pd.Timestamp(
+                        _dt.datetime.strptime(_s, '%Y%m%d%H%M%S')))
+                else:
+                    raise ValueError('numeric日期须YYYYMMDD')
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"{name} 时间非法")
+            continue
+        _ts = pd.to_datetime(_v, errors='coerce')
+        if pd.isna(_ts):
+            raise HTTPException(status_code=400, detail=f"{name} 时间不可解析")
+        _out.append(pd.Timestamp(_ts))
+    try:
+        return pd.DatetimeIndex(_out)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"{name} 时间时区混杂")
+
+
+def _validate_df_times(df, *, require=False, allow_duplicate=False):
+    """全时间别名列+DatetimeIndex 互核/未来/重复门(iter222B)。
+
+    此前只取 date 一列,其余别名列未来/冲突被忽略。返回规范时间轴或 None。
+    """
+    _axes = []
+    if isinstance(df.index, pd.DatetimeIndex):
+        _axes.append(('index', df.index))
+    for _c in _TIME_KEYS:
+        if _c in df.columns:
+            _axes.append((_c, _parse_time_axis(list(df[_c]), _c)))
+    if not _axes:
+        if require:
+            raise HTTPException(status_code=400, detail="缺少时间列,无法校验未来/重复")
+        return None
+    from core.future_gate import axis_has_future as _ahf
+    for _name, _times in _axes:
+        if _times.isna().any():
+            raise HTTPException(status_code=400, detail=f"{_name} 含 NaT")
+        if _ahf(_times):
+            raise HTTPException(status_code=400, detail=f"{_name} 含未来时间")
+        if not allow_duplicate and _times.duplicated().any():
+            raise HTTPException(status_code=400, detail=f"{_name} 时间重复")
+    for _i in range(len(_axes)):
+        for _j in range(_i + 1, len(_axes)):
+            _a, _b = _axes[_i][1], _axes[_j][1]
+            if len(_a) != len(_b) or (_a.tz is None) != (_b.tz is None):
+                raise HTTPException(status_code=400, detail="时间别名列长度/时区冲突")
+            _an = _a.tz_convert('UTC').tz_localize(None) if _a.tz is not None else _a
+            _bn = _b.tz_convert('UTC').tz_localize(None) if _b.tz is not None else _b
+            if (_an.normalize() != _bn.normalize()).any():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"时间别名冲突: {_axes[_i][0]} vs {_axes[_j][0]}")
+            _a_day = bool((_an == _an.normalize()).all()) if len(_an) else True
+            _b_day = bool((_bn == _bn.normalize()).all()) if len(_bn) else True
+            if not _a_day and not _b_day and bool(
+                    (abs((_an - _bn).total_seconds()) > 1).any()):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"时间别名冲突: {_axes[_i][0]} vs {_axes[_j][0]}")
+    return _axes[0][1]
+
+
+def _result_state(result):
+    """引擎/服务结果状态判定:('ok'|'degraded'|'failed', reasons)。
+
+    iter222B:此前只查 error 键,status=failed/degraded、success=false、
+    degraded/partial/stale 标记全被外层 success 洗白。
+    """
+    if not isinstance(result, dict) or not result:
+        return 'failed', ['empty_result']
+    from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb
+    _failed, _degraded = [], []
+    for _k in ('error', 'errors', 'error_code', 'error_message'):
+        _v = result.get(_k)
+        if _v not in (None, '', 0, False, [], {}):
+            _failed.append(_k)
+    for _k in ('success', 'ok', 'passed'):
+        if _k in result and (not _ivb(result.get(_k))
+                             or not _sb(result.get(_k), default=False)):
+            _failed.append(_k)
+    _status = result.get('status')
+    if _status is not None:
+        _s = str(getattr(_status, 'value', _status)).strip().lower() \
+            .replace('-', '_').replace(' ', '_')
+        if _s in ('degraded', 'partial', 'stale', 'incomplete', 'truncated'):
+            _degraded.append(f'status:{_s}')
+        elif _s not in ('ok', 'success', 'succeeded', 'done', 'completed',
+                        'complete', 'active', 'healthy', 'running',
+                        'available', 'valid'):
+            _failed.append(f'status:{_s or "empty"}')
+    for _k in ('degraded', 'partial', 'stale', 'truncated', 'incomplete'):
+        if _k in result and result.get(_k) is not None:
+            if not _ivb(result.get(_k)):
+                _degraded.append(f'{_k}:invalid')
+            elif _sb(result.get(_k)):
+                _degraded.append(_k)
+    if _failed:
+        return 'failed', _failed + _degraded
+    if _degraded:
+        return 'degraded', _degraded
+    return 'ok', []
 
 
 def _as_utc(ts):
@@ -427,7 +612,7 @@ def get_stock_list(limit: int = 500, offset: int = 0, response: Response = None)
         raise HTTPException(status_code=503, detail={"error": str(attrs['error'])})
     # 身份互核/重复/市场/新鲜度:坏列表不交付
     if df is not None and not df.empty:
-        _idcs=[c for c in ('code','symbol','stock_code','ts_code') if c in df.columns]
+        _idcs=[c for c in ('code','symbol','stock_code','ts_code','ticker') if c in df.columns]
         if not _idcs:
             raise HTTPException(status_code=503, detail="股票列表身份不可证")
         from core.symbol_identity import identity_conflict as _icf, a_share_market_code as _amc
@@ -446,26 +631,72 @@ def get_stock_list(limit: int = 500, offset: int = 0, response: Response = None)
                     raise HTTPException(status_code=503, detail="股票列表market与代码段不一致")
         if len(set(_keys)) != len(_keys):
             raise HTTPException(status_code=503, detail="股票列表重复标的")
-    _asof = attrs.get('as_of') or attrs.get('fetched_at') or attrs.get('update_time')
-    _stale_list = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(attrs.get('stale'))
-    if _asof:
-        try:
-            _ao=_as_utc(_asof)
-            if pd.isna(_ao) or _ao > pd.Timestamp.now(tz='UTC')+pd.Timedelta(days=1):
-                raise HTTPException(status_code=503, detail="股票列表as_of非法/未来")
-            if (pd.Timestamp.now().normalize()-_local_date(_ao).tz_localize(None)).days > 7:
-                _stale_list=True
-        except HTTPException: raise
-        except Exception:
-            raise HTTPException(status_code=503, detail="股票列表as_of不可解析")
+    # 时间别名全互核(iter222B):此前 as_of or fetched_at or update_time
+    # 取首,冲突/未来别名被遮盖;fetched_at 是抓取时刻不能冒充数据 as_of。
+    from core.bool_parsing import strict_bool as _sb_list, is_valid_bool_value as _ivb_list
+    _stale_list = _sb_list(attrs.get('stale')) or (
+        'stale' in attrs and attrs.get('stale') is not None
+        and not _ivb_list(attrs.get('stale')))
+    _time_aliases = {}
+    for _tk in ('as_of', 'fetched_at', 'update_time', 'updated_at',
+                'last_update', 'last_update_time', 'timestamp'):
+        if attrs.get(_tk) not in (None, ''):
+            try:
+                _tv = _as_utc(attrs.get(_tk))
+            except Exception:
+                raise HTTPException(status_code=503,
+                                    detail=f"股票列表{_tk}不可解析")
+            if pd.isna(_tv):
+                raise HTTPException(status_code=503,
+                                    detail=f"股票列表{_tk}不可解析")
+            if _tv > pd.Timestamp.now(tz='UTC') + pd.Timedelta(minutes=5) \
+                    and _local_date(_tv).tz_localize(None) > pd.Timestamp.now().normalize():
+                raise HTTPException(status_code=503,
+                                    detail=f"股票列表{_tk}为未来")
+            _time_aliases[_tk] = _tv
+    _asof_keys = [k for k in ('as_of', 'update_time', 'updated_at',
+                              'last_update', 'last_update_time')
+                  if k in _time_aliases]
+    if 'fetched_at' in _time_aliases and _asof_keys:
+        _latest_asof = max(_time_aliases[k] for k in _asof_keys)
+        if _time_aliases['fetched_at'] < _latest_asof - pd.Timedelta(minutes=5):
+            raise HTTPException(status_code=503,
+                                detail="股票列表fetched_at早于as_of,时间别名冲突")
+    # 行内时间列同样查未来;无 attrs as_of 时以列内最新时间为新鲜证据
+    _col_latest = None
+    if df is not None and not df.empty:
+        for _tc in ('as_of', 'update_time', 'updated_at', 'fetched_at'):
+            if _tc in df.columns:
+                _parsed = _series_as_utc(df[_tc].astype(str))
+                if _parsed.isna().any():
+                    raise HTTPException(status_code=503,
+                                        detail=f"股票列表{_tc}列含不可解析时间")
+                if (_parsed > pd.Timestamp.now(tz='UTC')
+                        + pd.Timedelta(minutes=5)).any() and (
+                        _parsed.max() > pd.Timestamp.now(tz='UTC')
+                        + pd.Timedelta(days=1)):
+                    raise HTTPException(status_code=503,
+                                        detail=f"股票列表{_tc}列含未来时间")
+                _col_latest = _parsed.max() if _col_latest is None \
+                    else max(_col_latest, _parsed.max())
+    _ao = min((_time_aliases[k] for k in _asof_keys), default=None)
+    if _ao is None:
+        _ao = _col_latest
+    if _ao is not None:
+        if (pd.Timestamp.now().normalize()
+                - _local_date(_ao).tz_localize(None)).days > 7:
+            _stale_list = True
     else:
-        _stale_list=True  # 无as_of不可证新鲜,披露degraded
+        _stale_list = True  # 无as_of不可证新鲜,披露degraded
     total = len(df) if df is not None else 0
     if response is not None:
         response.headers['X-Total-Count'] = str(total)
         response.headers['X-Truncated'] = 'true' if offset + limit < total else 'false'
         _sb=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool
-        if _sb(attrs.get('degraded')) or _sb(attrs.get('partial')) or _stale_list:
+        _ivb=__import__('core.bool_parsing',fromlist=['is_valid_bool_value']).is_valid_bool_value
+        if _sb(attrs.get('degraded')) or _sb(attrs.get('partial')) or _stale_list or any(
+                k in attrs and attrs.get(k) is not None and not _ivb(attrs.get(k))
+                for k in ('degraded', 'partial')):
             response.headers['X-Degraded'] = 'true'
         if _stale_list:
             response.headers['X-Stale'] = 'true'
@@ -513,7 +744,12 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
         #             'portfolio_data': {code: List[Dict] 或 {data: List[Dict]}},
         #             'portfolio_weights': {code: weight}, 'rebalance_frequency': 'M',
         #             'initial_capital': 1000000, 'backtest_level': 'professional' }
-        if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('portfolio_mode')) and params.get('portfolio_data'):
+        from core.bool_parsing import strict_bool as _sb_bt, is_valid_bool_value as _ivb_bt
+        if 'portfolio_mode' in params and not _ivb_bt(params.get('portfolio_mode')):
+            raise HTTPException(status_code=400, detail="portfolio_mode 须布尔值")
+        if _sb_bt(params.get('portfolio_mode')):
+            if not params.get('portfolio_data'):
+                raise HTTPException(status_code=400, detail="portfolio_mode 须带 portfolio_data")
             return _run_portfolio_backtest(params, request)
 
         stock_data = params.get('data', [])
@@ -529,11 +765,16 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
             raise HTTPException(status_code=413, detail="data rows > 200000")
         if _cols_exceeds(stock_data):
             raise HTTPException(status_code=413, detail="data cols > 200")
-        _raw_keys = set(stock_data.keys()) if isinstance(stock_data, dict) else (
-            set(stock_data[0].keys()) if stock_data and isinstance(stock_data[0], dict) else set())
+        _raw_keys = set(stock_data.keys()) if isinstance(stock_data, dict) else set().union(
+            *(set(r.keys()) for r in stock_data)) if stock_data else set()
         if 'close' not in _raw_keys:
             raise HTTPException(status_code=400, detail="缺少必需列: ['close']")
+        if isinstance(stock_data, dict) and len(
+                {len(v) for v in stock_data.values()}) > 1:
+            raise HTTPException(status_code=400, detail="列式 data 各列长度不一致")
         df = pd.DataFrame(stock_data)
+        if df.empty:
+            raise HTTPException(status_code=400, detail="data 为空")
 
         signal_col = params.get('signal_col', 'signal')
         price_col = params.get('price_col', 'close')
@@ -541,23 +782,26 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
             raise HTTPException(status_code=400, detail="signal_col/price_col 须字符串列名")
         if price_col not in df.columns:
             raise HTTPException(status_code=400, detail=f"缺少价格列: {price_col}")
-        # 身份核对:行内多标的拒绝;请求code与行内code不一致拒绝(单错票不核=串号回测)
-        for _ic in ('code', 'symbol', 'stock_code', 'ts_code'):
-            if _ic in df.columns:
-                _vals = [str(v).strip() for v in df[_ic].dropna().unique() if str(v).strip()]
-                if len(_vals) > 1:
-                    raise HTTPException(status_code=400, detail="data 含多标的,单股回测拒绝 panel")
-                _req_code = params.get('code') or params.get('symbol')
-                if _vals and _req_code is not None:
-                    from core.symbol_identity import identity_conflict as _icf
-                    if _icf([str(_req_code), _vals[0]]):
-                        raise HTTPException(status_code=400, detail="请求 code 与 data 行内身份不一致")
-                break
+        # 身份全列互核(iter222B):此前 break 只核首个身份列,ts_code/ticker
+        # 冲突与空身份行被遮盖;请求别名同样全互核。时间别名未来/重复同门。
+        _req_code = _request_identity(params)
+        _validate_df_identity(df, expected=_req_code)
+        _validate_df_times(df)
+        _degraded_reasons = []
         if signal_col not in df.columns:
             # 缺信号列静默全填0会把传错列名伪装成零交易策略成功
             if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(params.get('allow_no_signal')):
                 raise HTTPException(status_code=400, detail=f"缺少信号列: {signal_col}")
             df[signal_col] = 0.0
+            _degraded_reasons.append('no_signal_column')
+        # 空信号无覆盖证据标 degraded(安全默认,口径待主人确认):
+        # 信号全零/全非有限时零交易结果不能冒充策略已验证。
+        _sig = pd.to_numeric(df[signal_col], errors='coerce')
+        if _sig.isna().all() or not (_sig.fillna(0) != 0).any():
+            if 'no_signal_column' not in _degraded_reasons:
+                _degraded_reasons.append('empty_signal_no_coverage')
+        elif _sig.isna().any():
+            _degraded_reasons.append('signal_nan_rows')
 
         initial_capital = _api_num(params, 'initial_capital', 100000, lo=0, lo_exclusive=True)
         # None -> UnifiedBacktestEngine CostModel defaults (万2.5/滑点0.1%);
@@ -594,6 +838,7 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
 
         # R273-C (2026-08-09): 回测结果后处理 → RiskEvaluator 综合风险报告
         # (从策略净值曲线提取收益序列, 生成四维风险评估附加到结果)。
+        _risk_failed = False
         try:
             equity_curve = result.get('equity_curve') if isinstance(result, dict) else None
             if equity_curve is not None and len(equity_curve) > 1:
@@ -601,11 +846,23 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
                 if len(returns_series) > 1:
                     result['risk_report'] = _generate_backtest_risk_report(returns_series)
         except Exception as risk_err:
-            logger.warning(f"回测风险报告附加失败(降级, 不影响回测结果): {risk_err}")
+            _risk_failed = True
+            logger.warning(f"回测风险报告附加失败(降级披露): {risk_err}")
 
-        if not isinstance(result, dict) or not result or result.get('error'):
-            raise HTTPException(status_code=422, detail="回测无有效结果,不报success")
+        # 引擎失败/degraded 外层非纯 success(iter222B)
+        _state, _reasons = _result_state(result)
+        if _state == 'failed':
+            raise HTTPException(
+                status_code=422,
+                detail=f"回测引擎失败/无有效结果,不报success: {_reasons}")
+        if _risk_failed:
+            _degraded_reasons.append('risk_report_failed')
+        _degraded_reasons.extend(_reasons)
         logger.info(f"回测完成，结果: {list(result.keys())}")
+        if _state == 'degraded' or _degraded_reasons:
+            return {"result": "degraded", "degraded": True,
+                    "degraded_reasons": _degraded_reasons,
+                    "metrics": _json_safe(result)}
         return {"result": "success", "metrics": _json_safe(result)}
 
     except HTTPException:
@@ -679,12 +936,48 @@ def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> 
         weights = params.get('portfolio_weights') or {}
         if not isinstance(weights, dict) or not weights:
             raise HTTPException(status_code=400, detail="portfolio_weights 须非空 dict")
+        # 权重集合/总和/身份(iter222B):集合须与数据标的一一对应(别名
+        # 规范化后),规范化重复拒绝,单权重 [0,1],总和 (0,1](余为现金)。
+        def _canon_key(_c):
+            if not isinstance(_c, str) or not _c.strip():
+                raise HTTPException(status_code=400, detail=f"标的身份须非空字符串: {_c!r}")
+            from core.symbol_identity import (a_share_market_code as _amc_pf,
+                                              canonical_key as _ck_pf,
+                                              identity_conflict as _icf_pf)
+            if _icf_pf([_c]):
+                raise HTTPException(status_code=400, detail=f"标的身份非法: {_c!r}")
+            _mkt_pf, _bare_pf = _amc_pf(_c)
+            return f"{_bare_pf}.{_mkt_pf}" if _mkt_pf else _ck_pf(_c)
+        _data_canon = {}
+        for _dc in portfolio_data_raw:
+            _ck = _canon_key(_dc)
+            if _ck in _data_canon:
+                raise HTTPException(status_code=400,
+                                    detail=f"组合标的规范化重复: {_dc!r}")
+            _data_canon[_ck] = _dc
+        _weight_canon = {}
         for _wk, _wv in weights.items():
-            if isinstance(_wv, bool) or not isinstance(_wv, (int, float)) or not _math.isfinite(_wv) or _wv < 0:
-                raise HTTPException(status_code=400, detail=f"权重 {_wk} 须有限非负数值")
-        _extra_w = set(weights) - set(portfolio_data_raw)
-        if _extra_w:
-            raise HTTPException(status_code=400, detail=f"权重含数据外标的: {sorted(_extra_w)}")
+            if isinstance(_wv, bool) or not isinstance(_wv, (int, float)) \
+                    or not _math.isfinite(_wv) or not (0 <= _wv <= 1):
+                raise HTTPException(status_code=400, detail=f"权重 {_wk} 须 [0,1] 有限数值")
+            _ck = _canon_key(_wk)
+            if _ck in _weight_canon:
+                raise HTTPException(status_code=400,
+                                    detail=f"权重标的规范化重复: {_wk!r}")
+            _weight_canon[_ck] = _wk
+        if set(_weight_canon) != set(_data_canon):
+            raise HTTPException(
+                status_code=400,
+                detail="权重集合须与组合数据标的一一对应: "
+                       f"缺权重={sorted(set(_data_canon)-set(_weight_canon))} "
+                       f"多权重={sorted(set(_weight_canon)-set(_data_canon))}")
+        _wsum = float(sum(float(v) for v in weights.values()))
+        if not (0 < _wsum <= 1.0 + 1e-9):
+            raise HTTPException(status_code=400,
+                                detail=f"权重总和须 (0,1](余为现金): {_wsum}")
+        # 别名键归一到数据键,引擎内权重/数据同键
+        weights = {_data_canon[_ck]: float(weights[_weight_canon[_ck]])
+                   for _ck in _data_canon}
 
         # 批次4: 建表本身是贵计算, 标记须在建表前 (此前建完才标记,
         # 建表期失败全额退款白嫖)
@@ -692,23 +985,52 @@ def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> 
         # {code: List[Dict] 或 {data: List[Dict]}} → {code: DataFrame(index=DatetimeIndex)}
         portfolio_data = {}
         _dropped_inputs = []
+        _degraded_reasons = []
         _vol_parts = {}
         for code, rows in portfolio_data_raw.items():
-            if isinstance(rows, dict):
+            if isinstance(rows, dict) and 'data' in rows:
                 rows = rows.get('data', [])
             if not rows:
                 _dropped_inputs.append(code); continue
             if not isinstance(rows, (list, dict)) or (
                     isinstance(rows, list) and not all(isinstance(r, dict) for r in rows)):
                 raise HTTPException(status_code=400, detail=f"标的 {code} 数据须 list[dict]")
+            if isinstance(rows, dict) and len(
+                    {len(v) for v in rows.values()
+                     if isinstance(v, (list, tuple))}) > 1:
+                raise HTTPException(status_code=400, detail=f"标的 {code} 列式数据长度不一致")
             df = pd.DataFrame(rows)
-            if 'date' in df.columns:
-                df['date'] = pd.to_datetime(df['date'])
-                df.set_index('date', inplace=True)
-            elif not isinstance(df.index, pd.DatetimeIndex):
-                df.index = pd.to_datetime(df.index)
+            if df.empty:
+                _dropped_inputs.append(code); continue
+            # 身份/时间全列门:行内身份与 key 互核,时间别名未来/重复拒绝,
+            # 无时间列不再拿 RangeIndex 冒充 1970 日期。
+            _validate_df_identity(df, expected=code)
+            _times = _validate_df_times(df, require=True)
+            _time_col = next((c for c in _TIME_KEYS if c in df.columns), None)
+            if _time_col is not None:
+                df = df.copy()
+                df.index = _times
+                df.index.name = 'date'
             if 'close' not in df.columns and 'returns' not in df.columns:
                 _dropped_inputs.append(code); continue
+            if 'close' in df.columns:
+                _close = pd.to_numeric(df['close'], errors='coerce')
+                _bad_close = int((_close.isna()
+                                  | ~_close.apply(_math.isfinite)
+                                  | (_close <= 0)).sum())
+                if _bad_close == len(df):
+                    raise HTTPException(status_code=400,
+                                        detail=f"标的 {code} close 全为 NaN/非正")
+                if _bad_close:
+                    _degraded_reasons.append(
+                        f"bad_close_bars:{code}:{_bad_close}")
+            if 'returns' in df.columns:
+                _rets = pd.to_numeric(df['returns'], errors='coerce')
+                _bad_ret = int((_rets.isna()
+                                | ~_rets.apply(_math.isfinite)).sum())
+                if _bad_ret:
+                    _degraded_reasons.append(
+                        f"bad_returns_bars:{code}:{_bad_ret}")
             if 'volume' in df.columns:
                 _w = weights.get(code)
                 if isinstance(_w,(int,float)) and not isinstance(_w,bool):
@@ -739,12 +1061,25 @@ def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> 
             initial_capital=initial_capital
         )
 
-        if not isinstance(result, dict) or result.get('error'):
-            raise HTTPException(status_code=422, detail="组合回测无有效结果,不报success")
+        _state, _reasons = _result_state(result)
+        if _state == 'failed':
+            raise HTTPException(status_code=422,
+                                detail=f"组合回测引擎失败/无有效结果,不报success: {_reasons}")
+        _degraded_reasons.extend(_reasons)
         portfolio_metrics = result.get('portfolio_metrics', {})
         portfolio_result = result.get('portfolio_result')
         if portfolio_result is None or len(portfolio_result) == 0:
             raise HTTPException(status_code=422, detail="组合回测结果为空(标的可能全被跳过),不报success")
+        if 'portfolio_value' not in getattr(portfolio_result, 'columns', []):
+            raise HTTPException(status_code=422, detail="组合回测结果缺 portfolio_value")
+        _equity = pd.to_numeric(portfolio_result['portfolio_value'],
+                                errors='coerce')
+        if _equity.isna().any() or not _equity.apply(_math.isfinite).all():
+            raise HTTPException(status_code=422,
+                                detail="组合回测 final_equity/净值曲线非有限,不报success")
+        _final_equity = float(_equity.iloc[-1])
+        if not _math.isfinite(_final_equity):
+            raise HTTPException(status_code=422, detail="组合回测 final_equity 非有限")
 
         # 构建 JSON 安全返回 (DataFrame 不直接序列化)
         metrics = {
@@ -762,27 +1097,41 @@ def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> 
             'stale_bars': result.get('stale_bars', {}),
             'unfilled_trades': result.get('unfilled_trades'),
             'total_costs': result.get('total_costs'),
-            'degraded': bool(result.get('degraded') or _dropped_inputs),
+            'degraded': bool(result.get('degraded') or _dropped_inputs
+                             or _degraded_reasons),
+            'degraded_reasons': _degraded_reasons,
+            'weights_sum': _wsum,
+            'cash_weight': max(0.0, 1.0 - _wsum),
         }
         if portfolio_result is not None and len(portfolio_result) > 0:
-            metrics['final_equity'] = float(portfolio_result['portfolio_value'].iloc[-1])
-            metrics['equity_curve'] = [float(x) for x in portfolio_result['portfolio_value'].tolist()]
+            metrics['final_equity'] = _final_equity
+            metrics['equity_curve'] = [float(x) for x in _equity.tolist()]
 
             # R273-C: 组合收益序列 → 综合风险报告 (含集中度 HHI + 流动性)
-            returns_series = portfolio_result['portfolio_returns'].dropna()
-            if len(returns_series) > 1:
-                _agg_vol = None
-                if _vol_parts and set(_vol_parts) >= {c for c,w in weights.items() if isinstance(w,(int,float)) and not isinstance(w,bool) and w>0}:
-                    _agg_vol = pd.concat(_vol_parts.values(), axis=1).sum(axis=1, min_count=len(_vol_parts))
-                    _agg_vol = _agg_vol.reindex(returns_series.index)
-                    if _agg_vol.isna().any(): _agg_vol = None
-                metrics['risk_report'] = _generate_backtest_risk_report(
-                    returns_series,
-                    portfolio_weights=weights,
-                    trading_volumes=_agg_vol
-                )
-                metrics['liquidity_basis'] = 'weighted_amount_all_symbols' if _agg_vol is not None else 'unavailable_missing_volume'
+            try:
+                returns_series = portfolio_result['portfolio_returns'].dropna()
+                if len(returns_series) > 1:
+                    _agg_vol = None
+                    if _vol_parts and set(_vol_parts) >= {c for c,w in weights.items() if isinstance(w,(int,float)) and not isinstance(w,bool) and w>0}:
+                        _agg_vol = pd.concat(_vol_parts.values(), axis=1).sum(axis=1, min_count=len(_vol_parts))
+                        _agg_vol = _agg_vol.reindex(returns_series.index)
+                        if _agg_vol.isna().any(): _agg_vol = None
+                    metrics['risk_report'] = _generate_backtest_risk_report(
+                        returns_series,
+                        portfolio_weights=weights,
+                        trading_volumes=_agg_vol
+                    )
+                    metrics['liquidity_basis'] = 'weighted_amount_all_symbols' if _agg_vol is not None else 'unavailable_missing_volume'
+            except Exception as _risk_err:
+                _degraded_reasons.append('risk_report_failed')
+                metrics['degraded'] = True
+                metrics['degraded_reasons'] = _degraded_reasons
+                logger.warning(f"组合风险报告失败(降级披露): {_risk_err}")
 
+        if metrics['degraded']:
+            return {"result": "degraded", "degraded": True,
+                    "degraded_reasons": _degraded_reasons,
+                    "metrics": _json_safe(metrics)}
         return {"result": "success", "metrics": _json_safe(metrics)}
 
     except HTTPException:
@@ -814,6 +1163,7 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
         stock_code = params.get('stock_code', '')
         if not isinstance(stock_code, str) or not stock_code.strip():
             raise HTTPException(status_code=400, detail="stock_code 须非空字符串")
+        _request_identity(params, required=True)  # 别名冲突不取首
         # 身份校验后才拼查询:非法/市场冲突 422,规范为 CODE.MKT 防串号
         from core.symbol_identity import a_share_market_code as _amc_analyze
         _mkt_a, _bare_a = _amc_analyze(stock_code)
@@ -830,6 +1180,26 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
             raise HTTPException(status_code=400, detail="kline_data 须 list[dict] 或列式 dict")
         if kline_data and (_rows_exceeds(kline_data) or _cols_exceeds(kline_data)):
             raise HTTPException(status_code=413, detail="kline_data rows/cols exceeds cap")
+        _kline_latest = None
+        if kline_data:
+            if isinstance(kline_data, list) and not all(
+                    isinstance(r, dict) for r in kline_data):
+                raise HTTPException(status_code=400, detail="kline_data 行须 dict")
+            if isinstance(kline_data, dict) and (
+                    not all(isinstance(v, (list, tuple))
+                            for v in kline_data.values())
+                    or len({len(v) for v in kline_data.values()}) > 1):
+                raise HTTPException(status_code=400,
+                                    detail="列式 kline_data 值须等长 list")
+            _kdf = pd.DataFrame(kline_data)
+            if _kdf.empty:
+                raise HTTPException(status_code=400, detail="kline_data 为空")
+            # 请求 K 线身份/未来/重复/别名门(iter222B):此前直送服务,
+            # 错票/未来 bar 可洗成当前标的分析。
+            _validate_df_identity(_kdf, expected=stock_code)
+            _ktimes = _validate_df_times(_kdf)
+            if _ktimes is not None and len(_ktimes):
+                _kline_latest = _ktimes.max()
 
         from utils.async_utils import run_async_safe
         from core.containers import get_service_container
@@ -859,30 +1229,73 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
         _ind = result.get("indicators") if isinstance(result.get("indicators"), dict) else None
         _trend = ((result.get("technical_summary") or {}).get("trend")
                   if isinstance(result.get("technical_summary"), dict) else None)
-        from core.bool_parsing import strict_bool as _sb
-        # 身份字段全互核:任一存在字段与请求不一致/为空/非字符串即降级,
-        # 不得用 or 取第一个遮盖其余冲突字段
+        from core.bool_parsing import strict_bool as _sb, is_valid_bool_value as _ivb_an
+        # 身份字段全互核含 ts_code/ticker(iter222B):任一冲突即降级
         _id_bad = any(
             (not isinstance(result.get(_k), str) or not result.get(_k).strip()
              or __import__('core.symbol_identity', fromlist=['identity_conflict']).identity_conflict(
                  [result.get(_k), stock_code]))
-            for _k in ("stock_code", "symbol", "code") if _k in result)
-        if (_id_bad
-                or ("data_available" in result and not _sb(result.get("data_available"), default=True))
-                or result.get("error") or result.get("errors")
-                or _sb(result.get("degraded")) or _sb(result.get("partial"))
-                or ("success" in result and not _sb(result.get("success"), default=True))
-                or ("ok" in result and not _sb(result.get("ok"), default=True))
-                or (_ind is not None and not _ind)
-                or _trend == "unknown"):
+            for _k in ("stock_code", "symbol", "code", "ts_code", "ticker")
+            if _k in result)
+        _state, _reasons = _result_state(result)
+        if _id_bad:
+            _reasons.append('identity_conflict')
+        if "data_available" in result and (
+                not _ivb_an(result.get("data_available"))
+                or not _sb(result.get("data_available"), default=False)):
+            _reasons.append('data_unavailable')
+        if _ind is not None and not _ind:
+            _reasons.append('empty_indicators')
+        if _trend == "unknown":
+            _reasons.append('trend_unknown')
+        # stale/as_of 时间别名门:未来/陈旧/冲突/不可解析均降级披露,
+        # 无 as_of 且无请求 K 线时间证据时新鲜度不可证同样降级。
+        _time_vals = {}
+        for _tk in ('as_of', 'fetched_at', 'update_time', 'updated_at',
+                    'timestamp', 'data_date', 'trade_date'):
+            if result.get(_tk) not in (None, ''):
+                try:
+                    _tv = _as_utc(result.get(_tk))
+                    if pd.isna(_tv):
+                        raise ValueError('nat')
+                    _time_vals[_tk] = _tv
+                except Exception:
+                    _reasons.append(f'{_tk}_unparseable')
+        _now_utc = pd.Timestamp.now(tz='UTC')
+        for _tk, _tv in _time_vals.items():
+            if _tv > _now_utc + pd.Timedelta(minutes=5) and \
+                    _local_date(_tv).tz_localize(None) > pd.Timestamp.now().normalize():
+                _reasons.append(f'{_tk}_future')
+        _asof_vals = [_time_vals[k] for k in
+                      ('as_of', 'update_time', 'updated_at', 'data_date',
+                       'trade_date') if k in _time_vals]
+        if 'fetched_at' in _time_vals and _asof_vals and \
+                _time_vals['fetched_at'] < max(_asof_vals) - pd.Timedelta(minutes=5):
+            _reasons.append('fetched_at_before_as_of')
+        _effective_asof = min(_asof_vals) if _asof_vals else None
+        if _effective_asof is None and _kline_latest is not None:
+            _kl = _kline_latest
+            _effective_asof = _kl.tz_convert('UTC') if getattr(_kl, 'tzinfo', None) \
+                else _as_utc(_kl)
+        if _effective_asof is None:
+            _reasons.append('as_of_missing')
+        elif (pd.Timestamp.now().normalize()
+              - _local_date(_effective_asof).tz_localize(None)).days > 7:
+            _reasons.append('as_of_stale')
+        if _state != 'ok' or _reasons:
             return {"result": "degraded", "degraded": True,
-                    "degraded_reason": "指标为空或趋势未知(样本不足)" if (_ind is not None and not _ind) or _trend == "unknown" else "数据不可用",
-                    "analysis": result}
-        _out = {"result": "success", "analysis": result}
+                    "degraded_reasons": _reasons,
+                    "degraded_reason": "指标为空或趋势未知(样本不足)"
+                    if ('empty_indicators' in _reasons
+                        or 'trend_unknown' in _reasons) else "数据不可用/降级",
+                    "analysis": _json_safe(result)}
         if analysis_type == "comprehensive":
-            _out["degraded"] = True
-            _out["note"] = "comprehensive基本面部分未实现,仅技术分析"
-        return _out
+            # 基本面未实现:外层 degraded,不再 success+degraded 矛盾契约
+            return {"result": "degraded", "degraded": True,
+                    "degraded_reasons": ['fundamental_not_implemented'],
+                    "note": "comprehensive基本面部分未实现,仅技术分析",
+                    "analysis": _json_safe(result)}
+        return {"result": "success", "analysis": _json_safe(result)}
 
     except HTTPException:
         raise
@@ -3064,29 +3477,77 @@ def import_sector_historical_data(params: Dict[str, Any]):
 
         _sb = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool
         _echo = {"source": source, "start_date": start_date, "end_date": end_date}
-        _fc = import_result.get('failed_count', 0) if isinstance(import_result, dict) else None
+        if not isinstance(import_result, dict):
+            return {"status": "error", "degraded": True, "partial": False,
+                    "error": "导入回执非对象", "message": "导入失败:回执非对象",
+                    "processed_count": 0, "failed_count": None, "params": _echo}
+        _fc = import_result.get('failed_count', 0)
         _fc_ok = isinstance(_fc, int) and not isinstance(_fc, bool) and _fc >= 0
-        _ist = str(import_result.get('status') or '').strip().lower() if isinstance(import_result, dict) else ''
-        if isinstance(import_result, dict) and _sb(import_result.get('success', False)) and _ist not in ('failed','error','cancelled') and _fc_ok and isinstance(import_result.get('processed_count'),int) and not isinstance(import_result.get('processed_count'),bool) and import_result.get('processed_count')>=0:
-            _partial = (_ist not in ('', 'completed', 'success', 'ok')) or _fc > 0 or import_result.get('processed_count') == 0
+        _pc = import_result.get('processed_count')
+        _pc_ok = isinstance(_pc, int) and not isinstance(_pc, bool) and _pc >= 0
+        _ist = str(import_result.get('status') or '').strip().lower()
+        # error/degraded/partial 标记不得被 success=True 洗白
+        _err = import_result.get('error')
+        _has_err = _err is not None and str(_err).strip() not in ('', 'None', 'null')
+        _errs = import_result.get('errors')
+        if _errs:
+            _has_err = True
+            _err = _err or str(_errs)
+        _degraded = _sb(import_result.get('degraded')) or _sb(
+            import_result.get('is_degraded'))
+        _partial_mark = _sb(import_result.get('partial')) or _ist in (
+            'partial', 'degraded', 'no_data')
+        # source/date_range 身份互核:缺失=不可证降partial,不一致=partial透传
+        _reasons = []
+        _rsrc = import_result.get('source')
+        if _rsrc is None or str(_rsrc).strip() == '':
+            _reasons.append('source_unverified')
+        elif str(_rsrc).strip().lower() != str(source).strip().lower():
+            _reasons.append(f'source_mismatch:{_rsrc}!={source}')
+        _dr = import_result.get('date_range')
+        _rstart = import_result.get('start_date')
+        _rend = import_result.get('end_date')
+        if isinstance(_dr, dict):
+            _rstart = _rstart or _dr.get('start_date') or _dr.get('start')
+            _rend = _rend or _dr.get('end_date') or _dr.get('end')
+        elif isinstance(_dr, str) and ' to ' in _dr:
+            _rstart, _rend = [x.strip() for x in _dr.split(' to ', 1)]
+        if not _rstart or not _rend:
+            _reasons.append('date_range_unverified')
+        elif str(_rstart)[:10] != start_date or str(_rend)[:10] != end_date:
+            _reasons.append(f'date_range_mismatch:{_rstart}..{_rend}')
+        _actual = import_result.get('actual_date')
+        if _actual and not (start_date <= str(_actual)[:10] <= end_date):
+            _reasons.append(f'actual_date_out_of_range:{_actual}')
+        _success = _sb(import_result.get('success', False))
+        if not _success or _ist in ('failed', 'error', 'cancelled') \
+                or not _fc_ok or not _pc_ok:
             return {
-                "status": "partial" if _partial else "success",
-                "degraded": _sb(import_result.get('degraded')) or _partial,
-                "failed_count": _fc,
-                "message": import_result.get('message', '导入成功'),
-                "processed_count": import_result.get('processed_count'),
-                "params": _echo
-            }
-        else:
-            _pc = import_result.get('processed_count', 0) if isinstance(import_result, dict) else 0
-            return {
-                "status": "error",
-                "degraded": True,
-                "message": import_result.get('error', '导入失败') if isinstance(import_result, dict) else '导入失败',
-                "processed_count": _pc if isinstance(_pc, int) and not isinstance(_pc, bool) and _pc >= 0 else 0,
+                "status": "error", "degraded": True, "partial": False,
+                "error": str(_err) if _has_err else '导入失败',
+                "message": str(_err) if _has_err else '导入失败',
+                "processed_count": _pc if _pc_ok else 0,
                 "failed_count": _fc if _fc_ok else None,
-                "params": _echo
-            }
+                "params": _echo}
+        _partial = bool(_partial_mark or _degraded or _has_err or _reasons
+                        or _ist not in ('', 'completed', 'success', 'ok')
+                        or _fc > 0 or _pc == 0)
+        _msg = import_result.get('message')
+        if _partial:
+            _detail = ';'.join(_reasons) or (
+                str(_err) if _has_err else _ist or 'partial')
+            _msg = f'导入部分完成/降级: {_detail}'
+        return {
+            "status": "partial" if _partial else "success",
+            "degraded": bool(_degraded or _partial),
+            "partial": _partial,
+            "error": str(_err) if _has_err else None,
+            "identity_reasons": _reasons,
+            "failed_count": _fc,
+            "message": _msg or '导入成功',
+            "processed_count": _pc,
+            "params": _echo
+        }
 
     except HTTPException:
         raise
@@ -3220,8 +3681,8 @@ def _hybrid_status(result):
     if _st not in ('ok', 'success', 'partial', 'degraded', 'empty', 'error'):
         _st = 'degraded'
     if _st in ('ok', 'success'):
-        if (('success' in result and not _sb(result.get('success'), default=True))
-                or ('ok' in result and not _sb(result.get('ok'), default=True))
+        if (('success' in result and not _sb(result.get('success'), default=False))
+                or ('ok' in result and not _sb(result.get('ok'), default=False))
                 or _sb(result.get('degraded')) or _sb(result.get('partial'))
                 or result.get('error') or result.get('errors')):
             _st = 'degraded'

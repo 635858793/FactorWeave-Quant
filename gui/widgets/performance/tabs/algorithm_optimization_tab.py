@@ -79,6 +79,23 @@ def is_auto_jit_enabled():
     except ImportError:
         return False
 
+
+def _jit_count(value, hi=10000000):
+    """计数校验(iter221B):非负整数有界,缺失/bool/NaN/9999类域外=None。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= hi else None
+
+
+def _jit_num(value, lo, hi):
+    """数值校验:有限且在域内才返 float,否则 None(显--不直显)。"""
+    import math as _m
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    _v = float(value)
+    return _v if _m.isfinite(_v) and lo <= _v <= hi else None
+
+
 class ModernAlgorithmOptimizationTab(QWidget):
     """现代化算法优化标签页 - 合并算法性能和自动调优"""
 
@@ -617,131 +634,108 @@ class ModernAlgorithmOptimizationTab(QWidget):
             self._show_jit_no_data()
 
     def _update_jit_stats_with_data(self, data):
-        """使用收集的数据更新JIT统计"""
+        """使用收集的数据更新JIT统计(iter221B:strict_bool 解析可用性,
+        缺字段/域外/NaN 显--,空统计不显0/空闲冒充实测)。"""
         try:
-            # 更新活跃线程（总是可用）
-            self.active_threads = data.get('active_threads', 0)
-            if "活跃线程" in self.jit_cards:
-                trend = "up" if self.active_threads > 5 else "neutral"
-                self.jit_cards["活跃线程"].update_value(str(self.active_threads), trend)
+            if not isinstance(data, dict):
+                self._show_jit_no_data(); return
+            from core.bool_parsing import strict_bool as _sb221, \
+                is_valid_bool_value as _ivb221
 
-            # 处理JIT数据
-            if data.get('jit_available', False):
-                jit_stats = data.get('jit_stats', {})
-                if jit_stats:
-                    self.jit_compile_count = jit_stats.get('compile_count', 0)
-                    self.jit_compile_time = jit_stats.get('compile_time', 0.0)
-                    self.jit_performance_boost = jit_stats.get('performance_boost', 0.0)
+            def _card(name, text, trend="neutral"):
+                if name in self.jit_cards:
+                    self.jit_cards[name].update_value(text, trend)
 
-                # 更新JIT指标卡片
-                if "JIT编译次数" in self.jit_cards:
-                    self.jit_cards["JIT编译次数"].update_value(str(self.jit_compile_count), "neutral")
+            _threads = _jit_count(data.get('active_threads'), hi=100000)
+            self.active_threads = _threads
+            _card("活跃线程", str(_threads) if _threads is not None else "--",
+                  "up" if (_threads or 0) > 5 else "neutral")
 
-                if "编译总时间" in self.jit_cards:
-                    self.jit_cards["编译总时间"].update_value(f"{self.jit_compile_time:.1f}", "neutral")
-
-                if "性能提升" in self.jit_cards:
-                    trend = "up" if self.jit_performance_boost > 50 else "neutral"
-                    self.jit_cards["性能提升"].update_value(f"{self.jit_performance_boost:.1f}", trend)
-
-                if "编译状态" in self.jit_cards:
-                    status = "活跃" if self.jit_compile_count > 0 else "空闲"
-                    self.jit_cards["编译状态"].update_value(status, "neutral")
-
-                # 处理缓存统计
+            _jit_avail = data.get('jit_available')
+            if _ivb221(_jit_avail) and _sb221(_jit_avail):
+                jit_stats = data.get('jit_stats')
+                jit_stats = jit_stats if isinstance(jit_stats, dict) else {}
+                _cc = _jit_count(jit_stats.get('compile_count'))
+                _ct = _jit_num(jit_stats.get('compile_time'), 0, 86400)
+                _boost = _jit_num(jit_stats.get('performance_boost'), -100, 1000)
+                self.jit_compile_count = _cc
+                self.jit_compile_time = _ct
+                self.jit_performance_boost = _boost
+                _card("JIT编译次数", str(_cc) if _cc is not None else "--")
+                _card("编译总时间", f"{_ct:.1f}" if _ct is not None else "--")
+                _card("性能提升", f"{_boost:.1f}" if _boost is not None else "--",
+                      "up" if (_boost or 0) > 50 else "neutral")
+                _card("编译状态",
+                      "--" if _cc is None else ("活跃" if _cc > 0 else "空闲"))
                 cache_stats = data.get('cache_stats')
-                if "缓存命中" in self.jit_cards:
-                    if cache_stats:
-                        cache_hit = cache_stats.get('hit_rate', 0.0)
-                        trend = "up" if cache_hit > 80 else "neutral"
-                        self.jit_cards["缓存命中"].update_value(f"{cache_hit:.1f}", trend)
-                    else:
-                        self.jit_cards["缓存命中"].update_value("--", "neutral")
-
-                # 处理优化等级
-                opt_level = data.get('optimization_level')
-                if "优化等级" in self.jit_cards:
-                    if opt_level is not None:
-                        self.jit_cards["优化等级"].update_value(f"O{opt_level}", "neutral")
-                    else:
-                        self.jit_cards["优化等级"].update_value("--", "neutral")
-
-                # 处理执行效率
-                efficiency = data.get('execution_efficiency')
-                if "执行效率" in self.jit_cards:
-                    if efficiency is not None:
-                        trend = "up" if efficiency > 85 else "neutral"
-                        self.jit_cards["执行效率"].update_value(f"{efficiency:.1f}", trend)
-                    else:
-                        self.jit_cards["执行效率"].update_value("--", "neutral")
-
-                # 处理JIT使用情况
+                _hit = (_jit_num(cache_stats.get('hit_rate'), 0, 100)
+                        if isinstance(cache_stats, dict) else None)
+                _card("缓存命中", f"{_hit:.1f}" if _hit is not None else "--",
+                      "up" if (_hit or 0) > 80 else "neutral")
+                _opt = _jit_count(data.get('optimization_level'), hi=3)
+                _card("优化等级", f"O{_opt}" if _opt is not None else "--")
+                _eff = _jit_num(data.get('execution_efficiency'), 0, 100)
+                _card("执行效率", f"{_eff:.1f}" if _eff is not None else "--",
+                      "up" if (_eff or 0) > 85 else "neutral")
                 jit_usage = data.get('jit_usage')
-                if jit_usage:
-                    # 更新JIT函数数
-                    if "JIT函数数" in self.jit_cards:
-                        functions_count = len(jit_usage.get('functions', []))
-                        self.jit_cards["JIT函数数"].update_value(str(functions_count), "neutral")
-
-                    # 更新JIT调用次数
-                    if "JIT调用次数" in self.jit_cards:
-                        total_calls = jit_usage.get('total_calls', 0)
-                        trend = "up" if total_calls > 100 else "neutral"
-                        self.jit_cards["JIT调用次数"].update_value(str(total_calls), trend)
-
-                    # 更新最常用函数
-                    if "最常用函数" in self.jit_cards:
-                        most_used_name = jit_usage.get('most_used_name', '--')
-                        most_used_count = jit_usage.get('most_used_count', 0)
-                        self.jit_cards["最常用函数"].update_value(f"{most_used_name}({most_used_count})", "neutral")
-
-                    # 更新最近使用
-                    if "最近使用" in self.jit_cards:
-                        last_used_name = jit_usage.get('last_used_name', '--')
-                        self.jit_cards["最近使用"].update_value(last_used_name, "neutral")
-
-                # 更新JIT性能图表
-                if hasattr(self, 'jit_chart'):
-                    self.jit_chart.add_data_point("性能提升", self.jit_performance_boost)
-                    self.jit_chart.add_data_point("编译时间", self.jit_compile_time)
-                    self.jit_chart.add_data_point("活跃线程", self.active_threads * 10)  # 放大显示
-
-            # 处理AutoJIT数据
-            if data.get('autojit_available', False):
-                autojit_summary = data.get('autojit_summary', {})
-                if autojit_summary:
-                    if "AutoJIT函数数" in self.jit_cards:
-                        total_functions = autojit_summary.get('total_functions', 0)
-                        self.jit_cards["AutoJIT函数数"].update_value(str(total_functions), "neutral")
-
-                    if "AutoJIT总调用" in self.jit_cards:
-                        total_calls = autojit_summary.get('total_calls', 0)
-                        trend = "up" if total_calls > 100 else "neutral"
-                        self.jit_cards["AutoJIT总调用"].update_value(str(total_calls), trend)
-
-                    if "AutoJIT调用" in self.jit_cards:
-                        jit_calls = autojit_summary.get('jit_calls', 0)
-                        self.jit_cards["AutoJIT调用"].update_value(str(jit_calls), "neutral")
-
-                    if "原始调用" in self.jit_cards:
-                        original_calls = autojit_summary.get('original_calls', 0)
-                        self.jit_cards["原始调用"].update_value(str(original_calls), "neutral")
-
-                    if "AutoJIT使用率" in self.jit_cards:
-                        usage_rate = autojit_summary.get('jit_usage_rate', 0.0)
-                        trend = "up" if usage_rate > 80 else "neutral"
-                        self.jit_cards["AutoJIT使用率"].update_value(f"{usage_rate:.1f}", trend)
-
-                    if "AutoJIT状态" in self.jit_cards:
-                        enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(autojit_summary.get('jit_enabled', False), default=False)
-                        status = "启用" if enabled else "禁用"
-                        self.jit_cards["AutoJIT状态"].update_value(status, "up" if enabled else "down")
+                if isinstance(jit_usage, dict):
+                    _funcs = jit_usage.get('functions')
+                    _card("JIT函数数",
+                          str(len(_funcs)) if isinstance(_funcs, (list, tuple))
+                          and len(_funcs) <= 100000 else "--")
+                    _tc = _jit_count(jit_usage.get('total_calls'), hi=10**9)
+                    _card("JIT调用次数", str(_tc) if _tc is not None else "--",
+                          "up" if (_tc or 0) > 100 else "neutral")
+                    _mu_name = jit_usage.get('most_used_name')
+                    _mu_cnt = _jit_count(jit_usage.get('most_used_count'), hi=10**9)
+                    _card("最常用函数",
+                          f"{_mu_name}({_mu_cnt})" if isinstance(_mu_name, str)
+                          and _mu_name.strip() and _mu_cnt is not None else "--")
+                    _lu = jit_usage.get('last_used_name')
+                    _card("最近使用",
+                          _lu if isinstance(_lu, str) and _lu.strip() else "--")
+                else:
+                    for _n in ("JIT函数数", "JIT调用次数", "最常用函数", "最近使用"):
+                        _card(_n, "--")
+                if hasattr(self, 'jit_chart') and None not in (
+                        _boost, _ct, _threads):
+                    self.jit_chart.add_data_point("性能提升", _boost)
+                    self.jit_chart.add_data_point("编译时间", _ct)
+                    self.jit_chart.add_data_point("活跃线程", _threads * 10)
             else:
-                autojit_metrics = ["AutoJIT函数数", "AutoJIT总调用", "AutoJIT调用", "原始调用", "AutoJIT使用率", "AutoJIT状态"]
-                for metric_name in autojit_metrics:
-                    if metric_name in self.jit_cards:
-                        self.jit_cards[metric_name].update_value("--", "neutral")
+                self.jit_compile_count = None
+                self.jit_compile_time = None
+                self.jit_performance_boost = None
+                for _n in ("JIT编译次数", "编译总时间", "性能提升", "编译状态",
+                           "缓存命中", "优化等级", "执行效率", "JIT函数数",
+                           "JIT调用次数", "最常用函数", "最近使用"):
+                    _card(_n, "--")
 
+            _aj_avail = data.get('autojit_available')
+            autojit_summary = data.get('autojit_summary')
+            if _ivb221(_aj_avail) and _sb221(_aj_avail) \
+                    and isinstance(autojit_summary, dict) and autojit_summary:
+                for _card_name, _key in (("AutoJIT函数数", 'total_functions'),
+                                         ("AutoJIT总调用", 'total_calls'),
+                                         ("AutoJIT调用", 'jit_calls'),
+                                         ("原始调用", 'original_calls')):
+                    _v = _jit_count(autojit_summary.get(_key), hi=10**9)
+                    _card(_card_name, str(_v) if _v is not None else "--")
+                _usage = _jit_num(autojit_summary.get('jit_usage_rate'), 0, 100)
+                _card("AutoJIT使用率",
+                      f"{_usage:.1f}" if _usage is not None else "--",
+                      "up" if (_usage or 0) > 80 else "neutral")
+                _en = autojit_summary.get('jit_enabled')
+                if _ivb221(_en):
+                    _enabled = _sb221(_en)
+                    _card("AutoJIT状态", "启用" if _enabled else "禁用",
+                          "up" if _enabled else "down")
+                else:
+                    _card("AutoJIT状态", "--")
+            else:
+                for _n in ("AutoJIT函数数", "AutoJIT总调用", "AutoJIT调用",
+                           "原始调用", "AutoJIT使用率", "AutoJIT状态"):
+                    _card(_n, "--")
         except Exception as e:
             logger.error(f"更新JIT统计失败: {e}")
             self._show_jit_no_data()
@@ -752,9 +746,10 @@ class ModernAlgorithmOptimizationTab(QWidget):
         for metric_name in jit_metrics:
             if metric_name in self.jit_cards:
                 self.jit_cards[metric_name].update_value("--", "neutral")
-        # 活跃线程数据来自系统，仍然可以显示
         if "活跃线程" in self.jit_cards:
-            self.jit_cards["活跃线程"].update_value(str(self.active_threads), "neutral")
+            _at = _jit_count(getattr(self, 'active_threads', None), hi=100000)
+            self.jit_cards["活跃线程"].update_value(
+                str(_at) if _at is not None else "--", "neutral")
 
     def _toggle_jit_optimization(self):
         """切换JIT优化状态:后端成功后才改UI,失败不假报"""

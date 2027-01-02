@@ -85,6 +85,74 @@ class RiskExporter:
         rows = list(_islice(iter(value), cap + 1))
         return rows[:cap], len(rows) > cap
 
+    # iter213:图表数据上限/数值域——无上限物化、负值NaN进饼图
+    _CHART_MAX_PAIRS = 1000
+    _CHART_MAX_POINTS = 10000
+
+    def _chart_note(self, chart, dropped=0, truncated=False):
+        """图表剔除/截断披露:记last_chart_degraded并返注解文本。"""
+        if not dropped and not truncated:
+            return None
+        _note = f"{chart}:剔除{dropped}个非法值" + (",已截断" if truncated else "")
+        _lst = getattr(self, 'last_chart_degraded', None)
+        if not isinstance(_lst, list):
+            _lst = []
+            self.last_chart_degraded = _lst
+        _lst.append(_note)
+        logger.warning(f"风险图表数据降级 {_note}")
+        return _note
+
+    @classmethod
+    def _chart_pairs(cls, mapping, nonnegative=False):
+        """dict->(labels,values,dropped,truncated):islice限量不全量
+        物化,非有限/bool/字符串/负值(饼图)剔除计数。"""
+        import math as _m213
+        from itertools import islice as _islice213
+        labels, values, dropped = [], [], 0
+        if not isinstance(mapping, dict):
+            return labels, values, 1 if mapping is not None else 0, False
+        _items = list(_islice213(mapping.items(), cls._CHART_MAX_PAIRS + 1))
+        truncated = len(_items) > cls._CHART_MAX_PAIRS
+        for _k, _v in _items[:cls._CHART_MAX_PAIRS]:
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m213.isfinite(float(_v)) \
+                    or (nonnegative and float(_v) < 0):
+                dropped += 1
+                continue
+            labels.append(str(_k)[:200])
+            values.append(float(_v))
+        return labels, values, dropped, truncated
+
+    @classmethod
+    def _chart_series(cls, history):
+        """history{dates,values}->(x,y,dropped,truncated):走
+        _capped_rows限量,非有限y剔除,长度不一致按短边截。"""
+        import math as _m213
+        if not isinstance(history, dict):
+            return [], [], 1 if history is not None else 0, False
+        _dates, _dt = cls._capped_rows(history.get('dates') or [],
+                                       cls._CHART_MAX_POINTS)
+        _vals, _vt = cls._capped_rows(history.get('values') or [],
+                                      cls._CHART_MAX_POINTS)
+        dropped = abs(len(_dates) - len(_vals))
+        x, y = [], []
+        for _d, _v in zip(_dates, _vals):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                    or not _m213.isfinite(float(_v)):
+                dropped += 1
+                continue
+            x.append(str(_d)[:200] if not isinstance(_d, (int, float)) else _d)
+            y.append(float(_v))
+        return x, y, dropped, bool(_dt or _vt)
+
+    @staticmethod
+    def _chart_layout(fig, title, note=None, **kw):
+        fig.update_layout(title=title, height=400, **kw)
+        if note:
+            fig.add_annotation(text=note, xref='paper', yref='paper',
+                               x=0, y=1.08, showarrow=False)
+        return fig.to_html(full_html=False)
+
     @staticmethod
     def _risk_rows(risk_report):
         import math
@@ -381,6 +449,7 @@ class RiskExporter:
             List[str]: 图表HTML代码列表
         """
         charts = []
+        self.last_chart_degraded = []
         try:
             # 生成风险指标图表
             charts.append(self._create_risk_indicators_chart(risk_report))
@@ -440,55 +509,39 @@ class RiskExporter:
             logger.error(f"创建风险指标图表失败: {e}")
             return ""
 
+
     def _create_market_risk_chart(self, risk_report: Dict) -> str:
         """创建市场风险图表"""
         try:
             fig = go.Figure()
-
-            # 添加市场风险数据
+            _note = None
             if 'market_risk_history' in risk_report:
-                history = risk_report['market_risk_history']
-                fig.add_trace(go.Scatter(
-                    x=history.get('dates', []),
-                    y=history.get('values', []),
-                    mode='lines+markers',
-                    name='市场风险'
-                ))
-
-            fig.update_layout(
-                title='市场风险趋势',
-                xaxis_title='日期',
-                yaxis_title='风险值',
-                height=400
-            )
-
-            return fig.to_html(full_html=False)
-
+                _x, _y, _dropped, _trunc = self._chart_series(
+                    risk_report['market_risk_history'])
+                _note = self._chart_note('market_risk', _dropped, _trunc)
+                fig.add_trace(go.Scatter(x=_x, y=_y, mode='lines+markers',
+                                         name='市场风险'))
+            return self._chart_layout(fig, '市场风险趋势', _note,
+                                      xaxis_title='日期', yaxis_title='风险值')
         except Exception as e:
             logger.error(f"创建市场风险图表失败: {e}")
             return ""
 
     def _create_sector_risk_chart(self, risk_report: Dict) -> str:
-        """创建行业风险图表"""
+        """创建行业风险图表(饼图值须非负有限)"""
         try:
             fig = go.Figure()
-
-            # 添加行业风险数据
+            _note = None
             if 'sector_risk' in risk_report:
-                sectors = risk_report['sector_risk']
-                fig.add_trace(go.Pie(
-                    labels=list(sectors.keys()),
-                    values=list(sectors.values()),
-                    hole=0.3
-                ))
-
-            fig.update_layout(
-                title='行业风险分布',
-                height=400
-            )
-
-            return fig.to_html(full_html=False)
-
+                _labels, _values, _dropped, _trunc = self._chart_pairs(
+                    risk_report['sector_risk'], nonnegative=True)
+                _note = self._chart_note('sector_risk', _dropped, _trunc)
+                if _values and sum(_values) > 0:
+                    fig.add_trace(go.Pie(labels=_labels, values=_values,
+                                         hole=0.3))
+                elif _values:
+                    _note = self._chart_note('sector_risk_all_zero', 1, False) or _note
+            return self._chart_layout(fig, '行业风险分布', _note)
         except Exception as e:
             logger.error(f"创建行业风险图表失败: {e}")
             return ""
@@ -497,26 +550,15 @@ class RiskExporter:
         """创建流动性风险图表"""
         try:
             fig = go.Figure()
-
-            # 添加流动性风险数据
+            _note = None
             if 'liquidity_risk_history' in risk_report:
-                history = risk_report['liquidity_risk_history']
-                fig.add_trace(go.Scatter(
-                    x=history.get('dates', []),
-                    y=history.get('values', []),
-                    mode='lines+markers',
-                    name='流动性风险'
-                ))
-
-            fig.update_layout(
-                title='流动性风险趋势',
-                xaxis_title='日期',
-                yaxis_title='风险值',
-                height=400
-            )
-
-            return fig.to_html(full_html=False)
-
+                _x, _y, _dropped, _trunc = self._chart_series(
+                    risk_report['liquidity_risk_history'])
+                _note = self._chart_note('liquidity_risk', _dropped, _trunc)
+                fig.add_trace(go.Scatter(x=_x, y=_y, mode='lines+markers',
+                                         name='流动性风险'))
+            return self._chart_layout(fig, '流动性风险趋势', _note,
+                                      xaxis_title='日期', yaxis_title='风险值')
         except Exception as e:
             logger.error(f"创建流动性风险图表失败: {e}")
             return ""
@@ -525,57 +567,47 @@ class RiskExporter:
         """创建组合风险图表"""
         try:
             fig = go.Figure()
-
-            # 添加组合风险数据
+            _note = None
             if 'portfolio_risk' in risk_report:
-                portfolio = risk_report['portfolio_risk']
-                fig.add_trace(go.Bar(
-                    x=list(portfolio.keys()),
-                    y=list(portfolio.values()),
-                    marker_color='rgb(55, 83, 109)'
-                ))
-
-            fig.update_layout(
-                title='组合风险分布',
-                xaxis_title='资产',
-                yaxis_title='风险值',
-                height=400
-            )
-
-            return fig.to_html(full_html=False)
-
+                _labels, _values, _dropped, _trunc = self._chart_pairs(
+                    risk_report['portfolio_risk'])
+                _note = self._chart_note('portfolio_risk', _dropped, _trunc)
+                fig.add_trace(go.Bar(x=_labels, y=_values,
+                                     marker_color='rgb(55, 83, 109)'))
+            return self._chart_layout(fig, '组合风险分布', _note,
+                                      xaxis_title='资产', yaxis_title='风险值')
         except Exception as e:
             logger.error(f"创建组合风险图表失败: {e}")
             return ""
 
     def _create_alert_analysis_chart(self, risk_report: Dict) -> str:
-        """创建预警分析图表"""
+        """创建预警分析图表(alerts走_capped_rows限量)"""
         try:
             fig = go.Figure()
-
-            # 添加预警数据
+            _note = None
             if 'alerts' in risk_report:
-                alerts = risk_report['alerts']
+                _alerts, _trunc = self._capped_rows(risk_report['alerts'])
                 alert_levels = {}
-                for alert in alerts:
-                    level = alert.get('alert_level', 'info')
-                    alert_levels[level] = alert_levels.get(level, 0) + 1
-
-                fig.add_trace(go.Bar(
-                    x=list(alert_levels.keys()),
-                    y=list(alert_levels.values()),
-                    marker_color='rgb(55, 83, 109)'
-                ))
-
-            fig.update_layout(
-                title='预警级别分布',
-                xaxis_title='预警级别',
-                yaxis_title='数量',
-                height=400
-            )
-
-            return fig.to_html(full_html=False)
-
+                _dropped = 0
+                for alert in _alerts:
+                    if not isinstance(alert, dict):
+                        _dropped += 1
+                        continue
+                    _lvl = alert.get('alert_level', 'info')
+                    if not isinstance(_lvl, (str, int)) or isinstance(_lvl, bool):
+                        _dropped += 1
+                        continue
+                    _lvl = str(_lvl)[:200]
+                    if _lvl not in alert_levels and len(alert_levels) >= self._CHART_MAX_PAIRS:
+                        _dropped += 1
+                        continue
+                    alert_levels[_lvl] = alert_levels.get(_lvl, 0) + 1
+                _note = self._chart_note('alerts', _dropped, _trunc)
+                fig.add_trace(go.Bar(x=list(alert_levels.keys()),
+                                     y=list(alert_levels.values()),
+                                     marker_color='rgb(55, 83, 109)'))
+            return self._chart_layout(fig, '预警级别分布', _note,
+                                      xaxis_title='预警级别', yaxis_title='数量')
         except Exception as e:
             logger.error(f"创建预警分析图表失败: {e}")
             return ""

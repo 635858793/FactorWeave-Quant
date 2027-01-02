@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
-from ._common import validated_copy
+from ._common import (validated_copy, validate_period,
+                      validate_bandwidth, validate_matype)
 
 # 尝试导入TA-Lib
 try:
@@ -31,6 +32,7 @@ def calculate_atr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了ATR列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
     result = validated_copy(df, ['high','low','close'])
     try:
         high = result['high']
@@ -65,6 +67,8 @@ def calculate_atr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
 
             result['ATR'] = atr
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['ATR'] = pd.Series([float('nan')] * len(result), index=result.index)
@@ -82,6 +86,7 @@ def calculate_natr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了NATR列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
     result = validated_copy(df, ['high','low','close'])
     try:
         high = result['high']
@@ -118,6 +123,8 @@ def calculate_natr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
 
             result['NATR'] = natr
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['NATR'] = pd.Series([float('nan')] * len(result), index=result.index)
@@ -136,6 +143,8 @@ def calculate_stddev(df: pd.DataFrame, timeperiod: int = 5, nbdev: float = 1.0) 
     返回:
         DataFrame: 添加了STDDEV列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
+    nbdev = validate_bandwidth('nbdev', nbdev)
     result = validated_copy(df, ['close'])
     try:
         close = result['close']
@@ -152,6 +161,8 @@ def calculate_stddev(df: pd.DataFrame, timeperiod: int = 5, nbdev: float = 1.0) 
 
             result['STDDEV'] = stddev
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['STDDEV'] = pd.Series([float('nan')] * len(result), index=result.index)

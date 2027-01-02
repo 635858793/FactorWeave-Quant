@@ -50,6 +50,214 @@ def _trade_fee(amount, is_sell):
         return max(amount * 0.00025, 5.0) + (amount * 0.0005 if is_sell else 0.0) + amount * 0.00001
 
 
+
+def _resolve_stock_code(stock_info):
+    """code/stock/symbol 身份别名全量互核,返回 (代码或None, 错误说明)。
+
+    无身份键不得拿任意首值(如 name)当代码;多别名不一致拒绝;
+    空值视为缺失,非字符串身份值拒绝不强转(防前导零丢失串号)。
+    纯字符串输入按代码本身处理(既有调用兼容)。
+    """
+    from core.symbol_identity import identity_conflict, is_valid_identity_value
+    if isinstance(stock_info, str):
+        code = stock_info.strip()
+        if not code:
+            return None, '股票代码为空'
+        if not is_valid_identity_value(code):
+            return None, f'股票代码非法: {code!r}'
+        return code, ''
+    if not isinstance(stock_info, dict):
+        return None, f'股票信息类型非法: {type(stock_info).__name__}'
+    values = []
+    for key in ('code', 'stock', 'symbol'):
+        if key not in stock_info:
+            continue
+        value = stock_info[key]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue  # 空别名视为缺失
+        if not isinstance(value, str):
+            return None, f'身份字段 {key} 必须是字符串: {value!r}'
+        values.append(value.strip())
+    if not values:
+        return None, '股票信息缺少 code/stock/symbol 身份字段'
+    # 等价形式(600000/600000.SH/SH600000)不误杀,市场冲突/占位词拒绝
+    if identity_conflict(values):
+        return None, f'身份字段冲突 code/stock/symbol 不一致: {values}'
+    return values[0], ''
+
+# iter220B: 现价新鲜度上限与 AssetService._validate_quote 对齐(15 分钟)
+QUOTE_MAX_AGE_SECONDS = 15 * 60
+
+
+def _validate_fresh_quote(target_stock, quote):
+    """新鲜+身份互核的实时 quote 才可作现价,返回 float|None。
+
+    身份别名须与目标一致且至少一个在场;价格别名互核;多时间别名互核
+    且新鲜;degraded/partial/stale 标记拒绝。历史 close 不在此列。
+    """
+    import math as _math
+    if not isinstance(quote, dict) or not target_stock:
+        return None
+    from core.bool_parsing import strict_bool as _sb
+    for _k in ('degraded', 'partial', 'stale', 'is_degraded'):
+        if _sb(quote.get(_k)):
+            return None
+    if quote.get('error'):
+        return None
+    _status = str(quote.get('status') or '').strip().lower()
+    if _status in ('degraded', 'partial', 'stale', 'error', 'failed'):
+        return None
+    _qs = quote.get('_quote_status')
+    if _qs is not None and str(_qs).strip().lower() != 'fresh':
+        return None
+    # 身份互核
+    from core.symbol_identity import symbols_match
+    _ids = []
+    for _k in ('symbol', 'code', 'stock_code', 'ts_code', 'ticker'):
+        if _k not in quote:
+            continue
+        _v = quote[_k]
+        if _v is None or (isinstance(_v, float) and _v != _v) \
+                or (isinstance(_v, str) and not _v.strip()):
+            continue
+        if isinstance(_v, bool) or not isinstance(_v, (str, int)):
+            return None
+        _ids.append(_v)
+    if not _ids or any(not symbols_match(_v, target_stock) for _v in _ids):
+        return None
+    # 价格别名互核(不含 close:历史收盘不得冒充现价)
+    _prices = []
+    for _k in ('price', 'current_price', 'last_price', 'now_price'):
+        if _k not in quote or quote[_k] is None:
+            continue
+        _v = quote[_k]
+        if isinstance(_v, bool):
+            return None
+        try:
+            _f = float(_v)
+        except (TypeError, ValueError):
+            return None
+        if not _math.isfinite(_f) or _f <= 0:
+            return None
+        _prices.append(_f)
+    if not _prices or any(abs(_p - _prices[0]) > 1e-9 for _p in _prices):
+        return None
+    # 多时间别名互核+新鲜度
+    _times = []
+    for _k in ('timestamp', 'datetime', 'time', 'date', 'trade_date'):
+        if _k not in quote:
+            continue
+        _v = quote[_k]
+        if _v is None or (isinstance(_v, float) and _v != _v) \
+                or (isinstance(_v, str) and not _v.strip()):
+            continue
+        if isinstance(_v, bool):
+            return None
+        try:
+            if isinstance(_v, (int, float)):
+                _sec = float(_v) / 1000.0 if float(_v) > 1e12 else float(_v)
+                if not (1e8 < _sec < 4e10):
+                    return None
+                _dt = datetime.fromtimestamp(_sec)
+            else:
+                _ts = pd.to_datetime(_v, errors='raise')
+                if _ts is None or pd.isna(_ts):
+                    return None
+                _dt = _ts.to_pydatetime()
+                if _dt.tzinfo is not None:
+                    _dt = _dt.astimezone().replace(tzinfo=None)
+        except Exception:
+            return None
+        _times.append((_dt, _k in ('date', 'trade_date')))
+    if not _times:
+        return None  # 无源时间不得作现价
+    for _i in range(len(_times)):
+        for _j in range(_i + 1, len(_times)):
+            (_a, _ao), (_b, _bo) = _times[_i], _times[_j]
+            if _ao or _bo:
+                if _a.date() != _b.date():
+                    return None
+            elif abs((_a - _b).total_seconds()) > 1:
+                return None
+    _dt = next((d for d, o in _times if not o), _times[0][0])
+    _age = (datetime.now() - _dt).total_seconds()
+    if _age < -300 or _age > QUOTE_MAX_AGE_SECONDS:
+        return None
+    return _prices[0]
+
+
+def _fresh_price_from_realtime(target_stock, data):
+    """实时结果(dict/list/DataFrame)逐行校验,取最新新鲜行价格。"""
+    if data is None:
+        return None
+    _attrs = getattr(data, 'attrs', {}) or {}
+    if isinstance(_attrs, dict):
+        from core.bool_parsing import strict_bool as _sb
+        if _attrs.get('error') or any(
+                _sb(_attrs.get(_k))
+                for _k in ('degraded', 'partial', 'stale', 'is_degraded')):
+            return None
+    if isinstance(data, dict):
+        # {symbol: quote} 或单行 quote
+        if target_stock in data:
+            return _validate_fresh_quote(target_stock, data[target_stock])
+        # 键为等价形式(600000.SH)时互核键身份
+        from core.symbol_identity import symbols_match
+        _keys = [k for k in data if isinstance(k, str)
+                 and symbols_match(k, target_stock)]
+        if len(_keys) == 1:
+            return _validate_fresh_quote(target_stock, data[_keys[0]])
+        if _keys:
+            return None
+        return _validate_fresh_quote(target_stock, data)
+    if isinstance(data, (list, tuple)):
+        rows = list(data)
+    elif hasattr(data, 'to_dict'):
+        if getattr(data, 'empty', True):
+            return None
+        rows = data.to_dict('records')
+    else:
+        return None
+    if not rows or any(not isinstance(r, dict) for r in rows):
+        return None
+    # 逐行身份互核,取最新时刻行校验新鲜度(对齐 AssetService 口径)
+    from core.symbol_identity import symbols_match as _sm
+    _stamped = []
+    for _r in rows:
+        _ids = [_r[_k] for _k in ('symbol', 'code', 'stock_code',
+                                  'ts_code', 'ticker')
+                if _r.get(_k) not in (None, '')]
+        if not _ids or any(not _sm(_v, target_stock) for _v in _ids):
+            return None
+        _dt = None
+        for _k in ('timestamp', 'datetime', 'time', 'date', 'trade_date'):
+            _v = _r.get(_k)
+            if _v in (None, ''):
+                continue
+            try:
+                if isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                    _sec = float(_v) / 1000.0 if float(_v) > 1e12 else float(_v)
+                    _dt = datetime.fromtimestamp(_sec)
+                else:
+                    _ts = pd.to_datetime(_v, errors='raise')
+                    _dt = _ts.to_pydatetime()
+                    if _dt.tzinfo is not None:
+                        _dt = _dt.astimezone().replace(tzinfo=None)
+            except Exception:
+                return None
+            break
+        if _dt is None:
+            return None
+        _stamped.append((_dt, _r))
+    _latest = max(_d for _d, _r in _stamped)
+    _winners = [_r for _d, _r in _stamped if _d == _latest]
+    _prices = [_validate_fresh_quote(target_stock, _r) for _r in _winners]
+    if any(_p is None for _p in _prices):
+        return None
+    if any(abs(_p - _prices[0]) > 1e-9 for _p in _prices):
+        return None  # 重复最新时刻价格冲突拒绝
+    return _prices[0]
+
 class AnalysisStep:
     def __init__(self, step_id: str, name: str):
         self.step_id = step_id
@@ -420,7 +628,7 @@ class TradingWidget(QWidget):
             # 获取当前价格
             current_price = self._get_current_price()
             if not current_price:
-                QMessageBox.warning(self, "买入失败", "无法获取当前价格")
+                QMessageBox.warning(self, "买入失败", self._no_fresh_price_text("买入"))
                 return
 
             # 创建买入对话框
@@ -532,7 +740,8 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': _trade_fee(amount, is_sell=False), 'local_only': locals().get('_local_only', False)
+                    'fee': _trade_fee(amount, is_sell=False), 'local_only': True,
+                    'execution_mode': 'local', 'broker_filled': False, 'status': 'local_recorded'
                 }
 
                 self._update_position(trade_record)
@@ -540,7 +749,7 @@ class TradingWidget(QWidget):
                 self.trade_executed.emit(trade_record)
 
                 QMessageBox.information(self, "本地记账（未真实下单）",
-                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if locals().get('_local_only', False) else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
                 buy_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)
@@ -570,7 +779,7 @@ class TradingWidget(QWidget):
             # 获取当前价格
             current_price = self._get_current_price()
             if not current_price:
-                QMessageBox.warning(self, "卖出失败", "无法获取当前价格")
+                QMessageBox.warning(self, "卖出失败", self._no_fresh_price_text("卖出"))
                 return
 
             # 创建卖出对话框
@@ -711,7 +920,8 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': _trade_fee(amount, is_sell=True), 'local_only': locals().get('_local_only', False)
+                    'fee': _trade_fee(amount, is_sell=True), 'local_only': True,
+                    'execution_mode': 'local', 'broker_filled': False, 'status': 'local_recorded'
                 }
 
                 self._update_position(trade_record)
@@ -721,7 +931,7 @@ class TradingWidget(QWidget):
                 self.trade_executed.emit(trade_record)
 
                 QMessageBox.information(self, "本地记账（未真实下单）",
-                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if locals().get('_local_only', False) else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
                 sell_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)
@@ -839,36 +1049,31 @@ class TradingWidget(QWidget):
             logger.error(traceback.format_exc())
             self.error_occurred.emit(error_msg)
 
-    def update_stock(self, stock_info: Dict[str, str]):
-        """更新股票信息
-
-        Args:
-            stock_info: 股票信息字典
-        """
+    def update_stock(self, stock_info: Dict[str, str]) -> bool:
+        """更新股票信息;身份别名冲突/缺失拒绝并报错,返回是否成功。"""
         try:
-            # 自动提取股票代码
-            if isinstance(stock_info, dict):
-                code = stock_info.get('code') or stock_info.get(
-                    'stock') or next(iter(stock_info.values()), None)
-            else:
-                code = stock_info
-            if not isinstance(code, str) or not code.strip():
+            code, error = _resolve_stock_code(stock_info)
+            if code is None:
                 self.current_stock = None
-                logger.error("update_stock: 股票信息无效，未能提取到股票代码")
+                self.last_stock_identity_error = error
+                logger.error(f"update_stock: {error}")
                 QMessageBox.warning(
-                    self, "股票选择错误", "update_stock：未能提取到有效的股票代码，请重新选择股票！")
-                return
-            else:
-                self.current_stock = code.strip()
+                    self, "股票选择错误",
+                    f"update_stock：{error}，请重新选择股票！")
+                return False
+            self.current_stock = code
+            self.last_stock_identity_error = ''
 
             # 清除现有数据
             self.clear_data()
 
             # 重新计算信号
             self.calculate_signals()
+            return True
 
         except Exception as e:
             logger.error(f"更新股票信息失败: {str(e)}")
+            return False
 
     def update_signals(self, signals: List[Dict[str, Any]]):
         """更新信号列表
@@ -1713,41 +1918,67 @@ class TradingWidget(QWidget):
         import numpy as np
         results = {'strategy': strategy, 'signals': None,
                    'indicators': {}, 'metrics': {}, 'error': None}
+        if not isinstance(params, dict):
+            results['error'] = "分析参数须为 dict"
+            return results
+        params = dict(params)  # 不原地改调用方入参
         try:
             # 参数类型和范围校验
-            def safe_int(val, default, minv=None, maxv=None):
-                try:
-                    v = int(val)
-                    if minv is not None:
-                        v = max(v, minv)
-                    if maxv is not None:
-                        v = min(v, maxv)
-                    return v
-                except Exception:
-                    return default
-
-            def safe_float(val, default, minv=None, maxv=None):
+            def _finite_num(val):
+                # bool/NaN/inf/垃圾拒绝并披露,不静默回退/钳位冒充已评估
+                # (NaN 阈值此前恒无信号且 error=None)
+                if isinstance(val, bool):
+                    raise ValueError(f"参数非法(bool): {val!r}")
                 try:
                     v = float(val)
-                    if minv is not None:
-                        v = max(v, minv)
-                    if maxv is not None:
-                        v = min(v, maxv)
-                    return v
-                except Exception:
-                    return default
+                except (TypeError, ValueError):
+                    raise ValueError(f"参数非法: {val!r}")
+                import math as _m
+                if not _m.isfinite(v):
+                    raise ValueError(f"参数非有限: {val!r}")
+                return v
+
+            def safe_int(val, default, minv=None, maxv=None):
+                v = int(_finite_num(val))
+                if minv is not None:
+                    v = max(v, minv)
+                if maxv is not None:
+                    v = min(v, maxv)
+                return v
+
+            def safe_float(val, default, minv=None, maxv=None):
+                v = _finite_num(val)
+                if minv is not None:
+                    v = max(v, minv)
+                if maxv is not None:
+                    v = min(v, maxv)
+                return v
+
             # K线数据缓存（按股票+周期）
             stock = params.get('stock')
             if isinstance(stock, dict):
-                stock_code = stock.get('code') or stock.get(
-                    'stock') or next(iter(stock.values()), None)
+                _aliases = [stock[k] for k in
+                            ('code', 'stock', 'symbol', 'stock_code', 'ts_code')
+                            if k in stock and stock[k] is not None
+                            and str(stock[k]).strip() != '']
+                if not _aliases:
+                    results['error'] = "股票代码缺失(code/stock/symbol 均无),无法分析"
+                    self.set_status_message(results['error'], error=True)
+                    return results
+                from core.symbol_identity import identity_conflict
+                if identity_conflict(_aliases):
+                    results['error'] = f"股票身份别名冲突,拒绝静默取一: {_aliases!r}"
+                    self.set_status_message(results['error'], error=True)
+                    return results
+                stock_code = _aliases[0]
             else:
                 stock_code = stock
-            if not isinstance(stock_code, str):
+            if not isinstance(stock_code, str) or not stock_code.strip():
                 results['error'] = "股票代码无效，无法分析"
                 self.set_status_message(results['error'], error=True)
                 return results
-            params['stock'] = stock_code  # 保证后续都是字符串
+            stock_code = stock_code.strip()
+            params['stock'] = stock_code  # 本地副本,保证后续都是字符串
             logger.info(f"准备回测股票:{stock_code}")
             _period = params.get('period', 'D')
             cache_key = (f"{stock_code}_{_period}_{params.get('start_date')}_"
@@ -2277,7 +2508,7 @@ class TradingWidget(QWidget):
         self._position_price_timer.start(5000)
 
     def _refresh_all_positions_prices(self):
-        """定时批量刷新所有持仓的实时价格"""
+        """定时批量刷新所有持仓的实时价格(iter220B:失败显陈旧不留旧值)"""
         if not self.current_positions or not self.isVisible():
             return  # 隐藏标签页不逐持仓发网络请求(迭代109)
         try:
@@ -2285,86 +2516,138 @@ class TradingWidget(QWidget):
                 price = self._get_current_price(stock_code=position.get('stock_code'))
                 if price is not None:
                     position['current_price'] = price
+                    position['price_stale'] = False
+                else:
+                    position['current_price'] = None
+                    position['price_stale'] = True
             self._update_position_table(refetch=False)  # 不双倍取价
         except Exception as e:
             logger.error(f"批量刷新持仓价格失败: {e}")
 
     def _get_current_price(self, stock_code: Optional[str] = None) -> Optional[float]:
-        """获取当前股票价格"""
+        """现价(iter220B):只接受新鲜身份互核实时 quote。
+
+        实时失败/陈旧/错票返回 None,历史末根 close 不冒充现价进下单;
+        最近收盘价见 _get_last_close_price,仅作标注参考。
+        """
         try:
             target_stock = stock_code if stock_code else self.current_stock
             if not target_stock:
                 return None
-
-            #  尝试从AssetService获取实时/历史价格（TET模式优先）
+            from core.plugin_types import AssetType
+            # AssetService 实时(TET 优先),回读再互核不盲信
             try:
                 from core.containers import get_service_container
                 from core.services import AssetService
-                from core.plugin_types import AssetType
-
-                service_container = get_service_container()
-                asset_service = service_container.resolve(AssetService)
-
+                asset_service = get_service_container().resolve(AssetService)
                 if asset_service:
-                    # 首先尝试获取实时数据
-                    try:
-                        realtime_data = asset_service.get_real_time_data(
-                            symbols=[target_stock],
-                            asset_type=AssetType.STOCK_A
-                        )
-                        if realtime_data and target_stock in realtime_data:
-                            quote = realtime_data[target_stock]
-                            if quote and 'price' in quote:
-                                _v=float(quote['price']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
-                    except Exception:
-                        pass  # 实时数据失败，继续尝试历史数据
-
-                    # 如果没有实时数据，使用最新的K线数据
-                    kdata = asset_service.get_historical_data(
-                        symbol=target_stock,
-                        asset_type=AssetType.STOCK_A,
-                        period='D'
-                    )
-                    if kdata is not None and len(kdata) > 0:
-                        if hasattr(kdata, 'iloc'):  # DataFrame
-                            _v=float(kdata.iloc[-1]['close']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
-                        else:  # KData
-                            _v=float(kdata[-1].close); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
+                    realtime_data = asset_service.get_real_time_data(
+                        symbols=[target_stock],
+                        asset_type=AssetType.STOCK_A)
+                    _p = _fresh_price_from_realtime(target_stock, realtime_data)
+                    if _p is not None:
+                        return _p
             except Exception as e:
-                logger.warning(f" TET模式获取当前价格失败: {e}")
-
-            #  降级到传统data_manager
+                logger.warning(f"AssetService实时现价失败: {e}")
+            # 传统 uni_plugin 实时,同样新鲜+身份互核
             try:
-                from core.services.unified_data_manager import get_unified_data_manager
+                from core.services.unified_data_manager import (
+                    get_unified_data_manager)
                 data_manager = get_unified_data_manager()
-                uni_plugin = data_manager.get_uni_plugin_manager()
+                uni_plugin = data_manager.get_uni_plugin_manager() \
+                    if data_manager else None
                 if uni_plugin:
                     realtime_result = uni_plugin.get_real_time_data(
                         symbols=[target_stock],
-                        asset_type=AssetType.STOCK_A
-                    )
-                    if realtime_result is not None and not realtime_result.empty:
-                        row = realtime_result.iloc[-1] if hasattr(realtime_result, 'iloc') else realtime_result
-                        _p = row.get('price', row.get('current_price'))
-                        import math as _m
-                        if _p is not None and _m.isfinite(float(_p)) and float(_p) > 0:
-                            return float(_p)  # 缺价不返0写坏持仓现价(迭代109)
-
-                # 如果没有实时数据，使用最新的K线数据
-                kdata = data_manager.get_kdata(target_stock, period='D')
-                if kdata is not None and len(kdata) > 0:
-                    if hasattr(kdata, 'iloc'):  # DataFrame
-                        _v=float(kdata.iloc[-1]['close']); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
-                    else:  # KData
-                        _v=float(kdata[-1].close); import math as _m; return _v if _m.isfinite(_v) and _v>0 else None
+                        asset_type=AssetType.STOCK_A)
+                    _p = _fresh_price_from_realtime(
+                        target_stock, realtime_result)
+                    if _p is not None:
+                        return _p
             except Exception as e:
-                logger.error(f" 传统模式获取当前价格失败: {e}")
-
+                logger.error(f"传统模式实时现价失败: {e}")
             return None
-
         except Exception as e:
             logger.error(f"获取当前价格失败: {str(e)}")
             return None
+
+    def _get_last_close_price(self, stock_code: Optional[str] = None):
+        """最近收盘价参考(iter220B):标注最近收盘价,不进现价/下单。
+
+        返回 {'price': float, 'date': str|None, 'label': '最近收盘价'}|None。
+        """
+        import math as _math
+        target_stock = stock_code if stock_code else getattr(
+            self, 'current_stock', None)
+        if not target_stock:
+            return None
+
+        def _from_kdata(kdata):
+            if kdata is None or len(kdata) == 0:
+                return None
+            if hasattr(kdata, 'iloc'):  # DataFrame
+                # 身份列在场须与目标一致,错票历史不贴标签
+                for _col in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    if _col in kdata.columns:
+                        from core.symbol_identity import symbols_match
+                        _vals = [v for v in kdata[_col].dropna().unique()
+                                 if str(v).strip()]
+                        if _vals and any(not symbols_match(v, target_stock)
+                                         for v in _vals):
+                            return None
+                _row = kdata.iloc[-1]
+                _v = float(_row['close'])
+                _date = None
+                for _col in ('date', 'datetime', 'trade_date', 'time'):
+                    if _col in kdata.columns and _row.get(_col) is not None:
+                        _date = str(_row.get(_col))[:10]
+                        break
+                if _date is None:
+                    _idx = kdata.index[-1]
+                    if not isinstance(_idx, (int, float)):
+                        _date = str(_idx)[:10]
+            else:  # KData 列表
+                _last = kdata[-1]
+                _v = float(_last.close)
+                _date = str(getattr(_last, 'date', '') or '')[:10] or None
+            if not _math.isfinite(_v) or _v <= 0:
+                return None
+            return {'price': _v, 'date': _date, 'label': '最近收盘价'}
+
+        try:
+            from core.containers import get_service_container
+            from core.services import AssetService
+            from core.plugin_types import AssetType
+            asset_service = get_service_container().resolve(AssetService)
+            if asset_service:
+                _r = _from_kdata(asset_service.get_historical_data(
+                    symbol=target_stock, asset_type=AssetType.STOCK_A,
+                    period='D'))
+                if _r is not None:
+                    return _r
+        except Exception as e:
+            logger.warning(f"最近收盘价 AssetService 失败: {e}")
+        try:
+            from core.services.unified_data_manager import (
+                get_unified_data_manager)
+            data_manager = get_unified_data_manager()
+            if data_manager:
+                return _from_kdata(
+                    data_manager.get_kdata(target_stock, period='D'))
+        except Exception as e:
+            logger.error(f"最近收盘价传统模式失败: {e}")
+        return None
+
+    def _no_fresh_price_text(self, action: str) -> str:
+        """无新鲜现价提示:历史收盘只作标注参考,不作下单价。"""
+        _ref = self._get_last_close_price()
+        _suffix = ''
+        if _ref is not None:
+            _suffix = (f"（参考最近收盘价 {_ref['price']:.2f}"
+                       + (f"，{_ref['date']}" if _ref.get('date') else '')
+                       + "，不作现价下单）")
+        return f"无法获取新鲜实时价格，{action}已取消{_suffix}"
+
 
     def _get_position(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """获取指定股票的持仓信息"""
@@ -2457,8 +2740,12 @@ class TradingWidget(QWidget):
                                  if refetch else position.get('current_price'))
                 if current_price is not None:
                     position['current_price'] = current_price
-                else:
-                    current_price = position.get('current_price', 0)
+                    position['price_stale'] = False
+                elif refetch:
+                    # iter220B: 刷新失败显陈旧,不留旧现价冒充
+                    position['current_price'] = None
+                    position['price_stale'] = True
+                    current_price = None
 
                 import math as _m
                 _cost = position.get('cost') or 0
@@ -2478,7 +2765,9 @@ class TradingWidget(QWidget):
                 self.position_table.setItem(
                     i, 3, QTableWidgetItem(f"{position['cost']:.2f}"))
                 self.position_table.setItem(
-                    i, 4, QTableWidgetItem(f"{current_price:.2f}" if current_price else "N/A"))
+                    i, 4, QTableWidgetItem(
+                        f"{current_price:.2f}" if current_price
+                        else ("陈旧" if position.get('price_stale') else "N/A")))
 
                 profit_item = QTableWidgetItem(f"{profit_loss:.2f}%" if profit_loss is not None else "N/A")
                 if profit_loss is not None and profit_loss > 0:

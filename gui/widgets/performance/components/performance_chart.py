@@ -66,6 +66,7 @@ class ModernPerformanceChart(QWidget):
         self.chart_type = chart_type
         self.data_history = defaultdict(list)
         self.max_points = 100
+        self.max_series = 50
         self._update_pending = False  # 防止频繁更新
         self._last_update_time = 0
         self.init_ui()
@@ -112,12 +113,29 @@ class ModernPerformanceChart(QWidget):
             layout.addWidget(placeholder)
 
     def add_data_point(self, series_name: str, value: float):
-        """添加数据点"""
-        if not MATPLOTLIB_AVAILABLE:
+        """添加数据点:坏值(非有限/bool/非数值/空系列名)不入历史;
+        系列数超上限淘汰最旧系列。"""
+        import math as _m
+        if not isinstance(series_name, str) or not series_name.strip():
             return
-
-        self.data_history[series_name].append(value)
-        if len(self.data_history[series_name]) > self.max_points:
+        if isinstance(value, bool):
+            return
+        try:
+            from decimal import Decimal as _D
+            if not isinstance(value, (int, float, _D)):
+                return
+            _v = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not _m.isfinite(_v):
+            return
+        _cap = getattr(self, 'max_series', 50)
+        if series_name not in self.data_history:
+            while len(self.data_history) >= _cap and self.data_history:
+                self.data_history.pop(next(iter(self.data_history)))
+        self.data_history[series_name].append(_v)
+        _max = getattr(self, 'max_points', 100)
+        while len(self.data_history[series_name]) > _max:
             self.data_history[series_name].pop(0)
 
     def update_chart(self):
@@ -171,7 +189,7 @@ class ModernPerformanceChart(QWidget):
         # 全量重建（plot+annotate+scatter+legend+tight_layout+invalidate），
         # 使 A1 的 xlim 固定与增量路径在累积期完全失效。
         # 仅系列增减（annotate/scatter 数量变化）才需全量重建。
-        new_sig = (len(series_snapshot),)
+        new_sig = tuple(name for name, _ in series_snapshot)  # 签名含系列名,同数换名须重建
         needs_rebuild = (self._line_artists is None or self._line_sig != new_sig)
 
         if needs_rebuild:

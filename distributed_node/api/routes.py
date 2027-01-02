@@ -303,7 +303,9 @@ async def health_check(api_key: str = Depends(verify_api_key)):
         failed_tasks=stats["total_failed"],
         uptime_seconds=uptime,
         last_heartbeat=getattr(executor, 'last_heartbeat', None),  # 无真实心跳记录不编造刚刚
-        capabilities=config.capabilities or []
+        capabilities=config.capabilities or [],
+        cpu_count=psutil.cpu_count(),
+        memory_total=float(memory.total)
     )
 
 
@@ -414,13 +416,24 @@ async def get_node_stats(api_key: str = Depends(verify_api_key), executor: TaskE
 @app.post("/api/v1/task/{task_id}/cancel")
 async def cancel_task(task_id: str, api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
     """远程取消: 以执行器回执为准, 运行中只报 cancelling 未确认。"""
-    result = executor.cancel_task(task_id)
+    result = dict(executor.cancel_task(task_id) or {})
+    from core.bool_parsing import strict_bool as _sb_cancel
+    # 回执身份强制与路径一致:执行器缺 task_id 时补齐,串号则不报已取消
+    if result.get("task_id") is not None and str(result["task_id"]) != str(task_id):
+        result = {"task_id": task_id, "cancelled": False,
+                  "status": "task_id_mismatch", "confirmed": False}
+    else:
+        result["task_id"] = task_id
     if result.get("status") == "not_found":
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
-    from core.bool_parsing import strict_bool as _sb_cancel
+    # cancelled/confirmed 归一 strict_bool 且互核:'false' 不得 confirmed=True
     _cancelled = _sb_cancel(result.get("cancelled"))
-    return APIResponse(success=_cancelled and result.get("status") != "cancelling",
-        message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if _cancelled else "任务已终态,未取消"),
+    result["cancelled"] = _cancelled
+    result["confirmed"] = bool(
+        _cancelled and result.get("status") == "cancelled"
+        and _sb_cancel(result.get("confirmed", True)))
+    return APIResponse(success=result["confirmed"],
+        message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if result["confirmed"] else "任务已终态/未确认,未取消"),
         data=result)
 
 

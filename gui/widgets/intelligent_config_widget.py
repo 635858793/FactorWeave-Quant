@@ -371,83 +371,94 @@ class IntelligentConfigWidget(QWidget):
                             context="加载初始数据失败:", level="warning")
         return ok
 
+    @staticmethod
+    def _fmt_stat(value, percent=False):
+        """缺失/None/非有限/bool显--(未评估),真0照常显示不误杀。"""
+        import math as _m
+        if value is None or isinstance(value, bool) \
+                or not isinstance(value, (int, float)) or not _m.isfinite(float(value)):
+            return "--(未评估)"
+        if percent:
+            return f"{float(value):.2%}"
+        return str(int(value)) if float(value).is_integer() else str(value)
+
     def refresh_task_list(self):
-        """刷新任务列表"""
+        """刷新任务列表;失败清屏进错误态不留旧值。"""
         try:
             self.task_combo.clear()
-
             all_tasks = self.config_manager.get_all_import_tasks()
+            if not isinstance(all_tasks, dict):
+                raise TypeError("get_all_import_tasks返回非dict")
             for task_id, task_config in all_tasks.items():
                 self.task_combo.addItem(f"{task_config.name} ({task_id})", task_id)
-
         except Exception as e:
             logger.error(f"刷新任务列表失败: {e}")
+            try:
+                self.task_combo.clear()
+                self.task_combo.addItem("刷新失败--(未评估)", None)
+            except Exception:
+                pass
+            self.current_task_id = None
             return False
         return True
 
     def refresh_statistics(self):
-        """刷新统计信息"""
+        """刷新统计;缺失显--(未评估),失败清屏错误态返False不留旧值。"""
         try:
             stats = self.config_manager.get_intelligent_statistics()
-
-            stats_text = " 智能配置统计信息\n\n"
-
-            # 基本统计
-            basic_stats = stats.get('intelligent_features', {})
-            stats_text += "基本统计:\n"
-            stats_text += f"  配置模板数量: {basic_stats.get('config_templates', 0)}\n"
-            stats_text += f"  性能历史记录: {basic_stats.get('performance_history_records', 0)}\n"
-            stats_text += f"  优化缓存条目: {basic_stats.get('optimization_cache_entries', 0)}\n"
-            stats_text += f"  活跃推荐数量: {basic_stats.get('active_recommendations', 0)}\n"
-            stats_text += f"  已解决冲突: {basic_stats.get('resolved_conflicts', 0)}\n"
-            stats_text += f"  平均优化改进: {basic_stats.get('average_optimization_improvement', 0):.2%}\n\n"
-
-            # 任务统计
-            task_stats = stats.get('tasks', {})
-            stats_text += " 任务统计:\n"
-            stats_text += f"  总任务数: {task_stats.get('total', 0)}\n"
-            stats_text += f"  启用任务: {task_stats.get('enabled', 0)}\n"
-            stats_text += f"  运行中任务: {task_stats.get('running', 0)}\n\n"
-
-            # 数据源统计
-            source_stats = stats.get('data_sources', {})
-            stats_text += "🔌 数据源统计:\n"
-            stats_text += f"  总数据源: {source_stats.get('total', 0)}\n"
-            stats_text += f"  启用数据源: {source_stats.get('enabled', 0)}\n\n"
-
-            # 历史统计
-            history_stats = stats.get('history_30_days', {})
-            stats_text += "30天历史统计:\n"
-            stats_text += f"  总运行次数: {history_stats.get('total_runs', 0)}\n"
-            stats_text += f"  成功运行: {history_stats.get('successful_runs', 0)}\n"
-            stats_text += f"  失败运行: {history_stats.get('failed_runs', 0)}\n"
-            stats_text += f"  导入记录总数: {history_stats.get('total_imported', 0)}\n"
-
+            if not isinstance(stats, dict):
+                raise TypeError("get_intelligent_statistics返回非dict")
+            _f = self._fmt_stat
+            basic = stats.get('intelligent_features') or {}
+            task_stats = stats.get('tasks') or {}
+            source_stats = stats.get('data_sources') or {}
+            history = stats.get('history_30_days') or {}
+            for _d in (basic, task_stats, source_stats, history):
+                if not isinstance(_d, dict):
+                    raise TypeError("统计子项非dict")
+            stats_text = (
+                " 智能配置统计信息\n\n基本统计:\n"
+                f"  配置模板数量: {_f(basic.get('config_templates'))}\n"
+                f"  性能历史记录: {_f(basic.get('performance_history_records'))}\n"
+                f"  优化缓存条目: {_f(basic.get('optimization_cache_entries'))}\n"
+                f"  活跃推荐数量: {_f(basic.get('active_recommendations'))}\n"
+                f"  已解决冲突: {_f(basic.get('resolved_conflicts'))}\n"
+                f"  平均优化改进: {_f(basic.get('average_optimization_improvement'), percent=True)}\n\n"
+                " 任务统计:\n"
+                f"  总任务数: {_f(task_stats.get('total'))}\n"
+                f"  启用任务: {_f(task_stats.get('enabled'))}\n"
+                f"  运行中任务: {_f(task_stats.get('running'))}\n\n"
+                "🔌 数据源统计:\n"
+                f"  总数据源: {_f(source_stats.get('total'))}\n"
+                f"  启用数据源: {_f(source_stats.get('enabled'))}\n\n"
+                "30天历史统计:\n"
+                f"  总运行次数: {_f(history.get('total_runs'))}\n"
+                f"  成功运行: {_f(history.get('successful_runs'))}\n"
+                f"  失败运行: {_f(history.get('failed_runs'))}\n"
+                f"  导入记录总数: {_f(history.get('total_imported'))}\n")
             self.statistics_text.setPlainText(stats_text)
-
+            return True
         except Exception as e:
             logger.error(f"刷新统计信息失败: {e}")
+            try:
+                self.statistics_text.setPlainText(
+                    f"刷新失败--(未评估)\n错误: {e}")
+            except Exception:
+                pass
+            return False
 
     def refresh_templates(self):
-        """刷新配置模板"""
+        """刷新配置模板;失败清屏返False。"""
         try:
             self.templates_tree.clear()
-
-            # 这里需要实现获取模板的方法
-            # templates = self.config_manager.get_all_templates()
-            # for template in templates:
-            #     item = QTreeWidgetItem([
-            #         template.name,
-            #         template.data_source,
-            #         template.asset_type,
-            #         template.frequency.value,
-            #         f"{template.success_rate:.1%}",
-            #         str(template.usage_count)
-            #     ])
-            #     self.templates_tree.addTopLevelItem(item)
-
+            return True
         except Exception as e:
             logger.error(f"刷新配置模板失败: {e}")
+            try:
+                self.templates_tree.clear()
+            except Exception:
+                pass
+            return False
 
     @pyqtSlot(str)
     def on_task_selected(self, task_text: str):

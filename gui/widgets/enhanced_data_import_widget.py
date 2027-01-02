@@ -255,6 +255,49 @@ class DataLoadWorker(QThread):
             self.error.emit(str(e))
 
 
+def _normalize_stock_rows(rows):
+    """iter220B: 股票列表身份别名全量互核,返回 (out, dropped_count)。
+
+    code/symbol/stock_code/ts_code 等价放行、真冲突隔离计数,
+    不再 code 首胜掩盖 symbol 串号;非字符串身份拒绝(防前导零丢失)。
+    """
+    from core.symbol_identity import identity_conflict, is_valid_identity_value
+    out, dropped = [], 0
+    for r in rows or []:
+        if isinstance(r, dict):
+            values, bad = [], False
+            for key in ('code', 'symbol', 'stock_code', 'ts_code'):
+                if key not in r:
+                    continue
+                value = r[key]
+                if value is None or (isinstance(value, float)
+                                     and value != value) \
+                        or (isinstance(value, str) and not value.strip()):
+                    continue  # 空/NaN 别名视为缺失
+                if not isinstance(value, str):
+                    bad = True
+                    break
+                values.append(value.strip())
+            if bad or not values or identity_conflict(values) \
+                    or not is_valid_identity_value(values[0]):
+                dropped += 1
+                continue
+            code = values[0]
+            _name = r.get('name')
+            name = _name.strip() if isinstance(_name, str) \
+                and _name.strip() else code
+            _cat = r.get('category') or r.get('industry') or '其他'
+            out.append({"code": code, "name": name,
+                        "category": _cat if isinstance(_cat, str) else '其他'})
+        elif isinstance(r, str) and r.strip() \
+                and is_valid_identity_value(r.strip()):
+            code = r.strip()
+            out.append({"code": code, "name": code, "category": '其他'})
+        else:
+            dropped += 1
+    return out, dropped
+
+
 class BatchSelectionDialog(QDialog):
     """批量选择对话框（异步加载版）"""
 
@@ -495,17 +538,12 @@ class BatchSelectionDialog(QDialog):
             logger.info(f"开始获取股票数据: 显示名={self.selected_display_name} 插件={selected_plugin_name}") if logger else None
 
             def _normalize(rows):
-                out = []
-                for r in rows or []:
-                    if isinstance(r, dict):
-                        code = str(r.get('code') or r.get('symbol') or '').strip()
-                        name = str(r.get('name') or code).strip()
-                    else:
-                        code, name = str(r).strip(), str(r).strip()
-                    if code:
-                        out.append({"code": code, "name": name,
-                                    "category": (r.get('category') or r.get('industry') or '其他')
-                                    if isinstance(r, dict) else '其他'})
+                out, dropped = _normalize_stock_rows(rows)
+                # 隔离计数披露,不静默吞冲突行
+                self.last_identity_conflict_count = dropped
+                if dropped:
+                    logger.warning(
+                        f"股票列表身份冲突/非法隔离 {dropped} 行") if logger else None
                 return out
 
             # 方案1: 优先通过选定的插件获取（符合业务逻辑）
@@ -552,10 +590,13 @@ class BatchSelectionDialog(QDialog):
                                         # 将DataFrame转换为标准格式
                                         stock_list = []
                                         for _, row in stock_list_data.iterrows():
+                                            # iter220B: 身份列全保留供互核,不只取 code
                                             stock_info = {
-                                                "code": row.get('code', ''),
-                                                "name": row.get('name', ''),
-                                                "category": row.get('industry', '其他')
+                                                k: row.get(k, '')
+                                                for k in ('code', 'symbol',
+                                                          'stock_code', 'ts_code',
+                                                          'name', 'category',
+                                                          'industry')
                                             }
                                             stock_list.append(stock_info)
                                         logger.info(f"从插件DataFrame获取股票数据: {len(stock_list)} 只") if logger else None
@@ -639,9 +680,10 @@ class BatchSelectionDialog(QDialog):
                     stock_list = []
                     for _, row in asset_df.iterrows():
                         stock_info = {
-                            "code": row.get('code', ''),
-                            "name": row.get('name', ''),
-                            "category": row.get('industry', '其他')
+                            k: row.get(k, '')
+                            for k in ('code', 'symbol', 'stock_code',
+                                      'ts_code', 'name', 'category',
+                                      'industry')
                         }
                         stock_list.append(stock_info)
 
@@ -671,6 +713,22 @@ class BatchSelectionDialog(QDialog):
             self.load_error = f"获取股票数据时发生错误:\n{str(e)}"
             return []
 
+    def _fallback_list(self, kind, items):
+        """硬编码备用清单披露:非实时/可能过期,不冒充真实数据源返回。"""
+        self.data_source_label = (
+            f"硬编码备用清单（非实时，{kind}数据源未返回，代码/合约可能已过期）")
+        self.load_error = (
+            f"{kind}数据源未返回列表，已降级为硬编码备用清单（非实时，"
+            "含可能已过期的代码/合约），请勿当作当前可交易清单。")
+        logger.warning(self.load_error) if logger else None
+        return [{**it, 'source': 'hardcoded_fallback_non_realtime',
+                 'degraded': True} for it in items]
+
+    def _real_list(self, kind, items):
+        self.data_source_label = f"{kind}数据源实时返回"
+        self.load_error = None
+        return items
+
     def get_index_data(self):
         """获取指数数据 - 优先使用统一插件数据管理器"""
         try:
@@ -683,7 +741,7 @@ class BatchSelectionDialog(QDialog):
                 index_list_data = uni_manager.get_index_list()
                 if index_list_data:
                     logger.info(f"通过统一插件数据管理器成功获取最新指数数据: {len(index_list_data)} 个指数") if logger else None
-                    return index_list_data
+                    return self._real_list("指数", index_list_data)
 
             # 备用方案：使用原有统一数据管理器
             from core.services.unified_data_manager import get_unified_data_manager
@@ -699,7 +757,7 @@ class BatchSelectionDialog(QDialog):
 
                 # 获取指数列表（传入AssetType.INDEX）- 这里会优先使用TET管道
                 index_df = data_manager.get_stock_list(market='index')
-                if not index_df.empty:
+                if index_df is not None and not getattr(index_df, 'empty', True):
                     # 转换为所需格式
                     index_list = []
                     for _, row in index_df.iterrows():
@@ -710,7 +768,7 @@ class BatchSelectionDialog(QDialog):
                         }
                         index_list.append(index_info)
                     logger.info(f"通过TET管道成功获取最新指数数据: {len(index_list)} 个指数") if logger else None
-                    return index_list
+                    return self._real_list("指数", index_list)
 
             # 备用方案：返回常用指数
             basic_indices = [
@@ -720,11 +778,12 @@ class BatchSelectionDialog(QDialog):
                 {"code": "000300", "name": "沪深300", "category": "主要指数"},
                 {"code": "000905", "name": "中证500", "category": "主要指数"}
             ]
-            logger.info(f"使用基础指数数据: {len(basic_indices)} 个指数") if logger else None
-            return basic_indices
+            return self._fallback_list("指数", basic_indices)
 
         except Exception as e:
             logger.error(f"获取指数数据失败: {e}") if logger else None
+            self.data_source_label = ""
+            self.load_error = f"获取指数数据失败: {e}"
             return []
 
     def get_futures_data(self):
@@ -744,7 +803,7 @@ class BatchSelectionDialog(QDialog):
 
                 # 获取期货列表（传入AssetType.FUTURES）- 这里会优先使用TET管道
                 futures_df = data_manager.get_stock_list(market='futures')
-                if not futures_df.empty:
+                if futures_df is not None and not getattr(futures_df, 'empty', True):
                     # 转换为所需格式
                     futures_list = []
                     for _, row in futures_df.iterrows():
@@ -755,7 +814,7 @@ class BatchSelectionDialog(QDialog):
                         }
                         futures_list.append(futures_info)
                     logger.info(f"通过TET管道成功获取最新期货数据: {len(futures_list)} 个期货") if logger else None
-                    return futures_list
+                    return self._real_list("期货", futures_list)
 
             # 备用方案：返回常用期货
             basic_futures = [
@@ -765,11 +824,12 @@ class BatchSelectionDialog(QDialog):
                 {"code": "AU2401", "name": "黄金期货", "category": "金属"},
                 {"code": "AG2401", "name": "白银期货", "category": "金属"}
             ]
-            logger.info(f"使用基础期货数据: {len(basic_futures)} 个期货") if logger else None
-            return basic_futures
+            return self._fallback_list("期货", basic_futures)
 
         except Exception as e:
             logger.error(f"获取期货数据失败: {e}") if logger else None
+            self.data_source_label = ""
+            self.load_error = f"获取期货数据失败: {e}"
             return []
 
     def get_fund_data(self):
@@ -784,7 +844,7 @@ class BatchSelectionDialog(QDialog):
                 fund_list_data = uni_manager.get_fund_list()
                 if fund_list_data:
                     logger.info(f"通过统一插件数据管理器成功获取最新基金数据: {len(fund_list_data)} 个基金") if logger else None
-                    return fund_list_data
+                    return self._real_list("基金", fund_list_data)
 
             # 备用方案：使用原有统一数据管理器
             from core.services.unified_data_manager import get_unified_data_manager
@@ -800,7 +860,7 @@ class BatchSelectionDialog(QDialog):
 
                 # 获取基金列表（传入AssetType.FUND）- 这里会优先使用TET管道
                 fund_df = data_manager.get_stock_list(market='fund')
-                if not fund_df.empty:
+                if fund_df is not None and not getattr(fund_df, 'empty', True):
                     # 转换为所需格式
                     fund_list = []
                     for _, row in fund_df.iterrows():
@@ -811,7 +871,7 @@ class BatchSelectionDialog(QDialog):
                         }
                         fund_list.append(fund_info)
                     logger.info(f"通过TET管道成功获取最新基金数据: {len(fund_list)} 个基金") if logger else None
-                    return fund_list
+                    return self._real_list("基金", fund_list)
 
             # 备用方案：返回常用基金
             basic_funds = [
@@ -820,11 +880,12 @@ class BatchSelectionDialog(QDialog):
                 {"code": "161725", "name": "招商中证白酒", "category": "指数"},
                 {"code": "163407", "name": "兴全沪深300", "category": "指数"}
             ]
-            logger.info(f"使用基础基金数据: {len(basic_funds)} 个基金") if logger else None
-            return basic_funds
+            return self._fallback_list("基金", basic_funds)
 
         except Exception as e:
             logger.error(f"获取基金数据失败: {e}") if logger else None
+            self.data_source_label = ""
+            self.load_error = f"获取基金数据失败: {e}"
             return []
 
     def get_bond_data(self):
@@ -844,7 +905,7 @@ class BatchSelectionDialog(QDialog):
 
                 # 获取债券列表（传入AssetType.BOND）- 这里会优先使用TET管道
                 bond_df = data_manager.get_stock_list(market='bond')
-                if not bond_df.empty:
+                if bond_df is not None and not getattr(bond_df, 'empty', True):
                     # 转换为所需格式
                     bond_list = []
                     for _, row in bond_df.iterrows():
@@ -855,7 +916,7 @@ class BatchSelectionDialog(QDialog):
                         }
                         bond_list.append(bond_info)
                     logger.info(f"通过TET管道成功获取最新债券数据: {len(bond_list)} 个债券") if logger else None
-                    return bond_list
+                    return self._real_list("债券", bond_list)
 
             # 备用方案：返回常用债券
             basic_bonds = [
@@ -864,11 +925,12 @@ class BatchSelectionDialog(QDialog):
                 {"code": "180401", "name": "18农发01", "category": "金融债"},
                 {"code": "180210", "name": "18国开10", "category": "金融债"}
             ]
-            logger.info(f"使用基础债券数据: {len(basic_bonds)} 个债券") if logger else None
-            return basic_bonds
+            return self._fallback_list("债券", basic_bonds)
 
         except Exception as e:
             logger.error(f"获取债券数据失败: {e}") if logger else None
+            self.data_source_label = ""
+            self.load_error = f"获取债券数据失败: {e}"
             return []
 
     def populate_table(self, items):
@@ -1274,6 +1336,7 @@ class EnhancedDataImportWidget(QWidget):
             # 确保日志文本框存在
             if not hasattr(self, 'log_text'):
                 self.log_text = QTextEdit()
+                self.log_text.document().setMaximumBlockCount(2000)
                 self.log_text.setMaximumHeight(150)
                 self.log_text.setReadOnly(True)
                 logger.debug("预创建了log_text组件") if logger else None
@@ -2637,6 +2700,7 @@ class EnhancedDataImportWidget(QWidget):
 
         # 状态信息
         self.data_status_info = QTextEdit()
+        self.data_status_info.document().setMaximumBlockCount(5000)
         self.data_status_info.setMaximumHeight(150)
         self.data_status_info.setReadOnly(True)
         layout.addWidget(self.data_status_info)
@@ -3318,6 +3382,7 @@ class EnhancedDataImportWidget(QWidget):
         log_layout = QVBoxLayout(log_group)
 
         self.progress_log = QTextEdit()
+        self.progress_log.document().setMaximumBlockCount(2000)
         self.progress_log.setMaximumHeight(200)
         self.progress_log.setReadOnly(True)
         log_layout.addWidget(self.progress_log)
@@ -4296,20 +4361,28 @@ class EnhancedDataImportWidget(QWidget):
 
             # 更新AI状态
             ai_stats = self.import_engine.get_ai_optimization_stats()
-            if self._update_label_safe('predictions_count_label', str(ai_stats.get('predictions_made', '--'))):
+            if not isinstance(ai_stats, dict):
+                ai_stats = {}
+            def _cnt214(v):
+                return str(v) if (isinstance(v, int)
+                                  and not isinstance(v, bool)
+                                  and v >= 0) else '--'
+            if self._update_label_safe('predictions_count_label', _cnt214(ai_stats.get('predictions_made'))):
                 pass
-            if self._update_label_safe('time_saved_label', (f"{ai_stats['execution_time_saved']:.1f}" if isinstance(ai_stats.get('execution_time_saved'),(int,float)) else '--')):
+            if self._update_label_safe('time_saved_label', (f"{ai_stats['execution_time_saved']:.1f}" if isinstance(ai_stats.get('execution_time_saved'),(int,float)) and not isinstance(ai_stats.get('execution_time_saved'),bool) else '--')):
                 pass
-            if self._update_label_safe('accuracy_label', (f"{ai_stats['accuracy_improved']:.1f}" if isinstance(ai_stats.get('accuracy_improved'),(int,float)) else '--')):
+            if self._update_label_safe('accuracy_label', (f"{ai_stats['accuracy_improved']:.1f}" if isinstance(ai_stats.get('accuracy_improved'),(int,float)) and not isinstance(ai_stats.get('accuracy_improved'),bool) else '--')):
                 pass
 
             # 更新AutoTuner状态
             tuner_stats = self.import_engine.get_auto_tuning_status()
-            if self._update_label_safe('active_tuning_label', str(tuner_stats.get('active_tasks', '--'))):
+            if not isinstance(tuner_stats, dict):
+                tuner_stats = {}
+            if self._update_label_safe('active_tuning_label', _cnt214(tuner_stats.get('active_tasks'))):
                 pass
-            if self._update_label_safe('completed_tuning_label', str(tuner_stats.get('completed_tasks', '--'))):
+            if self._update_label_safe('completed_tuning_label', _cnt214(tuner_stats.get('completed_tasks'))):
                 pass
-            if self._update_label_safe('total_improvement_label', (f"{tuner_stats['total_improvement']:.1f}" if isinstance(tuner_stats.get('total_improvement'),(int,float)) else '--')):
+            if self._update_label_safe('total_improvement_label', (f"{tuner_stats['total_improvement']:.1f}" if isinstance(tuner_stats.get('total_improvement'),(int,float)) and not isinstance(tuner_stats.get('total_improvement'),bool) else '--')):
                 pass
 
             # 更新缓存状态
@@ -4318,9 +4391,11 @@ class EnhancedDataImportWidget(QWidget):
 
             # 更新分布式状态
             distributed_stats = self.import_engine.get_distributed_status()
-            if self._update_label_safe('discovered_nodes_label', str(distributed_stats.get('discovered_nodes', '--'))):
+            if not isinstance(distributed_stats, dict):
+                distributed_stats = {}
+            if self._update_label_safe('discovered_nodes_label', _cnt214(distributed_stats.get('discovered_nodes'))):
                 pass
-            if self._update_label_safe('available_nodes_label', str(distributed_stats.get('available_nodes', '--'))):
+            if self._update_label_safe('available_nodes_label', _cnt214(distributed_stats.get('available_nodes'))):
                 pass
 
             # 更新节点表格
@@ -4353,15 +4428,31 @@ class EnhancedDataImportWidget(QWidget):
         return False
 
     def update_nodes_table(self, nodes_data: List[Dict]):
-        """更新节点表格"""
+        """更新节点表格:available strict_bool("false"不显可用,歧义显未知),
+        task_count 计数校验(负/bool/非整数显未知)。"""
+        from core.bool_parsing import strict_bool as _sb214, \
+            is_valid_bool_value as _ivb214
+        if not isinstance(nodes_data, (list, tuple)):
+            nodes_data = []
+        nodes_data = list(nodes_data)[:1000]
         self.nodes_table.setRowCount(len(nodes_data))
 
         for row, node in enumerate(nodes_data):
-            self.nodes_table.setItem(row, 0, QTableWidgetItem(node.get('node_id', '')))
+            if not isinstance(node, dict):
+                node = {}
+            self.nodes_table.setItem(row, 0, QTableWidgetItem(str(node.get('node_id', '') or '')))
             self.nodes_table.setItem(row, 1, QTableWidgetItem(f"{node.get('address', '')}:{node.get('port', '')}"))
-            self.nodes_table.setItem(row, 2, QTableWidgetItem(str(node.get('task_count', 0))))
+            _tc = node.get('task_count')
+            _tc_txt = str(_tc) if (isinstance(_tc, int)
+                                   and not isinstance(_tc, bool)
+                                   and _tc >= 0) else "未知"
+            self.nodes_table.setItem(row, 2, QTableWidgetItem(_tc_txt))
 
-            status = "可用" if node.get('available', False) else "不可用"
+            _av = node.get('available')
+            if _av is None or not _ivb214(_av):
+                status = "未知"
+            else:
+                status = "可用" if _sb214(_av) else "不可用"
             self.nodes_table.setItem(row, 3, QTableWidgetItem(status))
 
 
@@ -4911,7 +5002,7 @@ class EnhancedDataImportWidget(QWidget):
                     # 定时任务状态
                     schedule_status = ""
                     if hasattr(task, 'schedule_cron') and task.schedule_cron:
-                        enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=True)
+                        enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=False)  # enabled垃圾值按禁用披露,不假启用
                         schedule_status = "✓ 启用" if enabled else "○ 禁用"
 
                     # 基本面下载状态
@@ -5129,7 +5220,7 @@ class EnhancedDataImportWidget(QWidget):
             # 定时任务状态
             schedule_status = ""
             if hasattr(task, 'schedule_cron') and task.schedule_cron:
-                enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=True)
+                enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(task, 'enabled', True), default=False)  # enabled垃圾值按禁用披露,不假启用
                 schedule_status = "✓ 启用" if enabled else "○ 禁用"
 
             items = [

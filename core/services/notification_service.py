@@ -61,7 +61,9 @@ class AlertStatus(Enum):
 class RuleCondition(Enum):
     """规则条件"""
     GREATER_THAN = ">"
+    GREATER_THAN_OR_EQUAL = ">="
     LESS_THAN = "<"
+    LESS_THAN_OR_EQUAL = "<="
     EQUAL = "="
     NOT_EQUAL = "!="
     CONTAINS = "contains"
@@ -266,6 +268,11 @@ class NotificationService(BaseService):
         # 警报规则管理
         self._alert_rules: Dict[str, AlertRule] = {}
         self._rule_lock = threading.RLock()
+        # 规则加载披露:失败>0 时 degraded,不报假成功
+        self.alert_rules_loaded = 0
+        self.alert_rules_failed = 0
+        self.alert_rules_load_error = None
+        self.degraded = False
 
         # 消息管理
         self._messages: Dict[str, AlertMessage] = {}
@@ -344,12 +351,19 @@ class NotificationService(BaseService):
             self._load_notification_config()
 
             # 4. 加载告警规则
-            self._load_alert_rules()
+            _loaded, _failed = self._load_alert_rules()
 
             # 5. 启动消息处理线程
             self._start_message_processing()
 
-            logger.info("NotificationService initialized successfully")
+            if _failed:
+                self.degraded = True
+                logger.warning(
+                    f"NotificationService initialized degraded: "
+                    f"告警规则加载成功 {_loaded} 条、失败 {_failed} 条"
+                    f"（{self.alert_rules_load_error}）")
+            else:
+                logger.info("NotificationService initialized successfully")
 
         except Exception as e:
             logger.error(f"[ERROR] Failed to initialize NotificationService: {e}")
@@ -530,18 +544,22 @@ class NotificationService(BaseService):
             logger.error(f"Failed to load notification config: {e}")
             logger.info("✓ Using default notification configuration")
 
-    def _load_alert_rules(self) -> None:
-        """从数据库加载告警规则"""
+    def _load_alert_rules(self):
+        """从数据库加载告警规则;返回 (成功数, 失败数)。
+
+        逐条隔离:未知 operator/priority 或坏行只拒绝该规则并计数披露,
+        不整批清零、不静默降级;整体失败(取库异常)失败数至少记 1。
+        """
+        _loaded = 0
+        _failed = 0
+        _errors = []
         try:
             from db.models.alert_config_models import get_alert_config_database
-            
             db = get_alert_config_database()
-            rules = db.load_alert_rules()
-            
+            rules = db.load_alert_rules() or []
             _new_rules = {}
-            if True:
-                for rule_data in rules:
-                    # 转换 AlertRule 数据对象
+            for rule_data in rules:
+                try:
                     rule = AlertRule(
                         rule_id=str(rule_data.id),
                         name=rule_data.name,
@@ -561,42 +579,67 @@ class NotificationService(BaseService):
                             'message_template': rule_data.message_template
                         }
                     )
+                    if rule.rule_id in _new_rules:
+                        raise ValueError(f'重复规则id拒绝覆盖: {rule.rule_id}')
                     _new_rules[rule.rule_id] = rule
+                    _loaded += 1
+                except Exception as e:
+                    _failed += 1
+                    _errors.append(f"{getattr(rule_data, 'id', '?')}: {e}")
+                    logger.error(f"告警规则加载失败已拒绝该条: {_errors[-1]}")
             with self._rule_lock:
                 self._alert_rules = _new_rules  # 原子替换,已删规则不幽灵触发
-            
-            logger.info(f"✓ 从数据库加载了 {len(rules)} 条告警规则")
-            
+            if _failed:
+                logger.warning(f"告警规则加载: 成功 {_loaded} 条、失败 {_failed} 条")
+            else:
+                logger.info(f"✓ 从数据库加载了 {_loaded} 条告警规则")
         except Exception as e:
+            _failed = max(_failed, 1)
+            _errors.append(str(e))
             logger.error(f"从数据库加载告警规则失败: {e}")
+        self.alert_rules_loaded = _loaded
+        self.alert_rules_failed = _failed
+        self.alert_rules_load_error = '; '.join(_errors) if _errors else None
+        self.degraded = bool(_failed)
+        return _loaded, _failed
 
     def _parse_condition(self, operator: str, threshold_value: float):
-        """解析条件"""
-        from core.services.alert_rule_engine import RuleCondition
-        
+        """解析条件(本文件 RuleCondition);未知 operator 抛错拒绝该规则。"""
         operator_map = {
             '>': RuleCondition.GREATER_THAN,
             '>=': RuleCondition.GREATER_THAN_OR_EQUAL,
             '<': RuleCondition.LESS_THAN,
             '<=': RuleCondition.LESS_THAN_OR_EQUAL,
+            '=': RuleCondition.EQUAL,
             '==': RuleCondition.EQUAL,
-            '!=': RuleCondition.NOT_EQUAL
+            '!=': RuleCondition.NOT_EQUAL,
+            'contains': RuleCondition.CONTAINS,
+            'not_contains': RuleCondition.NOT_CONTAINS,
         }
-        
-        return operator_map.get(operator, RuleCondition.GREATER_THAN)
+        _op = operator.strip() if isinstance(operator, str) else operator
+        if _op not in operator_map:
+            raise ValueError(f'未知告警operator拒绝: {operator!r}')
+        return operator_map[_op]
 
     def _parse_alert_level(self, priority: str):
-        """解析告警级别"""
-        from core.services.notification_service import AlertLevel
-        
+        """解析告警级别;未知 priority 抛错拒绝该规则,不静默降 WARNING。"""
         level_map = {
             '低': AlertLevel.INFO,
             '中': AlertLevel.WARNING,
+            '中等': AlertLevel.WARNING,
             '高': AlertLevel.ERROR,
-            '紧急': AlertLevel.CRITICAL
+            '紧急': AlertLevel.CRITICAL,
+            'info': AlertLevel.INFO,
+            'warning': AlertLevel.WARNING,
+            'error': AlertLevel.ERROR,
+            'critical': AlertLevel.CRITICAL,
         }
-        
-        return level_map.get(priority, AlertLevel.WARNING)
+        _p = priority.strip() if isinstance(priority, str) else priority
+        if isinstance(_p, str):
+            _p = level_map.get(_p, level_map.get(_p.lower()))
+            if _p is not None:
+                return _p
+        raise ValueError(f'未知告警priority拒绝: {priority!r}')
 
     def _get_channels_from_settings(self, rule_data) -> List[str]:
         """根据规则设置获取通知渠道列表"""
@@ -1010,15 +1053,20 @@ class NotificationService(BaseService):
         """评估规则条件:True/False/None(未评估:异常或未知条件)。"""
         try:
             import math as _m
-            if rule.condition in (RuleCondition.GREATER_THAN, RuleCondition.LESS_THAN):
+            if rule.condition in (RuleCondition.GREATER_THAN, RuleCondition.GREATER_THAN_OR_EQUAL,
+                                  RuleCondition.LESS_THAN, RuleCondition.LESS_THAN_OR_EQUAL):
                 _v,_t=float(value),float(rule.threshold_value)
                 if not (_m.isfinite(_v) and _m.isfinite(_t)):
                     self.last_unknown_count=getattr(self,'last_unknown_count',0)+1
                     self.last_evaluate_error='non_finite_metric_or_threshold'
                     return None
-                return _v>_t if rule.condition==RuleCondition.GREATER_THAN else _v<_t
-            elif False:
-                pass
+                if rule.condition == RuleCondition.GREATER_THAN:
+                    return _v > _t
+                if rule.condition == RuleCondition.GREATER_THAN_OR_EQUAL:
+                    return _v >= _t
+                if rule.condition == RuleCondition.LESS_THAN:
+                    return _v < _t
+                return _v <= _t
             elif rule.condition == RuleCondition.EQUAL:
                 return str(value) == str(rule.threshold_value)
             elif rule.condition == RuleCondition.NOT_EQUAL:
@@ -1544,13 +1592,17 @@ class NotificationService(BaseService):
                     return False
                 response_data = _raw.decode('utf-8')
                 if 200 <= response_code < 300:
-                    result = json.loads(response_data)
+                    # iter220B: 回执严格解析,重复键 errcode 后值不得把失败洗成成功
+                    from core.strict_json import strict_json_loads as _sj220
+                    result = _sj220(response_data)
                     _ec = result.get('errcode') if isinstance(result, dict) else None
                     if type(_ec) is int and _ec == 0:
                         logger.info(f"DingTalk notification sent: {message.title}")
                         return True
                     else:
-                        logger.error(f"DingTalk API error: {result.get('errmsg', 'Unknown error')}")
+                        _em = result.get('errmsg', 'Unknown error') \
+                            if isinstance(result, dict) else 'non-dict receipt'
+                        logger.error(f"DingTalk API error: {_em}")
                         return False
                 else:
                     logger.warning(f"DingTalk returned status code: {response_code}")
@@ -2101,9 +2153,14 @@ class NotificationService(BaseService):
             _oldest = None
             if self._pending_messages:
                 _oldest = (datetime.now() - min(m.created_time for m in self._pending_messages)).total_seconds()
-            _degraded = (not _active_ch) or _paused or (_oldest is not None and _oldest > 300)
+            _degraded = ((not _active_ch) or _paused or (_oldest is not None and _oldest > 300)
+                         or bool(getattr(self, 'alert_rules_failed', 0)))
             return {
                 "status": "unhealthy" if not _alive else ("degraded" if _degraded else "healthy"),
+                "degraded": _degraded,
+                "alert_rules_loaded": getattr(self, 'alert_rules_loaded', None),
+                "alert_rules_failed": getattr(self, 'alert_rules_failed', None),
+                "alert_rules_load_error": getattr(self, 'alert_rules_load_error', None),
                 "paused": _paused,
                 "oldest_pending_seconds": _oldest,
                 "total_channels": len(self._channels),

@@ -1100,6 +1100,7 @@ class OutputViewer(QWidget, ThemeAwareWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.output_text = QTextEdit()
+        self.output_text.document().setMaximumBlockCount(5000)
         self.output_text.setReadOnly(True)
         self._apply_theme()
         layout.addWidget(self.output_text)

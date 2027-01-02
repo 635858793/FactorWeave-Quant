@@ -21,6 +21,12 @@ def _node_name(node) -> str:
     return getattr(node, "__name__", None) or str(node)
 
 
+def _require_service_type(node, field='service_type'):
+    if not isinstance(node, type):
+        raise TypeError(f'{field}须为类型对象,拒绝字符串/实例节点: {node!r}')
+    return node
+
+
 def _normalize_deps(deps):
     """字符串是单个依赖,不是字符迭代;非迭代单值同理。"""
     if deps is None:
@@ -84,7 +90,18 @@ class DependencyResolver:
                          service_type: Type,
                          dependencies: Optional[List[Type]] = None,
                          service_name: Optional[str] = None) -> None:
-        """注册服务及其依赖;重注册以新依赖集为准(旧边同步撤销)。"""
+        """注册服务及其依赖;重注册以新依赖集为准(旧边同步撤销)。
+
+        iter224B:service_type/dependencies限定类型对象,字符串节点
+        在注册期拒绝,不留到导出时崩。
+        """
+        _require_service_type(service_type)
+        if service_name is not None and (not isinstance(service_name, str)
+                                         or not service_name.strip()):
+            raise TypeError(f'service_name须非空字符串或None: {service_name!r}')
+        if dependencies is not None:
+            for _dep in _normalize_deps(dependencies):
+                _require_service_type(_dep, 'dependency')
         with self._lock:
             node = self._dependency_graph.get(service_type)
             if node is None:
@@ -106,7 +123,9 @@ class DependencyResolver:
             logger.debug(f"Service registered: {_node_name(service_type)}")
 
     def add_dependency(self, from_service: Type, to_service: Type) -> None:
-        """添加服务依赖关系"""
+        """添加服务依赖关系(iter224B:两端限定类型对象)"""
+        _require_service_type(from_service, 'from_service')
+        _require_service_type(to_service, 'to_service')
         with self._lock:
             # 确保服务节点存在
             if from_service not in self._dependency_graph:
@@ -260,36 +279,64 @@ class DependencyResolver:
             return self._export_graph_locked()
 
     def _export_graph_locked(self) -> Dict[str, Any]:
+        # iter224B:同名类(module.qualname相同)导出键加唯一后缀,
+        # 碰撞在metadata披露,不静默丢服务;字符串等非法节点
+        # (绕过register直注入)导出不崩并披露。
+        _keys = {}
+        _used = {}
+        _collisions = []
+        _invalid = []
+        for service_type in self._dependency_graph:
+            if isinstance(service_type, type):
+                _base = f"{service_type.__module__}.{service_type.__qualname__}"
+            else:
+                _base = str(service_type)
+                _invalid.append(_base)
+            if _base in _used:
+                _n = _used[_base] + 1
+                _used[_base] = _n
+                _key = f"{_base}#{_n}"
+                if _base not in _collisions:
+                    _collisions.append(_base)
+            else:
+                _used[_base] = 1
+                _key = _base
+            _keys[service_type] = _key
         export_data = {
             'metadata': {
                 'total_services': len(self._dependency_graph),
-                'exported_at': datetime.now().isoformat()
+                'exported_at': datetime.now().isoformat(),
+                'name_collisions': _collisions,
+                'invalid_node_types': _invalid,
             },
             'services': {},
             'circular_dependencies': []
         }
-
-        # 导出服务信息
         for service_type, node in self._dependency_graph.items():
-            export_data['services'][f"{service_type.__module__}.{service_type.__qualname__}"] = {
+            _key = _keys[service_type]
+            export_data['services'][_key] = {
                 'service_name': node.service_name,
                 'state': node.state.value,
                 'initialization_order': node.initialization_order,
+                'identity_collision': _used.get(
+                    _key.rsplit('#', 1)[0] if '#' in _key else _key, 1) > 1,
                 'dependencies': sorted(_node_name(svc) for svc in node.dependencies),
-                'dependents': sorted(_node_name(svc) for svc in node.dependents)
+                'dependency_keys': sorted(_keys.get(svc, _node_name(svc))
+                                          for svc in node.dependencies),
+                'dependents': sorted(_node_name(svc) for svc in node.dependents),
+                'dependent_keys': sorted(_keys.get(svc, _node_name(svc))
+                                         for svc in node.dependents)
             }
-
-        # 导出循环依赖
         circular_deps = self._detect_circular_locked()
         for circular_dep in circular_deps:
             export_data['circular_dependencies'].append({
                 'cycle_path': [_node_name(svc) for svc in circular_dep.cycle_path],
+                'cycle_keys': [_keys.get(svc, _node_name(svc))
+                               for svc in circular_dep.cycle_path],
                 'severity': circular_dep.severity,
                 'suggestion': circular_dep.suggestion
             })
-
         return export_data
-
 
 # 全局实例
 _dependency_resolver: Optional[DependencyResolver] = None

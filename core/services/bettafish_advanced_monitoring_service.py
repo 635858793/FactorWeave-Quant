@@ -285,7 +285,7 @@ class SMSAlertChannel(ExternalAlertChannel):
             # 发送请求
             import aiohttp
             async with aiohttp.ClientSession() as session:
-                async with session.post(f"https://{host}/", headers=headers, data=payload) as response:
+                async with session.post(f"https://{host}/", headers=headers, data=payload, allow_redirects=False) as response:
                     if response.status == 200:
                         result = await response.json()
                         _ss=result.get("Response", {}).get("SendStatusSet", []) or []

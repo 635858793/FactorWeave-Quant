@@ -29,6 +29,28 @@ import threading
 from core.utils.user_error import show_user_error
 
 
+import math as _math
+
+
+def _valid_count(v):
+    """计数须非 bool 非负整数;字符串/NaN/负数=None(显 --)。"""
+    return v if (not isinstance(v, bool) and isinstance(v, int) and v >= 0) else None
+
+
+def _valid_nonneg(v, upper=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    if not _math.isfinite(f) or f < 0 or (upper is not None and f > upper):
+        return None
+    return f
+
+
+def _fmt_count(v):
+    v = _valid_count(v)
+    return str(v) if v is not None else "--"
+
+
 class RealtimeWriteConfigPanel(QGroupBox):
     """实时写入配置面板"""
 
@@ -131,17 +153,26 @@ class RealtimeWriteConfigPanel(QGroupBox):
         _unknown = set(config) - _known
         if _unknown:
             return _reject(f"未知配置键: {sorted(map(str, _unknown))}")
-        _int_spec = {'batch_size': (100, 1, 1000), 'concurrency': (4, 1, 16),
-                     'timeout': (300, 10, 3600)}
+        # 缺失键保留当前值(与 write_strategy 对齐),部分配置不重置默认
+        _current = {
+            'batch_size': self.batch_size_spinbox.value(),
+            'concurrency': self.concurrency_spinbox.value(),
+            'timeout': self.timeout_spinbox.value(),
+            'enable_memory_monitor': self.enable_memory_monitor.isChecked(),
+            'enable_performance_monitor': self.enable_performance_monitor.isChecked(),
+            'enable_quality_monitor': self.enable_quality_monitor.isChecked(),
+        }
+        _int_spec = {'batch_size': (1, 1000), 'concurrency': (1, 16),
+                     'timeout': (10, 3600)}
         _vals = {}
-        for _k, (_default, _lo, _hi) in _int_spec.items():
-            _v = config.get(_k, _default)
+        for _k, (_lo, _hi) in _int_spec.items():
+            _v = config.get(_k, _current[_k])
             if isinstance(_v, bool) or not isinstance(_v, int) or not (_lo <= _v <= _hi):
                 return _reject(f"{_k}须严格整数[{_lo},{_hi}]: {_v!r}")
             _vals[_k] = _v
         for _k in ('enable_memory_monitor', 'enable_performance_monitor',
                    'enable_quality_monitor'):
-            _v = config.get(_k, True)
+            _v = config.get(_k, _current[_k])
             if not _is_bool(_v):
                 return _reject(f"{_k}须bool: {_v!r}")
             _vals[_k] = _sb(_v)
@@ -241,13 +272,14 @@ class RealtimeWriteControlPanel(QGroupBox):
             self.stats_label.setText("已停止"); self.stats_label.setStyleSheet("color: gray; font-weight: bold;")
 
     def update_stats(self, stats: Dict[str, Any]):
-        """更新统计信息"""
-        success = stats.get('success_count', 0)
-        failure = stats.get('failure_count', 0)
-        total = stats.get('total_count', 0)
-        speed = stats.get('write_speed', 0)
-
-        text = f"成功: {success} | 失败: {failure} | 总计: {total} | 速度: {speed:.0f}条/秒"
+        """更新统计信息:缺失/坏值显 --,不假零不崩。"""
+        if not isinstance(stats, dict):
+            stats = {}
+        speed = _valid_nonneg(stats.get('write_speed'))
+        text = (f"成功: {_fmt_count(stats.get('success_count'))} | "
+                f"失败: {_fmt_count(stats.get('failure_count'))} | "
+                f"总计: {_fmt_count(stats.get('total_count'))} | "
+                f"速度: {f'{speed:.0f}条/秒' if speed is not None else '--'}")
         self.stats_label.setText(text)
         self.stats_label.setStyleSheet("color: navy; font-weight: bold;")
 
@@ -266,25 +298,25 @@ class IPMonitorWidget(QWidget):
         # IP统计摘要
         ip_summary_layout = QHBoxLayout()
         ip_summary_layout.addWidget(QLabel("健康IP:"))
-        self.healthy_ips_label = QLabel("0")
+        self.healthy_ips_label = QLabel("--")
         self.healthy_ips_label.setStyleSheet("color: green; font-weight: bold;")
         ip_summary_layout.addWidget(self.healthy_ips_label)
 
         ip_summary_layout.addSpacing(15)
         ip_summary_layout.addWidget(QLabel("限流IP:"))
-        self.limited_ips_label = QLabel("0")
+        self.limited_ips_label = QLabel("--")
         self.limited_ips_label.setStyleSheet("color: orange; font-weight: bold;")
         ip_summary_layout.addWidget(self.limited_ips_label)
 
         ip_summary_layout.addSpacing(15)
         ip_summary_layout.addWidget(QLabel("故障IP:"))
-        self.failed_ips_label = QLabel("0")
+        self.failed_ips_label = QLabel("--")
         self.failed_ips_label.setStyleSheet("color: red; font-weight: bold;")
         ip_summary_layout.addWidget(self.failed_ips_label)
 
         ip_summary_layout.addSpacing(15)
         ip_summary_layout.addWidget(QLabel("总连接数:"))
-        self.total_connections_label = QLabel("0")
+        self.total_connections_label = QLabel("--")
         self.total_connections_label.setStyleSheet("color: blue; font-weight: bold;")
         ip_summary_layout.addWidget(self.total_connections_label)
 
@@ -345,24 +377,26 @@ class IPMonitorWidget(QWidget):
                 logger.debug(f"IP监控: {error_message}")
 
             # 更新摘要信息
+            if not isinstance(ip_stats, dict):
+                ip_stats = {'ip_stats': [], 'error_message': '数据形态非法'}
             if hasattr(self, 'healthy_ips_label'):
-                healthy_ips = ip_stats.get('healthy_ips', '--')
-                self.healthy_ips_label.setText(str(healthy_ips))
+                healthy_ips = _valid_count(ip_stats.get('healthy_ips'))
+                self.healthy_ips_label.setText(_fmt_count(healthy_ips))
                 # 如果没有健康IP且有错误信息，显示警告颜色
-                if healthy_ips in (0,'--') and error_message:
+                if healthy_ips in (0, None) and error_message:
                     self.healthy_ips_label.setStyleSheet("color: orange; font-weight: bold;")
 
             if hasattr(self, 'limited_ips_label'):
-                self.limited_ips_label.setText(str(ip_stats.get('limited_ips', '--')))
+                self.limited_ips_label.setText(_fmt_count(ip_stats.get('limited_ips')))
 
             if hasattr(self, 'failed_ips_label'):
-                self.failed_ips_label.setText(str(ip_stats.get('failed_ips', '--')))
+                self.failed_ips_label.setText(_fmt_count(ip_stats.get('failed_ips')))
 
             if hasattr(self, 'total_connections_label'):
-                total_connections = ip_stats.get('total_connections', '--')
-                self.total_connections_label.setText(str(total_connections))
+                total_connections = _valid_count(ip_stats.get('total_connections'))
+                self.total_connections_label.setText(_fmt_count(total_connections))
                 # 如果没有连接且有错误信息，显示警告颜色
-                if total_connections in (0,'--') and error_message:
+                if total_connections in (0, None) and error_message:
                     self.total_connections_label.setStyleSheet("color: orange; font-weight: bold;")
 
             # 更新IP详细统计表
@@ -397,37 +431,29 @@ class IPMonitorWidget(QWidget):
 
                     # 修复：确保所有字段都有有效值，避免显示空白
                     # IP地址
-                    ip = ip_stat.get('ip', '') or ''
-                    self.ip_stats_table.setItem(row, 0, QTableWidgetItem(str(ip)))
-
-                    # 端口
-                    port = ip_stat.get('port', '') or ''
-                    self.ip_stats_table.setItem(row, 1, QTableWidgetItem(str(port)))
-
-                    # 使用次数
-                    use_count = ip_stat.get('use_count', 0) or 0
-                    self.ip_stats_table.setItem(row, 2, QTableWidgetItem(str(use_count)))
-
-                    # 成功数
-                    success_count = ip_stat.get('success_count', 0) or 0
-                    self.ip_stats_table.setItem(row, 3, QTableWidgetItem(str(success_count)))
-
-                    # 失败数
-                    failure_count = ip_stat.get('failure_count', 0) or 0
-                    self.ip_stats_table.setItem(row, 4, QTableWidgetItem(str(failure_count)))
-
-                    # 平均响应时间（毫秒）
-                    avg_response = ip_stat.get('avg_response_time', 0.0) or 0.0
-                    avg_response_ms = f"{avg_response * 1000:.1f}" if avg_response > 0 else "0.0"
+                    ip = ip_stat.get('ip')
+                    ip = ip.strip() if isinstance(ip, str) and ip.strip() else '--'
+                    self.ip_stats_table.setItem(row, 0, QTableWidgetItem(ip))
+                    port = ip_stat.get('port')
+                    port = port if (_valid_count(port) is not None
+                                    and 1 <= port <= 65535) else None
+                    self.ip_stats_table.setItem(row, 1, QTableWidgetItem(_fmt_count(port)))
+                    use_count = _valid_count(ip_stat.get('use_count'))
+                    self.ip_stats_table.setItem(row, 2, QTableWidgetItem(_fmt_count(use_count)))
+                    self.ip_stats_table.setItem(row, 3, QTableWidgetItem(
+                        _fmt_count(ip_stat.get('success_count'))))
+                    self.ip_stats_table.setItem(row, 4, QTableWidgetItem(
+                        _fmt_count(ip_stat.get('failure_count'))))
+                    avg_response = _valid_nonneg(ip_stat.get('avg_response_time'))
+                    avg_response_ms = (f"{avg_response * 1000:.1f}"
+                                       if avg_response is not None else "--")
                     self.ip_stats_table.setItem(row, 5, QTableWidgetItem(avg_response_ms))
-
-                    # 成功率
-                    success_rate = ip_stat.get('success_rate', 0.0) or 0.0
-                    success_rate_str = f"{success_rate * 100:.1f}%" if success_rate > 0 else "0.0%"
+                    success_rate = _valid_nonneg(ip_stat.get('success_rate'), upper=1.0)
+                    success_rate_str = (f"{success_rate * 100:.1f}%"
+                                        if success_rate is not None else "--")
                     self.ip_stats_table.setItem(row, 6, QTableWidgetItem(success_rate_str))
-
-                    # 状态
-                    status = ip_stat.get('status') or 'unverified'  # 无状态不假设健康
+                    status = ip_stat.get('status')
+                    status = status.strip() if isinstance(status, str) and status.strip() else 'unverified'
                     status_item = QTableWidgetItem(status)
                     if status == 'healthy':
                         status_item.setForeground(QColor(0, 128, 0))  # 绿色
@@ -440,12 +466,15 @@ class IPMonitorWidget(QWidget):
                     self.ip_stats_table.setItem(row, 7, status_item)
 
                     # 修复：如果IP有值但其他字段都为空，记录警告日志
-                    if ip and not port and use_count == 0:
+                    if ip != '--' and port is None and use_count in (0, None):
                         logger.debug(f"IP监控: 检测到不完整的数据行 (IP={ip}, port={port}, use_count={use_count})")
 
         except Exception as e:
             logger.error(f"更新IP统计失败: {e}", exc_info=True) if logger else None
-            # 显示错误信息到表格
+            for _lbl in ('healthy_ips_label', 'limited_ips_label',
+                         'failed_ips_label', 'total_connections_label'):
+                if hasattr(self, _lbl):
+                    getattr(self, _lbl).setText("--")
             if hasattr(self, 'ip_stats_table'):
                 try:
                     self.ip_stats_table.setRowCount(1)
@@ -466,11 +495,11 @@ class RealtimeWriteMonitoringWidget(QWidget):
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_display)
         self.write_data = {
-            'progress': 0,
-            'speed': 0,
-            'success': 0,
-            'failure': 0,
-            'memory_usage': 0,
+            'progress': None,
+            'speed': None,
+            'success': None,
+            'failure': None,
+            'memory_usage': None,
             'errors': []
         }
         self.instance_pool_stats = None
@@ -501,7 +530,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         # 🔧 设置进度条显示文本，不再使用外部标签
-        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setFormat("--")
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setStyleSheet("""
             QProgressBar {
@@ -532,7 +561,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 下载速度
         stats_layout.addWidget(QLabel("下载速度:"))
-        self.speed_label = QLabel("0 条/秒")
+        self.speed_label = QLabel("-- 条/秒")
         self.speed_label.setStyleSheet("color: blue;")
         stats_layout.addWidget(self.speed_label)
 
@@ -540,7 +569,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 成功计数
         stats_layout.addWidget(QLabel("成功:"))
-        self.success_label = QLabel("0")
+        self.success_label = QLabel("--")
         self.success_label.setStyleSheet("color: green;")
         stats_layout.addWidget(self.success_label)
 
@@ -548,7 +577,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 失败计数
         stats_layout.addWidget(QLabel("失败:"))
-        self.failure_label = QLabel("0")
+        self.failure_label = QLabel("--")
         self.failure_label.setStyleSheet("color: red;")
         stats_layout.addWidget(self.failure_label)
 
@@ -556,7 +585,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 内存使用
         stats_layout.addWidget(QLabel("内存:"))
-        self.memory_label = QLabel("0 MB")
+        self.memory_label = QLabel("-- MB")
         self.memory_label.setStyleSheet("color: purple;")
         stats_layout.addWidget(self.memory_label)
 
@@ -568,7 +597,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 队列深度
         queue_layout.addWidget(QLabel("写入队列:"))
-        self.queue_size_label = QLabel("0")
+        self.queue_size_label = QLabel("--")
         self.queue_size_label.setStyleSheet("color: navy;")
         queue_layout.addWidget(self.queue_size_label)
 
@@ -576,7 +605,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 合并缓冲区
         queue_layout.addWidget(QLabel("合并缓冲:"))
-        self.merge_buffer_label = QLabel("0")
+        self.merge_buffer_label = QLabel("--")
         self.merge_buffer_label.setStyleSheet("color: teal;")
         queue_layout.addWidget(self.merge_buffer_label)
 
@@ -584,7 +613,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 已写入数
         queue_layout.addWidget(QLabel("已写入:"))
-        self.total_writes_label = QLabel("0")
+        self.total_writes_label = QLabel("--")
         self.total_writes_label.setStyleSheet("color: darkgreen;")
         queue_layout.addWidget(self.total_writes_label)
 
@@ -635,7 +664,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
         # 数据源实例池状态（新增，简要概览）
         pool_layout = QHBoxLayout()
         pool_layout.addWidget(QLabel("实例池:"))
-        self.pool_status_label = QLabel("0/0")
+        self.pool_status_label = QLabel("--/--")
         self.pool_status_label.setStyleSheet("color: #444;")
         pool_layout.addWidget(self.pool_status_label)
         pool_layout.addStretch()
@@ -681,7 +710,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         # 新增：连接池使用统计显示
         db_pool_group.addWidget(QLabel("使用:"))
-        self.db_pool_usage_label = QLabel("0/10")
+        self.db_pool_usage_label = QLabel("--/--")
         self.db_pool_usage_label.setStyleSheet("color: #444;")
         self.db_pool_usage_label.setToolTip("活跃连接数/连接池大小")
         db_pool_group.addWidget(self.db_pool_usage_label)
@@ -695,8 +724,16 @@ class RealtimeWriteMonitoringWidget(QWidget):
         self.setLayout(layout)
 
     def update_write_stats(self, stats: Dict[str, Any]):
-        """更新写入统计"""
-        self.write_data.update(stats)
+        """更新写入统计:非 dict 整组未知;只收白名单键。"""
+        if not isinstance(stats, dict):
+            self.write_data = {'progress': None, 'speed': None,
+                               'success': None, 'failure': None,
+                               'memory_usage': None, 'errors': []}
+        else:
+            for _k in ('progress', 'speed', 'success', 'failure',
+                       'memory_usage', 'errors'):
+                if _k in stats:
+                    self.write_data[_k] = stats[_k]
         self.update_display()
 
     def add_error(self, timestamp: str, symbol: str, error_type: str, error_msg: str):
@@ -945,29 +982,25 @@ class RealtimeWriteMonitoringWidget(QWidget):
     def update_instance_pool_stats(self, stats: Dict[str, Any]):
         """更新数据源实例池状态"""
         try:
-            self.instance_pool_stats = stats or {}
-            # 修复：使用total_instances（包括空闲和活跃实例）
-            total = self.instance_pool_stats.get('total_instances', 0)
-            max_size = self.instance_pool_stats.get('max_pool_size', 0)
-
-            # 显示格式：总实例数/最大池大小 (空闲: X, 活跃: Y)
-            total_idle = self.instance_pool_stats.get('total_idle', 0)
-            total_active = self.instance_pool_stats.get('total_active', 0)
-
-            if total_idle > 0 or total_active > 0:
-                # 有实例时显示详细信息
-                display_text = f"{total}/{max_size} (空闲:{total_idle}, 活跃:{total_active})"
+            self.instance_pool_stats = stats if isinstance(stats, dict) else {}
+            total = _valid_count(self.instance_pool_stats.get('total_instances'))
+            max_size = _valid_count(self.instance_pool_stats.get('max_pool_size'))
+            total_idle = _valid_count(self.instance_pool_stats.get('total_idle'))
+            total_active = _valid_count(self.instance_pool_stats.get('total_active'))
+            if total is None or max_size is None:
+                display_text = "--/-- (未知)"
+            elif (total_idle or 0) > 0 or (total_active or 0) > 0:
+                display_text = (f"{total}/{max_size} "
+                                f"(空闲:{_fmt_count(total_idle)}, 活跃:{_fmt_count(total_active)})")
+            elif max_size > 0:
+                display_text = f"{total}/{max_size} (未使用)"
             else:
-                # 修复：即使为0也显示，并添加提示
-                if max_size > 0:
-                    display_text = f"{total}/{max_size} (未使用)"
-                else:
-                    display_text = "0/0 (未配置)"
+                display_text = "0/0 (未配置)"
 
             self.pool_status_label.setText(display_text)
 
             # 同步UI默认值（仅在首次或变更时）
-            if max_size and not self.pool_size_spin.hasFocus() and self.pool_size_spin.value() != max_size:
+            if max_size and 1 <= max_size <= 200 and not self.pool_size_spin.hasFocus() and self.pool_size_spin.value() != max_size:
                 self.pool_size_spin.setValue(max_size)
 
             # 修复：加载数据库连接池大小配置和使用统计
@@ -984,9 +1017,11 @@ class RealtimeWriteMonitoringWidget(QWidget):
                     # 新增：更新数据库连接池使用统计
                     if hasattr(manager, 'get_database_pool_status'):
                         db_pool_status = manager.get_database_pool_status()
-                        active_connections = db_pool_status.get('active_connections', 0)
-                        total_connections = db_pool_status.get('total_connections', 0)
-                        max_pool_size = db_pool_status.get('max_pool_size', db_pool_size)
+                        active_connections = _valid_count(db_pool_status.get('active_connections'))
+                        total_connections = _valid_count(db_pool_status.get('total_connections'))
+                        max_pool_size = _valid_count(db_pool_status.get('max_pool_size')) or db_pool_size
+                        if active_connections is None or total_connections is None:
+                            raise ValueError('连接池统计缺失/非法')
 
                         # 修复：使用实际创建的连接数（total_connections）而不是最大池大小作为分母
                         # 如果total_connections为0，则使用max_pool_size（连接池还未创建任何连接）
@@ -1010,7 +1045,8 @@ class RealtimeWriteMonitoringWidget(QWidget):
                 pass  # 静默失败
         except Exception as e:
             logger.debug(f"更新实例池状态失败: {e}")
-            pass
+            if hasattr(self, 'pool_status_label'):
+                self.pool_status_label.setText("--/-- (未知)")
 
     def _apply_instance_pool_config(self):
         """将UI配置应用到RealDataProvider"""
@@ -1079,23 +1115,25 @@ class RealtimeWriteMonitoringWidget(QWidget):
         """
         try:
             # 更新任务ID
-            task_id = progress_data.get('task_id', '')
-            task_name = progress_data.get('task_name', '')
-            if task_id and hasattr(self, 'task_label'):
-                self.task_label.setText(task_name+' - '+task_id)
+            if not isinstance(progress_data, dict):
+                progress_data = {}
+            task_id = progress_data.get('task_id')
+            task_name = progress_data.get('task_name')
+            if isinstance(task_id, str) and task_id and hasattr(self, 'task_label'):
+                _tn = task_name if isinstance(task_name, str) else ''
+                self.task_label.setText((_tn + ' - ' + task_id).strip(' -'))
                 self.task_label.setStyleSheet("color: blue; font-weight: bold;")
-
-            # 更新进度
-            progress = progress_data.get('progress', 0)
-            progress_percent = int(progress * 100)
+            progress = _valid_nonneg(progress_data.get('progress'), upper=1.0)
+            progress_percent = int(progress * 100) if progress is not None else None
             if hasattr(self, 'progress_bar'):
-                self.progress_bar.setValue(progress_percent)
+                self.progress_bar.setValue(progress_percent or 0)
+                self.progress_bar.setFormat(
+                    f"{progress_percent}%" if progress_percent is not None else "--")
             if hasattr(self, 'progress_text_label'):
-                self.progress_text_label.setText(f"{progress_percent}%")
-
-            # 更新消息
-            message = progress_data.get('message', '')
-            if message and hasattr(self, 'status_label'):
+                self.progress_text_label.setText(
+                    f"{progress_percent}%" if progress_percent is not None else "--")
+            message = progress_data.get('message')
+            if isinstance(message, str) and message and hasattr(self, 'status_label'):
                 self.status_label.setText(message)
 
             # 修复：不再在update_progress中更新速度
@@ -1107,37 +1145,53 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         except Exception as e:
             logger.error(f"更新下载进度失败: {e}")
+            if hasattr(self, 'progress_bar'):
+                self.progress_bar.setValue(0)
+                self.progress_bar.setFormat("--")
 
     def update_display(self):
-        """更新显示（数值可能为 dict，如 get_memory_usage 返回结构，须容错提取）"""
-        def _num(v, *keys):
-            if isinstance(v, dict):
-                for k in keys:
-                    if isinstance(v.get(k), (int, float)):
-                        return float(v[k])
-                for x in v.values():
-                    if isinstance(x, (int, float)):
-                        return float(x)
-                return 0.0
-            try:
-                return float(v)
-            except (TypeError, ValueError):
-                return 0.0
-        self.progress_bar.setValue(int(_num(self.write_data.get('progress', 0))))
-        speed = _num(self.write_data.get('speed', 0))
-        self.speed_label.setText(f"{speed:.0f} 条/秒")
-        success = int(_num(self.write_data.get('success', 0)))
-        self.success_label.setText(str(success))
-        failure = int(_num(self.write_data.get('failure', 0)))
-        if failure > 0:
-            self.failure_label.setStyleSheet("color: red; font-weight: bold;")
-        self.failure_label.setText(str(failure))
-        memory = _num(self.write_data.get('memory_usage', 0),
-                      'rss_mb', 'process_mb', 'used_mb', 'memory_mb', 'rss', 'used', 'current')
-        # 若为字节量级则换算 MB
-        if memory > 1024 * 1024:
-            memory = memory / (1024 * 1024)
-        self.memory_label.setText(f"{memory:.1f} MB")
+        """更新显示:缺失/bool/NaN/Inf/负/字符串显 --;内存 dict 只认白名单键。"""
+        try:
+            progress = _valid_nonneg(self.write_data.get('progress'), upper=100.0)
+            self.progress_bar.setValue(int(progress) if progress is not None else 0)
+            self.progress_bar.setFormat(
+                f"{int(progress)}%" if progress is not None else "--")
+            speed = _valid_nonneg(self.write_data.get('speed'))
+            self.speed_label.setText(
+                f"{speed:.0f} 条/秒" if speed is not None else "-- 条/秒")
+            self.success_label.setText(_fmt_count(self.write_data.get('success')))
+            failure = _valid_count(self.write_data.get('failure'))
+            if failure:
+                self.failure_label.setStyleSheet("color: red; font-weight: bold;")
+            self.failure_label.setText(_fmt_count(failure))
+            _mem_raw = self.write_data.get('memory_usage')
+            memory = None
+            if isinstance(_mem_raw, dict):
+                for _k in ('rss_mb', 'process_mb', 'used_mb', 'memory_mb'):
+                    if _k in _mem_raw:
+                        memory = _valid_nonneg(_mem_raw.get(_k))
+                        break
+                else:
+                    for _k in ('rss', 'used', 'current'):
+                        if _k in _mem_raw:
+                            _v = _valid_nonneg(_mem_raw.get(_k))
+                            memory = (_v / (1024 * 1024)
+                                      if _v is not None and _v > 1024 * 1024 else _v)
+                            break
+            else:
+                memory = _valid_nonneg(_mem_raw)
+                if memory is not None and memory > 1024 * 1024:
+                    memory = memory / (1024 * 1024)
+            self.memory_label.setText(
+                f"{memory:.1f} MB" if memory is not None else "-- MB")
+        except Exception as e:
+            logger.error(f"更新显示失败: {e}")
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("--")
+            self.speed_label.setText("-- 条/秒")
+            self.success_label.setText("--")
+            self.failure_label.setText("--")
+            self.memory_label.setText("-- MB")
 
     def update_queue_stats(self, queue_stats: Dict[str, Any]):
         """
@@ -1157,35 +1211,42 @@ class RealtimeWriteMonitoringWidget(QWidget):
         """
         try:
             # 更新队列深度
-            queue_size = queue_stats.get('queue_size', 0)
-            queue_peak = queue_stats.get('queue_peak', 0)
+            if not isinstance(queue_stats, dict):
+                queue_stats = {}
+            queue_size = _valid_count(queue_stats.get('queue_size'))
+            queue_peak = _valid_count(queue_stats.get('queue_peak'))
             if hasattr(self, 'queue_size_label'):
-                self.queue_size_label.setText(f"{queue_size} (峰值:{queue_peak})")
+                self.queue_size_label.setText(
+                    f"{_fmt_count(queue_size)} (峰值:{_fmt_count(queue_peak)})")
                 # 根据队列大小调整颜色
-                if queue_size > 500:
+                if queue_size is not None and queue_size > 500:
                     self.queue_size_label.setStyleSheet("color: red; font-weight: bold;")
-                elif queue_size > 200:
+                elif queue_size is not None and queue_size > 200:
                     self.queue_size_label.setStyleSheet("color: orange; font-weight: bold;")
                 else:
                     self.queue_size_label.setStyleSheet("color: navy;")
 
             # 更新合并缓冲区
-            merge_buffer_size = queue_stats.get('merge_buffer_size', 0)
+            merge_buffer_size = _valid_count(queue_stats.get('merge_buffer_size'))
             if hasattr(self, 'merge_buffer_label'):
-                self.merge_buffer_label.setText(str(merge_buffer_size))
+                self.merge_buffer_label.setText(_fmt_count(merge_buffer_size))
 
             # 更新已写入记录数（修复：使用真实落库记录数，而非写入任务次数）
-            total_writes = queue_stats.get('total_writes', 0)
-            failed_writes = queue_stats.get('failed_writes', 0)
-            # 优先使用真实记录数（新统计字段），兼容旧统计只有任务次数的情况
-            total_records = queue_stats.get('total_records', total_writes)
-            failed_records = queue_stats.get('failed_records', failed_writes)
+            total_writes = _valid_count(queue_stats.get('total_writes'))
+            failed_writes = _valid_count(queue_stats.get('failed_writes'))
+            total_records = _valid_count(queue_stats.get('total_records'))
+            if total_records is None and 'total_records' not in queue_stats:
+                total_records = total_writes
+            failed_records = _valid_count(queue_stats.get('failed_records'))
+            if failed_records is None and 'failed_records' not in queue_stats:
+                failed_records = failed_writes
             if hasattr(self, 'total_writes_label'):
-                if failed_records > 0:
-                    self.total_writes_label.setText(f"{total_records} (失败:{failed_records})")
+                if failed_records:
+                    self.total_writes_label.setText(
+                        f"{_fmt_count(total_records)} (失败:{failed_records})")
                     self.total_writes_label.setStyleSheet("color: red; font-weight: bold;")
                 else:
-                    self.total_writes_label.setText(str(total_records))
+                    self.total_writes_label.setText(_fmt_count(total_records))
                     self.total_writes_label.setStyleSheet("color: darkgreen;")
 
             # 修复：基于真实落库记录数(total_records)计算写入速度（条/秒），
@@ -1195,7 +1256,10 @@ class RealtimeWriteMonitoringWidget(QWidget):
             current_time = time.time()
 
             # 初始化速度计算数据
-            if self._write_speed_calc_data['last_time'] is None:
+            if total_records is None:
+                if hasattr(self, 'speed_label'):
+                    self.speed_label.setText("-- 条/秒")
+            elif self._write_speed_calc_data['last_time'] is None:
                 self._write_speed_calc_data['last_time'] = current_time
                 self._write_speed_calc_data['last_total_writes'] = total_records
                 self._write_speed_calc_data['last_speed'] = 0
@@ -1239,6 +1303,12 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
         except Exception as e:
             logger.error(f"更新队列统计失败: {e}")
+            for _lbl, _txt in (('queue_size_label', '--'),
+                               ('merge_buffer_label', '--'),
+                               ('total_writes_label', '--'),
+                               ('speed_label', '-- 条/秒')):
+                if hasattr(self, _lbl):
+                    getattr(self, _lbl).setText(_txt)
 
     def start_monitoring(self):
         """启动监控"""
@@ -1253,10 +1323,11 @@ class RealtimeWriteMonitoringWidget(QWidget):
     def reset(self):
         """重置监控数据"""
         self.progress_bar.setValue(0)
-        self.speed_label.setText("0 条/秒")
-        self.success_label.setText("0")
-        self.failure_label.setText("0")
-        self.memory_label.setText("0 MB")
+        self.progress_bar.setFormat("--")
+        self.speed_label.setText("-- 条/秒")
+        self.success_label.setText("--")
+        self.failure_label.setText("--")
+        self.memory_label.setText("-- MB")
         self.error_table.setRowCount(0)
         # 清空错误日志后，禁用重新下载按钮
         self.redownload_all_btn.setEnabled(False)

@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 from typing import Tuple, Optional
 import importlib
-from ._common import validated_copy
+from ._common import (validated_copy, validate_period,
+                      validate_bandwidth, validate_matype)
 
 # 尝试导入TA-Lib
 try:
@@ -31,6 +32,7 @@ def calculate_ma(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
     返回:
         DataFrame: 添加了MA列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
     result = validated_copy(df, ['close'])
     try:
         close = result['close']
@@ -43,6 +45,8 @@ def calculate_ma(df: pd.DataFrame, timeperiod: int = 20) -> pd.DataFrame:
         else:
             result['MA'] = close.rolling(window=timeperiod).mean()
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['MA'] = pd.Series([float('nan')] * len(result), index=result.index)
@@ -62,6 +66,9 @@ def calculate_bbands(df: pd.DataFrame, timeperiod: int = 20, nbdevup: float = 2.
     返回:
         DataFrame: 添加了BBUpper、BBMiddle、BBLower列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
+    nbdevup = validate_bandwidth('nbdevup', nbdevup)
+    nbdevdn = validate_bandwidth('nbdevdn', nbdevdn)
     result = validated_copy(df, ['close'])
     try:
         close = result['close']
@@ -87,6 +94,8 @@ def calculate_bbands(df: pd.DataFrame, timeperiod: int = 20, nbdevup: float = 2.
             result['BBMiddle'] = middle
             result['BBLower'] = lower
 
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         for col in ['BBUpper', 'BBMiddle', 'BBLower']:
@@ -105,6 +114,7 @@ def calculate_adx(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
     返回:
         DataFrame: 添加了ADX列的DataFrame
     """
+    timeperiod = validate_period('timeperiod', timeperiod)
     result = validated_copy(df, ['high','low','close'])
     try:
         EPSILON = 1e-10
@@ -154,6 +164,8 @@ def calculate_adx(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
         if len(result) and bool(_flat.all()):
             result['ADX'] = pd.Series([float('nan')] * len(result), index=result.index)
             result.attrs['indicator_status'] = {'ADX': 'not_evaluated_flat'}
+    except ValueError:
+        raise
     except Exception as e:
         # 返回全NaN
         result['ADX'] = pd.Series([float('nan')] * len(result), index=result.index)

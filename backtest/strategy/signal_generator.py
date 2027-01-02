@@ -23,26 +23,40 @@ class SignalGenerator:
 
     def generate_signals(self, kdata: pd.DataFrame, strategy: str,
                          strategy_params: dict = None) -> pd.DataFrame:
+        # 重复列名入口整批拒绝(与 signals/signal_filters 同口径):
+        # 两列同名 code 时 kdata['code'] 变 DataFrame、身份互核被
+        # 列名迭代绕过,冲突标的静默产全零信号冒充完整回测
+        _cols = getattr(kdata, 'columns', None)
+        if _cols is not None and _cols.has_duplicates:
+            _dups = sorted({str(_c) for _c in _cols[_cols.duplicated()]})
+            raise RuntimeError(f'kdata重复列名拒绝生成信号: {_dups}')
         self._ensure_initialized()
         kdata = kdata.copy()
         kdata['signal'] = 0
 
         try:
             # 身份检查先于信号非空:空信号不得冒充完整无信号回测
-            _kid=None; _kfull=None
+            _kid=None; _kfull=None; _idvals=[]
             for _idc in ('code','symbol','stock_code','ts_code'):
                 if _idc in kdata.columns:
                     _raw=list(kdata[_idc])
-                    if any(not isinstance(v, str) or not v.strip()
-                           or v.strip().lower() in ('nan','none','<na>','nat','true','false')
-                           for v in _raw):
-                        raise RuntimeError('kdata身份类型非法(bool/数值/空不得当标的)')
+                    # 逐值严格校验(iter223):错市场段/垃圾后缀/
+                    # 占位词(000001.SH/UNKNOWN)不得正常产信号
+                    from core.symbol_identity import (
+                        is_valid_identity_value as _iiv_sg)
+                    if any(not _iiv_sg(v) for v in _raw):
+                        raise RuntimeError('kdata身份非法(错市场/垃圾后缀/占位词/bool/数值/空不得当标的)')
                     _vals=[v.strip().upper() for v in _raw]
                     if len(_vals)!=len(kdata) or len(set(_vals))!=1: raise RuntimeError('kdata身份缺失或多标的')
                     from core.symbol_identity import symbols_match as _sm
                     if _kfull is not None and not _sm(_vals[0],_kfull): raise RuntimeError('kdata身份列冲突')
+                    _idvals.append(_vals[0])
                     if _kfull is None or '.' in _vals[0]: _kfull=_vals[0]
                     _kid=_kfull.split('.')[0]
+            if _idvals:
+                from core.symbol_identity import identity_conflict as _ic_sg
+                if _ic_sg(_idvals):
+                    raise RuntimeError('kdata身份列冲突')
             if _kid is None: raise RuntimeError('kdata无身份列,信号标的不可核')
             # strategy_params 必须传到引擎 (旧版收了参数直接丢弃, 回测恒默认参数)
             signals, exec_info = self._engine.execute_strategy(
@@ -79,6 +93,14 @@ class SignalGenerator:
                     if any(x is not None and not isinstance(x, str) for x in _sids):
                         raise RuntimeError('信号身份类型非法(bool/数值不得当标的)')
                     _sids=[x.strip() for x in _sids if isinstance(x, str) and x.strip()]
+                    # 信号身份逐值严检:错市场段信号不得靠裸码
+                    # symbols_match 桥接冒充本标的(iter223)
+                    from core.symbol_identity import (
+                        is_valid_identity_value as _iiv_sig,
+                        identity_conflict as _ic_sig)
+                    if any(not _iiv_sig(x) for x in _sids) \
+                            or (_sids and _ic_sig(_sids + [_kfull])):
+                        raise RuntimeError(f"信号身份非法/冲突 {_sids} vs {_kfull}")
                     if _kid and (not _sids or any(not _sm2(x,_kfull) for x in _sids)):
                         raise RuntimeError(f"信号标的串号 {_sids} vs {_kid}")
                     if getattr(s,'strategy_name',None) and str(s.strategy_name)!=str(strategy):

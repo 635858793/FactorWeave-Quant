@@ -6,6 +6,12 @@
 
 import asyncio
 import json
+from core.strict_json import strict_json_loads, strict_json_load_file
+
+# iter220B: 功能配置上限:文件 1MiB,单功能 config 序列化 64KiB
+MAX_FEATURE_CONFIG_FILE_BYTES = 1024 * 1024
+MAX_FEATURE_CONFIG_BYTES = 64 * 1024
+MAX_FEATURE_CONFIG_KEYS = 256
 import math
 import tempfile
 import threading
@@ -174,11 +180,13 @@ class FeatureControlService:
             )
         }
         
+        # iter220B: 默认配置深拷贝留底,reset 须恢复 config 而非只改 status
+        self._default_features = __import__('copy').deepcopy(default_features)
         # 加载保存的配置
         if os.path.exists(self.config_path):
             try:
-                with open(self.config_path, 'r', encoding='utf-8') as f:
-                    saved_configs = json.load(f)
+                saved_configs = strict_json_load_file(
+                    self.config_path, MAX_FEATURE_CONFIG_FILE_BYTES)
                 
                 # 合并默认配置和保存的配置
                 for feature_name, default_config in default_features.items():
@@ -272,8 +280,9 @@ class FeatureControlService:
     def _check_feature_availability(self):
         """检查功能可用性"""
         for name, feature in self.features.items():
-            if feature.status == FeatureStatus.DISABLED:
-                continue  # 用户禁用意图不被可用性覆盖
+            if feature.status in (FeatureStatus.DISABLED,
+                                  FeatureStatus.MAINTENANCE):
+                continue  # 禁用/维护意图不被可用性覆盖(iter220B)
             if not self._check_dependencies(feature.dependencies):
                 feature.status = FeatureStatus.UNAVAILABLE
                 self.logger.info(f"Feature {name} marked as unavailable due to missing dependencies")
@@ -388,25 +397,36 @@ class FeatureControlService:
     
     def get_feature_status_summary(self) -> Dict[str, Any]:
         """获取功能状态摘要"""
+        # iter220B: enabled 只计真启用(status+依赖),status 计数单列;
+        # MAINTENANCE 漏计修复;配置降级披露,不假健康
         summary = {
             "total_features": len(self.features),
             "enabled_features": 0,
+            "status_enabled_features": 0,
             "disabled_features": 0,
             "unavailable_features": 0,
+            "maintenance_features": 0,
             "core_features": 0,
             "advanced_features": 0,
             "premium_features": 0,
+            "config_degraded": bool(getattr(self, 'config_degraded', False)),
+            "config_load_error": getattr(self, 'config_load_error', None),
+            "degraded": bool(getattr(self, 'config_degraded', False)),
             "features": {}
         }
-        
+
         for name, feature in self.features.items():
             # 统计数量
-            if feature.status == FeatureStatus.ENABLED:
+            if self.is_feature_enabled(name):
                 summary["enabled_features"] += 1
+            if feature.status == FeatureStatus.ENABLED:
+                summary["status_enabled_features"] += 1
             elif feature.status == FeatureStatus.DISABLED:
                 summary["disabled_features"] += 1
             elif feature.status == FeatureStatus.UNAVAILABLE:
                 summary["unavailable_features"] += 1
+            elif feature.status == FeatureStatus.MAINTENANCE:
+                summary["maintenance_features"] += 1
             
             if feature.level == FeatureLevel.CORE:
                 summary["core_features"] += 1
@@ -434,14 +454,42 @@ class FeatureControlService:
 
     def _update_feature_config_impl(self, feature_name: str, config_updates: Dict[str, Any],
                             user_id: str = None) -> bool:
-        """更新功能配置"""
+        """更新功能配置(iter220B:容量/类型校验,超限整包拒绝不半应用)"""
         if feature_name not in self.features:
             return False
-        
+        if not isinstance(config_updates, dict) or not config_updates \
+                or len(config_updates) > MAX_FEATURE_CONFIG_KEYS:
+            self.logger.error(
+                f"Feature {feature_name} config 更新非法: 须非空 dict "
+                f"且 <={MAX_FEATURE_CONFIG_KEYS} 键")
+            return False
+        if any(not isinstance(k, str) or not k.strip() or len(k) > 128
+               for k in config_updates):
+            self.logger.error(f"Feature {feature_name} config 键非法拒绝")
+            return False
+
         feature = self.features[feature_name]
+        _merged = {**feature.config,
+                   **__import__('copy').deepcopy(config_updates)}
+        if len(_merged) > MAX_FEATURE_CONFIG_KEYS:
+            self.logger.error(
+                f"Feature {feature_name} config 合并后键数超上限拒绝")
+            return False
+        try:
+            _blob = json.dumps(_merged, ensure_ascii=False,
+                               allow_nan=False).encode('utf-8')
+        except (TypeError, ValueError) as _e:
+            self.logger.error(
+                f"Feature {feature_name} config 不可严格序列化拒绝: {_e}")
+            return False
+        if len(_blob) > MAX_FEATURE_CONFIG_BYTES:
+            self.logger.error(
+                f"Feature {feature_name} config 超容量拒绝: "
+                f"{len(_blob)} > {MAX_FEATURE_CONFIG_BYTES} 字节")
+            return False
         old_config = __import__('copy').deepcopy(feature.config)
         old_updated = feature.last_updated
-        feature.config.update(__import__('copy').deepcopy(config_updates))
+        feature.config = _merged
         feature.last_updated = time.time()
         if not self._save_feature_configs():
             # 迭代71: 保存失败回滚内存,不假生效重启回退
@@ -549,28 +597,47 @@ class FeatureControlService:
             return self._reset_to_defaults_impl(feature_name, user_id)
 
     def _reset_to_defaults_impl(self, feature_name: str = None, user_id: str = None):
-        """重置为默认配置"""
+        """重置为默认配置(iter220B:恢复默认 config+核依赖,不假启用)"""
         if feature_name and feature_name not in self.features:
             return False  # 未知功能不报重置成功
-        _snapshot = {n: (f.status, f.last_updated) for n, f in self.features.items()}
-        if feature_name:
-            if feature_name in self.features:
-                feature = self.features[feature_name]
-                feature.status = FeatureStatus.ENABLED if feature.enabled_by_default else FeatureStatus.DISABLED
-                feature.last_updated = time.time()
-                self.logger.info(f"Feature {feature_name} reset to defaults by {user_id or 'system'}")
-        else:
-            for name, feature in self.features.items():
-                feature.status = FeatureStatus.ENABLED if feature.enabled_by_default else FeatureStatus.DISABLED
-                feature.last_updated = time.time()
-            self.logger.info(f"All features reset to defaults by {user_id or 'system'}")
+        _defaults = getattr(self, '_default_features', {}) or {}
+        _targets = [feature_name] if feature_name else list(self.features)
+        # 无默认留底的功能不得报重置成功(旧实例/手工构造)
+        if any(n not in _defaults for n in _targets):
+            self.logger.error("Feature reset 无默认配置留底拒绝假重置")
+            return False
+        _snapshot = {n: (f.status, f.last_updated,
+                         __import__('copy').deepcopy(f.config))
+                     for n, f in self.features.items()}
+        _changed = []
+        for name in _targets:
+            feature = self.features[name]
+            _old_status = feature.status
+            feature.config = __import__('copy').deepcopy(
+                _defaults[name].config)
+            if feature.enabled_by_default:
+                # 依赖未满足标 UNAVAILABLE,不盖 ENABLED 冒充可用
+                feature.status = FeatureStatus.ENABLED \
+                    if self._check_dependencies(feature.dependencies) \
+                    else FeatureStatus.UNAVAILABLE
+            else:
+                feature.status = FeatureStatus.DISABLED
+            feature.last_updated = time.time()
+            if feature.status != _old_status:
+                _changed.append((name, _old_status, feature.status))
+            self.logger.info(
+                f"Feature {name} reset to defaults by {user_id or 'system'}")
         if not self._save_feature_configs():
-            # 保存失败回滚内存,禁用不在内存复活
-            for n, (st, lu) in _snapshot.items():
+            # 保存失败回滚内存(status+config),禁用不在内存复活
+            for n, (st, lu, cfg) in _snapshot.items():
                 if n in self.features:
-                    self.features[n].status = st; self.features[n].last_updated = lu
+                    self.features[n].status = st
+                    self.features[n].last_updated = lu
+                    self.features[n].config = cfg
             self.logger.error("Feature reset保存失败已回滚")
             return False
+        for _name, _old, _new in _changed:
+            self._notify_status_change(_name, _old, _new, user_id)
         return True
     
     def get_user_preferences(self, user_id: str) -> Dict[str, Any]:

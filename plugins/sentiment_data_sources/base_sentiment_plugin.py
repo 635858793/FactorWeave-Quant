@@ -6,7 +6,7 @@ from loguru import logger
 
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional, Union
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass
@@ -38,7 +38,14 @@ class SentimentPluginInfo:
 # 移除本地重复定义的类，使用统一接口
 
 class BaseSentimentPlugin(ISentimentDataSource):
-    """情绪数据源插件基类"""
+    """情绪数据源插件实现基类(配置/校验语义,新插件继承此类)。
+
+    与 plugins.sentiment_data_source_interface.InterfaceBaseSentimentPlugin
+    (旧名同为 BaseSentimentPlugin)不是同一个类,勿串用。
+    """
+
+    _sentiment_base_variant = 'configurable_canonical'
+
 
     def __init__(self):
         self.context = None
@@ -102,54 +109,70 @@ class BaseSentimentPlugin(ISentimentDataSource):
             )
 
     def initialize(self, config: dict = None, context=None) -> bool:
-        """初始化插件:真应用config,重初始化清旧缓存/连接状态防复活"""
+        """初始化插件:真应用config;任一失败置_disposed清缓存且恢复旧config不半应用。"""
+        import copy as _copy
+        _old_config = _copy.deepcopy(getattr(self, 'config', None))
+        _old__config = _copy.deepcopy(getattr(self, '_config', None))
+        _had__config = hasattr(self, '_config')
+        _old_cache_timeout = getattr(self, 'cache_timeout', 300)
+        _old_context = getattr(self, 'context', None)
+
+        def _fail(msg):
+            self._safe_log("error", msg)
+            # 失败终态:不可用+清缓存;config恢复旧值(无旧值则清空),未知键不污染
+            self._disposed = True
+            try:
+                self.cache.clear()
+            except Exception:
+                self.cache = {}
+            self._last_fetch_ok_at = None
+            self.last_update = None
+            self.config = _old_config if isinstance(_old_config, dict) else {}
+            if _had__config:
+                self._config = _old__config if isinstance(_old__config, dict) else {}
+            self.cache_timeout = _old_cache_timeout
+            self.context = _old_context
+            return False
+
         try:
             if config is not None and not isinstance(config, dict):
-                self._safe_log("error", "插件配置须dict")
-                return False
+                return _fail("插件配置须dict")
             if context is not None:
                 self.context = context
-            import copy as _copy
             if config is not None:
-                self.config = _copy.deepcopy(config)
+                _new_config = _copy.deepcopy(config)
             elif getattr(self, 'context', None) is not None and hasattr(self.context, 'get_plugin_config'):
                 plugin_info = self.get_plugin_info()
-                self.config = _copy.deepcopy(self.context.get_plugin_config(plugin_info.name) or {})
+                _new_config = _copy.deepcopy(self.context.get_plugin_config(plugin_info.name) or {})
+                if not isinstance(_new_config, dict):
+                    return _fail("插件配置须dict")
             else:
-                self.config = {}
+                _new_config = {}
+            _base_defaults = BaseSentimentPlugin.get_default_config(self)
+            _defaults = {**_base_defaults, **self.get_default_config()}
+            _unknown = set(_new_config) - set(_defaults) - {'enabled', 'load_error'}
+            if _unknown:
+                return _fail(f"未知配置键拒绝假应用: {sorted(_unknown)}")
+            _merged = {**_defaults, **_new_config}
+            _vr = self.validate_config(_merged)
+            _vok = _vr[0] if isinstance(_vr, tuple) else _vr
+            if _vok is not True:
+                return _fail(f"插件配置校验失败拒绝初始化: {_new_config}")
+            if BaseSentimentPlugin.validate_config(self, _merged) is not True:
+                return _fail(f"插件基础配置校验失败拒绝初始化: {_new_config}")
+            # 全部校验通过后才提交,避免半应用
+            self.config = _merged
+            if _had__config:
+                _base = _old__config if isinstance(_old__config, dict) else {}
+                self._config = {**_base, **_copy.deepcopy(self.config)}
             self.cache.clear()
             self._last_fetch_ok_at = None
             self.last_update = None
-            self._disposed=True  # 初始化成功前终态不复活,失败保持不可用
-            # 双配置统一:initialize的config同步进_config,is_enabled/cache_timeout同源
-            if hasattr(self,'_config'):
-                _base=self._config if isinstance(self._config,dict) else {}
-                self._config={**_base,**_copy.deepcopy(self.config)}
-            _base_defaults=BaseSentimentPlugin.get_default_config(self)
-            _defaults={**_base_defaults, **self.get_default_config()}
-            _unknown=set(self.config)-set(_defaults)-{'enabled','load_error'}
-            if _unknown:
-                self._safe_log("error", f"未知配置键拒绝假应用: {sorted(_unknown)}")
-                return False
-            _merged={**_defaults, **self.config}
-            # 子类validate_config返(bool,str)tuple,基类返bool;统一解包,非空tuple真值不得绕过
-            _vr=self.validate_config(_merged)
-            _vok=_vr[0] if isinstance(_vr,tuple) else _vr
-            if _vok is not True:
-                self._safe_log("error", f"插件配置校验失败拒绝初始化: {self.config}")
-                return False
-            if BaseSentimentPlugin.validate_config(self,_merged) is not True:
-                self._safe_log("error", f"插件基础配置校验失败拒绝初始化: {self.config}")
-                return False
-            self.config=_merged
-            if hasattr(self,'_config'):
-                self._config={**self._config, **__import__('copy').deepcopy(self.config)}
-            self.cache_timeout=float(self.config['cache_timeout'])
-            self._disposed=False
+            self.cache_timeout = float(self.config['cache_timeout'])
+            self._disposed = False
             return True
         except Exception as e:
-            self._safe_log("error", f"插件初始化失败: {e}")
-            return False
+            return _fail(f"插件初始化失败: {e}")
 
     def cleanup(self) -> None:
         """清理插件资源"""
@@ -294,9 +317,17 @@ class BaseSentimentPlugin(ISentimentDataSource):
                 _out = _copy.deepcopy(self.cache['sentiment_data'])
                 _ts = [d.timestamp for d in (_out.data or [])
                        if getattr(d, 'timestamp', None) is not None]
-                _age = ((datetime.now() - min(_ts)).total_seconds()
-                        if _ts else None)
-                _future = ((datetime.now() - max(_ts)).total_seconds() < -60) if _ts else True
+                def _naive(_t):
+                    return _t.astimezone(timezone.utc).replace(tzinfo=None) \
+                        if getattr(_t, 'tzinfo', None) is not None else _t
+                _ts_n = [_naive(_t) for _t in _ts
+                         if isinstance(_t, datetime)]
+                _now_ref = (datetime.now(timezone.utc).replace(tzinfo=None)
+                            if any(getattr(_t, 'tzinfo', None) is not None
+                                   for _t in _ts) else datetime.now())
+                _age = ((_now_ref - min(_ts_n)).total_seconds()
+                        if _ts_n else None)
+                _future = ((_now_ref - max(_ts_n)).total_seconds() < -60) if _ts_n else True
                 if _age is None or _future or _age > 86400 or len(_ts) != len(_out.data or []):
                     self.cache.pop('sentiment_data', None)  # 命中复查每点年龄,陈旧不交付
                 else:
@@ -329,9 +360,17 @@ class BaseSentimentPlugin(ISentimentDataSource):
                 # 陈旧数据不冒充新鲜连接(迭代102): 最新点>1天/未来标degraded
                 _ts = [d.timestamp for d in response.data
                        if getattr(d, 'timestamp', None) is not None]
-                _age = ((datetime.now() - min(_ts)).total_seconds()
-                        if _ts else None)
-                _future = ((datetime.now() - max(_ts)).total_seconds() < -60) if _ts else True
+                def _naive(_t):
+                    return _t.astimezone(timezone.utc).replace(tzinfo=None) \
+                        if getattr(_t, 'tzinfo', None) is not None else _t
+                _ts_n = [_naive(_t) for _t in _ts
+                         if isinstance(_t, datetime)]
+                _now_ref = (datetime.now(timezone.utc).replace(tzinfo=None)
+                            if any(getattr(_t, 'tzinfo', None) is not None
+                                   for _t in _ts) else datetime.now())
+                _age = ((_now_ref - min(_ts_n)).total_seconds()
+                        if _ts_n else None)
+                _future = ((_now_ref - max(_ts_n)).total_seconds() < -60) if _ts_n else True
                 if _age is None or _future or _age > 86400 or len(_ts) != len(response.data):
                     response.degraded = True
                     response.stale = True
@@ -368,7 +407,13 @@ class BaseSentimentPlugin(ISentimentDataSource):
         if not self.last_update:
             return False
 
-        elapsed = (datetime.now() - self.last_update).total_seconds()
+        _lu = self.last_update
+        if getattr(_lu, 'tzinfo', None) is not None:
+            _lu = _lu.astimezone(timezone.utc).replace(tzinfo=None)
+            _now = datetime.now(timezone.utc).replace(tzinfo=None)
+        else:
+            _now = datetime.now()
+        elapsed = (_now - _lu).total_seconds()
         return 0 <= elapsed < self.cache_timeout  # 未来last_update恒valid禁止
 
     def validate_data_quality(self, data: List[SentimentData]) -> float:
@@ -385,11 +430,28 @@ class BaseSentimentPlugin(ISentimentDataSource):
         completeness = len(complete_data) / len(data)
         quality_score += completeness * 0.4
 
-        # 检查数据时效性
-        current_time = datetime.now()
-        recent_data = [d for d in complete_data
-                       if 0 <= (current_time - d.timestamp).total_seconds() < 86400]
-        timeliness = len(recent_data) / len(complete_data) if complete_data else 0
+        # 检查数据时效性:tz-aware 与 naive 统一到 UTC naive 再比,
+        # 不可解析时间戳标未知(不计新鲜、不崩)
+        def _to_naive_utc(_t):
+            if not isinstance(_t, datetime):
+                return None
+            if _t.tzinfo is not None:
+                return _t.astimezone(timezone.utc).replace(tzinfo=None)
+            return _t
+        _now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        _now_local = datetime.now()
+        _recent = 0
+        _unknown_ts = 0
+        for d in complete_data:
+            _ts = _to_naive_utc(d.timestamp)
+            if _ts is None:
+                _unknown_ts += 1
+                continue
+            _ref = _now_utc if d.timestamp.tzinfo is not None else _now_local
+            if 0 <= (_ref - _ts).total_seconds() < 86400:
+                _recent += 1
+        self.last_quality_unknown_ts = _unknown_ts
+        timeliness = _recent / len(complete_data) if complete_data else 0
         quality_score += timeliness * 0.3
 
         # 检查数据置信度

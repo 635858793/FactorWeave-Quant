@@ -35,7 +35,7 @@ class MAStrategy(BaseStrategy):
         """生成移动平均线信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
@@ -86,13 +86,13 @@ class MAStrategy(BaseStrategy):
             if sc > 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason=f"短期MA({short_period})上穿长期MA({long_period})",
                     stop_loss=row['close'] * 0.95, take_profit=row['close'] * 1.1))
             elif sc < 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason=f"短期MA({short_period})下穿长期MA({long_period})",
                     stop_loss=None, take_profit=None))
 
@@ -146,7 +146,7 @@ class MACDStrategy(BaseStrategy):
         """生成MACD信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
@@ -198,13 +198,13 @@ class MACDStrategy(BaseStrategy):
             if sc > 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="MACD金叉", stop_loss=row['close'] * 0.95,
                     take_profit=row['close'] * 1.1))
             elif sc < 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="MACD死叉", stop_loss=None,
                     take_profit=None))
 
@@ -254,7 +254,7 @@ class RSIStrategy(BaseStrategy):
         """生成RSI信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
@@ -293,13 +293,13 @@ class RSIStrategy(BaseStrategy):
             if prev_rsi <= oversold:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason=f"RSI从超卖区({oversold})反弹",
                     stop_loss=row['close'] * 0.95, take_profit=row['close'] * 1.1))
             else:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason=f"RSI从超买区({overbought})回落",
                     stop_loss=None, take_profit=None))
 
@@ -369,7 +369,7 @@ class KDJStrategy(BaseStrategy):
         """生成KDJ信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
@@ -412,13 +412,13 @@ class KDJStrategy(BaseStrategy):
             if prev_k <= prev_d:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="KDJ金叉且处于超卖区",
                     stop_loss=row['close'] * 0.95, take_profit=row['close'] * 1.1))
             else:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="KDJ死叉且处于超买区",
                     stop_loss=None, take_profit=None))
 
@@ -475,7 +475,7 @@ class BollingerBandsStrategy(BaseStrategy):
         """生成布林带信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
@@ -527,13 +527,13 @@ class BollingerBandsStrategy(BaseStrategy):
                     _tp = None; self.last_degraded='boll_tp_wrong_side_dropped'
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=close_price,
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="价格从下轨反弹",
                     stop_loss=_stop, take_profit=_tp))
             else:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=close_price,
-                    confidence=confidence, strategy_name=self.name,
+                    confidence=confidence, strategy_name=self.name, metadata=self._signal_metadata(data),
                     reason="价格从上轨回落",
                     stop_loss=None, take_profit=None))
 
@@ -656,54 +656,151 @@ class PatternAnalysisStrategy(BaseStrategy):
                         return False
                 elif abs(float(_rp) - _close) / _close > 0.2:
                     return False
-            # datetime_val:须与该 bar 时间轴一致;无时间轴可核则拒绝
-            _rdt = getattr(result, 'datetime_val', None)
-            if _rdt is None and isinstance(_extra, dict):
-                _rdt = _extra.get('datetime_val') or _extra.get('datetime')
-            if _rdt is not None and str(_rdt).strip():
-                def _parse(_v):
-                    if isinstance(_v, bool) or _v is None:
-                        return None
-                    if isinstance(_v, (int, float)) or \
-                            type(_v).__module__.startswith('numpy'):
-                        _s = str(int(float(_v))) if float(_v) == int(float(_v)) else ''
-                        if len(_s) == 8:
-                            return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d'))
-                        if len(_s) == 14:
-                            return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d%H%M%S'))
-                        return None
-                    _s = str(_v).strip()
-                    if _s.isdigit() and len(_s) in (8, 14):
-                        return _parse(int(_s))
-                    _ts = pd.to_datetime(_s, errors='coerce')
-                    return None if pd.isna(_ts) else pd.Timestamp(_ts)
-                _want = _parse(_rdt)
-                if _want is None:
+            # iter220:全部时间别名逐一互核。旧版只取 datetime_val
+            # 首值,extra/其它别名冲突日期被忽略。回执属性与
+            # extra_data 的 datetime_val/datetime/date/timestamp/
+            # trade_date/time 任一存在须可解析、彼此不冲突且与
+            # 该 bar 时间轴一致;无时间轴可核则拒绝。纯时分秒
+            # time 只核时刻,不编造日期。
+            def _parse(_v):
+                if isinstance(_v, bool) or _v is None:
+                    return None
+                if isinstance(_v, (int, float)) or \
+                        type(_v).__module__.startswith('numpy'):
+                    try:
+                        _fv = float(_v)
+                    except (TypeError, ValueError):
+                        _s = str(_v).strip()
+                        _ts = pd.to_datetime(_s, errors='coerce')
+                        return None if pd.isna(_ts) else pd.Timestamp(_ts)
+                    _s = str(int(_fv)) if _fv == int(_fv) else ''
+                    if len(_s) == 8:
+                        return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d'))
+                    if len(_s) == 14:
+                        return pd.Timestamp(pd.to_datetime(_s, format='%Y%m%d%H%M%S'))
+                    return None
+                _s = str(_v).strip()
+                if _s.isdigit() and len(_s) in (8, 14):
+                    return _parse(int(_s))
+                _ts = pd.to_datetime(_s, errors='coerce')
+                return None if pd.isna(_ts) else pd.Timestamp(_ts)
+
+            def _pure_time(_v):
+                """纯时分秒返回当日秒数,否则 None。"""
+                import re as _re_t
+                from datetime import time as _time_t
+                if isinstance(_v, _time_t):
+                    return (_v.hour * 3600 + _v.minute * 60
+                            + _v.second + _v.microsecond / 1e6)
+                if isinstance(_v, str):
+                    _m = _re_t.fullmatch(
+                        r'(\d{1,2}):(\d{2})(?::(\d{2}))?', _v.strip())
+                    if _m:
+                        _h, _mi, _se = (int(_m.group(1)),
+                                        int(_m.group(2)),
+                                        int(_m.group(3) or 0))
+                        if _h < 24 and _mi < 60 and _se < 60:
+                            return _h * 3600 + _mi * 60 + _se
+                return None
+
+            _time_keys = ('datetime_val', 'datetime', 'date',
+                          'timestamp', 'trade_date', 'time')
+            _alias_raw = []
+            for _tk in _time_keys:
+                if hasattr(result, _tk):
+                    _alias_raw.append((_tk, getattr(result, _tk)))
+                if isinstance(_extra, dict) and _tk in _extra:
+                    _alias_raw.append((_tk, _extra.get(_tk)))
+            _wants = []
+            _want_times_only = []
+            for _tk, _tv in _alias_raw:
+                if _tv is None or (isinstance(_tv, str)
+                                   and not _tv.strip()):
+                    continue
+                _pt = _pure_time(_tv) if _tk == 'time' else None
+                if _pt is not None:
+                    _want_times_only.append(_pt)
+                    continue
+                _parsed = _parse(_tv)
+                if _parsed is None:
                     return False
+                _wants.append(_parsed)
+            if _wants or _want_times_only:
                 _bar_times = []
+                _bar_times_only = []
                 if isinstance(data.index, pd.DatetimeIndex):
                     _bar_times.append(pd.Timestamp(data.index[pos]))
-                for _dc in ('datetime', 'date', 'timestamp', 'trade_date', 'time'):
+                for _dc in ('datetime', 'date', 'timestamp',
+                            'trade_date', 'time'):
                     if _dc in data.columns:
-                        _bt = _parse(data[_dc].iloc[pos])
+                        _bv = data[_dc].iloc[pos]
+                        _bpt = _pure_time(_bv) if _dc == 'time' else None
+                        if _bpt is not None:
+                            _bar_times_only.append(_bpt)
+                            continue
+                        _bt = _parse(_bv)
                         if _bt is None:
                             return False
                         _bar_times.append(_bt)
                 if not _bar_times:
                     return False
-                for _bt in _bar_times:
-                    if (_bt.tzinfo is None) != (_want.tzinfo is None):
-                        # 一边带时区一边不带:按墙钟日期比,日期不符拒绝
-                        if _bt.normalize() != _want.normalize():
+
+                def _compat(_a, _b):
+                    if (_a.tzinfo is None) != (_b.tzinfo is None):
+                        # 一边带时区一边不带:按墙钟比日期/时刻
+                        if _a.normalize().tz_localize(None) != \
+                                _b.normalize().tz_localize(None):
                             return False
-                        continue
-                    if _bt.normalize() != _want.normalize():
+                        _a_day = _a == _a.normalize()
+                        _b_day = _b == _b.normalize()
+                        if _a_day or _b_day:
+                            return True
+                        _a_s = (_a.hour * 3600 + _a.minute * 60
+                                + _a.second)
+                        _b_s = (_b.hour * 3600 + _b.minute * 60
+                                + _b.second)
+                        return abs(_a_s - _b_s) <= 1
+                    if _a.normalize() != _b.normalize():
                         return False
-                    _bt_day = _bt == _bt.normalize()
-                    _want_day = _want == _want.normalize()
-                    if not _bt_day and not _want_day and \
-                            abs((_bt - _want).total_seconds()) > 1:
+                    _a_day = _a == _a.normalize()
+                    _b_day = _b == _b.normalize()
+                    if not _a_day and not _b_day and \
+                            abs((_a - _b).total_seconds()) > 1:
                         return False
+                    return True
+
+                # 别名彼此冲突(同日不同时刻等)拒绝
+                for _i in range(len(_wants)):
+                    for _j in range(_i + 1, len(_wants)):
+                        if not _compat(_wants[_i], _wants[_j]):
+                            return False
+                for _want in _wants:
+                    for _bt in _bar_times:
+                        if not _compat(_bt, _want):
+                            return False
+                    # bar 纯时刻列与回执时刻互核
+                    if _want != _want.normalize():
+                        _ws = (_want.hour * 3600 + _want.minute * 60
+                               + _want.second)
+                        if any(abs(_ws - _bs) > 1
+                               for _bs in _bar_times_only):
+                            return False
+                for _pt in _want_times_only:
+                    if any(abs(_pt - _bs) > 1
+                           for _bs in _bar_times_only):
+                        return False
+                    for _bt in _bar_times:
+                        if _bt != _bt.normalize():
+                            _bs = (_bt.hour * 3600 + _bt.minute * 60
+                                   + _bt.second)
+                            if abs(_pt - _bs) > 1:
+                                return False
+                    for _want in _wants:
+                        if _want != _want.normalize():
+                            _ws = (_want.hour * 3600
+                                   + _want.minute * 60 + _want.second)
+                            if abs(_pt - _ws) > 1:
+                                return False
             return True
         except Exception:
             return False
@@ -712,16 +809,14 @@ class PatternAnalysisStrategy(BaseStrategy):
         """生成形态分析信号"""
         signals = []
         self.last_degraded=None
-        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).lower() in ('stopped','error','disabled','inactive','paused','completed'):
+        if str(getattr(getattr(self,'status',None),'value',getattr(self,'status',''))).strip().lower() not in ('running','active'):
             self.last_degraded='strategy_stopped'; return signals
         _ok,_errs=self.validate_data(data)
         _pok,_perrs=self.validate_parameters()
         if not _ok or not _pok:
             self.last_degraded="invalid_data_or_params:"+";".join(_errs+_perrs); return signals
-        if 'code' not in data.columns:
-            # 尝试从其他地方获取股票代码，但这应该是数据准备阶段的工作
-            # logger.warning("K线数据缺少'code'列，形态分析可能不准确")
-            self.last_degraded='code_missing'; return signals
+        # iter216:身份由 validate_data 统一要求(任一身份列唯一),
+        # 不再只认 'code' 列误杀 symbol/stock_code/ts_code 合法数据
 
         # R6: recognizer has recognize()/recognize_patterns(), not
         # recognize_all(); the AttributeError was swallowed upstream
@@ -767,6 +862,6 @@ class PatternAnalysisStrategy(BaseStrategy):
                 timestamp=data.index[pos], signal_type=sig_type,
                 price=_px,
                 confidence=float(_cf),
-                strategy_name=self.name,
+                strategy_name=self.name, metadata=self._signal_metadata(data),
                 reason=str(getattr(result, 'pattern_name', '未知形态'))))
         return signals

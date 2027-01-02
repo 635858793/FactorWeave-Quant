@@ -39,6 +39,55 @@ from core.cache_freshness import is_fresh_dt
 from plugins.http_response_cap import response_json_capped
 logger = logger.bind(module=__name__)
 
+def _validate_eastmoney_url(url, *, base=False):
+    """东财端点校验:仅 https + *.eastmoney.com 白名单后缀。
+
+    复用仓内 SSRF helper 做 scheme/userinfo/本地名/IP 字面量拦截;
+    dns_resolve=False 避免离线/fake-IP 代理下合法东财域名被 DNS 误杀,
+    主机白名单本身已排除内网/元数据目标。返回规范化 URL,非法抛 ValueError。
+    """
+    from urllib.parse import urlparse
+    if not isinstance(url, str) or not url.strip() or url != url.strip():
+        raise ValueError(f"eastmoney endpoint invalid: {url!r}")
+    from core.security.url_validator import validate_url as _vu
+    _ok, _reason = _vu(url, dns_resolve=False, mode="strict")
+    if not _ok:
+        raise ValueError(f"eastmoney endpoint rejected: {_reason}")
+    _p = urlparse(url)
+    _host = (_p.hostname or '').lower().rstrip('.')
+    if _p.scheme.lower() != 'https':
+        raise ValueError("eastmoney endpoint must be https")
+    if _host != 'eastmoney.com' and not _host.endswith('.eastmoney.com'):
+        raise ValueError(f"eastmoney endpoint host not allowlisted: {_host}")
+    try:
+        _port = _p.port
+    except ValueError:
+        raise ValueError("eastmoney endpoint port invalid")
+    if _port not in (None, 443):
+        raise ValueError("eastmoney endpoint port must be 443")
+    if base and (_p.query or _p.fragment):
+        raise ValueError("eastmoney base_url must not carry query/fragment")
+    return url.rstrip('/') if base else url
+
+
+class _EastMoneySession(requests.Session):
+    """请求级 SSRF 门:直改 config.base_url 或 3xx 跳内网都拦在发出前。"""
+
+    def request(self, method, url, **kwargs):
+        _validate_eastmoney_url(str(url))
+        # 禁跟随重定向:凭据/签名头不得随3xx跨主机,3xx由调用方按失败处理
+        kwargs.setdefault('allow_redirects', False)
+        return super().request(method, url, **kwargs)
+
+    def resolve_redirects(self, resp, req, **kwargs):
+        from urllib.parse import urljoin
+        for _r in super().resolve_redirects(resp, req, **kwargs):
+            _loc = _r.headers.get('location') if _r.headers else None
+            if _loc:
+                _validate_eastmoney_url(urljoin(_r.url, _loc))
+            yield _r
+
+
 # 默认配置集中
 DEFAULT_CONFIG = {
     'base_url': 'https://push2.eastmoney.com',
@@ -105,14 +154,15 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 self.last_error = "config_disabled"
                 return False
             if not self.session:
-                self.session = requests.Session()
+                self.session = _EastMoneySession()
                 self.session.headers.update({
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 })
 
-            # 测试连接
+            # 测试连接(端点先校验,直改config也不能把探活带去内网)
+            _validate_eastmoney_url(self.config.get('base_url'), base=True)
             test_url = f"{self.config['base_url']}/api/qt/clist/get"
-            response = self.session.get(test_url, timeout=10, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'}, stream=True)
+            response = self.session.get(test_url, timeout=10, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'}, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 # 200 不等于可用: 校验 payload 真有 data
@@ -132,6 +182,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 return False
 
         except Exception as e:
+            self._probe_ok_at = None
+            self.last_error = str(e)
             self.logger.error(f"东方财富连接失败: {e}")
             return False
 
@@ -223,8 +275,30 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     raise ValueError(f"{name}须为{'非负' if allow_zero else '正'}整数: {v!r}")
                 return int(v)
             _timeout = _pos_int(merged.get('timeout', DEFAULT_CONFIG['timeout']), 'timeout')
+            if _timeout > 300:
+                raise ValueError("timeout须<=300")
             _max_retries = _pos_int(merged.get('max_retries', DEFAULT_CONFIG['max_retries']), 'max_retries', allow_zero=True)
-            _session = requests.Session()
+            # 端点全校验后才应用:base_url 白名单 + api_urls 只能是站内路径,
+            # 防 config 把请求带去内网/元数据(SSRF)或 //evil 主机相对跳转
+            merged['base_url'] = _validate_eastmoney_url(
+                merged.get('base_url'), base=True)
+            _api = merged.get('api_urls')
+            if not isinstance(_api, dict):
+                raise ValueError("api_urls须dict")
+            _api_merged = dict(DEFAULT_CONFIG['api_urls'])
+            for _k, _v in _api.items():
+                if _k not in DEFAULT_CONFIG['api_urls']:
+                    raise ValueError(f"api_urls未知键: {_k}")
+                if not isinstance(_v, str) or not _v.startswith('/') \
+                        or _v.startswith('//') or '\\' in _v or '://' in _v:
+                    raise ValueError(f"api_urls.{_k}须站内路径: {_v!r}")
+                _api_merged[_k] = _v
+            merged['api_urls'] = _api_merged
+            for _k in ('priority', 'weight'):
+                if _k in merged and (isinstance(merged[_k], bool)
+                                     or not isinstance(merged[_k], (int, float))):
+                    raise ValueError(f"{_k}须数值")
+            _session = _EastMoneySession()
             _session.headers.update({
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                 'Referer': 'https://quote.eastmoney.com/',
@@ -235,6 +309,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             self.session = _session
             self.timeout = _timeout
             self.max_retries = _max_retries
+            self._probe_ok_at = None  # 新配置/新session:旧探活不冒充新端点健康
             if _old_session is not None:
                 try: _old_session.close()
                 except Exception: pass
@@ -266,7 +341,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             logger.info("东方财富插件开始连接测试...")
 
             # 网络测试（原来在 initialize 中的代码）
-            base_url = self.config.get('base_url', DEFAULT_CONFIG['base_url'])
+            base_url = _validate_eastmoney_url(
+                self.config.get('base_url', DEFAULT_CONFIG['base_url']), base=True)
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
             test_url = f"{base_url}{api['stock_list']}"
             params = {
@@ -281,7 +357,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11'
             }
 
-            response = self.session.get(test_url, params=params, timeout=self.timeout, stream=True)
+            response = self.session.get(test_url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 data = response_json_capped(response)  # 流式封顶10MiB
@@ -321,12 +397,13 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 )
 
             # 测试API连接
-            base_url = self.config.get('base_url', DEFAULT_CONFIG['base_url'])
+            base_url = _validate_eastmoney_url(
+                self.config.get('base_url', DEFAULT_CONFIG['base_url']), base=True)
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
             test_url = f"{base_url}{api['stock_list']}"
             params = {'pn': '1', 'pz': '1', 'np': '1', 'fltt': '2', 'invt': '2'}
 
-            response = self.session.get(test_url, params=params, timeout=10, stream=True)
+            response = self.session.get(test_url, params=params, timeout=10, stream=True, allow_redirects=False)
             response_time = (time.time() - start_time) * 1000
 
             if response.status_code == 200:
@@ -471,7 +548,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 '_': str(int(time.time() * 1000))
             }
 
-            response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+            response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
             if response.status_code == 200:
                 data = response_json_capped(response)  # 流式封顶10MiB
                 if data.get('data') and data['data'].get('diff'):
@@ -535,7 +612,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81',  # +北交所段
                     'fields': 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
                 }
-                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
                 if response.status_code != 200:
                     raise Exception(f"API请求失败: {response.status_code}")
                 data = response_json_capped(response)  # 流式封顶10MiB
@@ -700,7 +777,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 'end': end_date or '20500101'
             }
 
-            response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+            response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
 
             if response.status_code == 200:
                 data = response_json_capped(response)  # 流式封顶10MiB
@@ -951,7 +1028,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'ps': '500'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
+                if 300 <= response.status_code < 400:
+                    raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
                 response.raise_for_status()
                 data = response_json_capped(response)  # 流式封顶10MiB
 
@@ -1028,7 +1107,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'ps': '500'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
+                if 300 <= response.status_code < 400:
+                    raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
                 response.raise_for_status()
                 data = response_json_capped(response)  # 流式封顶10MiB
 
@@ -1091,7 +1172,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'fields': 'f43,f57,f58,f169,f170,f46,f60,f162,f167,f168,f169,f170'
                 }
 
-                response = self.session.get(url, params=params, timeout=self.timeout, stream=True)
+                response = self.session.get(url, params=params, timeout=self.timeout, stream=True, allow_redirects=False)
+                if 300 <= response.status_code < 400:
+                    raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
                 response.raise_for_status()
                 data = response_json_capped(response)  # 流式封顶10MiB
 
@@ -1199,7 +1282,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
     def _ensure_fund_session(self):
         if not hasattr(self, 'session') or self.session is None:
-            self.session = requests.Session()
+            self.session = _EastMoneySession()
             self.session.headers.update({
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'application/json, text/plain, */*',
@@ -1229,7 +1312,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'fields': 'f12,f14,f2,f3,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87,f124'
                 }
                 try:
-                    response = self.session.get(url, params=params, timeout=_timeout, stream=True)
+                    response = self.session.get(url, params=params, timeout=_timeout, stream=True, allow_redirects=False)
+                    if 300 <= response.status_code < 400:
+                        raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
                     response.raise_for_status()
                     data = response_json_capped(response)
                 except Exception as _e:
@@ -1336,7 +1421,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             }
             self._ensure_fund_session()
             response = self.session.get(url, params=params,
-                                        timeout=self.config.get('timeout', 30), stream=True)
+                                        timeout=self.config.get('timeout', 30), stream=True, allow_redirects=False)
+            if 300 <= response.status_code < 400:
+                raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
             response.raise_for_status()
             data = response_json_capped(response)
             _payload = data.get('data') if isinstance(data, dict) else None
@@ -1428,7 +1515,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             }
             self._ensure_fund_session()
             response = self.session.get(url, params=params,
-                                        timeout=self.config.get('timeout', 30), stream=True)
+                                        timeout=self.config.get('timeout', 30), stream=True, allow_redirects=False)
+            if 300 <= response.status_code < 400:
+                raise Exception(f'东财重定向拒绝(不跟随3xx): HTTP {response.status_code}')
             response.raise_for_status()
             data = response_json_capped(response)
             _payload = data.get('data') if isinstance(data, dict) else None
@@ -1591,35 +1680,64 @@ def _add_network_config_methods():
         }
 
     def apply_network_config(self, config: PluginNetworkConfig) -> bool:
-        """应用网络配置"""
+        """应用网络配置:先全校验后原子应用,失败不半应用/不清旧探活。"""
         try:
             if config is None:
                 self.logger.error("应用网络配置失败: config为空")
                 return False
-            # 获取最佳端点:UniversalNetworkManager 无 get_available_endpoint,
-            # 从传入 config.endpoints 按 priority 选(注册表 apply 路径即传此 config)
-            _endpoints = getattr(config, 'endpoints', None) or []
-            best_endpoint = max(_endpoints, key=lambda e: getattr(e, 'priority', 0)) if _endpoints else None
-
-            _timeout = getattr(best_endpoint, 'timeout', None) or getattr(config, 'timeout', None) or 30
-            if best_endpoint:
-                self.config['base_url'] = best_endpoint.url
-                self.logger.info(f"应用网络配置成功，使用端点: {best_endpoint.name}")
+            _endpoints = getattr(config, 'endpoints', None)
+            if not isinstance(_endpoints, (list, tuple)) or not _endpoints:
+                self.logger.error("应用网络配置失败: endpoints为空拒绝")
+                return False
+            # 全校验:任一端点非法整包拒绝(不挑好的静默吞坏的)
+            _validated = []
+            for _e in _endpoints:
+                _url = _validate_eastmoney_url(getattr(_e, 'url', None), base=True)
+                _prio = getattr(_e, 'priority', 0)
+                if isinstance(_prio, bool) or not isinstance(_prio, (int, float)):
+                    raise ValueError("endpoint priority须数值")
+                _et = getattr(_e, 'timeout', None)
+                if _et is not None and (isinstance(_et, bool)
+                                        or not isinstance(_et, (int, float))
+                                        or int(_et) != _et or not (1 <= _et <= 300)):
+                    raise ValueError("endpoint timeout须1..300整数")
+                _eh = getattr(_e, 'headers', None)
+                if _eh is not None and (not isinstance(_eh, dict) or not all(
+                        isinstance(k, str) and isinstance(v, str)
+                        for k, v in _eh.items())):
+                    raise ValueError("endpoint headers须dict[str,str]")
+                _validated.append((_prio, _e, _url))
+            _headers = getattr(config, 'custom_headers', None) or getattr(config, 'default_headers', None) or {}
+            if not isinstance(_headers, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in _headers.items()):
+                raise ValueError("headers须dict[str,str]")
+            _ua = getattr(config, 'user_agent', None)
+            if _ua is not None and not isinstance(_ua, str):
+                raise ValueError("user_agent须str")
+            _ct = getattr(config, 'timeout', None)
+            if _ct is not None and (isinstance(_ct, bool)
+                                    or not isinstance(_ct, (int, float))
+                                    or int(_ct) != _ct or not (1 <= _ct <= 300)):
+                raise ValueError("config timeout须1..300整数")
+            _prio, best_endpoint, _url = max(_validated, key=lambda x: x[0])
+            _timeout = int(getattr(best_endpoint, 'timeout', None) or _ct or 30)
+            # 校验全过才应用
+            _old_url = self.config.get('base_url')
+            self.config['base_url'] = _url
             self.config['timeout'] = _timeout
-            self.timeout = int(_timeout)
-
-            # 应用会话配置(PluginNetworkConfig 字段为 default_headers,无 custom_headers)
+            self.timeout = _timeout
+            if _url != _old_url:
+                self._probe_ok_at = None  # 换端点清旧探活,不冒充新端点健康
             if hasattr(self, 'session') and self.session:
-                if getattr(config, 'user_agent', None):
-                    self.session.headers.update({'User-Agent': config.user_agent})
-                _headers = getattr(config, 'custom_headers', None) or getattr(config, 'default_headers', None) or {}
-                if not isinstance(_headers, dict):
-                    self.logger.error("应用网络配置失败: headers非dict")
-                    return False
-                self.session.headers.update(_headers)
-
+                if _ua:
+                    self.session.headers.update({'User-Agent': _ua})
+                if _headers:
+                    self.session.headers.update(_headers)
+                if getattr(best_endpoint, 'headers', None):
+                    self.session.headers.update(best_endpoint.headers)
+            self.logger.info(f"应用网络配置成功，使用端点: {best_endpoint.name}")
             return True
-
         except Exception as e:
             self.logger.error(f"应用网络配置失败: {e}")
             return False

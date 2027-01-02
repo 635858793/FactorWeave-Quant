@@ -7,6 +7,7 @@
 
 import asyncio
 import json
+from core.strict_json import strict_json_loads
 import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
@@ -695,9 +696,11 @@ class IncrementalUpdateScheduler(QObject):
                 logger.info("任务文件不存在，跳过加载")
                 return
             
-            with open(self._tasks_file, 'r', encoding='utf-8') as f:
-                tasks_data = json.load(f)
+            from core.strict_json import strict_json_load_file as _sjf221
+            tasks_data = _sjf221(self._tasks_file, 1024 * 1024)
             
+            if not isinstance(tasks_data, list):
+                raise ValueError("增量任务文件顶层须list")
             bad = 0
             with self._lock:
                 for task_dict in tasks_data:
@@ -726,8 +729,12 @@ class IncrementalUpdateScheduler(QObject):
                         created_at=datetime.fromisoformat(task_dict['created_at']) if task_dict.get('created_at') else datetime.now()
                     )
                     
+                    if task.task_id in self.tasks:
+                        bad += 1
+                        logger.error(f"增量任务重复task_id拒绝覆盖: {task.task_id}")
+                        continue
                     self.tasks[task.task_id] = task
-                    
+
                     if task.enabled and task.next_run is None:
                         task.next_run = self._calculate_next_run_time(task)
                         if task.next_run is None:

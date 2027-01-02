@@ -797,9 +797,29 @@ class EnvironmentService(BaseService):
 
     @staticmethod
     def _is_sensitive_name(name) -> bool:
-        _p=('PASSWORD','SECRET','KEY','TOKEN','AUTH','CREDENTIAL','PRIVATE','SECURE',
-            'DATABASE_URL','DSN','COOKIE','SESSION','CERT','_URL','CONNECTION_STRING')
+        _p=('PASSWORD','PASSWD','PWD','SECRET','KEY','TOKEN','AUTH','CREDENTIAL','PRIVATE','SECURE',
+            'DATABASE_URL','DSN','COOKIE','SESSION','CERT','_URL','CONNECTION_STRING',
+            'JWT','ENCRYPTION','MNEMONIC','WEBHOOK','OTP','SEED','BEARER','SIGNING',
+            'PASSPHRASE','APIKEY','TOTP')
         return any(x in str(name).upper() for x in _p)
+
+    @staticmethod
+    def _value_looks_sensitive(value) -> bool:
+        """URL/DSN结构脱敏判据:含userinfo口令、敏感查询参数或JWT形态即敏感(不记录值)。"""
+        import re as _re
+        if not isinstance(value, str):
+            return True
+        _v = value.strip()
+        if _re.match(r'^[A-Za-z][A-Za-z0-9+.-]*://[^/@\s]+:[^/@\s]+@', _v):  # scheme://user:pass@
+            return True
+        if _re.search(r'(?i)(?:^|[;,&?\s])(password|passwd|pwd|secret|token|api[_-]?key|auth|credential|'
+                      r'private|jwt|encryption|mnemonic|webhook|otp|seed|bearer|session|cookie)\s*[=:]', _v):
+            return True
+        if _re.fullmatch(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', _v):  # JWT
+            return True
+        if _re.match(r'(?i)^(bearer|basic)\s+\S+', _v):
+            return True
+        return False
 
     def get_all_environment_variables(self, include_sensitive: bool = False) -> Dict[str, str]:
         """获取所有环境变量"""
@@ -810,7 +830,8 @@ class EnvironmentService(BaseService):
             else:
                 # 导出时按名复判,新设变量不漏标
                 return {k: v for k, v in self._env_vars.items()
-                        if k not in self._sensitive_vars and not self._is_sensitive_name(k)}
+                        if k not in self._sensitive_vars and not self._is_sensitive_name(k)
+                        and not self._value_looks_sensitive(v)}
 
     def get_integration_status(self) -> Dict[str, bool]:
         """获取集成状态"""

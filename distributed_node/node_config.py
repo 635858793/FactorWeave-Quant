@@ -254,8 +254,10 @@ class NodeConfig:
             try:
                 if config_path.stat().st_size > 1_000_000:
                     raise ValueError('配置文件超1MB拒绝物化')
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
+                # 严格JSON:重复键(auto_register/host后值翻转)/NaN/Infinity拒绝,
+                # 走下方 fail-closed 分支不复活自动注册/不暴露 host。
+                from core.strict_json import strict_json_loads as _sj213
+                data = _sj213(config_path.read_text(encoding='utf-8'))
                 if not isinstance(data, dict):
                     raise ValueError("配置须为JSON对象")
                 import dataclasses as _dc

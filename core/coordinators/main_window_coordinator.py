@@ -2765,7 +2765,9 @@ FactorWeave-Quant  {_ver}
             remote_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
             try:
                 import requests
-                resp = requests.get(remote_url, timeout=5)
+                resp = requests.get(remote_url, timeout=5, allow_redirects=False)
+                if 300 <= resp.status_code < 400:
+                    raise Exception(f'重定向拒绝(不跟随3xx): HTTP {resp.status_code}')
                 resp.raise_for_status()
                 remote_version = (resp.json().get("tag_name") or "").lstrip("v")
             except Exception as e:

@@ -814,11 +814,11 @@ class EnhancedDataQualityMonitor:
         try:
             with self._lock:
                 if data_source and data_type:
-                    # 获取特定数据源和类型的指标
-                    return [
+                    # 获取特定数据源和类型的指标(三分支统一 deepcopy,返活对象可改写内部评分)
+                    return __import__('copy').deepcopy([
                         metrics for key, metrics in self._quality_metrics.items()
                         if metrics.data_source == data_source and metrics.data_type == data_type
-                    ]
+                    ])
                 elif data_source:
                     # 获取特定数据源的所有指标
                     return __import__('copy').deepcopy([

@@ -69,6 +69,7 @@ class DataSourceMetrics:
     # 成本信息（可选）
     cost_per_request: float = 0.0       # 每请求成本
     quality_measured: bool = False      # 质量分是否真测过
+    response_time_measured: bool = False  # avg_response_time=0 未测/真极速之分
     rate_limit: Optional[int] = None    # 速率限制（请求/分钟）
 
     def update_metrics(self, response_time: float, success: bool, quality_score: float = None):
@@ -90,10 +91,11 @@ class DataSourceMetrics:
             # 更新平均响应时间（指数移动平均）
             alpha = 0.1  # 平滑因子
             if response_time is not None:
-                if self.avg_response_time == 0:
+                if not self.response_time_measured:
                     self.avg_response_time = response_time
                 else:
                     self.avg_response_time = alpha * response_time + (1 - alpha) * self.avg_response_time
+                self.response_time_measured = True
 
             # 更新数据质量分数
             if quality_score is not None:
@@ -422,45 +424,89 @@ class IntelligentDataRouter:
         except Exception:
             return False
 
+    # 未测质量/响应时间的探索配额:配额内给予机会,超配额仍未测
+    # 不得继续过 min_quality/max_response_time 门冒充已达标
+    EXPLORATION_QUOTA = 10
+
+    @staticmethod
+    def _response_time_known(metrics) -> bool:
+        import math as _m
+        if getattr(metrics, 'response_time_measured', False):
+            return True
+        _avg = getattr(metrics, 'avg_response_time', None)
+        return (isinstance(_avg, (int, float)) and not isinstance(_avg, bool)
+                and _m.isfinite(_avg) and _avg > 0)
+
+    @staticmethod
+    def _quality_known(metrics) -> bool:
+        # 真测标记或显式非零分(手工注入的已测分)才算已知;默认0=未测
+        if getattr(metrics, 'quality_measured', False):
+            return True
+        _q = getattr(metrics, 'data_quality_score', None)
+        import math as _m
+        return (isinstance(_q, (int, float)) and not isinstance(_q, bool)
+                and _m.isfinite(_q) and _q > 0)
+
     def _is_plugin_suitable(self, plugin_id: str, query: StandardQuery, rule: RoutingRule) -> bool:
-        """检查插件是否适合处理查询"""
+        """检查插件是否适合处理查询(未测指标只在探索配额内放行)。"""
         try:
             if plugin_id not in self.registered_plugins:
                 return False
-
             plugin = self.registered_plugins[plugin_id]
             if not self._capability_ok(plugin, query):
-                return False  # 不支持/未知数据类型不路由
+                return False
             metrics = self.plugin_metrics.get(plugin_id)
-
             if not metrics:
                 return True  # 新插件，给予机会
-
-            if metrics.total_requests == 0:
+            import math as _m
+            _total = metrics.total_requests
+            if isinstance(_total, bool) or not isinstance(_total, int) or _total < 0:
+                return False
+            if _total == 0:
                 return True  # 零样本显式探索配额,不冒充已达标
-            # 检查健康状态
-            if not metrics.is_healthy:
+            from core.bool_parsing import strict_bool as _sb_suit
+            if not _sb_suit(metrics.is_healthy):
                 return False
-
-            # 检查性能指标
-            if getattr(metrics, 'quality_measured', False) and metrics.data_quality_score < rule.min_quality_score:
+            _exploring = _total < self.EXPLORATION_QUOTA
+            # 质量门:真测过按分判;未测超配额不 suitable(降级披露见报告)
+            if self._quality_known(metrics):
+                _q = metrics.data_quality_score
+                if isinstance(_q, bool) or not isinstance(_q, (int, float)) \
+                        or not _m.isfinite(_q) or not 0 <= _q <= 1 \
+                        or _q < rule.min_quality_score:
+                    return False
+            elif rule.min_quality_score > 0 and not _exploring:
+                self._note_unsuitable(plugin_id, 'quality_unmeasured_over_quota')
                 return False
-
-            if metrics.avg_response_time > rule.max_response_time:
+            # 响应时间门:avg=0 未知不得当极速过门
+            if self._response_time_known(metrics):
+                _avg = metrics.avg_response_time
+                if isinstance(_avg, bool) or not isinstance(_avg, (int, float)) \
+                        or not _m.isfinite(_avg) or _avg < 0 \
+                        or _avg > rule.max_response_time:
+                    return False
+            elif not _exploring:
+                self._note_unsuitable(plugin_id, 'response_time_unmeasured_over_quota')
                 return False
-
-            if metrics.success_rate < rule.min_success_rate:
+            _sr = metrics.success_rate
+            if isinstance(_sr, bool) or not isinstance(_sr, (int, float)) \
+                    or not _m.isfinite(_sr) or not 0 <= _sr <= 1 \
+                    or _sr < rule.min_success_rate:
                 return False
-
-            # 检查负载
             if metrics.current_load >= metrics.max_concurrent_requests:
                 return False
-
             return True
-
         except Exception as e:
             logger.error(f"检查插件适用性失败: {plugin_id}, {e}")
             return False
+
+    def _note_unsuitable(self, plugin_id, reason):
+        try:
+            if not hasattr(self, 'last_unsuitable_reasons'):
+                self.last_unsuitable_reasons = {}
+            self.last_unsuitable_reasons[plugin_id] = reason
+        except Exception:
+            pass
 
     def _select_optimal_plugin(self, candidates: List[str], rule: RoutingRule) -> str:
         """选择最优插件"""
@@ -521,7 +567,7 @@ class IntelligentDataRouter:
         with self._lock:
             for plugin_id in candidates:
                 metrics = self.plugin_metrics.get(plugin_id)
-                if metrics and metrics.total_requests > 0 and metrics.avg_response_time > 0 and metrics.avg_response_time < best_time:
+                if metrics and metrics.total_requests > 0 and self._response_time_known(metrics) and metrics.avg_response_time < best_time:
                     best_time = metrics.avg_response_time
                     best_plugin = plugin_id
 
@@ -538,11 +584,11 @@ class IntelligentDataRouter:
                 if not metrics:
                     continue
 
-                # 计算综合分数
-                quality_score = metrics.data_quality_score * rule.quality_weight
-
-                # 速度分数（响应时间越小分数越高）
-                speed_score = (1.0 / (1.0 + metrics.avg_response_time)) * rule.speed_weight
+                # 计算综合分数:未测质量/响应时间记0,不以avg=0冒充极速
+                quality_score = (metrics.data_quality_score * rule.quality_weight
+                                 if self._quality_known(metrics) else 0.0)
+                speed_score = ((1.0 / (1.0 + metrics.avg_response_time)) * rule.speed_weight
+                               if self._response_time_known(metrics) else 0.0)
 
                 # 可用性分数
                 availability_score = metrics.success_rate * rule.availability_weight
@@ -723,6 +769,12 @@ class IntelligentDataRouter:
                         'total_requests': metrics.total_requests,
                         'sample_count': metrics.total_requests,
                         'measured': metrics.total_requests > 0,
+                        'quality_measured': self._quality_known(metrics),
+                        'response_time_measured': self._response_time_known(metrics),
+                        'exploration_quota': self.EXPLORATION_QUOTA,
+                        'degraded': bool(metrics.total_requests >= self.EXPLORATION_QUOTA
+                                         and (not self._quality_known(metrics)
+                                              or not self._response_time_known(metrics))),
                         'current_load': metrics.current_load,
                         'is_healthy': metrics.is_healthy,
                         'last_request_time': metrics.last_request_time.isoformat() if metrics.last_request_time else None

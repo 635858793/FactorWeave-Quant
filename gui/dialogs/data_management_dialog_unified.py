@@ -1517,12 +1517,15 @@ class UnifiedDataManagementDialog(BaseDialog):
                 return
 
             db_service = container.resolve(DatabaseService)
-            r = db_service.backup_now() or {}
+            r = db_service.backup_now()
             def _cnt(_k):
-                _v = r.get(_k, 0)
+                # 缺字段=未知(None),不默认0假报完成(iter221B)
+                if not isinstance(r, dict) or _k not in r:
+                    return None
+                _v = r[_k]
                 return _v if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0 else None
             if _cnt("ok") is None or _cnt("failed") is None or _cnt("missing") is None:
-                QMessageBox.warning(self, "备份数据库", f"备份回执计数非法/未知: {r!r}"); return
+                QMessageBox.warning(self, "备份数据库", f"备份回执不完整/计数未知,降级未报完成: {r!r}"); return
             r = {**r, "ok": _cnt("ok"), "failed": _cnt("failed"), "missing": _cnt("missing")}
             if r.get("ok") and not r.get("failed") and not r.get("missing"):
                 QMessageBox.information(self, "备份数据库",
@@ -1549,12 +1552,14 @@ class UnifiedDataManagementDialog(BaseDialog):
                 return
 
             db_service = container.resolve(DatabaseService)
-            r = db_service.optimize_now() or {}
+            r = db_service.optimize_now()
             def _cnt2(_k):
-                _v = r.get(_k, 0)
+                if not isinstance(r, dict) or _k not in r:
+                    return None
+                _v = r[_k]
                 return _v if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0 else None
             if _cnt2("ok") is None or _cnt2("failed") is None or _cnt2("skipped") is None:
-                QMessageBox.warning(self, "优化数据库", f"优化回执计数非法/未知: {r!r}"); return
+                QMessageBox.warning(self, "优化数据库", f"优化回执不完整/计数未知,降级未报完成: {r!r}"); return
             r = {**r, "ok": _cnt2("ok"), "failed": _cnt2("failed"), "skipped": _cnt2("skipped")}
             if r.get("ok") and not r.get("failed"):
                 QMessageBox.information(self, "优化数据库",

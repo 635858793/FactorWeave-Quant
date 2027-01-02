@@ -633,7 +633,7 @@ class UniversalNetworkConfigWidget(QWidget):
         self.test_config_btn.setEnabled(False)
         self.status_label.setText("正在测试网络配置...")
         # 真 TCP 探测全部启用端点, 按可达数汇报, 不做定时假完成
-        endpoints = [ep for ep in (self.config.endpoints or []) if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(ep, 'enabled', True), default=True)]
+        endpoints = [ep for ep in (self.config.endpoints or []) if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(ep, 'enabled', True), default=False)]  # enabled垃圾值不假启用;缺失才默认启用
         results = [self._probe_endpoint(ep) for ep in endpoints]
         self.test_config_btn.setEnabled(True)
         ok = sum(1 for r in results if ': 可达' in r)
